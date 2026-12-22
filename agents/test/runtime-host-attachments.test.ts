@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 // @ts-expect-error production runtime is plain ESM
-import { buildCommandSubmittedAttachments, buildPromptContent, formatAttachmentReference, isUnsupportedImageError, mapDshCommandErrorCode, resolveRasterImage, sendPromptWithAttachments, sniffRasterMime } from '../runtime/host-attachments.mjs'
+import { buildCommandSubmittedAttachments, buildPromptContent, formatAttachmentReference, isUnsupportedImageError, mapDshCommandErrorCode, resolveRasterImage, sendPromptWithAttachments, sniffImageMagic, sniffRasterMime } from '../runtime/host-attachments.mjs'
 
 async function collectStream(iterable: AsyncIterable<Uint8Array> | Iterable<Uint8Array>): Promise<Buffer> {
   const chunks: Buffer[] = []
@@ -406,6 +406,10 @@ test('isUnsupportedImageError and mapDshCommandErrorCode cover DSH attachment & 
   assert.equal(isUnsupportedImageError({ details: { reason: 'ATTACHMENT_WRITE_FAILED' } }), true)
   assert.equal(isUnsupportedImageError({ code: 'session/attachment-invalid', message: 'bad' }), true)
   assert.equal(isUnsupportedImageError(new Error('Could not load the "sharp" module')), true)
+  assert.equal(isUnsupportedImageError(new Error('INVALID_ARGUMENT (code 400): Request contains an invalid argument.')), true)
+  assert.equal(isUnsupportedImageError(new Error('INVALID_ARGUMENT (code 400): Unable to process input image')), true)
+  assert.equal(isUnsupportedImageError(new Error('decoded image size exceeds 1024x expansion limit')), true)
+  assert.equal(isUnsupportedImageError(new Error('E_UNSUPPORTED_MEDIA: unsupported format')), true)
   assert.equal(isUnsupportedImageError(new Error('unrelated network timeout')), false)
 
   assert.equal(mapDshCommandErrorCode({ code: 'session/not-found' }), 'E_SESSION_NOT_FOUND')
@@ -416,4 +420,66 @@ test('isUnsupportedImageError and mapDshCommandErrorCode cover DSH attachment & 
     formatAttachmentReference({ id: 'att_1', name: 'pic.png', kind: 'image', mediaType: 'image/png', localPath: '/tmp/a/pic.png' }, { readable: true }),
     '[Attached image: pic.png (image/png, attachment_id=att_1) at /tmp/a/pic.png]',
   )
+})
+
+test('sniffImageMagic & resolveRasterImage guard non-raster formats, imageError, and normalizedLocalPath', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-host-att-magic-'))
+  try {
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])
+    const bmpBytes = Buffer.from([
+      0x42, 0x4d, 0x36, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0x36, 0, 0, 0,
+      40, 0, 0, 0, // BITMAPINFOHEADER (40 bytes)
+    ])
+    const tiffBytes = Buffer.from([0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, 0, 0, 0, 0])
+    const avifBytes = Buffer.from([0, 0, 0, 16, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66, 0, 0, 0, 0])
+    const heicBytes = Buffer.from([0, 0, 0, 16, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63, 0, 0, 0, 0])
+
+    assert.equal(sniffImageMagic(pngBytes), 'image/png')
+    assert.equal(sniffImageMagic(bmpBytes), 'image/bmp')
+    assert.equal(sniffImageMagic(tiffBytes), 'image/tiff')
+    assert.equal(sniffImageMagic(avifBytes), 'image/avif')
+    assert.equal(sniffImageMagic(heicBytes), 'image/heic')
+
+    // BMP/HEIC/AVIF disguised as image/png must NOT be passed as raster image/png
+    const disguisedBmp = join(dir, 'disguised.png')
+    writeFileSync(disguisedBmp, bmpBytes)
+    assert.equal(
+      await resolveRasterImage({ id: 'a_bmp', name: 'disguised.png', kind: 'image', mediaType: 'image/png', localPath: disguisedBmp }),
+      undefined,
+    )
+
+    // Attachment with imageError is skipped from inline raster image blocks
+    const okPng = join(dir, 'ok.png')
+    writeFileSync(okPng, pngBytes)
+    assert.equal(
+      await resolveRasterImage({
+        id: 'a_err',
+        name: 'broken.png',
+        kind: 'image',
+        mediaType: 'image/png',
+        localPath: okPng,
+        imageError: { code: 'E_UNSUPPORTED_MEDIA', reason: 'corrupt_image', message: 'corrupt' },
+      }),
+      undefined,
+    )
+
+    // normalizedLocalPath takes precedence over raw localPath (e.g. original HEIC -> normalized PNG)
+    const rawHeic = join(dir, 'photo.heic')
+    const normPng = join(dir, 'photo.heic.norm.png')
+    writeFileSync(rawHeic, heicBytes)
+    writeFileSync(normPng, pngBytes)
+    const resolved = await resolveRasterImage({
+      id: 'a_norm',
+      name: 'photo.heic',
+      kind: 'image',
+      mediaType: 'image/png',
+      localPath: rawHeic,
+      normalizedLocalPath: normPng,
+    })
+    assert.ok(resolved)
+    assert.equal(resolved.mediaType, 'image/png')
+    assert.equal(resolved.data, pngBytes.toString('base64'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

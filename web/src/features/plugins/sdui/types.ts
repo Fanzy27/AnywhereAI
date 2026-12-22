@@ -31,11 +31,16 @@ export type SduiPrimitiveType = (typeof SDUI_PRIMITIVES)[number]
 export const SDUI_PRIMITIVE_SET: ReadonlySet<string> = new Set(SDUI_PRIMITIVES)
 
 export interface SduiFormField {
-  type: 'string' | 'number' | 'boolean' | 'array' | 'object'
+  type: 'string' | 'number' | 'integer' | 'boolean' | 'array' | 'object'
   title: LocalizedText
   description?: LocalizedText
   default?: unknown
   enum?: Array<string | number | boolean>
+  min?: number
+  max?: number
+  minimum?: number
+  maximum?: number
+  required?: boolean
   secret?: boolean
   scope?: 'global' | 'project' | 'bot'
   uiWidget?: 'text' | 'textarea' | 'password' | 'select' | 'toggle' | 'cron' | 'path-picker' | 'bot-picker'

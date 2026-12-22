@@ -4,7 +4,7 @@
  */
 import { describe, test, beforeEach, before } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
@@ -280,19 +280,17 @@ describe('Phase 1 Frontend Open Base & Microkernel UI', () => {
     )
   })
 
-  test('Adversarial UI guards: PluginInjectionPill hub/session race protection, WidgetWeeklyDigest & CommandPaletteBody plugin reactivity, and Inspector disabled tab fallback', () => {
-    const pillSrc = readFileSync(resolve(webRoot, 'src/features/plugins/PluginInjectionPill.tsx'), 'utf8')
-    assert.match(pillSrc, /\buseHub\(\)/, 'PluginInjectionPill must subscribe to useHub() to clear stale state on Hub switch')
-    assert.match(pillSrc, /setBusyPluginId\(null\)/, 'PluginInjectionPill must reset busyPluginId on session/hub switch')
-    assert.match(pillSrc, /setReloading\(false\)/, 'PluginInjectionPill must reset reloading on session/hub switch')
-    // Both handleToggle and handleReload must bump reqIdRef and guard stale replies
-    const toggleIdx = pillSrc.indexOf('const handleToggle')
-    const reloadIdx = pillSrc.indexOf('const handleReload')
-    const returnIdx = pillSrc.indexOf('return (', reloadIdx)
-    const toggleBlock = pillSrc.slice(toggleIdx, reloadIdx)
-    const reloadBlock = pillSrc.slice(reloadIdx, returnIdx)
-    assert.match(toggleBlock, /reqId !== reqIdRef\.current/, 'handleToggle must discard stale responses after session/hub switch')
-    assert.match(reloadBlock, /reqId !== reqIdRef\.current/, 'handleReload must discard stale responses after session/hub switch')
+  test('Adversarial UI guards: PluginInjectionPill removal, WidgetWeeklyDigest & CommandPaletteBody plugin reactivity, and Inspector disabled tab fallback', () => {
+    assert.equal(
+      existsSync(resolve(webRoot, 'src/features/plugins/PluginInjectionPill.tsx')),
+      false,
+      'retired PluginInjectionPill.tsx must be deleted',
+    )
+    assert.equal(
+      existsSync(resolve(webRoot, 'src/features/plugins/plugin-injection-pill.css')),
+      false,
+      'retired plugin-injection-pill.css must be deleted',
+    )
 
     const registrySrc = readFileSync(resolve(webRoot, 'src/kernel/uiRegistry.ts'), 'utf8')
     assert.match(registrySrc, /inFlightRefresh\.hubKey === hubKey/, 'refreshPluginsFromHub must not swallow refreshes when switching Hubs mid-flight')

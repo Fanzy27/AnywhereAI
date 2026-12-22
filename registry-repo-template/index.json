@@ -12,24 +12,24 @@
         "knowledge"
       ],
       "channels": {
-        "prerelease": "1.0.0",
-        "stable": "1.0.0"
+        "prerelease": "2.0.0",
+        "stable": "2.0.0"
       },
-      "detailSha256": "1a9fdd62bc9373042069b22d25dd2921bf24011d4ba04dc3b4fe6191cb8806b0",
-      "detailSize": 1955,
+      "detailSha256": "56224f30836bffbda0ded4aa31b0128d2575d34d858187e3fc4093cfdbe02070",
+      "detailSize": 2014,
       "engines": {
         "anywhereai": ">=0.2.0"
       },
       "id": "community.literature",
-      "latestVersion": "1.0.0",
+      "latestVersion": "2.0.0",
       "localization": {
         "en": {
-          "name": "Literature Reader & Citations",
-          "summary": "Hub-singleton paper library, HTTP 206 streaming PDF 1:1 companion viewer, paper:// deep links, and Selection↔Reveal highlights."
+          "name": "Literature Manager",
+          "summary": "Lightweight Zotero-style sidebar workbench backed by Docs Vault sync: PDF highlights/notes, dedicated paper docs, library AI chat, and paper:// page deep links."
         },
         "zh": {
-          "name": "文献伴读与引文库",
-          "summary": "单点论文库、HTTP 206 流式 PDF 1:1 伴读分屏、paper:// 深链跳转与 Selection↔Reveal 双向批注。"
+          "name": "文献管理",
+          "summary": "左侧栏轻量 Zotero 文献工作台：依托文档库多端同步，支持 PDF 高亮/划线/批注、论文专属文档、跨库 AI 会话与 paper:// 页码深链。"
         }
       },
       "metaPath": "plugins/community.literature.json",
@@ -40,7 +40,7 @@
         "papers",
         "citations",
         "research",
-        "companion"
+        "zotero"
       ],
       "trustTier": "verified"
     },
@@ -54,8 +54,8 @@
         "prerelease": "1.0.0",
         "stable": "1.0.0"
       },
-      "detailSha256": "b2c6cf185825de56348800ef153c5fd48fb8f27b76e696c7951b0bc893b13eaf",
-      "detailSize": 1965,
+      "detailSha256": "d07640bbdd0cf9dde1e155c19c9daa2a87bc28bd61d5cabe13e398421fb829d9",
+      "detailSize": 1995,
       "engines": {
         "anywhereai": ">=0.2.0"
       },
@@ -63,12 +63,12 @@
       "latestVersion": "1.0.0",
       "localization": {
         "en": {
-          "name": "Orca Git & Worktree DevOps",
-          "summary": "Isolated per-session Git worktrees, sandboxed Webview Diff inspector, hardened Git verbs, and per-project PR Reviewer Bot."
+          "name": "Git & Worktree",
+          "summary": "Isolated per-session Git worktrees, SVG branch & commit DAG, inline-annotated Diff inspector, hardened Git verbs, and per-project PR Reviewer Bot."
         },
         "zh": {
-          "name": "Orca Git & Worktree 工作流",
-          "summary": "每会话隔离 Git Worktree、沙箱 Webview Diff 检查器、六层加固 Git 动词与每项目 PR 审查 Bot。"
+          "name": "Git & Worktree 工作流",
+          "summary": "每会话隔离 Git Worktree、SVG 分支与提交图、行级批注 Diff 检查器、六层加固 Git 动词与每项目 PR 审查 Bot。"
         }
       },
       "metaPath": "plugins/community.orca-git.json",

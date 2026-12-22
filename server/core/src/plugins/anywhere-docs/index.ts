@@ -69,6 +69,42 @@ export const ANYWHERE_DOCS_MANIFEST: PluginManifest = {
     recommended: true,
     category: 'knowledge',
   },
+  presentation: {
+    tagline: {
+      zh: '像 Notion 一样沉淀笔记与项目文档，让 AI 越用越懂你',
+      en: 'Capture notes and project docs in clean Markdown so AI learns how you work',
+    },
+    overview: {
+      zh: '你的所有项目文档、日记与个人偏好都以清晰的 Markdown 保存在本地与中枢，支持随时编辑、全局搜索和 AI 自动整理沉淀。停用后不会丢失数据，核心对话仍可正常使用。',
+      en: 'All project docs, journals, and working preferences stay in clean Markdown across Hub and devices with instant search, version undo, and AI memory updates. Disabling never deletes data and keeps core chat fully working.',
+    },
+    accentColor: '#2563eb',
+    highlights: [
+      {
+        title: { zh: '所见即所得文档库', en: 'Clean Markdown Vault' },
+        description: { zh: '支持目录树、反向链接、全局秒搜与历史版本一键撤销', en: 'Folder trees, backlinks, instant full-text search, and one-click revision undo' },
+      },
+      {
+        title: { zh: 'AI 长期记忆图谱', en: 'Durable AI Memory' },
+        description: { zh: '自动沉淀你的工作偏好与关键决策，跨会话持续生效', en: 'Automatically remembers key decisions and preferences across sessions' },
+      },
+      {
+        title: { zh: '兼容 Obsidian 生态', en: 'Obsidian Compatible' },
+        description: { zh: '支持一键导入导出 Markdown 仓库，随时带走全部知识资产', en: 'Import or export standard Markdown vaults anytime with full portability' },
+      },
+    ],
+    preview: {
+      title: { zh: 'knowledge / 工作台指南', en: 'knowledge / Workspace Guide' },
+      lines: [
+        { zh: '## 核心亮点', en: '## Highlights' },
+        { zh: '• 以 Markdown 为事实来源，支持设备本地镜像', en: '• Markdown-first source of truth with local device mirror' },
+        { zh: '• AI 读写自动受控校验，历史变更随时回退', en: '• Validated AI edits with instant revision history' },
+      ],
+    },
+  },
+  dependencies: {
+    recommended: ['anywhere.inbox', 'anywhere.reports'],
+  },
   engines: {
     anywhereai: '>=0.2.0-0',
     protocolFeatures: ['plugins.v1', 'bot.templates.v1'],
@@ -146,6 +182,29 @@ export const ANYWHERE_DOCS_MANIFEST: PluginManifest = {
           mode: 'custom-view',
         },
       ],
+      settingsWorkbench: {
+        defaultPageId: 'vault',
+        pages: [
+          {
+            id: 'vault',
+            title: { zh: '文档库与保护区', en: 'Vault & Privacy Zones' },
+            subtitle: { zh: '管理本地文档副本位置、三区权限与 Obsidian 导入', en: 'Manage Vault mirror location, document zones, and Obsidian import' },
+            icon: 'file-text',
+            order: 10,
+            mode: 'builtin-view',
+            builtinViewKey: 'docs-vault',
+          },
+          {
+            id: 'home-layout',
+            title: { zh: '首页布局与模板包', en: 'Home Layout & Packs' },
+            subtitle: { zh: '定制首页卡片排布、切换启动包与指南恢复', en: 'Customize home cards, starter packs, and guide documents' },
+            icon: 'layout-grid',
+            order: 20,
+            mode: 'builtin-view',
+            builtinViewKey: 'docs-home',
+          },
+        ],
+      },
     },
     tools: [
       {

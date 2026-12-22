@@ -45,7 +45,16 @@ const InstallPluginBody = z.object({
 
 const UninstallPluginBody = z.object({
   mode: z.enum(['keep_data', 'purge']).default('keep_data'),
+  cascade: z.boolean().optional(),
 })
+
+const EnablePluginBody = z.object({
+  enableDependencies: z.boolean().optional(),
+}).default({})
+
+const DisablePluginBody = z.object({
+  cascade: z.boolean().optional(),
+}).default({})
 
 const PluginConfigPatchBody = z.record(z.string(), z.unknown())
 
@@ -95,6 +104,11 @@ export interface PluginRouteDeps {
     botTemplateId?: string | null
   } | null>
   onSessionEpochReloaded?: (sessionId: string, epochId: string) => Promise<void>
+  completeAssistantPrompt?: (input: {
+    systemPrompt: string
+    userPrompt: string
+    maxTokens?: number
+  }) => Promise<{ configured: boolean; text?: string; model?: string }>
 }
 
 function bearerOf(req: FastifyRequest): string | undefined {
@@ -321,16 +335,18 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
   app.post('/api/v1/plugins/:id/enable', async (req) => {
     const p = await clientAuth(req, 'full')
     const { id } = parse(PluginIdParam, req.params)
-    const plugin = await plugins.enable(id)
-    await audit(p, 'plugin.enable', 'plugin', id, { version: plugin.version })
+    const b = parse(EnablePluginBody, req.body ?? {})
+    const plugin = await plugins.enable(id, { enableDependencies: b.enableDependencies })
+    await audit(p, 'plugin.enable', 'plugin', id, { version: plugin.version, enableDependencies: Boolean(b.enableDependencies) })
     return { ok: true, plugin }
   })
 
   app.post('/api/v1/plugins/:id/disable', async (req) => {
     const p = await clientAuth(req, 'full')
     const { id } = parse(PluginIdParam, req.params)
-    const plugin = await plugins.disable(id)
-    await audit(p, 'plugin.disable', 'plugin', id, { version: plugin.version })
+    const b = parse(DisablePluginBody, req.body ?? {})
+    const plugin = await plugins.disable(id, { cascade: b.cascade })
+    await audit(p, 'plugin.disable', 'plugin', id, { version: plugin.version, cascade: Boolean(b.cascade) })
     return { ok: true, plugin }
   })
 
@@ -338,8 +354,8 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
     const p = await clientAuth(req, 'full')
     const { id } = parse(PluginIdParam, req.params)
     const b = parse(UninstallPluginBody, req.body ?? {})
-    const res = await plugins.uninstall(id, { mode: b.mode })
-    await audit(p, 'plugin.uninstall', 'plugin', id, { mode: b.mode, dataState: res.dataState })
+    const res = await plugins.uninstall(id, { mode: b.mode, cascade: b.cascade })
+    await audit(p, 'plugin.uninstall', 'plugin', id, { mode: b.mode, dataState: res.dataState, cascade: Boolean(b.cascade) })
     return res
   })
 
@@ -823,6 +839,7 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
       draftSessionOptions: ui?.draftSessionOptions ?? [],
       homeWidgets: (ui?.homeWidgets ?? []).filter((w) => Boolean(w.sdui)).map((w) => ({ id: w.id, title: w.title, defaultSize: w.defaultSize, sdui: w.sdui })),
       settingsSections: (ui?.settingsSections ?? []).filter((s) => Boolean(s.sdui)).map((s) => ({ id: s.id, title: s.title, group: s.group, sdui: s.sdui })),
+      ...(ui?.settingsWorkbench ? { settingsWorkbench: ui.settingsWorkbench } : {}),
     }
   })
 
@@ -893,6 +910,41 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
   app.post('/api/v1/plugins/:id/api/*', handlePluginApiRoute)
   app.patch('/api/v1/plugins/:id/api/*', handlePluginApiRoute)
   app.delete('/api/v1/plugins/:id/api/*', handlePluginApiRoute)
+
+  // Domain-agnostic AI assistant completion helper for enabled plugins (strictly auth + rate-limit + sensitive-session gated).
+  app.post('/api/v1/plugins/:id/ai/assist', async (req) => {
+    d.rateLimitHit?.(`plugin_ai_assist:${req.ip}`)
+    const p = await clientAuth(req, 'write')
+    const { id } = parse(PluginIdParam, req.params)
+    const rec = plugins.getPlugin(id)
+    if (!rec) throw new ProtocolError('E_NOT_FOUND', `plugin "${id}" not found`, { pluginId: id })
+    if (!rec.enabled) throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${id}" is disabled or uninstalled`, { pluginId: id })
+    const { sessionIds } = extractAllSessionIdsFromPluginRequest(req)
+    await assertPluginSessionPrivacyAllowed(p, id, sessionIds, 'api')
+    const body = parse(
+      z.object({
+        systemPrompt: z.string().min(1).max(16_000),
+        userPrompt: z.string().min(1).max(32_000),
+        maxTokens: z.number().int().min(128).max(3000).optional(),
+        sessionId: Id.optional(),
+      }).strict(),
+      req.body ?? {},
+    )
+    if (!d.completeAssistantPrompt) {
+      return { ok: true, configured: false }
+    }
+    const out = await d.completeAssistantPrompt({
+      systemPrompt: body.systemPrompt,
+      userPrompt: body.userPrompt,
+      ...(body.maxTokens ? { maxTokens: body.maxTokens } : {}),
+    })
+    await d.audit?.(p, 'plugin.ai_assist', 'plugin', id, {
+      sessionId: body.sessionId ?? null,
+      promptChars: body.userPrompt.length,
+      configured: out.configured,
+    })
+    return { ok: true, ...out }
+  })
 
   // ── 8. Phase 4 Symmetric Plugin Data Migration API (`export` / `import` / `full-resync`) ───────
   // Authenticate (`full` scope) & rate-limit inside `preParsing` BEFORE Fastify buffers or parses up to
@@ -1137,6 +1189,7 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
         return withArchiveUnpackSlot(async () => {
           const archiveBuf = decodeStrictBase64Archive(body.archiveBase64!)
           const inspected = await inspectAaplugArchive(archiveBuf)
+          const depCatalog = await reg.buildDepCatalogMap()
           return {
             ok: true,
             archiveSha256: inspected.archiveSha256,
@@ -1147,6 +1200,7 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
               trustTier: 'community_local',
               origin: 'sideload_archive',
               reviewed: false,
+              depCatalog,
             }),
           }
         })
@@ -1165,6 +1219,7 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
           throw new ProtocolError('E_PAYLOAD_TOO_LARGE', 'manifest payload exceeds 512 KiB limit')
         }
         const rawManifest = body.manifest as unknown as PluginManifest
+        const depCatalog = await reg.buildDepCatalogMap()
         // Never grant `official` trustTier to untrusted caller-supplied manifest JSON
         return {
           ok: true,
@@ -1172,11 +1227,13 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
             trustTier: 'community_local',
             origin: body.origin === 'builtin' ? 'registry' : (body.origin ?? 'registry'),
             reviewed: false,
+            depCatalog,
           }),
         }
       }
 
       if (body.pluginId) {
+        const depCatalog = await reg.buildDepCatalogMap()
         const builtin = plugins.getBuiltinRegistration(body.pluginId)
         if (builtin) {
           return {
@@ -1185,11 +1242,11 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
               trustTier: 'official',
               origin: 'builtin',
               reviewed: true,
+              depCatalog,
             }),
           }
         }
-        const catalog = await reg.buildDiscoverCatalog({})
-        const featured = catalog.items.find((it) => it.id === body.pluginId && it.manifest)
+        const featured = depCatalog.get(body.pluginId)
         if (featured?.manifest && featured.origin === 'featured') {
           return {
             ok: true,
@@ -1197,6 +1254,7 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
               trustTier: featured.trustTier,
               origin: 'featured',
               reviewed: featured.reviewed,
+              depCatalog,
             }),
           }
         }
@@ -1212,6 +1270,36 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
     },
   )
 
+  app.get('/api/v1/plugins/marketplace/bundles', async (req) => {
+    await clientAuth(req, 'read')
+    const reg = requireRegistry()
+    return { ok: true, bundles: reg.listBundles() }
+  })
+
+  app.post('/api/v1/plugins/marketplace/bundles/:bundleId/apply', async (req) => {
+    const p = await clientAuth(req, 'full')
+    const reg = requireRegistry()
+    const { bundleId } = parse(z.object({ bundleId: z.string().min(2).max(80) }), req.params)
+    const body = parse(
+      z.object({
+        pluginIds: z.array(z.string().min(3).max(85)).max(24).optional(),
+        confirmRisk: z.boolean().optional(),
+      }).strict(),
+      req.body ?? {},
+    )
+    const res = await reg.applyBundle({
+      bundleId,
+      pluginIds: body.pluginIds,
+      confirmRisk: body.confirmRisk,
+    })
+    await audit(p, 'plugin.marketplace.bundle_apply', 'bundle', bundleId, {
+      installed: res.installed,
+      enabled: res.enabled,
+      disabled: res.disabled,
+    })
+    return res
+  })
+
   app.post('/api/v1/plugins/marketplace/install', async (req, reply) => {
     const p = await clientAuth(req, 'full')
     const reg = requireRegistry()
@@ -1221,28 +1309,19 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
         sourceId: z.string().min(2).max(64).optional(),
         version: z.string().min(1).max(64).optional(),
         confirmRisk: z.boolean().optional(),
+        installDependencies: z.boolean().optional(),
       }).strict(),
       req.body ?? {},
     )
-    if (plugins.getBuiltinRegistration(body.pluginId) || body.sourceId === 'featured-local') {
-      const res = await reg.installBuiltinOrFeatured({
-        pluginId: body.pluginId,
-        confirmRisk: body.confirmRisk,
-      })
-      await audit(p, 'plugin.marketplace.install', 'plugin', res.plugin.pluginId, {
-        origin: res.preview.origin,
-        version: res.plugin.version,
-      })
-      reply.code(201)
-      return { ok: true, ...res }
-    }
-    const res = await reg.installFromRegistry(body)
+    const res = await reg.installWithDependencies(body)
     await audit(p, 'plugin.marketplace.install', 'plugin', res.plugin.pluginId, {
-      sourceId: body.sourceId ?? 'official',
+      origin: res.preview.origin,
+      sourceId: body.sourceId ?? (res.provenance?.sourceId ?? null),
       version: res.plugin.version,
-      assetSha256: res.provenance.assetSha256,
-      githubRepoId: res.provenance.githubRepoId,
-      githubOwnerId: res.provenance.githubOwnerId,
+      ...(res.provenance?.assetSha256 ? { assetSha256: res.provenance.assetSha256 } : {}),
+      ...(res.provenance?.githubRepoId ? { githubRepoId: res.provenance.githubRepoId } : {}),
+      ...(res.provenance?.githubOwnerId ? { githubOwnerId: res.provenance.githubOwnerId } : {}),
+      ...(res.installedDependencies.length > 0 ? { installedDependencies: res.installedDependencies } : {}),
     })
     reply.code(201)
     return { ok: true, ...res }

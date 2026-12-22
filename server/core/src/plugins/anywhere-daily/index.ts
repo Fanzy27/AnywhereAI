@@ -99,6 +99,42 @@ export const ANYWHERE_DAILY_MANIFEST: PluginManifest = {
     recommended: true,
     category: 'productivity',
   },
+  presentation: {
+    tagline: {
+      zh: '在一个清爽的「今日」视图里搞定待办、看板与日历同步',
+      en: 'Organize todos, boards, reminders, and synced calendars in one calm Today view',
+    },
+    overview: {
+      zh: '聚合你的每日待办、项目推进与外部日历（飞书 / iCloud / CalDAV 双向同步），支持把任意待办一键交给 AI 助手启动执行，不再在多个效率软件间来回切换。',
+      en: 'Bring daily todos, project milestones, and external calendars (Feishu / iCloud / CalDAV) together. Launch any todo directly into an AI session and track completion automatically.',
+    },
+    accentColor: '#0d9488',
+    highlights: [
+      {
+        title: { zh: '聚焦 / 看板 / 日历三视图', en: 'Focus, Board & Calendar Views' },
+        description: { zh: '按优先级与截止日期自动排程，轻点即可切换视角', en: 'Switch seamlessly between daily focus, kanban status, and schedule timeline' },
+      },
+      {
+        title: { zh: '外部日历双向同步', en: 'Two-Way Calendar Sync' },
+        description: { zh: '支持飞书日历、CalDAV 与 ICS 订阅，变更自动对齐', en: 'Keep Feishu, CalDAV, and ICS subscriptions continuously synchronized' },
+      },
+      {
+        title: { zh: '待办一键派给 AI', en: 'One-Click AI Launch' },
+        description: { zh: '在待办上直接发起助手执行，完成后自动汇总进展', en: 'Start a focused AI session straight from any task with linked progress' },
+      },
+    ],
+    preview: {
+      title: { zh: '今日聚焦 · 日程与待办', en: 'Today Focus · Schedule & Todos' },
+      lines: [
+        { zh: '● 14:00  项目方案评审与里程碑对齐', en: '● 14:00  Architecture & milestone review' },
+        { zh: '○ [高] 完成核心体验走查并确认发版清单', en: '○ [High] Complete release walkthrough checklist' },
+        { zh: '○ [中] 整理本周沉淀文档并同步团队', en: '○ [Med] Summarize weekly notes and sync team' },
+      ],
+    },
+  },
+  dependencies: {
+    recommended: ['anywhere.reports', 'anywhere.inbox'],
+  },
   engines: {
     anywhereai: '>=0.2.0-0',
     protocolFeatures: ['plugins.v1', 'bot.templates.v1'],

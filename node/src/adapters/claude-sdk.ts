@@ -33,7 +33,9 @@ import {
   boundText,
   classifyFailure,
   classifyTool,
+  classifyUpstreamMediaError,
   DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+  formatAttachmentMediaError,
   isNativePermissionMode,
   subagentCallOf,
   tierForNativeMode,
@@ -51,6 +53,7 @@ import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/owner
 import type { AdapterSession, AdapterSessionState, AnswerInput, CommandListResult, ExecuteCommandOptions, ExecuteCommandResult, ForkOptions, LaunchSpec, LiveCapabilitySnapshot, LocalAttachment, ModelInfo, OpenOptions, PermissionTier, RemoteSpawnTransport, SubagentListOutcome } from './types.ts'
 import { CLAUDE_STEWARD_DISALLOWED_TOOLS, evaluateBotToolPermission, extractNonMcpNativeTools, isBotRuntimeReadOnlyClamped, resolveBotWorkingDir, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
 import { stripLocalAttachments } from '../attachments.ts'
+import { resolveVerifiedBase64ImageMime } from '../image-normalize.ts'
 import { clampChars } from '../link/sanitize.ts'
 import { extractToolCallDescription } from './background-helpers.ts'
 
@@ -67,18 +70,21 @@ export function buildClaudeUserContent(
   let enriched = text
   const imageBlocks: Array<Record<string, unknown>> = []
   for (const att of attachments ?? []) {
-    const mt = att.mediaType?.toLowerCase() ?? (att.kind === 'image' ? 'image/png' : undefined)
-    if (att.base64Image && mt && CLAUDE_IMAGE_MIMES.has(mt)) {
+    const effectivePath = att.normalizedLocalPath || att.localPath
+    const mt = att.base64Image && !att.imageError
+      ? resolveVerifiedBase64ImageMime(att.base64Image, att.mediaType ?? (att.kind === 'image' ? 'image/png' : undefined))
+      : (att.mediaType?.toLowerCase() ?? (att.kind === 'image' ? 'image/png' : undefined))
+    if (att.base64Image && !att.imageError && mt && CLAUDE_IMAGE_MIMES.has(mt)) {
       imageBlocks.push({
         type: 'image',
         source: { type: 'base64', media_type: mt, data: att.base64Image },
       })
-      if (att.localPath) {
-        const note = `[Attachment: ${att.name} (${att.localPath})]`
+      if (effectivePath) {
+        const note = `[Attachment: ${att.name} (${effectivePath})]`
         enriched = enriched ? `${enriched}\n${note}` : note
       }
     } else {
-      const note = att.localPath ? `[Attachment: ${att.name} (${att.localPath})]` : `[Attachment: ${att.name}]`
+      const note = effectivePath ? `[Attachment: ${att.name} (${effectivePath})]` : `[Attachment: ${att.name}]`
       enriched = enriched ? `${enriched}\n${note}` : note
     }
   }
@@ -825,6 +831,7 @@ export class ClaudeSdkSession implements AdapterSession {
   private initSkills: string[] = []
   private lastCommandsKey = ''
   private running = false
+  private lastTurnAttachments: readonly LocalAttachment[] | undefined
   private steeredPending = false
   private awaitingLateSteerTurn = false
   private cancelRequested = false
@@ -1620,11 +1627,17 @@ export class ClaudeSdkSession implements AdapterSession {
       this.steeredPending = false
       this.cancelRequested = false
       this.awaitingLateSteerTurn = hadSteeredPending && isSuccess && !aborted
+      const mediaErr = (!isSuccess && !aborted)
+        ? classifyUpstreamMediaError(errText, { executor: 'Claude', attachments: this.lastTurnAttachments })
+        : undefined
+      this.lastTurnAttachments = undefined
       const outcome = isSuccess
         ? { kind: 'completed' as const }
         : aborted
           ? { kind: 'aborted' as const }
-          : { kind: 'failed' as const, failure: classifyFailure(errText), reason: clampChars(errText || sub || 'Claude turn failed', 8_000) }
+          : mediaErr
+            ? { kind: 'failed' as const, failure: 'invalid_request' as const, reason: formatAttachmentMediaError(mediaErr) }
+            : { kind: 'failed' as const, failure: classifyFailure(errText), reason: clampChars(errText || sub || 'Claude turn failed', 8_000) }
       this.running = false
       this.emitter.emit({ kind: 'turn_ended', outcome })
       this.notifyIdle()
@@ -1721,6 +1734,16 @@ export class ClaudeSdkSession implements AdapterSession {
     this.cancelRequested = false
     this.running = true
     const wireAtts = stripLocalAttachments(attachments)
+    const firstMediaError = attachments?.find((a) => a.imageError)?.imageError
+    if (firstMediaError) {
+      const msg = formatAttachmentMediaError({ ...firstMediaError, executor: 'Claude' })
+      this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
+      this.emitter.emit({ kind: 'turn_started' })
+      this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'failed', failure: 'invalid_request', reason: msg } })
+      this.bumpIdle()
+      return
+    }
+    this.lastTurnAttachments = attachments
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
     this.emitter.emit({ kind: 'turn_started' })
     this.inbox.push(buildClaudeUserContent(text, attachments), { ...(this.engineId ? { sessionId: this.engineId } : {}) })
@@ -1863,6 +1886,7 @@ export class ClaudeSdkSession implements AdapterSession {
     if (this.dead) {
       return {
         liveVerified: true,
+        sessionDead: true,
         isolated: Boolean(this.botRuntime),
         mountedTools: [],
         mountedMemoryTools: [],

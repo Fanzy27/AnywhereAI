@@ -1,28 +1,32 @@
 /**
  * Settings > Token Usage: Daily token consumption dashboard separating our system
- * (Anywhere Chief, Monitor Bot, Reporter Bot, Project Keepers, Custom Bots, Digest AI)
- * from underlying Work Agents (Claude Code, Codex, DSH, ACP agents) + combined totals.
+ * (Anywhere Chief, Monitor Bot, Reporter Bot, Project Keepers, Plugin Bots, Custom Bots, External Bots, Digest AI)
+ * from underlying Work Agents (Claude Code, Codex, Antigravity, DSH, ACP agents) + combined totals.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { BarChart3, Cloud } from 'lucide-react'
+import { BarChart3, Cloud, Download } from 'lucide-react'
 import { RefreshCw } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { useDemoMode, useLiveMode } from '../../lib/api'
 import { hubKey, useHub } from '../../lib/api/hub'
 import {
   buildDemoTokenUsage,
+  buildTokenUsageCsv,
   cacheHitPercent,
   detectBrowserTimezone,
+  executorEngineLabel,
   fetchDailyTokenUsage,
   formatExactTokens,
   formatTokenCount,
   niceAxisMax,
   sharePercent,
   shortDateLabel,
+  splitShares,
   valueForScope,
   type AgentTokenBreakdown,
   type DailyTokenUsageReport,
   type DailyTokenUsageRow,
+  type RegisteredBotCoverage,
   type TokenRangeDays,
   type TokenViewScope,
 } from '../../lib/api/tokenUsage'
@@ -38,6 +42,8 @@ function roleLabelKey(role: AgentTokenBreakdown['role']): string {
     case 'monitor': return 'settings.tokens.role.monitor'
     case 'reporter': return 'settings.tokens.role.reporter'
     case 'project_bot': return 'settings.tokens.role.projectBot'
+    case 'plugin_bot': return 'settings.tokens.role.pluginBot'
+    case 'external_bot': return 'settings.tokens.role.externalBot'
     case 'custom_bot': return 'settings.tokens.role.customBot'
     case 'digest': return 'settings.tokens.role.digest'
     default: return 'settings.tokens.role.workAgent'
@@ -59,9 +65,22 @@ export function TokenUsageSettings({ go }: { go?: PageProps['go'] }) {
   const [selectedDate, setSelectedDate] = useState<string | null>(null)
   const [hoveredDate, setHoveredDate] = useState<string | null>(null)
   const reqRef = useRef(0)
+  const prevHubRef = useRef(activeHub)
+
+  // Clear stale report & selection immediately when switching Hub servers or disconnecting.
+  useEffect(() => {
+    if (prevHubRef.current !== activeHub) {
+      prevHubRef.current = activeHub
+      setReport(null)
+      setSelectedDate(null)
+      setHoveredDate(null)
+      setError(false)
+    }
+  }, [activeHub])
 
   const load = useCallback(async () => {
     const req = ++reqRef.current
+    setHoveredDate(null)
     if (!live) {
       if (demo) {
         setReport(buildDemoTokenUsage(days))
@@ -73,7 +92,12 @@ export function TokenUsageSettings({ go }: { go?: PageProps['go'] }) {
       setLoading(false)
       return
     }
-    if (!activeHub) return
+    if (!activeHub) {
+      setReport(null)
+      setError(false)
+      setLoading(false)
+      return
+    }
     setLoading(true)
     setError(false)
     try {
@@ -118,10 +142,30 @@ export function TokenUsageSettings({ go }: { go?: PageProps['go'] }) {
     [breakdownAgents],
   )
 
+  const uncountedRegisteredBots = useMemo(() => {
+    if (!report?.registeredBots?.length) return []
+    const seenKeys = new Set(systemAgents.map((a) => a.key))
+    return report.registeredBots.filter((b) => !seenKeys.has(b.key))
+  }, [report, systemAgents])
+
   const dailyDesc = useMemo(() => {
     if (!report) return []
     return [...report.daily].reverse()
   }, [report])
+
+  const handleExportCsv = useCallback(() => {
+    if (!report) return
+    const csv = buildTokenUsageCsv(report, scope)
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `anywhereai-token-usage-${report.fromDate}-to-${report.toDate}.csv`
+    document.body.appendChild(a)
+    a.click()
+    document.body.removeChild(a)
+    URL.revokeObjectURL(url)
+  }, [report, scope])
 
   if (!live && !demo) {
     return (
@@ -140,12 +184,16 @@ export function TokenUsageSettings({ go }: { go?: PageProps['go'] }) {
   const periodScoped = report ? valueForScope(report.totals, scope) : null
   const todayScoped = report ? valueForScope(report.today, scope) : null
   const avgPerDay = report && periodScoped ? Math.round(periodScoped.total / Math.max(1, report.days)) : 0
-  const sysShare = report ? sharePercent(report.totals.system.total, report.totals.total.total) : 0
-  const workShare = report ? sharePercent(report.totals.workAgents.total, report.totals.total.total) : 0
+  const [sysShare, workShare] = report
+    ? splitShares(report.totals.system.total, report.totals.workAgents.total)
+    : [0, 0]
 
   const toggleDate = (date: string) => {
     setSelectedDate((prev) => (prev === date ? null : date))
   }
+
+  const hasAnyBreakdownContent = breakdownAgents.length > 0
+    || (scope !== 'work_agent' && uncountedRegisteredBots.length > 0)
 
   return (
     <div className="tu-root" data-testid="token-usage-panel">
@@ -173,6 +221,11 @@ export function TokenUsageSettings({ go }: { go?: PageProps['go'] }) {
         </div>
         <div className="tu-toolbar-right">
           {report && <span className="tu-tz">{report.timezone}</span>}
+          {report && (
+            <Button size="sm" variant="ghost" icon={Download} onClick={handleExportCsv}>
+              {t('settings.tokens.exportCsv')}
+            </Button>
+          )}
           <Button size="sm" variant="ghost" icon={RefreshCw} disabled={loading} onClick={() => void load()}>
             {t('live.server.browser.refresh')}
           </Button>
@@ -322,6 +375,16 @@ export function TokenUsageSettings({ go }: { go?: PageProps['go'] }) {
                     {t('settings.tokens.cacheRead', { n: formatTokenCount(valueForScope(readoutDay, scope).cacheRead) })}
                   </span>
                 )}
+                {valueForScope(readoutDay, scope).cacheWrite > 0 && (
+                  <span className="tu-readout-stat">
+                    {t('settings.tokens.cacheWrite', { n: formatTokenCount(valueForScope(readoutDay, scope).cacheWrite) })}
+                  </span>
+                )}
+                {valueForScope(readoutDay, scope).reasoning > 0 && (
+                  <span className="tu-readout-stat">
+                    {t('settings.tokens.reasoning', { n: formatTokenCount(valueForScope(readoutDay, scope).reasoning) })}
+                  </span>
+                )}
               </div>
             )}
 
@@ -349,7 +412,7 @@ export function TokenUsageSettings({ go }: { go?: PageProps['go'] }) {
               ) : undefined}
             />
 
-            {breakdownAgents.length === 0 ? (
+            {!hasAnyBreakdownContent ? (
               <EmptyState
                 icon={BarChart3}
                 title={t('settings.tokens.empty.title')}
@@ -364,6 +427,8 @@ export function TokenUsageSettings({ go }: { go?: PageProps['go'] }) {
                     fillClass="is-sys"
                     total={(selectedDay ?? report.totals).system.total}
                     agents={systemAgents}
+                    uncountedBots={uncountedRegisteredBots}
+                    isSingleDay={selectedDay !== null}
                     emptyText={t('settings.tokens.group.empty')}
                   />
                 )}
@@ -583,6 +648,8 @@ function AgentBreakdownGroup({
   fillClass,
   total,
   agents,
+  uncountedBots = [],
+  isSingleDay = false,
   emptyText,
 }: {
   title: string
@@ -590,10 +657,19 @@ function AgentBreakdownGroup({
   fillClass: 'is-sys' | 'is-work'
   total: number
   agents: AgentTokenBreakdown[]
+  uncountedBots?: RegisteredBotCoverage[]
+  isSingleDay?: boolean
   emptyText: string
 }) {
   const t = useT()
   const maxItem = agents.reduce((m, a) => Math.max(m, a.tokens.total), 0)
+
+  const displayNameOf = (a: AgentTokenBreakdown): string => {
+    if (a.role === 'digest' && a.agentId === 'sys_digest') {
+      return t('settings.tokens.role.digest')
+    }
+    return a.agentName
+  }
 
   return (
     <div className="tu-group">
@@ -607,7 +683,7 @@ function AgentBreakdownGroup({
         </span>
       </div>
 
-      {agents.length === 0 ? (
+      {agents.length === 0 && uncountedBots.length === 0 ? (
         <p className="settings-hint">{emptyText}</p>
       ) : (
         <ul className="tu-agent-list">
@@ -615,14 +691,18 @@ function AgentBreakdownGroup({
             const pctOfMax = maxItem > 0 ? Math.max(2, Math.round((a.tokens.total / maxItem) * 100)) : 0
             const pctOfGroup = sharePercent(a.tokens.total, total)
             const hitPct = cacheHitPercent(a.tokens)
+            const engLabel = a.category === 'system' ? executorEngineLabel(a.executorEngine, a.executorKind) : null
             return (
               <li key={a.key} className="tu-agent-row">
                 <div className="tu-agent-top">
                   <span className="tu-agent-name">
-                    <span className="clamp-1">{a.agentName}</span>
+                    <span className="clamp-1">{displayNameOf(a)}</span>
                     <span className="tu-agent-badge">
                       {a.category === 'work_agent' && a.deviceName ? a.deviceName : t(roleLabelKey(a.role))}
                     </span>
+                    {engLabel && (
+                      <span className="tu-agent-badge tu-agent-badge-engine">{engLabel}</span>
+                    )}
                   </span>
                   <span className="tu-agent-total" title={formatExactTokens(a.tokens.total)}>
                     {formatTokenCount(a.tokens.total)} · {pctOfGroup}%
@@ -642,7 +722,47 @@ function AgentBreakdownGroup({
                       pct: hitPct,
                     })}</span>
                   )}
+                  {a.tokens.cacheWrite > 0 && (
+                    <span>{t('settings.tokens.cacheWrite', { n: formatTokenCount(a.tokens.cacheWrite) })}</span>
+                  )}
+                  {a.tokens.reasoning > 0 && (
+                    <span>{t('settings.tokens.reasoning', { n: formatTokenCount(a.tokens.reasoning) })}</span>
+                  )}
                   <span>{t('settings.tokens.calls', { n: a.tokens.calls })}</span>
+                </div>
+              </li>
+            )
+          })}
+
+          {uncountedBots.map((b) => {
+            const engLabel = executorEngineLabel(b.executorEngine, b.executorKind)
+            const isUnreported = !isSingleDay && b.usageStatus === 'executor_unreported'
+            const statusText = isSingleDay
+              ? t('settings.tokens.botStatus.zeroOnDay')
+              : isUnreported
+                ? (b.turnsInPeriod > 0
+                  ? t('settings.tokens.botStatus.unreported', { n: b.turnsInPeriod })
+                  : t('settings.tokens.botStatus.unreportedContextOnly'))
+                : t('settings.tokens.botStatus.noActivity')
+            return (
+              <li key={b.key} className="tu-agent-row is-muted" data-testid={`tu-bot-coverage-${b.botId}`}>
+                <div className="tu-agent-top">
+                  <span className="tu-agent-name">
+                    <span className="clamp-1">{b.agentName}</span>
+                    <span className="tu-agent-badge">{t(roleLabelKey(b.role))}</span>
+                    {engLabel && (
+                      <span className="tu-agent-badge tu-agent-badge-engine">{engLabel}</span>
+                    )}
+                    {b.status === 'disabled' && (
+                      <span className="tu-agent-badge">{t('settings.tokens.botStatus.disabled')}</span>
+                    )}
+                  </span>
+                  <span className="tu-agent-total tu-agent-total-zero">0</span>
+                </div>
+                <div className="tu-agent-track" aria-hidden />
+                <div className="tu-agent-meta">
+                  <span className={cx(isUnreported && 'tu-agent-status-warn')}>{statusText}</span>
+                  {b.deviceName && <span>{b.deviceName}</span>}
                 </div>
               </li>
             )

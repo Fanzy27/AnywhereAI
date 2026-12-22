@@ -21,6 +21,7 @@ import { SubagentListParamsSchema, SubagentListResultSchema, SubagentPromptParam
 import {
   FileListParamsSchema, FileListResultSchema,
   FileReadParamsSchema, FileReadResultSchema,
+  FileRevealParamsSchema, FileRevealResultSchema,
   FileStatParamsSchema, FileStatResultSchema,
   FileReadChunkParamsSchema, FileReadChunkResultSchema,
 } from './files.ts'
@@ -569,6 +570,7 @@ export const METHODS = {
   'node.file.stat': m('hub_to_device', FileStatParamsSchema, FileStatResultSchema, 'device', false),
   'node.file.read_chunk': m('hub_to_device', FileReadChunkParamsSchema, FileReadChunkResultSchema, 'device', false),
   'node.file.list': m('hub_to_device', FileListParamsSchema, FileListResultSchema, 'device', false),
+  'node.file.reveal': m('hub_to_device', FileRevealParamsSchema, FileRevealResultSchema, 'device', true),
   'node.terminal.open': m('hub_to_device', TerminalOpenParamsSchema, TerminalInfoSchema, 'device', true),
   'node.terminal.input': m('hub_to_device', TerminalInputParamsSchema, TerminalOkSchema, 'device', true),
   'node.terminal.resize': m('hub_to_device', TerminalResizeParamsSchema, TerminalOkSchema, 'device', false),

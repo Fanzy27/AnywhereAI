@@ -363,6 +363,7 @@ export function isAgentSystemPath(path: string): boolean {
   if (lower === 'bots' || lower.startsWith('bots/')) return true
   if (lower === 'handoffs' || lower.startsWith('handoffs/')) return true
   if (lower === 'system' || lower.startsWith('system/')) return true
+  if (lower === 'literature/_items' || lower.startsWith('literature/_items/')) return true
   if (base === 'agents' || base === '_module') return true
   if (/^projects\/.+\/config$/.test(lower)) return true
   return false

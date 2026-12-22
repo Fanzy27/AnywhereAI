@@ -15,8 +15,8 @@ import { PhoneFilesDrawer, type PhoneFilesDrawerTab } from './PhoneFilesDrawer'
 import { copyText } from '../../lib/clipboard'
 
 const SESSION_DRAG_MIME = 'application/x-anywhereai-session-id'
-import { ArrowLeft, Circle, CornerDownRight, Cpu, Download, FolderGit2, FolderPlus, Layers, LayoutGrid, Link2, List, ListFilter, Loader2, Menu, PanelLeftOpen, PanelRight, PinOff, Power, RefreshCw, RotateCcw, Send, Settings2, SlidersHorizontal, Square, Trash2, Undo2, UserRound, X } from 'lucide-react'
-import { AlertCircle, Archive, Bot, CalendarDays, Check, ChevronDown, ChevronRight, Copy, FileText, Folder, FolderOpen, GitFork, Inbox, Laptop, Lock, MessageCircle, MoreHorizontal, Pin, Plus, Radio, Server, Settings, Terminal } from '../../ui/icons'
+import { AlertTriangle, ArrowLeft, Circle, CornerDownRight, Cpu, Download, FolderGit2, FolderPlus, GitBranch, Layers, LayoutGrid, Link2, List, ListFilter, Loader2, Menu, PanelLeftOpen, PanelRight, PinOff, Power, Puzzle, RefreshCw, RotateCcw, Send, Settings2, SlidersHorizontal, Square, Trash2, Undo2, UserRound, X } from 'lucide-react'
+import { AlertCircle, Archive, Bot, CalendarDays, Check, ChevronDown, ChevronRight, Copy, FileText, Folder, FolderOpen, GitFork, Inbox, Laptop, Lock, MessageCircle, MoreHorizontal, Pin, Plus, Server, Settings, Terminal } from '../../ui/icons'
 import './chat.css'
 import type { PageProps } from '../../App'
 import type { Agent, ChatMsg, Device, DeviceState, ProjectView, Session } from '../../data/types'
@@ -41,6 +41,7 @@ import { useChatRuns, defaultPrefs } from '../../features/chat/useChatRuns'
 import { Transcript } from '../../features/chat/Transcript'
 import { OrcaBackgroundTasksStrip, OrcaDockedTaskList } from '../../features/orca-chat'
 import { Composer } from '../../features/chat/Composer'
+import { extractSentHistoryFromNodes } from '../../features/chat/useComposerHistory'
 import { DraftSession, type DraftAgentSwitchCarry, type DraftStart } from '../../features/chat/DraftSession'
 import { matchesProjectDefaultAgent } from '../../features/chat/agentConfig'
 import type { PendingSend } from '../../features/chat/OptimisticSend'
@@ -58,13 +59,19 @@ import { AgentLoginModal } from '../../features/chat/AgentLoginModal'
 import { ChiefModelSetupCard } from '../../features/chat/ChiefModelSetupCard'
 import { bindChiefToLocalAgent, findReadyChiefLocalOptions, type ReadyChiefLocalOption } from '../settings/onboardingChief'
 import { ChiefStarterPrompts, findReadyLocalWorkAgent } from '../../features/chat/ChiefStarterPrompts'
-import { PluginInjectionPill } from '../../features/plugins/PluginInjectionPill'
 import { WorkspaceViewerPane } from '../../features/plugins/WorkspaceViewerPane'
+import {
+  GitWorktreeContextBar,
+  emitGitInspectorNav,
+  findSessionAllocation,
+  getLatestGitInspectorNav,
+  subscribeGitInspectorNav,
+  useGitWorktreeActive,
+  useWorkspaceAllocationsStore,
+} from '../../features/git-worktree'
 import { useHasActiveTodayWidgets, usePluginEnabled, useUiContributions } from '../../kernel/uiRegistry'
 import { isSafeCustomLinkScheme } from '../../kernel/linkSchemes'
 import {
-  closeWorkspaceViewer,
-  openWorkspaceViewer,
   subscribeChatInsertRef,
   syncWorkspaceViewerSessionContext,
   useWorkspaceViewerState,
@@ -123,7 +130,7 @@ import { chatListSessions, cleanBotDutyText, collectProjectBotIds, findLatestAge
 import { invalidateAgentCatalog, modelOf, useAgentCatalog } from '../../lib/api/catalog'
 import { findMatchingSlashCommand, isCompactSlashCommand, pickNonEmptyList } from '../../features/chat/slashCommands'
 import { executeSessionCommand, useAgentCommands, useSessionCommands } from '../../lib/api/commands'
-import { projectsApi } from '../../lib/api/projects'
+import { projectsApi, sameWorkspacePath } from '../../lib/api/projects'
 import { mapSession, mcpWireAgentId, uiAgentId } from '../../lib/api/mappers'
 import { isMcpEligibleBot } from '../../lib/api/mcp'
 import { isQueuedItemCancellable, isQueuedItemEditable, QueueDock, ReadOnlyDock, TodoStrip } from '../../features/chat/docks'
@@ -1305,6 +1312,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
       deviceId: a.deviceId, agentId: a.id, sessionId,
       ...(start.cwd ? { cwd: start.cwd } : {}),
       ...(start.projectId ? { projectId: start.projectId } : {}),
+      ...(start.allocationId ? { allocationId: start.allocationId } : {}),
       permissionMode: start.permissionMode,
       ...(start.model ? { model: start.model } : {}), ...(start.effort ? { effort: start.effort } : {}),
       ...(start.planMode !== undefined ? { planMode: start.planMode } : {}), ...(start.modeId ? { modeId: start.modeId } : {}),
@@ -4034,6 +4042,16 @@ export const SessionList = memo(function SessionList({
     return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape) }
   }, [viewMenu])
 
+  const inboxEnabled = usePluginEnabled('anywhere.inbox')
+  const docsEnabled = usePluginEnabled('anywhere.docs')
+  const hasToday = useHasActiveTodayWidgets()
+  const gitWorktreeActive = useGitWorktreeActive('normal')
+  const {
+    allocations: sidebarAllocations,
+    metricsByAllocId: sidebarMetricsByAlloc,
+    conflictsByProject: sidebarConflictsByProject,
+  } = useWorkspaceAllocationsStore()
+
   if (loading) return <nav className="chat-list" aria-label={t('chat.list.label')}><div className="stack gap-3" style={{ padding: 'var(--s4)' }}>{[0, 1, 2, 3, 4].map((i) => <Skeleton key={i} w={85 - i * 9 + '%'} />)}</div></nav>
 
   const byRecent = (items: Session[]) => [...items].sort((a, b) => b.lastAt.localeCompare(a.lastAt))
@@ -4157,6 +4175,13 @@ export const SessionList = memo(function SessionList({
     const isCliSession = agent?.kind === 'cli' || agent?.kind === 'external'
     const permView = isCliSession ? permissionView({ engine: permissionEngineOf(agent), tier: session.permissionMode, modeId: session.modeId, planMode: session.planMode }) : undefined
     const permText = permView ? permissionLabel(permView, t) : undefined
+    const sessionAlloc = gitWorktreeActive && grouped && session.privacy !== 'sensitive'
+      ? findSessionAllocation(sidebarAllocations, session)
+      : null
+    const sessionAllocMetrics = sessionAlloc ? sidebarMetricsByAlloc.get(sessionAlloc.id) : undefined
+    const sessionAllocConflicts = sessionAlloc && sessionAlloc.projectId
+      ? (sidebarConflictsByProject.get(sessionAlloc.projectId) ?? []).filter((c) => c.worktreeIds.includes(sessionAlloc.id))
+      : []
     const sessionCtxKey = `session:${session.id}`
     const sessionMenuOpen = ctxMenu?.targetKey === sessionCtxKey
     const buildSessionMenu = (): ContextMenuEntry[] => {
@@ -4316,7 +4341,99 @@ export const SessionList = memo(function SessionList({
                     : <span className="chat-state-idle" aria-hidden />}
           </span>
           {session.pendingCount ? <span className="chat-pending" role="status" aria-label={t('chat.pending', { n: session.pendingCount })} title={t('chat.pending', { n: session.pendingCount })}>{session.pendingCount}</span> : null}
-          <span className="chat-session-copy"><span className={cx('chat-session-title', isUntitled(session.title) && 'is-untitled', statusKind === 'unread' && 'is-unread')}><span className="chat-session-title-inner">{sessionTitle(session.title, t)}</span></span></span>
+          <span className="chat-session-copy">
+            <span className={cx('chat-session-title', isUntitled(session.title) && 'is-untitled', statusKind === 'unread' && 'is-unread')}>
+              <span className="chat-session-title-inner">{sessionTitle(session.title, t)}</span>
+            </span>
+            {sessionAlloc && (
+              <span className="gw-rail-sub" data-testid={`session-wt-microtag-${session.id}`}>
+                <span
+                  className={cx('gw-rail-tag', sessionAlloc.meta?.['merged'] === true && 'is-merged')}
+                  role="button"
+                  tabIndex={0}
+                  title={sessionAlloc.branchName}
+                  onClick={(ev) => {
+                    ev.preventDefault()
+                    ev.stopPropagation()
+                    emitGitInspectorNav({
+                      sessionId: session.id,
+                      projectId: sessionAlloc.projectId ?? undefined,
+                      subTab: 'diff',
+                      allocationId: sessionAlloc.id,
+                    })
+                    onPick(session.id)
+                  }}
+                  onKeyDown={(ev) => {
+                    if (ev.key !== 'Enter' && ev.key !== ' ') return
+                    ev.preventDefault()
+                    ev.stopPropagation()
+                    emitGitInspectorNav({
+                      sessionId: session.id,
+                      projectId: sessionAlloc.projectId ?? undefined,
+                      subTab: 'diff',
+                      allocationId: sessionAlloc.id,
+                    })
+                    onPick(session.id)
+                  }}
+                  onKeyUp={(ev) => {
+                    if (ev.key === ' ') {
+                      ev.preventDefault()
+                      ev.stopPropagation()
+                    }
+                  }}
+                >
+                  <GitFork size={10} aria-hidden />
+                  <span className="gw-rail-tag-txt">{sessionAlloc.branchName}</span>
+                </span>
+                {sessionAllocMetrics && (sessionAllocMetrics.added > 0 || sessionAllocMetrics.removed > 0) && (
+                  <span className="gw-rail-stat">
+                    <span className="gw-c-add">+{sessionAllocMetrics.added}</span>
+                    <span className="gw-c-del">-{sessionAllocMetrics.removed}</span>
+                  </span>
+                )}
+                {sessionAllocConflicts.length > 0 && (
+                  <span
+                    className="gw-rail-conflict"
+                    role="button"
+                    tabIndex={0}
+                    aria-label={t('gitWt.ctx.conflictShort', { count: sessionAllocConflicts.length })}
+                    title={t('gitWt.ctx.conflictShort', { count: sessionAllocConflicts.length })}
+                    onClick={(ev) => {
+                      ev.preventDefault()
+                      ev.stopPropagation()
+                      emitGitInspectorNav({
+                        sessionId: session.id,
+                        projectId: sessionAlloc.projectId ?? undefined,
+                        subTab: 'worktrees',
+                        allocationId: sessionAlloc.id,
+                      })
+                      onPick(session.id)
+                    }}
+                    onKeyDown={(ev) => {
+                      if (ev.key !== 'Enter' && ev.key !== ' ') return
+                      ev.preventDefault()
+                      ev.stopPropagation()
+                      emitGitInspectorNav({
+                        sessionId: session.id,
+                        projectId: sessionAlloc.projectId ?? undefined,
+                        subTab: 'worktrees',
+                        allocationId: sessionAlloc.id,
+                      })
+                      onPick(session.id)
+                    }}
+                    onKeyUp={(ev) => {
+                      if (ev.key === ' ') {
+                        ev.preventDefault()
+                        ev.stopPropagation()
+                      }
+                    }}
+                  >
+                    <AlertTriangle size={10.5} aria-hidden />
+                  </span>
+                )}
+              </span>
+            )}
+          </span>
           {forkOpts?.hasForks && (
             <span
               className="chat-session-fork-toggle"
@@ -4795,16 +4912,12 @@ export const SessionList = memo(function SessionList({
     return false
   })()
 
-  const inboxEnabled = usePluginEnabled('anywhere.inbox')
-  const docsEnabled = usePluginEnabled('anywhere.docs')
-  const sourcesEnabled = usePluginEnabled('anywhere.sources')
-  const hasToday = useHasActiveTodayWidgets()
   const dockNavItems: { id: PageId; icon: typeof MessageCircle; label: string; badge?: number }[] = [
     { id: 'chat', icon: MessageCircle, label: t('nav.chat') },
     ...(inboxEnabled ? [{ id: 'inbox' as PageId, icon: Inbox, label: t('nav.inbox'), badge: inboxBadgeCount > 0 ? inboxBadgeCount : undefined }] : []),
     ...(hasToday ? [{ id: 'today' as PageId, icon: CalendarDays, label: t('nav.today') }] : []),
     ...(docsEnabled ? [{ id: 'docs' as PageId, icon: FileText, label: t('nav.docs') }] : []),
-    ...(sourcesEnabled ? [{ id: 'sources' as PageId, icon: Radio, label: t('nav.sources') }] : []),
+    { id: 'plugins', icon: Puzzle, label: t('nav.plugins') },
     { id: 'settings', icon: Settings, label: t('nav.settings') },
   ]
   const dockServerIsRemote = serverDockMode?.kind === 'remote'
@@ -6081,6 +6194,10 @@ export const SessionList = memo(function SessionList({
                         data-dock-nav={item.id}
                         onClick={() => {
                           setDockPopover(null)
+                          if (item.id === 'settings') {
+                            window.dispatchEvent(new CustomEvent('anywhereai:toggle-quick-settings'))
+                            return
+                          }
                           if (!isCurrent) onNavigatePage?.(item.id)
                         }}
                       >
@@ -7786,51 +7903,6 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       : sessions),
     [botProject, sessions],
   )
-  const composer = (
-      <Composer name={isBotAgent ? agent.name : sessionTitle(session.title, t)} agentLabel={agent.name} cli={cli} engineId={engine.id} sessionId={sid} liveUpload={liveOn} draft={draft} onDraft={handleComposerDraft} prefs={prefs}
-        mentionAgents={allAgents}
-        mentionSessions={mentionSessionsForComposer}
-        mentionProjects={projects}
-        // Live sessions use each agent's native permission/mode catalog (Claude, Codex, DSH/Super Agent, ACP) instead of a hardcoded 3-tier selector.
-        // `permission` only renders when the agent advertised no native modes; it then shows tier + the native mode in use.
-        runtime={liveOn ? { model: awaitingChiefModel ? t('chat.chief.modelNotSet') : (liveModelValue ?? agent.model), permission: cli ? permissionLabel(permissionView({ engine: permissionEngineOf(agent), tier: effectiveMeta?.permissionMode ?? session.permissionMode, modeId: liveModeId, planMode: livePlanMode }), t) : '', hint: t('cx.model.current') } : undefined}
-        catalog={liveOn && catalog.data ? { ...catalog.data, model: liveModelValue ?? catalog.data.model, effort: liveEffortValue ?? catalog.data.effort, loading: catalog.loading } : undefined}
-        catalogNote={catalogNote} onConfigure={configureSession}
-        onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p, agent.id)} busy={foregroundBusy} monitoring={isMonitoring || liveBackgroundTasks.length > 0} canSteer={foregroundBusy && cli && (!liveOn || supportsLiveSteer)} canCompact={liveOn ? canLiveCompact : true} disabled={reworkQuote ? (liveOn && !online) : sendDisabled} disabledReason={reworkQuote ? (liveOn && !online ? t('chat.netOffline', { name: agent.name }) : undefined) : sendDisabledReason} notes={notes}
-        onSend={send} onStop={stop} onCommand={(c) => { if (c === 'compact') { if (!liveOn) runs.compact(sid); else if (canLiveCompact) void executeCommand('compact', '', []) } else if (c === 'stop') stop(); else if (c === 'new') onNew() }} usage={usage}
-        commands={liveOn ? liveCommands : undefined}
-        modes={liveOn ? liveModes : undefined}
-        planMode={liveOn ? livePlanMode : undefined}
-        modeId={liveOn ? liveModeId : undefined}
-        permissionTier={liveOn ? (effectiveMeta?.permissionMode ?? session.permissionMode) : undefined}
-        permissionEngine={liveOn ? permissionEngineOf(agent) : undefined}
-        supportsPlan={supportsPlan}
-        includeDocsSkills={!liveOn || isBotAgent}
-        onTogglePlan={togglePlan}
-        onExecuteCommand={executeCommand}
-        allowNew={!isBotAgent}
-        hidePhoneOptions={phone && isBotAgent}
-        openOptionsSeq={phoneOpenOptionsSeq}
-        botMinimal={isDesktopBotMinimal}
-        botPlusMenu={botPlusMenu}
-        footerControls={liveOn && !isBotAgent ? <WorkspaceControl deviceId={agent.deviceId ?? undefined} cwd={effectiveMeta?.cwd ?? session.cwd}
-          disabled={workspaceDisabled} disabledReason={workspaceReason}
-          lockedProject={ownerProject ? { name: ownerProject.name, rootPath: ownerProject.rootPath, deviceId: ownerProject.deviceId } : undefined}
-          // Switch the working directory *in place* (PATCH cwd); a new session is never created from here.
-          onChange={(cwd) => onCwd(cwd)} /> : undefined}
-        attachDisabled={awaitingChiefModel ? t('chat.chief.needModelComposer') : !online ? t('chat.netOffline', { name: agent.name }) : (liveOn && offline ? t('live.chat.offline', { name: agent.name }) : undefined)}
-        quote={reworkQuote
-          ? {
-              kind: 'acceptance_rework',
-              id: `acc-rework:${reworkQuote.acceptanceId}`,
-              text: reworkQuote.title,
-              label: t('wb.chatAcc.reworkQuoteLabel', { title: reworkQuote.title }),
-              onClear: () => setReworkQuote(null),
-            }
-          : replyTo
-            ? { text: replyTo.text, id: replyTo.id, onClear: () => setReplyTo(null) }
-            : undefined} />
-  )
   const handleLoadOlder = useCallback(() => { void ls.loadOlder() }, [ls.loadOlder])
   const effectiveCwd = botProject?.rootPath || effectiveMeta?.cwd || session.cwd
   const hasFileSidebar = inspector.wide && !phone
@@ -8078,6 +8150,217 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   const uiContrib = useUiContributions()
   const viewerState = useWorkspaceViewerState()
   const sessionPrivacy = session.privacy ?? 'normal'
+  const gitWorktreeActive = useGitWorktreeActive(sessionPrivacy)
+  const {
+    allocations: projectAllocations,
+    metricsByAllocId: projectMetricsByAlloc,
+    conflictsByProject: projectConflictsMap,
+  } = useWorkspaceAllocationsStore({
+    projectId: ownerProject?.id ?? null,
+    sessionPrivacy,
+  })
+  const activeSessionAlloc = useMemo(
+    () => (gitWorktreeActive ? findSessionAllocation(projectAllocations, session) : null),
+    [gitWorktreeActive, projectAllocations, session],
+  )
+  const activeSessionAllocMetrics = activeSessionAlloc ? projectMetricsByAlloc.get(activeSessionAlloc.id) : undefined
+  const activeProjectConflicts = useMemo(
+    () => (ownerProject?.id ? (projectConflictsMap.get(ownerProject.id) ?? []) : []),
+    [ownerProject?.id, projectConflictsMap],
+  )
+  const gitExecutionAgents = useMemo(
+    () => allAgents.filter((a) => !isBot(a) && !isBuiltinWorkerBot(a) && !isProjectBotAgent(a, projectBotIds) && Boolean(a.deviceId)),
+    [allAgents, projectBotIds],
+  )
+  const openGitInspectorView = useCallback((subTab: 'diff' | 'graph' | 'worktrees' = 'diff', opts?: { allocationId?: string; openModal?: 'create' | null }) => {
+    emitGitInspectorNav({
+      sessionId: sid,
+      projectId: ownerProject?.id,
+      subTab,
+      ...(opts?.allocationId ? { allocationId: opts.allocationId } : activeSessionAlloc ? { allocationId: activeSessionAlloc.id } : {}),
+      ...(opts?.openModal !== undefined ? { openModal: opts.openModal } : {}),
+    })
+    if (phone) {
+      setPhoneFilesTab('changes')
+      setPhoneFilesOpen(true)
+    } else {
+      inspector.openDiff()
+    }
+  }, [sid, ownerProject?.id, activeSessionAlloc, phone, inspector])
+  const handleSendGitReviewFeedback = useCallback((text: string) => {
+    const clean = text.trim()
+    if (!clean) return
+    const cur = draftRef.current
+    const nextText = cur.text ? `${cur.text.trimEnd()}\n\n${clean}` : clean
+    handleComposerDraft({ ...cur, text: nextText })
+    window.setTimeout(() => {
+      const el = document.querySelector<HTMLTextAreaElement>('.chat-conv textarea.chat-input')
+      el?.focus()
+    }, 30)
+  }, [handleComposerDraft])
+  const inspectorRef = useRef(inspector)
+  inspectorRef.current = inspector
+  const lastConsumedGitNavIdRef = useRef(0)
+  // Open Inspector/PhoneDrawer automatically when a sidebar micro-tag or header triggers a Git nav intent for this session.
+  useEffect(() => {
+    if (!gitWorktreeActive) return
+    const triggerFromIntent = (intent: ReturnType<typeof getLatestGitInspectorNav>) => {
+      if (!intent || intent.sessionId !== sid) return
+      if (intent.id <= lastConsumedGitNavIdRef.current) return
+      lastConsumedGitNavIdRef.current = intent.id
+      if (phone) {
+        setPhoneFilesTab('changes')
+        setPhoneFilesOpen(true)
+      } else {
+        inspectorRef.current.openDiff()
+      }
+    }
+    const recent = getLatestGitInspectorNav()
+    if (recent && recent.sessionId === sid && Date.now() - recent.at < 2_500) {
+      triggerFromIntent(recent)
+    }
+    return subscribeGitInspectorNav((intent) => triggerFromIntent(intent))
+  }, [gitWorktreeActive, sid, phone])
+  const gitWorktreeCtx = useMemo(() => ({
+    project: ownerProject ?? botProject,
+    availableAgents: gitExecutionAgents,
+    sessions,
+    onOpenSession: (targetSid: string) => {
+      if (onOpenWorkSession) onOpenWorkSession(targetSid)
+      else go('chat', targetSid)
+    },
+    onSendChatFeedback: handleSendGitReviewFeedback,
+  }), [ownerProject, botProject, gitExecutionAgents, sessions, onOpenWorkSession, go, handleSendGitReviewFeedback])
+  const gitHeaderControls = (!phone && gitWorktreeActive && liveOn && ownerProject && !botProject && (activeSessionAlloc || activeProjectConflicts.length > 0)) ? (
+    <>
+      {activeSessionAlloc && (
+        <button
+          type="button"
+          className={cx('gw-ctx-pill', activeSessionAlloc.meta?.['merged'] === true && 'is-merged', activeSessionAlloc.status === 'preparing' && 'is-preparing')}
+          data-testid="ctx-worktree-pill"
+          title={activeSessionAlloc.worktreePath}
+          onClick={() => openGitInspectorView('diff', { allocationId: activeSessionAlloc.id })}
+        >
+          <span className={cx('gw-dot', activeSessionAlloc.meta?.['merged'] === true ? 'is-merged' : `is-${activeSessionAlloc.status}`)} />
+          <GitBranch size={11.5} aria-hidden />
+          <span className="gw-ctx-branch">{activeSessionAlloc.branchName}</span>
+          {activeSessionAllocMetrics && (activeSessionAllocMetrics.added > 0 || activeSessionAllocMetrics.removed > 0) && (
+            <span className="gw-rail-stat">
+              <span className="gw-c-add">+{activeSessionAllocMetrics.added}</span>
+              <span className="gw-c-del">-{activeSessionAllocMetrics.removed}</span>
+            </span>
+          )}
+        </button>
+      )}
+      {activeProjectConflicts.length > 0 && (
+        <button
+          type="button"
+          className="gw-ctx-conflict"
+          data-testid="ctx-worktree-conflict-pill"
+          onClick={() => openGitInspectorView('worktrees')}
+        >
+          <AlertTriangle size={11.5} aria-hidden />
+          <span>{t('gitWt.ctx.conflictShort', { count: activeProjectConflicts.length })}</span>
+        </button>
+      )}
+    </>
+  ) : undefined
+  const gitComposerDeviceId = agent.deviceId ?? ownerProject?.deviceId
+  const gitComposerRepoPath = activeSessionAlloc?.repoRoot ?? ownerProject?.rootPath ?? effectiveCwd
+  const showGitComposerBar = Boolean(!isBotAgent && !isArchived && gitWorktreeActive && liveOn && ownerProject && gitComposerDeviceId && gitComposerRepoPath)
+  const sessionWorkspaceDisplayName = ownerProject && (
+    Boolean(activeSessionAlloc)
+    || !effectiveCwd
+    || sameWorkspacePath(effectiveCwd, ownerProject.rootPath)
+  ) ? ownerProject.name : undefined
+  const sessionWorkspaceControl = liveOn && !isBotAgent ? (
+    <WorkspaceControl
+      deviceId={agent.deviceId ?? undefined}
+      cwd={effectiveMeta?.cwd ?? session.cwd}
+      displayName={sessionWorkspaceDisplayName}
+      align={showGitComposerBar ? 'left' : 'right'}
+      disabled={workspaceDisabled}
+      disabledReason={workspaceReason}
+      lockedProject={ownerProject ? { name: ownerProject.name, rootPath: ownerProject.rootPath, deviceId: ownerProject.deviceId } : undefined}
+      // Switch the working directory *in place* (PATCH cwd); a new session is never created from here.
+      onChange={(cwd) => onCwd(cwd)}
+    />
+  ) : undefined
+  const gitComposerBar = showGitComposerBar ? (
+    <GitWorktreeContextBar
+      mode="session"
+      device={devices.find((d) => d.id === gitComposerDeviceId)}
+      deviceId={gitComposerDeviceId}
+      deviceOnline={deviceOnline}
+      project={ownerProject}
+      cwd={effectiveCwd}
+      agent={agent}
+      sessionId={sid}
+      sessionPrivacy={sessionPrivacy}
+      workspaceControl={sessionWorkspaceControl}
+      activeAllocation={activeSessionAlloc}
+      onOpenSession={(targetSid) => {
+        if (onOpenWorkSession) onOpenWorkSession(targetSid)
+        else go('chat', targetSid)
+      }}
+      onOpenGitInspector={(allocId) => openGitInspectorView('diff', allocId ? { allocationId: allocId } : undefined)}
+    />
+  ) : null
+  const prevSentHistoryRef = useRef<readonly string[]>([])
+  const sentHistory = useMemo(() => {
+    const next = extractSentHistoryFromNodes(viewNodes, {
+      pendingText: sendMark && !echoed ? sendMark.text : null,
+      queued: queue,
+    })
+    const prev = prevSentHistoryRef.current
+    if (prev.length === next.length && prev.every((v, i) => v === next[i])) {
+      return prev
+    }
+    prevSentHistoryRef.current = next
+    return next
+  }, [viewNodes, sendMark, echoed, queue])
+  const composer = (
+      <Composer name={isBotAgent ? agent.name : sessionTitle(session.title, t)} agentLabel={agent.name} cli={cli} engineId={engine.id} sessionId={sid} liveUpload={liveOn} draft={draft} onDraft={handleComposerDraft} prefs={prefs}
+        sentHistory={sentHistory}
+        mentionAgents={allAgents}
+        mentionSessions={mentionSessionsForComposer}
+        mentionProjects={projects}
+        // Live sessions use each agent's native permission/mode catalog (Claude, Codex, DSH/Super Agent, ACP) instead of a hardcoded 3-tier selector.
+        // `permission` only renders when the agent advertised no native modes; it then shows tier + the native mode in use.
+        runtime={liveOn ? { model: awaitingChiefModel ? t('chat.chief.modelNotSet') : (liveModelValue ?? agent.model), permission: cli ? permissionLabel(permissionView({ engine: permissionEngineOf(agent), tier: effectiveMeta?.permissionMode ?? session.permissionMode, modeId: liveModeId, planMode: livePlanMode }), t) : '', hint: t('cx.model.current') } : undefined}
+        catalog={liveOn && catalog.data ? { ...catalog.data, model: liveModelValue ?? catalog.data.model, effort: liveEffortValue ?? catalog.data.effort, loading: catalog.loading } : undefined}
+        catalogNote={catalogNote} onConfigure={configureSession}
+        onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p, agent.id)} busy={foregroundBusy} monitoring={isMonitoring || liveBackgroundTasks.length > 0} canSteer={foregroundBusy && cli && (!liveOn || supportsLiveSteer)} canCompact={liveOn ? canLiveCompact : true} disabled={reworkQuote ? (liveOn && !online) : sendDisabled} disabledReason={reworkQuote ? (liveOn && !online ? t('chat.netOffline', { name: agent.name }) : undefined) : sendDisabledReason} notes={notes}
+        onSend={send} onStop={stop} onCommand={(c) => { if (c === 'compact') { if (!liveOn) runs.compact(sid); else if (canLiveCompact) void executeCommand('compact', '', []) } else if (c === 'stop') stop(); else if (c === 'new') onNew() }} usage={usage}
+        commands={liveOn ? liveCommands : undefined}
+        modes={liveOn ? liveModes : undefined}
+        planMode={liveOn ? livePlanMode : undefined}
+        modeId={liveOn ? liveModeId : undefined}
+        permissionTier={liveOn ? (effectiveMeta?.permissionMode ?? session.permissionMode) : undefined}
+        permissionEngine={liveOn ? permissionEngineOf(agent) : undefined}
+        supportsPlan={supportsPlan}
+        includeDocsSkills={!liveOn || isBotAgent}
+        onTogglePlan={togglePlan}
+        onExecuteCommand={executeCommand}
+        allowNew={!isBotAgent}
+        hidePhoneOptions={phone && isBotAgent}
+        openOptionsSeq={phoneOpenOptionsSeq}
+        botMinimal={isDesktopBotMinimal}
+        botPlusMenu={botPlusMenu}
+        footerControls={showGitComposerBar ? undefined : sessionWorkspaceControl}
+        attachDisabled={awaitingChiefModel ? t('chat.chief.needModelComposer') : !online ? t('chat.netOffline', { name: agent.name }) : (liveOn && offline ? t('live.chat.offline', { name: agent.name }) : undefined)}
+        quote={reworkQuote
+          ? {
+              kind: 'acceptance_rework',
+              id: `acc-rework:${reworkQuote.acceptanceId}`,
+              text: reworkQuote.title,
+              label: t('wb.chatAcc.reworkQuoteLabel', { title: reworkQuote.title }),
+              onClear: () => setReworkQuote(null),
+            }
+          : replyTo
+            ? { text: replyTo.text, id: replyTo.id, onClear: () => setReplyTo(null) }
+            : undefined} />
+  )
   const activeWorkspaceViewer = useMemo(() => {
     if (!viewerState.open) return null
     if (viewerState.pluginId && viewerState.viewerId) {
@@ -8153,35 +8436,6 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     )}
     <WindowBarContent slot="tools">
       {effectiveConn && effectiveConn !== 'live' && <ConnBadge state={effectiveConn} lastLiveAt={liveLastLiveAt ?? undefined} onRetry={() => ls.retry()} />}
-      {!phone && uiContrib.workspaceViewers.length > 0 && (
-        <button
-          type="button"
-          className="strip-action"
-          data-testid="workspace-viewer-toggle-btn"
-          aria-pressed={Boolean(activeWorkspaceViewer)}
-          title={t('plugins.viewer.openCompanion')}
-          onClick={() => {
-            if (activeWorkspaceViewer) {
-              closeWorkspaceViewer()
-            } else {
-              const first = uiContrib.workspaceViewers[0]!
-              openWorkspaceViewer({
-                pluginId: first.pluginId,
-                viewerId: first.id,
-                scheme: first.resourceSchemes[0],
-                sessionId: sid,
-                splitRatio: first.defaultSplitRatio ?? 0.5,
-                trustTier: first.trustTier,
-                sessionPrivacy,
-              })
-            }
-          }}
-          style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, padding: '2px 7px' }}
-        >
-          <LayoutGrid size={14} aria-hidden />
-        </button>
-      )}
-      {!phone && <PluginInjectionPill sessionId={sid} live={liveOn} />}
     </WindowBarContent>
     <WindowBarContent slot="panel">
       {(inspector.wide || inspector.drawerMode) && !phone && (
@@ -8249,6 +8503,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
           onBackToProjectBot={onBackToProjectBot}
           todos={todos}
           onOpenTodo={() => go('today', 'board')}
+          gitControls={gitHeaderControls}
           ownershipControl={(
             <SessionLeaseStatusPills
               compact
@@ -8368,6 +8623,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
             <>
               {implicitHandbackEl}
               {starterPromptsEl}
+              {gitComposerBar}
               {composer}
             </>
           ) : null}
@@ -8397,7 +8653,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
             onEdit={editQueuedItem}
             onRemove={removeQueuedItem}
             onSteer={steerQueuedItem} />
-          {!isArchived && <>{implicitHandbackEl}{starterPromptsEl}{composer}</>}
+          {!isArchived && <>{implicitHandbackEl}{starterPromptsEl}{gitComposerBar}{composer}</>}
         </div>
       )}
       <HumanStopToast
@@ -8477,7 +8733,18 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
           initialTab={phoneFilesTab}
           store={inspector}
           sessionId={sid}
+          deviceId={botProject ? (botProject.deviceId || agent.deviceId || undefined) : (agent.deviceId ?? undefined)}
+          projectId={ownerProject?.id ?? botProject?.id}
+          project={ownerProject ?? botProject}
           cwd={effectiveCwd}
+          sessionPrivacy={sessionPrivacy}
+          availableAgents={gitExecutionAgents}
+          sessions={sessions}
+          onOpenSession={(targetSid) => {
+            if (onOpenWorkSession) onOpenWorkSession(targetSid)
+            else go('chat', targetSid)
+          }}
+          onSendChatFeedback={handleSendGitReviewFeedback}
           onClose={() => setPhoneFilesOpen(false)}
         />
       ) : (
@@ -8489,7 +8756,13 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         >
           {modalActiveFile && (
             <div className="orca-modal-preview" data-testid="chat-mobile-file-preview">
-              <OrcaFilePreviewPane store={inspector} file={modalActiveFile} hideBack />
+              <OrcaFilePreviewPane
+                store={inspector}
+                file={modalActiveFile}
+                sessionDeviceId={botProject ? (botProject.deviceId || agent.deviceId || undefined) : (agent.deviceId ?? undefined)}
+                sessionId={sid}
+                hideBack
+              />
             </div>
           )}
         </Overlay>
@@ -8548,6 +8821,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         events={events ?? []}
         acceptanceCtx={acceptanceCtx}
         botInfoCtx={showDesktopBotPill ? botInfoCtx : undefined}
+        gitWorktreeCtx={gitWorktreeCtx}
         pendingAcceptancesCount={pendingAcceptancesCount}
         sessionPrivacy={sessionPrivacy}
         go={go}

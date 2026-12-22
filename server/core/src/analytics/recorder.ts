@@ -13,6 +13,7 @@ import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import { scrubText } from '../util/scrub.ts'
 import { newId } from '../util/ids.ts'
+import { effectiveSessionBotId } from '../bots/session-identity.ts'
 import type {
   AnalyticsEventInput,
   ApprovalCategory,
@@ -708,11 +709,11 @@ export class AnalyticsRecorder {
          MIN(received_at) FILTER (WHERE kind IN ('turn_started','user_message'))::bigint AS started_at,
          COUNT(*) FILTER (WHERE kind = 'tool_call_started')::int AS tool_calls,
          COUNT(*) FILTER (WHERE kind = 'tool_call_ended' AND payload->>'result' = 'failed')::int AS tool_failures,
-         COALESCE(SUM(COALESCE((payload->'usage'->'tokens'->>'input')::bigint, 0)), 0)::bigint AS tokens_in,
-         COALESCE(SUM(COALESCE((payload->'usage'->'tokens'->>'output')::bigint, 0)), 0)::bigint AS tokens_out,
-         COALESCE(SUM(COALESCE((payload->'usage'->'tokens'->>'reasoning')::bigint, 0)), 0)::bigint AS tokens_reasoning,
-         COALESCE(SUM(COALESCE((payload->'usage'->'tokens'->>'cacheRead')::bigint, 0)), 0)::bigint AS tokens_cache_read,
-         COALESCE(SUM(COALESCE((payload->'usage'->'tokens'->>'cacheWrite')::bigint, 0)), 0)::bigint AS tokens_cache_write
+         COALESCE(SUM(ROUND(COALESCE((payload->'usage'->'tokens'->>'input')::numeric, 0))) FILTER (WHERE kind = 'usage' AND COALESCE((payload->'usage'->>'inheritedFromFork')::boolean, false) = false), 0)::bigint AS tokens_in,
+         COALESCE(SUM(ROUND(COALESCE((payload->'usage'->'tokens'->>'output')::numeric, 0))) FILTER (WHERE kind = 'usage' AND COALESCE((payload->'usage'->>'inheritedFromFork')::boolean, false) = false), 0)::bigint AS tokens_out,
+         COALESCE(SUM(ROUND(COALESCE((payload->'usage'->'tokens'->>'reasoning')::numeric, 0))) FILTER (WHERE kind = 'usage' AND COALESCE((payload->'usage'->>'inheritedFromFork')::boolean, false) = false), 0)::bigint AS tokens_reasoning,
+         COALESCE(SUM(ROUND(COALESCE((payload->'usage'->'tokens'->>'cacheRead')::numeric, 0))) FILTER (WHERE kind = 'usage' AND COALESCE((payload->'usage'->>'inheritedFromFork')::boolean, false) = false), 0)::bigint AS tokens_cache_read,
+         COALESCE(SUM(ROUND(COALESCE((payload->'usage'->'tokens'->>'cacheWrite')::numeric, 0))) FILTER (WHERE kind = 'usage' AND COALESCE((payload->'usage'->>'inheritedFromFork')::boolean, false) = false), 0)::bigint AS tokens_cache_write
        FROM session_events
       WHERE session_id=$1 AND seq >= $2 AND seq <= $3`,
       [sessionId, fromSeq, seq],
@@ -729,15 +730,16 @@ export class AnalyticsRecorder {
     const startedAt = statsRow?.started_at ? Number(statsRow.started_at) : null
     const durationMs = startedAt !== null && receivedAt >= startedAt ? receivedAt - startedAt : null
 
+    const logicalAgentId = effectiveSessionBotId(meta) ?? meta.agentId
     await this.insertEventDirect({
       occurredAt: receivedAt || this.now(),
       domain: 'session',
       eventType: 'session.turn_ended',
       actorKind: meta.worker ? 'monitor' : 'agent',
-      actorId: meta.agentId,
+      actorId: logicalAgentId,
       sessionId,
       deviceId: meta.deviceId ?? null,
-      agentId: meta.agentId,
+      agentId: logicalAgentId,
       taskId: meta.taskId ?? null,
       seqFrom: fromSeq,
       seqTo: seq,

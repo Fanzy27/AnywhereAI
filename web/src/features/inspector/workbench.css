@@ -2116,6 +2116,11 @@
   background: color-mix(in srgb, var(--ok, #16a34a) 10%, var(--surface));
   color: var(--text);
 }
+.orca-html-script-btn.is-warn {
+  border-color: color-mix(in srgb, var(--warn, #b45309) 46%, var(--line));
+  background: color-mix(in srgb, var(--warn, #b45309) 12%, var(--surface));
+  color: var(--text);
+}
 .orca-html-zoom {
   display: inline-flex;
   align-items: center;
@@ -3089,9 +3094,23 @@
   color: var(--text);
   font-weight: var(--fw-semi, 500);
 }
-.aa-fe-row-newtab {
+.aa-fe-row-actions {
   position: absolute;
   right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 90ms ease;
+}
+.aa-fe-tree-scroll .orca-fe-row-wrap:hover .aa-fe-row-actions,
+.aa-fe-tree-scroll .orca-fe-row-wrap:focus-within .aa-fe-row-actions {
+  opacity: 1;
+}
+.aa-fe-row-act,
+.aa-fe-row-newtab {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -3101,18 +3120,74 @@
   border-radius: 4px;
   background: var(--surface);
   color: var(--text-3);
-  opacity: 0;
   cursor: pointer;
-  transition: opacity 90ms ease, color var(--t-micro, 70ms), background var(--t-micro, 70ms);
+  transition: color var(--t-micro, 70ms), background var(--t-micro, 70ms);
 }
-.aa-fe-tree-scroll .orca-fe-row-wrap:hover .aa-fe-row-newtab,
-.aa-fe-tree-scroll .orca-fe-row-wrap:focus-within .aa-fe-row-newtab {
-  opacity: .9;
-}
+.aa-fe-row-act:hover,
 .aa-fe-row-newtab:hover {
-  opacity: 1;
   background: var(--surface-3);
   color: var(--text);
+}
+
+/* ---------------- Floating File Context Menu ---------------- */
+.aa-file-ctx-menu {
+  position: fixed;
+  z-index: 950;
+  min-width: 190px;
+  max-width: 280px;
+  padding: 5px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface-card, var(--surface));
+  box-shadow: 0 10px 28px rgba(0, 0, 0, .14), 0 1px 3px rgba(0, 0, 0, .06);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.aa-file-ctx-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--line-soft, var(--line));
+}
+.aa-file-ctx-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 9px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--t-micro, 70ms);
+}
+.aa-file-ctx-item:hover:not(:disabled),
+.aa-file-ctx-item:focus-visible:not(:disabled) {
+  background: var(--surface-3);
+  outline: none;
+}
+.aa-file-ctx-item.is-disabled,
+.aa-file-ctx-item:disabled {
+  opacity: .5;
+  cursor: default;
+}
+.aa-file-ctx-ic {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: var(--text-2);
+}
+.aa-file-ctx-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ---------------- Clean Single-Bar File Preview ---------------- */

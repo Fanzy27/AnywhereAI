@@ -16,6 +16,10 @@ export interface Device {
   lastSeen: string           // ISO
   focusApp?: string
   tools: { name: string; tier: Tier }[]
+  /** Optional node-declared capability tokens from `node.hello.meta.capabilities` (e.g. `file.reveal.v1`). */
+  capabilities?: string[]
+  /** True when the device is a virtual SSH relay host (no local GUI file manager). */
+  isRemoteRelay?: boolean
 }
 
 export interface AgentPreferences {

@@ -74,7 +74,7 @@ export type { PageProps }
  * A hidden page can still run effects; `PageActiveProvider` tells each page whether it is the visible one, so pages
  * that own global keys can skip their listeners (see lib/active.tsx).
  */
-const KEEP_ALIVE = 8
+const KEEP_ALIVE = 10
 
 interface Slot { page: PageId; param?: string; query?: string; key: number; visited: number }
 
@@ -104,13 +104,13 @@ export function App() {
     }
   }, [bp, prefs.onboardingDone, prefs.mobileLayoutStyle, route.page, route.param, hasToday, uiContrib.loadedFromHub, go])
 
-  // Adaptive collapse redirect: smoothly redirect disabled/empty plugin surfaces (e.g. empty #/today or disabled #/docs) to #/chat.
+  // Adaptive collapse redirect: smoothly redirect disabled/empty plugin surfaces (e.g. empty #/today, disabled #/docs, or disabled #/p/:slug/...) to #/chat.
   useEffect(() => {
-    const fallback = resolveAdaptiveFallbackRoute(route.page, uiContrib)
+    const fallback = resolveAdaptiveFallbackRoute(route.page, uiContrib, route.param)
     if (fallback && fallback !== route.page) {
       go(fallback, undefined, { replace: true })
     }
-  }, [route.page, uiContrib, go])
+  }, [route.page, route.param, uiContrib, go])
   const [slots, setSlots] = useState<Slot[]>(() => [{ page: route.page, param: route.param, query: route.query, key: 0, visited: ++tick.current }])
   const lastParamByPageRef = useRef<Partial<Record<PageId, string>>>({})
   lastParamByPageRef.current[route.page] = route.param
@@ -220,7 +220,7 @@ export function App() {
       copyLabel={t('common.errorBoundary.copySummary')}
       copiedLabel={t('common.errorBoundary.copied')}
     >
-      <Shell page={route.page} param={route.param} go={go} onSelectPage={goNav}>
+      <Shell page={route.page} param={route.param} query={route.query} go={go} onSelectPage={goNav}>
         {slots.map((slot) => (
           <PageSlot key={slot.key} slot={slot} active={slot.page === route.page} routeParam={route.param} routeQuery={route.query} go={go} />
         ))}

@@ -1094,10 +1094,12 @@ export interface LiveMcpProbeResult {
   readonly tools: readonly string[]
   readonly status?: number | undefined
   readonly error?: string | undefined
+  /** True when failure was caused by a transient transport/timeout/429/5xx error rather than a deterministic 4xx auth/protocol rejection. */
+  readonly transient?: boolean | undefined
 }
 
 export const DEFAULT_LIVE_MCP_PROBE_TIMEOUT_MS = 10_000
-export const DEFAULT_LIVE_MCP_PROBE_RETRIES = 1
+export const DEFAULT_LIVE_MCP_PROBE_RETRIES = 2
 export const DEFAULT_LIVE_MCP_PROBE_RETRY_DELAY_MS = 300
 
 const RETRYABLE_MCP_PROBE_STATUSES = new Set([408, 429, 500, 502, 503, 504])
@@ -1153,8 +1155,9 @@ export async function probeLiveMcpServerTools(
         } catch {
           if (text.trim()) detail = `HTTP ${res.status}: ${text.trim().slice(0, 160)}`
         }
-        lastResult = { ok: false, tools: [], status: res.status, error: detail }
-        if (attempt < maxRetries && RETRYABLE_MCP_PROBE_STATUSES.has(res.status)) continue
+        const isRetryable = RETRYABLE_MCP_PROBE_STATUSES.has(res.status)
+        lastResult = { ok: false, tools: [], status: res.status, error: detail, transient: isRetryable }
+        if (attempt < maxRetries && isRetryable) continue
         return lastResult
       }
       const body = (await res.json()) as {
@@ -1167,6 +1170,7 @@ export async function probeLiveMcpServerTools(
           tools: [],
           status: res.status,
           error: `MCP error ${body.error.code ?? ''}: ${body.error.message ?? 'unknown'}`.trim(),
+          transient: false,
         }
       }
       const rawTools = Array.isArray(body?.result?.tools) ? body.result.tools : []
@@ -1179,6 +1183,7 @@ export async function probeLiveMcpServerTools(
         ok: false,
         tools: [],
         error: err instanceof Error ? err.message : String(err),
+        transient: true,
       }
       if (attempt < maxRetries) continue
       return lastResult

@@ -241,9 +241,24 @@ export function resolvePluginLinkHref(
   return { matched: true, blockedByPrivacy: false, entry, parsed }
 }
 
+function inspectCustomSchemeUri(rawUri: string): { scheme: string; parsed: ParsedCustomLink | null } | null {
+  if (typeof rawUri !== 'string') return null
+  const trimmed = rawUri.trim()
+  if (!trimmed || trimmed.length > 2_048) return null
+  const colonIdx = trimmed.indexOf(':')
+  if (colonIdx <= 0) return null
+  if (!trimmed.slice(colonIdx + 1).startsWith('//')) return null
+  const scheme = trimmed.slice(0, colonIdx).toLowerCase()
+  if (!isSafeCustomLinkScheme(scheme)) return null
+  return {
+    scheme,
+    parsed: parseCustomPluginUri(trimmed, new Set([scheme])),
+  }
+}
+
 /**
  * Dispatch a click on a custom `ui.linkSchemes` URI.
- * Returns `true` if handled (or explicitly blocked for XSS/privacy), `false` if unrelated.
+ * Returns `true` if handled (or explicitly blocked for XSS/privacy/unregistered custom scheme), `false` if unrelated.
  */
 export function dispatchPluginLinkClick(
   href: string,
@@ -253,11 +268,22 @@ export function dispatchPluginLinkClick(
     sessionPrivacy?: 'normal' | 'private' | 'sensitive'
     onNavigate?: (hashRoute: string) => void
     onPrivacyBlocked?: (pluginId: string, scheme: string) => void
+    onUnregisteredScheme?: (scheme: string, parsed: ParsedCustomLink) => void
   } = {},
 ): boolean {
   const res = resolvePluginLinkHref(href, registered, { sessionPrivacy: opts.sessionPrivacy })
   if (!res.matched) {
-    return res.dangerous === true
+    if (res.dangerous === true) return true
+    const custom = inspectCustomSchemeUri(href)
+    if (custom) {
+      const hasRegisteredHandler = registered.some((r) => r.scheme.toLowerCase() === custom.scheme)
+      if (!hasRegisteredHandler && custom.parsed) {
+        opts.onUnregisteredScheme?.(custom.scheme, custom.parsed)
+      }
+      // Always consume custom `scheme://` clicks so browsers/WebViews never throw dead external-protocol errors.
+      return true
+    }
+    return false
   }
   if (res.blockedByPrivacy) {
     opts.onPrivacyBlocked?.(res.pluginId, res.scheme)
@@ -280,7 +306,16 @@ export function dispatchPluginLinkClick(
     )
     return true
   }
-  const route = entry.onClick.routeTemplate.replace(':id', encodeURIComponent(parsed.resourceId))
+  let route = entry.onClick.routeTemplate.replace(':id', encodeURIComponent(parsed.resourceId))
+  if (
+    parsed.locator.page !== undefined
+    && Number.isInteger(parsed.locator.page)
+    && parsed.locator.page >= 1
+    && parsed.locator.page <= 100_000
+    && !/[?&]page=/.test(route)
+  ) {
+    route += `${route.includes('?') ? '&' : '?'}page=${parsed.locator.page}`
+  }
   if (
     route.startsWith('#/')
     && !route.startsWith('#//')

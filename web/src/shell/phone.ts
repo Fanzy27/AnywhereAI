@@ -34,8 +34,14 @@ export function isDirectSecondaryChatParam(param?: string): boolean {
  */
 export function phoneLargeTitle(page: PageId, param?: string): string | null {
   if (page === 'sources') return 'nav.sources'
+  if (page === 'plugins') return param ? null : 'nav.plugins'
   if (page === 'docs') return param ? null : 'nav.docs'
-  if (page === 'settings') return !param ? 'nav.more' : SETTINGS_SECTIONS.has(param) ? `settings.sec.${param}` : null
+  if (page === 'settings') {
+    if (!param) return 'nav.more'
+    if (param === 'plugins-overview') return 'settings.installedPlugins.overview'
+    if (param.startsWith('plugin:')) return null
+    return SETTINGS_SECTIONS.has(param) ? `settings.sec.${param}` : null
+  }
   return null
 }
 
@@ -66,6 +72,7 @@ export function phoneOwnBar(
   param?: string,
   opts?: { layout?: MobileLayoutStyle },
 ): boolean {
+  if (page === 'p') return true
   if (page === 'docs') return Boolean(param)
   if (page === 'chat') return opts?.layout === 'direct' ? true : !param
   return page === 'today' || page === 'inbox' || (page === 'settings' && !param)
@@ -110,7 +117,10 @@ export function phoneTabOf(
 
 /** A back target for pushed pages inside the "More" tab. */
 export function phoneBackOf(page: PageId, param?: string): { page: PageId; param?: string; label: string } | null {
+  if (page === 'p') return { page: 'settings', label: 'nav.more' }
   if (page === 'settings' && param && param !== 'onboarding') return { page: 'settings', label: 'nav.more' }
+  if (page === 'plugins' && param) return { page: 'plugins', label: 'nav.plugins' }
+  if (page === 'plugins') return { page: 'settings', label: 'nav.more' }
   if (page === 'docs' && !param) return { page: 'settings', label: 'nav.more' }
   if (page === 'calendar' || page === 'sources' || page === 'console') return { page: 'settings', label: 'nav.more' }
   return null

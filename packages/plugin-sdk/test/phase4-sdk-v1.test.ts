@@ -222,5 +222,300 @@ describe('0.2.0 Phase 4: @anywhereai/plugin-sdk v1.0.0 frozen contract & Phase 4
       assert.ok(m.migration && typeof m.migration === 'object', `${dir} must declare symmetric migration contract`)
       validatePluginManifest(m, { trustTier: 'community_local' })
     }
+
+    // 6. P1-3 parity: validates dependencies, presentation (accentColor/highlights/preview.lines), and ui.quickSettings
+    assert.throws(() => {
+      validatePluginManifest({ ...baseManifest, dependencies: { required: [baseManifest.id] } }, { trustTier: 'community_local' })
+    }, /invalid dependency/)
+    assert.throws(() => {
+      validatePluginManifest({ ...baseManifest, dependencies: { required: ['anywhere.docs', 'anywhere.docs'] } }, { trustTier: 'community_local' })
+    }, /duplicate dependency/)
+    assert.throws(() => {
+      validatePluginManifest({ ...baseManifest, presentation: { accentColor: 'red' } }, { trustTier: 'community_local' })
+    }, /accentColor/)
+    assert.throws(() => {
+      validatePluginManifest(
+        { ...baseManifest, presentation: { preview: { title: 'Demo', lines: 'not-an-array' as unknown as string[] } } },
+        { trustTier: 'community_local' },
+      )
+    }, /preview/)
+    assert.throws(() => {
+      validatePluginManifest(
+        { ...baseManifest, presentation: { highlights: 'bad' as unknown as [] } },
+        { trustTier: 'community_local' },
+      )
+    }, /highlights/)
+    assert.throws(() => {
+      validatePluginManifest(
+        {
+          ...baseManifest,
+          contributes: {
+            ui: {
+              quickSettings: [
+                { id: 'qs1', title: 'Bad Toggle', icon: 'sparkles', kind: 'toggle', configToggleKey: '__proto__' },
+              ],
+            },
+          },
+        },
+        { trustTier: 'community_local' },
+      )
+    }, /configToggleKey/)
+    assert.doesNotThrow(() => {
+      validatePluginManifest(
+        {
+          ...baseManifest,
+          dependencies: { required: ['anywhere.docs'], recommended: ['anywhere.daily'] },
+          presentation: {
+            tagline: { zh: '简介', en: 'Tagline' },
+            accentColor: '#2563eb',
+            highlights: [{ title: { zh: '亮点', en: 'Highlight' }, description: { zh: '说明', en: 'Desc' } }],
+            preview: { title: { zh: '预览', en: 'Preview' }, lines: [{ zh: '行 1', en: 'Line 1' }] },
+          },
+          contributes: {
+            ui: {
+              quickSettings: [
+                { id: 'qs1', title: { zh: '开关', en: 'Toggle' }, icon: 'sparkles', kind: 'toggle', accentColor: '#2563eb', configToggleKey: 'enabled' },
+              ],
+            },
+          },
+        },
+        { trustTier: 'community_local' },
+      )
+    })
+
+    // 7. settingsWorkbench contract validation (official builtin-view gate, safe endpoints, prototype-key guard)
+    assert.throws(() => {
+      validatePluginManifest(
+        {
+          ...baseManifest,
+          contributes: {
+            ui: {
+              settingsWorkbench: {
+                pages: [
+                  { id: 'hack', title: { zh: '非法', en: 'Bad' }, mode: 'builtin-view', builtinViewKey: 'sources-workbench' },
+                ],
+              },
+            },
+          },
+        },
+        { trustTier: 'community_local' },
+      )
+    }, /non-official.*builtin-view/i)
+
+    assert.throws(() => {
+      validatePluginManifest(
+        {
+          ...baseManifest,
+          contributes: {
+            ui: {
+              settingsWorkbench: {
+                pages: [
+                  { id: 'bad-keys', title: { zh: '非法键', en: 'Bad Keys' }, mode: 'schema-subset', schemaKeys: ['__proto__'] },
+                ],
+              },
+            },
+          },
+        },
+        { trustTier: 'community_local' },
+      )
+    }, /schemaKey/)
+
+    assert.throws(() => {
+      validatePluginManifest(
+        {
+          ...baseManifest,
+          contributes: {
+            ui: {
+              settingsWorkbench: {
+                pages: [{ id: 'p1', title: { zh: '页', en: 'Page' }, mode: 'schema-subset', schemaKeys: ['k1'] }],
+                dynamicLists: [
+                  { id: 'dl1', sectionLabel: 'Channels', listEndpoint: '../escape', detailSduiEndpoint: 'items/:id' },
+                ],
+              },
+            },
+          },
+        },
+        { trustTier: 'community_local' },
+      )
+    }, /dynamicList/)
+
+    assert.doesNotThrow(() => {
+      validatePluginManifest(
+        {
+          ...baseManifest,
+          contributes: {
+            ui: {
+              settingsWorkbench: {
+                defaultPageId: 'reading',
+                pages: [
+                  { id: 'reading', title: { zh: '阅读', en: 'Reading' }, mode: 'schema-subset', schemaKeys: ['citationStyle'] },
+                ],
+                dynamicLists: [
+                  {
+                    id: 'feeds',
+                    sectionLabel: { zh: '订阅源', en: 'Feeds' },
+                    listEndpoint: 'feeds',
+                    detailSduiEndpoint: 'feeds/:id',
+                    createAction: { label: { zh: '新增', en: 'Add' }, sduiEndpoint: 'feeds/new' },
+                  },
+                ],
+              },
+            },
+          },
+        },
+        { trustTier: 'community_local' },
+      )
+    })
+
+    assert.doesNotThrow(() => {
+      validatePluginManifest(
+        {
+          ...baseManifest,
+          id: 'anywhere.sources',
+          contributes: {
+            ui: {
+              settingsWorkbench: {
+                defaultPageId: 'channels',
+                pages: [
+                  { id: 'channels', title: { zh: '信息源', en: 'Sources' }, mode: 'builtin-view', builtinViewKey: 'sources-workbench' },
+                ],
+              },
+            },
+          },
+        },
+        { trustTier: 'official' },
+      )
+    })
+
+    // 8. Adversarial Review #1 regressions: reserved settingsWorkbench page IDs, strict isSafeSduiApiPath on dynamicLists, & navItems slug scoping
+    for (const reservedId of ['manage', 'MANAGE', 'more-preferences', 'More-Preferences']) {
+      assert.throws(() => {
+        validatePluginManifest(
+          {
+            ...baseManifest,
+            contributes: {
+              ui: {
+                settingsWorkbench: {
+                  pages: [
+                    { id: reservedId, title: { zh: '劫持', en: 'Hijack' }, mode: 'schema-subset', schemaKeys: ['k1'] },
+                  ],
+                },
+              },
+            },
+          },
+          { trustTier: 'community_local' },
+        )
+      }, /reserved/i, `Expected reserved page id "${reservedId}" to be rejected`)
+    }
+    for (const dynPrefixId of ['dyn:feeds', 'dyn-new:feeds']) {
+      assert.throws(() => {
+        validatePluginManifest(
+          {
+            ...baseManifest,
+            contributes: {
+              ui: {
+                settingsWorkbench: {
+                  pages: [
+                    { id: dynPrefixId, title: { zh: '劫持', en: 'Hijack' }, mode: 'schema-subset', schemaKeys: ['k1'] },
+                  ],
+                },
+              },
+            },
+          },
+          { trustTier: 'community_local' },
+        )
+      }, /reserved|invalid settingsWorkbench page/i)
+    }
+
+    assert.throws(() => {
+      validatePluginManifest(
+        {
+          ...baseManifest,
+          contributes: {
+            ui: {
+              settingsWorkbench: {
+                pages: [
+                  { id: 'Reading', title: 'Reading 1', mode: 'schema-subset', schemaKeys: ['k1'] },
+                  { id: 'reading', title: 'Reading 2', mode: 'schema-subset', schemaKeys: ['k2'] },
+                ],
+              },
+            },
+          },
+        },
+        { trustTier: 'community_local' },
+      )
+    }, /duplicate/i)
+
+    for (const badEp of ['/api/v1/sessions', '%2e%2e/escape', 'foo\\bar', 'javascript:alert(1)', '//evil.example/x']) {
+      assert.throws(() => {
+        validatePluginManifest(
+          {
+            ...baseManifest,
+            contributes: {
+              ui: {
+                settingsWorkbench: {
+                  pages: [{ id: 'p1', title: 'Page', mode: 'schema-subset', schemaKeys: ['k1'] }],
+                  dynamicLists: [
+                    { id: 'dl1', sectionLabel: 'Feeds', listEndpoint: badEp, detailSduiEndpoint: 'items/:id' },
+                  ],
+                },
+              },
+            },
+          },
+          { trustTier: 'community_local' },
+        )
+      }, /dynamicList/i, `Expected unsafe dynamicList endpoint "${badEp}" to be rejected`)
+    }
+
+    // Third-party navItems must stay scoped under p/<slug>/ (matching Core validatePluginManifest)
+    assert.throws(() => {
+      validatePluginManifest(
+        {
+          ...baseManifest,
+          slug: 'demo',
+          contributes: {
+            ui: {
+              navItems: [
+                {
+                  id: 'hijack',
+                  label: { zh: '越权', en: 'Hijack' },
+                  icon: 'book-open',
+                  route: 'p/other-plugin/home',
+                  placement: 'secondary',
+                  order: 10,
+                  sdui: { schemaVersion: 'sdui/1', root: { type: 'Text', value: 'hijack' } },
+                },
+              ],
+            },
+          },
+        },
+        { trustTier: 'community_local' },
+      )
+    }, /p\/demo/i)
+
+    assert.doesNotThrow(() => {
+      validatePluginManifest(
+        {
+          ...baseManifest,
+          slug: 'demo',
+          contributes: {
+            ui: {
+              navItems: [
+                {
+                  id: 'home',
+                  label: { zh: '主页', en: 'Home' },
+                  icon: 'book-open',
+                  route: 'p/demo/home',
+                  placement: 'secondary',
+                  order: 10,
+                  sdui: { schemaVersion: 'sdui/1', root: { type: 'Text', value: 'ok' } },
+                },
+              ],
+            },
+          },
+        },
+        { trustTier: 'community_local' },
+      )
+    })
   })
 })

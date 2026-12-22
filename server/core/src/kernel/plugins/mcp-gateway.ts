@@ -150,6 +150,8 @@ export interface PluginMcpGatewayDeps {
   epochs: ToolEpochService
   resolveSessionMeta?: (sessionId: string) => Promise<{
     privacy?: 'normal' | 'private' | 'sensitive'
+    permissionMode?: 'read' | 'write' | 'full' | null
+    planMode?: boolean
     projectId?: string | null
     deviceId?: string | null
     cwd?: string | null
@@ -157,6 +159,13 @@ export interface PluginMcpGatewayDeps {
     botKind?: string | null
     botTemplateId?: string | null
   } | null>
+  /** Optional kernel HITL verifier for tools requiring unconditional human confirmation (`strict_confirm`). */
+  verifyHumanApproval?: (opts: {
+    sessionId: string
+    decisionId: string
+    pluginId: string
+    toolName: string
+  }) => Promise<boolean>
   /** Kernel-derived bound scope (worktree allocation, bound PR metadata, project/session) for `safe_scoped_sink` enforcement. */
   resolveSessionBoundScope?: (sessionId: string) => Promise<VerifiedSessionBoundScope | null>
   /** Hardened kernel dispatcher for plugin tools with `executor: { kind: 'device_verb', verb }`. */
@@ -269,6 +278,7 @@ export class PluginMcpGateway {
   private readonly plugins: PluginManager
   private readonly epochs: ToolEpochService
   private readonly resolveSessionMeta: PluginMcpGatewayDeps['resolveSessionMeta']
+  private readonly verifyHumanApproval: PluginMcpGatewayDeps['verifyHumanApproval']
   private readonly resolveSessionBoundScope: PluginMcpGatewayDeps['resolveSessionBoundScope']
   private readonly callDeviceVerb: PluginMcpGatewayDeps['callDeviceVerb']
   private readonly validateAttachmentRef: PluginMcpGatewayDeps['validateAttachmentRef']
@@ -280,6 +290,7 @@ export class PluginMcpGateway {
     this.plugins = deps.plugins
     this.epochs = deps.epochs
     this.resolveSessionMeta = deps.resolveSessionMeta
+    this.verifyHumanApproval = deps.verifyHumanApproval
     this.resolveSessionBoundScope = deps.resolveSessionBoundScope
     this.callDeviceVerb = deps.callDeviceVerb
     this.validateAttachmentRef = deps.validateAttachmentRef
@@ -315,6 +326,8 @@ export class PluginMcpGateway {
       sessionId: string
       epoch: SessionToolEpoch
       sessionPrivacy: 'normal' | 'private' | 'sensitive'
+      permissionMode?: 'read' | 'write' | 'full' | null
+      planMode?: boolean
       projectId?: string | null
       deviceId?: string | null
       cwd?: string | null
@@ -377,6 +390,23 @@ export class PluginMcpGateway {
             pluginId: entry.pluginId,
             tool: entry.gatewayToolName,
             message: 'Write/act tools may never be executed via aa_plugin_tools.',
+          },
+          { isError: true },
+        )
+      }
+
+      // 2b. Read-only / Plan session hard gate: user sessions in `read` or `plan` mode may NEVER execute `tier: 'act'` plugin tools!
+      if (!ctx.botId && (ctx.permissionMode === 'read' || ctx.planMode === true) && effectiveTier === 'act') {
+        status = 'E_FORBIDDEN'
+        return toMcpToolResult(
+          {
+            ok: false,
+            code: 'E_FORBIDDEN',
+            reason: 'readonly_session_mode',
+            retryable: false,
+            pluginId: entry.pluginId,
+            tool: entry.gatewayToolName,
+            message: `Write/act tool "${entry.gatewayToolName}" is blocked while the session is in read-only or plan mode.`,
           },
           { isError: true },
         )
@@ -452,7 +482,16 @@ export class PluginMcpGateway {
       }
 
       // 4. Sanitize & validate arguments against declared JSON Schema BEFORE taint scope & dispatch.
+      //    `humanDecisionId` is a kernel HITL envelope field (verified via `verifyHumanApproval`), so strip it
+      //    before validating strict `additionalProperties: false` tool schemas or forwarding to executors.
+      const rawApprovalDecisionId = typeof args['humanDecisionId'] === 'string' && args['humanDecisionId'].trim()
+        ? args['humanDecisionId'].trim()
+        : undefined
       const safeArgs = (sanitizeCapabilityPayload(args) ?? {}) as Record<string, unknown>
+      const declaredProps = (liveTool?.inputSchema ?? entry.inputSchema)?.['properties']
+      if (!declaredProps || typeof declaredProps !== 'object' || !Object.hasOwn(declaredProps, 'humanDecisionId')) {
+        delete safeArgs['humanDecisionId']
+      }
       const argCheck = validateToolArgsAgainstSchema(safeArgs, liveTool?.inputSchema ?? entry.inputSchema)
       if (!argCheck.ok) {
         status = 'E_VALIDATION'
@@ -470,7 +509,8 @@ export class PluginMcpGateway {
         )
       }
 
-      // 5. Kernel-enforced `taintPolicy: 'safe_scoped_sink'` gate for direct `act` tools under `external_untrusted` taint.
+      // 5. Kernel-enforced `strict_confirm` (unconditional human gate for remote push / merge / branch removal / PR verdict)
+      //    and `taintPolicy: 'safe_scoped_sink'` gate for direct `act` tools under `external_untrusted` taint.
       const resolvedBoundScope = this.resolveSessionBoundScope
         ? await this.resolveSessionBoundScope(ctx.sessionId).catch(() => null)
         : null
@@ -480,8 +520,56 @@ export class PluginMcpGateway {
         ...(ctx.deviceId !== undefined ? { deviceId: ctx.deviceId } : {}),
         ...(resolvedBoundScope ?? {}),
       }
+      const effectiveExecutor = liveTool?.executor ?? entry.executor
+      const mustAlwaysConfirmHuman =
+        effectiveTier === 'act'
+        && (
+          liveTool?.requiresHumanApproval === true
+          || entry.requiresHumanApproval === true
+          || (
+            effectiveExecutor?.kind === 'device_verb'
+            && (
+              effectiveExecutor.verb === 'git.push'
+              || effectiveExecutor.verb === 'git.merge'
+              || effectiveExecutor.verb === 'git.worktree.remove'
+            )
+          )
+        )
+      let verifiedHumanDecisionId: string | undefined
+      if (mustAlwaysConfirmHuman) {
+        if (rawApprovalDecisionId && this.verifyHumanApproval) {
+          const ok = await this.verifyHumanApproval({
+            sessionId: ctx.sessionId,
+            decisionId: rawApprovalDecisionId,
+            pluginId: entry.pluginId,
+            toolName: entry.toolName,
+          }).catch(() => false)
+          if (ok) verifiedHumanDecisionId = rawApprovalDecisionId
+        }
+        if (!verifiedHumanDecisionId) {
+          status = 'E_APPROVAL_REQUIRED'
+          taintDecision = 'blocked_strict_confirm'
+          taintReason = `Tool "${entry.gatewayToolName}" requires explicit human confirmation (strict_confirm) and cannot run autonomously via MCP.`
+          return toMcpToolResult(
+            {
+              ok: false,
+              code: 'E_APPROVAL_REQUIRED',
+              retryable: false,
+              requiresConfirmation: true,
+              pluginId: entry.pluginId,
+              tool: entry.gatewayToolName,
+              taintLevel,
+              taintPolicy: 'strict_confirm',
+              taintDecision: 'blocked_strict_confirm',
+              message: taintReason,
+            },
+            { isError: true },
+          )
+        }
+      }
+
       const effectiveTaintScope = liveTool?.taintScope ?? entry.taintScope
-      if (effectiveTier === 'act' && hasUntrustedSessionTaint) {
+      if (effectiveTier === 'act' && hasUntrustedSessionTaint && !verifiedHumanDecisionId) {
         const taintEval = evaluateSafeScopedSinkPolicy({
           tier: effectiveTier,
           taintLevel: 'external_untrusted',
@@ -517,6 +605,7 @@ export class PluginMcpGateway {
       // Never stamp AI tool calls as `'kernel'`; bind actor strictly to the bot or user session.
       const verifiedCtx = freezeVerifiedContext({
         callerActor: ctx.botId ? `bot:${ctx.botId}` : `bot:session:${ctx.sessionId}`,
+        ...(verifiedHumanDecisionId ? { humanDecisionId: verifiedHumanDecisionId } : {}),
         sessionId: ctx.sessionId,
         sessionPrivacy: ctx.sessionPrivacy,
         taintLevel,
@@ -525,7 +614,6 @@ export class PluginMcpGateway {
 
       // 6. Dispatch to in-process handler, hardened `device_verb`, OR out-of-process Sidecar host manager.
       const handler = this.plugins.getToolHandler(entry.pluginId, entry.toolName)
-      const effectiveExecutor = liveTool?.executor ?? entry.executor
       let out: Record<string, unknown>
       if (handler) {
         out = await handler(safeArgs, verifiedCtx)
@@ -597,8 +685,9 @@ export class PluginMcpGateway {
         } else {
           verbArgs['repoPath'] = defaultRepoPath
         }
-        if (effectiveExecutor.verb === 'git.commit' || effectiveExecutor.verb === 'git.push') {
-          if (typeof verbArgs['branchName'] === 'string' && boundScope.branchName && verbArgs['branchName'].trim() !== boundScope.branchName) {
+        if (effectiveExecutor.verb === 'git.commit' || effectiveExecutor.verb === 'git.push' || effectiveExecutor.verb === 'git.merge') {
+          const branchField = effectiveExecutor.verb === 'git.merge' ? 'sourceBranch' : 'branchName'
+          if ((effectiveExecutor.verb === 'git.push' || effectiveExecutor.verb === 'git.merge') && (!boundScope.worktreePath || !boundScope.branchName)) {
             status = 'E_FORBIDDEN'
             return toMcpToolResult(
               {
@@ -607,10 +696,63 @@ export class PluginMcpGateway {
                 retryable: false,
                 pluginId: entry.pluginId,
                 tool: entry.gatewayToolName,
-                message: `branchName "${verbArgs['branchName']}" does not match bound worktree branch "${boundScope.branchName}"`,
+                message: `${effectiveExecutor.verb} via MCP requires a session bound to an isolated git worktree`,
               },
               { isError: true },
             )
+          }
+          if (boundScope.branchName) {
+            if (typeof verbArgs[branchField] === 'string' && verbArgs[branchField].trim() !== boundScope.branchName) {
+              status = 'E_FORBIDDEN'
+              return toMcpToolResult(
+                {
+                  ok: false,
+                  code: 'E_FORBIDDEN',
+                  retryable: false,
+                  pluginId: entry.pluginId,
+                  tool: entry.gatewayToolName,
+                  message: `${branchField} "${verbArgs[branchField]}" does not match bound worktree branch "${boundScope.branchName}"`,
+                },
+                { isError: true },
+              )
+            }
+            if (effectiveExecutor.verb === 'git.push' || effectiveExecutor.verb === 'git.merge') {
+              verbArgs[branchField] = boundScope.branchName
+            }
+          }
+          if (effectiveExecutor.verb === 'git.push') {
+            const targetRemoteBr = typeof verbArgs['remoteBranch'] === 'string' ? verbArgs['remoteBranch'].trim() : ''
+            if (targetRemoteBr === 'main' || targetRemoteBr === 'master') {
+              status = 'E_FORBIDDEN'
+              return toMcpToolResult(
+                {
+                  ok: false,
+                  code: 'E_FORBIDDEN',
+                  retryable: false,
+                  pluginId: entry.pluginId,
+                  tool: entry.gatewayToolName,
+                  message: `pushing directly to protected remote branch "${targetRemoteBr}" via MCP is forbidden`,
+                },
+                { isError: true },
+              )
+            }
+          }
+          if (effectiveExecutor.verb === 'git.merge' && typeof verbArgs['targetBranch'] === 'string' && verbArgs['targetBranch'].trim()) {
+            const tb = verbArgs['targetBranch'].trim()
+            if (tb !== 'main' && tb !== 'master') {
+              status = 'E_FORBIDDEN'
+              return toMcpToolResult(
+                {
+                  ok: false,
+                  code: 'E_FORBIDDEN',
+                  retryable: false,
+                  pluginId: entry.pluginId,
+                  tool: entry.gatewayToolName,
+                  message: `unexpected targetBranch "${tb}" for MCP git.merge`,
+                },
+                { isError: true },
+              )
+            }
           }
           if (effectiveExecutor.verb === 'git.commit') {
             delete verbArgs['branchName']
@@ -846,9 +988,12 @@ export class PluginMcpGateway {
             ...(sessMeta?.botId !== undefined ? { botId: sessMeta.botId } : {}),
             ...(sessMeta?.botTemplateId !== undefined ? { botTemplateId: sessMeta.botTemplateId } : {}),
           })
-          const visibleDirect = sessionPrivacy === 'sensitive'
-            ? epoch.directPluginTools.filter((t) => this.plugins.getPlugin(t.pluginId)?.trustTier === 'official')
-            : epoch.directPluginTools
+          const isReadonlySession = !sessMeta?.botId && (sessMeta?.permissionMode === 'read' || sessMeta?.planMode === true)
+          const visibleDirect = epoch.directPluginTools.filter((t) => {
+            if (sessionPrivacy === 'sensitive' && this.plugins.getPlugin(t.pluginId)?.trustTier !== 'official') return false
+            if (isReadonlySession && t.tier === 'act') return false
+            return true
+          })
           const visibleFolded = sessionPrivacy === 'sensitive'
             ? epoch.foldedReadonlyTools.filter((t) => this.plugins.getPlugin(t.pluginId)?.trustTier === 'official')
             : epoch.foldedReadonlyTools
@@ -973,6 +1118,8 @@ export class PluginMcpGateway {
               sessionId,
               epoch,
               sessionPrivacy,
+              permissionMode: sessMeta?.permissionMode,
+              planMode: sessMeta?.planMode,
               projectId: sessMeta?.projectId,
               deviceId: sessMeta?.deviceId,
               cwd: sessMeta?.cwd,
@@ -1005,6 +1152,8 @@ export class PluginMcpGateway {
             sessionId,
             epoch,
             sessionPrivacy,
+            permissionMode: sessMeta?.permissionMode,
+            planMode: sessMeta?.planMode,
             projectId: sessMeta?.projectId,
             deviceId: sessMeta?.deviceId,
             cwd: sessMeta?.cwd,

@@ -299,6 +299,71 @@ export function assertTrustTierPlacementAllowed(opts: {
   }
 }
 
+/**
+ * Reconcile desired Sidecar placement during install / reinstall / `AA_PLUGIN_DEV_DIRS` reload.
+ *
+ * Security & lifecycle invariants:
+ * - Never auto-confirm `community_local` local-host execution (`device-pinned` / `device-workspace`);
+ *   unconfirmed installs stage in `server-unit` with `awaitingLocalExecConfirmation: true`.
+ * - If the user already explicitly confirmed execution in a still-compatible placement mode
+ *   (including `server-unit` fallback or `device-workspace` / `device-pinned`), preserve that
+ *   confirmed mode instead of forcing a mode transition that invalidates `localExecConfirmedAt`
+ *   and fails reload/reinstall with `E_APPROVAL_REQUIRED`.
+ * - If an upgrade changes `stateScope` so the previous mode is no longer compatible, fall back to
+ *   staged `server-unit` and require fresh confirmation.
+ */
+export function resolveReinstallSidecarPlacement(
+  rec: Pick<InstalledPluginRecord, 'trustTier' | 'manifest'>,
+  existing: PluginPlacementRecord | null,
+): {
+  stateScope: SidecarStateScope
+  placementMode: SidecarPlacementMode
+  awaitingLocalExecConfirmation: boolean
+  requestedPlacementMode?: SidecarPlacementMode
+} {
+  const coreRt = rec.manifest.runtime?.core
+  const stateScope: SidecarStateScope = coreRt?.stateScope ?? 'hub_singleton'
+  const requestedMode: SidecarPlacementMode = coreRt?.defaultPlacement ?? 'server-unit'
+  const needsLocalConfirm =
+    rec.trustTier === 'community_local'
+    && (requestedMode === 'device-pinned' || requestedMode === 'device-workspace')
+
+  const isModeCompatible = (mode: SidecarPlacementMode): boolean => {
+    if (stateScope === 'hub_singleton' && mode === 'device-workspace') return false
+    if (stateScope === 'device_workspace' && mode === 'device-pinned') return false
+    if (stateScope === 'hub_singleton' && mode === 'device-pinned' && !existing?.hostDeviceId) return false
+    if (mode === 'remote-http' && !(existing?.endpoint ?? coreRt?.endpoint)) return false
+    return true
+  }
+
+  if (existing && existing.localExecConfirmedAt !== null && isModeCompatible(existing.placementMode)) {
+    return {
+      stateScope,
+      placementMode: existing.placementMode,
+      awaitingLocalExecConfirmation: false,
+      ...(needsLocalConfirm && existing.placementMode !== requestedMode
+        ? { requestedPlacementMode: requestedMode }
+        : {}),
+    }
+  }
+
+  if (needsLocalConfirm) {
+    return {
+      stateScope,
+      placementMode: 'server-unit',
+      awaitingLocalExecConfirmation: true,
+      requestedPlacementMode: requestedMode,
+    }
+  }
+
+  const fallbackMode: SidecarPlacementMode = isModeCompatible(requestedMode) ? requestedMode : 'server-unit'
+  return {
+    stateScope,
+    placementMode: fallbackMode,
+    awaitingLocalExecConfirmation: false,
+  }
+}
+
 export class SidecarHostManager {
   private readonly db: Db
   private readonly storage: PluginStorageService
@@ -492,7 +557,10 @@ export class SidecarHostManager {
       ...(nextHostDeviceId !== undefined ? { hostDeviceId: nextHostDeviceId } : {}),
       confirmLocalExec: true,
       confirmedBy: actor,
-      meta: { awaitingLocalExecConfirmation: false },
+      meta: {
+        awaitingLocalExecConfirmation: false,
+        ...(promotedMode === requestedMode || opts.placementMode !== undefined ? { requestedPlacementMode: null } : {}),
+      },
     })
   }
 

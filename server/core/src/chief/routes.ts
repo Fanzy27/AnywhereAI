@@ -450,7 +450,11 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
   app.patch('/api/v1/daily-digest', { preHandler: reportsUserWritePre }, async (req) => {
     if (!hub.dailyDigest) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'daily digest is not configured')
     const b = z.object({ enabled: z.boolean().optional(), localTime: z.string().max(5).optional(), timezone: z.string().min(1).max(80).optional() }).strict().parse(req.body ?? {})
-    return hub.dailyDigest.update(b)
+    const updated = await hub.dailyDigest.update(b)
+    if (typeof b.enabled === 'boolean' && hub.plugins.isInstalled('anywhere.reports')) {
+      await hub.plugins.updateConfig('anywhere.reports', { dailyEnabled: updated.enabled }, { skipHook: true })
+    }
+    return updated
   })
   // Core-scheduled fallback run endpoint (legacy bridge 30s poll abolished in 0.2.0 Phase 1).
   app.post('/api/v1/daily-digest/run', { preHandler: reportsChiefPre }, async () => {

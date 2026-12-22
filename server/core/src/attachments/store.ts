@@ -5,7 +5,15 @@ import { createHash, randomBytes } from 'node:crypto'
 import { createReadStream, existsSync, type ReadStream } from 'node:fs'
 import { mkdir, open, rename, stat, unlink, writeFile, type FileHandle } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { ATTACHMENT_LIMITS, ATTACHMENT_RETENTION_LIMITS, ProtocolError, type DeliverParams } from '@anywhereai/protocol'
+import {
+  ATTACHMENT_LIMITS,
+  ATTACHMENT_RETENTION_LIMITS,
+  ProtocolError,
+  canonicalizeImageMime,
+  sniffImageBytes,
+  sniffNonImageSignature,
+  type DeliverParams,
+} from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { Config } from '../config.ts'
 import { newId } from '../util/ids.ts'
@@ -32,6 +40,9 @@ export const ALLOWED_ATTACHMENT_MIMES: ReadonlySet<string> = new Set([
   'image/heif-sequence',
   'image/bmp',
   'image/tiff',
+  'image/x-icon',
+  'image/jp2',
+  'image/jxl',
   // Documents & structured text / source code / config
   'application/pdf',
   'text/plain',
@@ -213,14 +224,23 @@ const EXTENSION_MIME_FALLBACK: Readonly<Record<string, string>> = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
+  '.jpe': 'image/jpeg',
+  '.jfif': 'image/jpeg',
   '.webp': 'image/webp',
   '.gif': 'image/gif',
   '.avif': 'image/avif',
   '.heic': 'image/heic',
   '.heif': 'image/heif',
+  '.hif': 'image/heif',
   '.bmp': 'image/bmp',
+  '.dib': 'image/bmp',
   '.tif': 'image/tiff',
   '.tiff': 'image/tiff',
+  '.ico': 'image/x-icon',
+  '.cur': 'image/x-icon',
+  '.jp2': 'image/jp2',
+  '.j2k': 'image/jp2',
+  '.jxl': 'image/jxl',
   '.mp3': 'audio/mpeg',
   '.wav': 'audio/wav',
   '.ogg': 'audio/ogg',
@@ -286,7 +306,41 @@ const REF_RE = /^\/api\/v1\/attachments\/([A-Za-z0-9_-]+)$/
 
 export function normalizeMime(raw: string | undefined): string {
   const base = (raw ?? 'application/octet-stream').split(';')[0]?.trim().toLowerCase() ?? ''
-  return base || 'application/octet-stream'
+  if (!base) return 'application/octet-stream'
+  return canonicalizeImageMime(base) ?? base
+}
+
+/**
+ * Reconcile declared attachment MIME/kind against leading binary magic bytes.
+ * - Blocks active XSS markup (`text/html`, `image/svg+xml`) disguised under an image MIME type.
+ * - Auto-corrects mismatched or generic MIME types when bytes match a known allowed raster image signature
+ *   so downstream DeviceNodes and vision models never receive wrong `media_type` headers.
+ */
+export function reconcileAttachmentMagic(
+  declaredMime: string,
+  declaredKind: AttachmentKind,
+  name: string,
+  head: Uint8Array,
+): { mediaType: string; kind: AttachmentKind } {
+  const sniffed = sniffImageBytes(head)
+  const nonImg = sniffed ? undefined : sniffNonImageSignature(head)
+  if (declaredMime.startsWith('image/')) {
+    if (sniffed?.mime === 'image/svg+xml' || nonImg === 'text/html') {
+      const detected = sniffed?.mime ?? nonImg ?? 'text/html'
+      throw new ProtocolError('E_VALIDATION', 'attachment content contains blocked active markup', {
+        mime: detected,
+        mediaType: detected,
+        declaredMediaType: declaredMime,
+        fileName: name,
+        reason: 'blocked_mime',
+      })
+    }
+  }
+  if (sniffed && sniffed.mime !== 'image/svg+xml' && ALLOWED_ATTACHMENT_MIMES.has(sniffed.mime)) {
+    const kind: AttachmentKind = declaredKind === 'paste' ? 'paste' : 'image'
+    return { mediaType: sniffed.mime, kind }
+  }
+  return { mediaType: declaredMime, kind: declaredKind }
 }
 
 export function sanitizeAttachmentName(raw: string | undefined): string {
@@ -578,6 +632,7 @@ export class AttachmentStore {
       throw new ProtocolError('E_VALIDATION', 'unsupported attachment media type', {
         mime: mediaType.slice(0, 100),
         mediaType: mediaType.slice(0, 100),
+        fileName: name,
         reason: 'mime_too_long',
       })
     }
@@ -589,6 +644,7 @@ export class AttachmentStore {
         {
           mime: mediaType,
           mediaType,
+          fileName: name,
           reason: blocked ? 'blocked_mime' : 'unsupported_mime',
         },
       )
@@ -619,11 +675,14 @@ export class AttachmentStore {
         reason: 'exceeds_max_bytes',
       })
     }
-    const { name, mediaType, kind } = this.validateMeta(input)
+    const { name, mediaType: declaredMediaType, kind: declaredKind } = this.validateMeta(input)
     await mkdir(this.rootDir, { recursive: true, mode: 0o700 })
     const tmpPath = join(this.rootDir, `.incoming-${randomBytes(8).toString('hex')}.tmp`)
     const hash = createHash('sha256')
     let sizeBytes = 0
+    const headChunks: Buffer[] = []
+    let headBytes = 0
+    const MAX_SNIFF_HEAD = 4096
     let fh: FileHandle | null = null
     let tmpCreated = false
     const closeFh = async (): Promise<void> => {
@@ -641,8 +700,14 @@ export class AttachmentStore {
           throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `attachment exceeds ${String(ATTACHMENT_LIMITS.maxBytes)} byte limit`, {
             maxBytes: ATTACHMENT_LIMITS.maxBytes,
             sizeBytes,
+            fileName: name,
             reason: 'exceeds_max_bytes',
           })
+        }
+        if (headBytes < MAX_SNIFF_HEAD) {
+          const take = chunk.subarray(0, Math.min(chunk.length, MAX_SNIFF_HEAD - headBytes))
+          headChunks.push(take)
+          headBytes += take.length
         }
         if (!fh) {
           fh = await open(tmpPath, 'wx', 0o600)
@@ -658,8 +723,10 @@ export class AttachmentStore {
       }
       await closeFh()
       if (sizeBytes === 0) {
-        throw new ProtocolError('E_VALIDATION', 'empty attachment body is not allowed', { reason: 'empty_body' })
+        throw new ProtocolError('E_VALIDATION', 'empty attachment body is not allowed', { fileName: name, reason: 'empty_body' })
       }
+      const headBuf = headChunks.length === 1 ? headChunks[0]! : Buffer.concat(headChunks)
+      const { mediaType, kind } = reconcileAttachmentMagic(declaredMediaType, declaredKind, name, headBuf)
       const sha256 = hash.digest('hex')
       const dest = this.blobPath(sha256)
       const id = newId('att')
@@ -731,39 +798,21 @@ export class AttachmentStore {
     createdBy?: string | undefined
   }): Promise<SavedAttachment> {
     if (input.data.length === 0) {
-      throw new ProtocolError('E_VALIDATION', 'empty attachment body is not allowed', { reason: 'empty_body' })
+      throw new ProtocolError('E_VALIDATION', 'empty attachment body is not allowed', {
+        fileName: sanitizeAttachmentName(input.name),
+        reason: 'empty_body',
+      })
     }
     if (input.data.length > ATTACHMENT_LIMITS.maxBytes) {
       throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `attachment exceeds ${String(ATTACHMENT_LIMITS.maxBytes)} byte limit`, {
         maxBytes: ATTACHMENT_LIMITS.maxBytes,
         sizeBytes: input.data.length,
+        fileName: sanitizeAttachmentName(input.name),
         reason: 'exceeds_max_bytes',
       })
     }
-    const name = sanitizeAttachmentName(input.name)
-    const mediaType = resolveAttachmentMime(input.mediaType, input.name)
-    if (mediaType.length > 100) {
-      throw new ProtocolError('E_VALIDATION', 'unsupported attachment media type', {
-        mime: mediaType.slice(0, 100),
-        mediaType: mediaType.slice(0, 100),
-        reason: 'mime_too_long',
-      })
-    }
-    const blocked = BLOCKED_ATTACHMENT_MIMES.has(mediaType)
-    if (blocked || !ALLOWED_ATTACHMENT_MIMES.has(mediaType)) {
-      throw new ProtocolError(
-        'E_VALIDATION',
-        blocked ? 'attachment media type is blocked for security' : 'unsupported attachment media type',
-        {
-          mime: mediaType,
-          mediaType,
-          reason: blocked ? 'blocked_mime' : 'unsupported_mime',
-        },
-      )
-    }
-    const kind: AttachmentKind = input.kind === 'paste'
-      ? 'paste'
-      : (mediaType.startsWith('image/') ? 'image' : (input.kind ?? 'file'))
+    const { name, mediaType: declaredMediaType, kind: declaredKind } = this.validateMeta(input)
+    const { mediaType, kind } = reconcileAttachmentMagic(declaredMediaType, declaredKind, name, input.data.subarray(0, 4096))
     const sha256 = createHash('sha256').update(input.data).digest('hex')
     const dest = this.blobPath(sha256)
     const id = newId('att')

@@ -105,6 +105,7 @@ export const ERROR_REGISTRY = {
   E_REGISTRY_EXPIRED: spec(409, false, 'own', 'Plugin registry index has expired beyond clock skew tolerance.'),
   E_OWNERSHIP_CHANGED: spec(403, false, 'own', 'Plugin GitHub repository ID, owner ID, or maintainer identity changed unexpectedly.'),
   E_PLUGIN_REVOKED: spec(403, false, 'own', 'Plugin version is revoked by the security kill-switch and cannot be installed or enabled.'),
+  E_UNSUPPORTED_MEDIA: spec(422, false, 'own', 'Attachment or image format is unsupported, corrupted, or rejected by the target runtime.'),
 } as const satisfies Record<string, ErrorSpec>
 
 export type ErrorCode = keyof typeof ERROR_REGISTRY

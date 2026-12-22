@@ -416,7 +416,7 @@ function SduiFormNode({
   const [values, setValues] = useState<Record<string, unknown>>(() => {
     const init: Record<string, unknown> = {}
     for (const [key, field] of Object.entries(node.fields)) {
-      init[key] = field.default ?? (field.type === 'boolean' ? false : field.type === 'number' ? 0 : '')
+      init[key] = field.default ?? (field.type === 'boolean' ? false : (field.type === 'number' || field.type === 'integer') ? 0 : '')
     }
     return init
   })
@@ -440,6 +440,7 @@ function SduiFormNode({
         const desc = field.description ? resolvePluginText(field.description, lang) : ''
         const val = values[key]
         const widget = field.uiWidget
+        const isNumeric = field.type === 'number' || field.type === 'integer'
         return (
           <label key={key} className="sdui-form-field">
             <span className="sdui-form-label">{label}</span>
@@ -454,7 +455,10 @@ function SduiFormNode({
               <select
                 className="sdui-input"
                 value={String(val ?? '')}
-                onChange={(e) => setValues((prev) => ({ ...prev, [key]: e.target.value }))}
+                onChange={(e) => {
+                  const matched = field.enum?.find((opt) => String(opt) === e.target.value)
+                  setValues((prev) => ({ ...prev, [key]: matched !== undefined ? matched : e.target.value }))
+                }}
               >
                 {field.enum.map((opt) => (
                   <option key={String(opt)} value={String(opt)}>{String(opt)}</option>
@@ -470,11 +474,14 @@ function SduiFormNode({
             ) : (
               <input
                 className="sdui-input"
-                type={field.secret || widget === 'password' ? 'password' : field.type === 'number' ? 'number' : 'text'}
+                type={field.secret || widget === 'password' ? 'password' : isNumeric ? 'number' : 'text'}
+                step={field.type === 'integer' ? 1 : undefined}
+                min={field.min ?? field.minimum}
+                max={field.max ?? field.maximum}
                 value={String(val ?? '')}
                 onChange={(e) => setValues((prev) => ({
                   ...prev,
-                  [key]: field.type === 'number' ? Number(e.target.value) : e.target.value,
+                  [key]: isNumeric ? Number(e.target.value) : e.target.value,
                 }))}
               />
             )}

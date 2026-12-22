@@ -783,6 +783,8 @@ export class GitVerbExecutor {
       }
       const parent = dirname(dir)
       if (parent === dir) break
+      // Never climb outside allowed workspace boundaries looking for an unrelated ancestor `.git`!
+      if (allowedRoots && !allowedRoots.some((root) => isPathWithin(parent, root))) break
       dir = parent
     }
     throw new ProtocolError('E_VALIDATION', `directory is not a git repository: ${rawRepoPath}`, { repoPath: rawRepoPath })
@@ -947,6 +949,8 @@ export class GitVerbExecutor {
         return this.execWorktreeRemove(repoRoot, p)
       case 'git.commit':
         return this.execCommit(repoRoot, p)
+      case 'git.merge':
+        return this.execMerge(repoRoot, gitDir, p)
       case 'git.push':
         return this.execPush(repoRoot, p)
       case 'git.pr.prepare':
@@ -1064,13 +1068,19 @@ export class GitVerbExecutor {
       rangeArgs.push(`${p.baseRef}..HEAD`)
     } else if (p.ref) {
       rangeArgs.push(p.ref)
+    } else if (p.allBranches) {
+      rangeArgs.push('--branches', '--topo-order')
     }
-    const fmt = '%H%x1f%h%x1f%s%x1f%an%x1f%ae%x1f%aI%x1e'
-    const res = await this.runGit(
-      repoRoot,
-      ['log', `--max-count=${limit}`, `--format=${fmt}`, ...rangeArgs, '--'],
-      { allowNonZero: true },
-    )
+    const fmt = '%x1e%H%x1f%h%x1f%s%x1f%an%x1f%ae%x1f%aI%x1f%P%x1f%D'
+    const logArgs = [
+      'log',
+      `--max-count=${limit}`,
+      `--format=${fmt}`,
+      ...(p.includeStat ? ['--numstat'] : []),
+      ...rangeArgs,
+      '--',
+    ]
+    const res = await this.runGit(repoRoot, logArgs, { allowNonZero: true })
     if (res.code !== 0) {
       // Unborn branch with zero commits returns non-zero on `git log`
       if (/does not have any commits yet/i.test(res.stderr)) {
@@ -1080,11 +1090,63 @@ export class GitVerbExecutor {
     }
     const commits = res.stdout
       .split('\x1e')
-      .map((rec) => rec.trim())
+      .map((chunk) => chunk.trim())
       .filter(Boolean)
-      .map((rec) => {
-        const [sha = '', shortSha = '', subject = '', authorName = '', authorEmail = '', authoredAt = ''] = rec.split('\x1f')
-        return { sha, shortSha, subject, authorName, authorEmail, authoredAt }
+      .map((chunk) => {
+        const lines = chunk.split(/\r?\n/)
+        const header = lines[0] ?? ''
+        const [
+          sha = '',
+          shortSha = '',
+          subject = '',
+          authorName = '',
+          authorEmail = '',
+          authoredAt = '',
+          parentsRaw = '',
+          refsRaw = '',
+        ] = header.split('\x1f')
+        const parents = parentsRaw.trim() ? parentsRaw.trim().split(/\s+/).filter(Boolean) : []
+        const refs: string[] = []
+        if (refsRaw.trim()) {
+          for (const part of refsRaw.split(',')) {
+            const tok = part.trim()
+            if (!tok) continue
+            const headArrow = /^HEAD\s*->\s*(.+)$/.exec(tok)
+            if (headArrow?.[1]) {
+              refs.push('HEAD', headArrow[1].trim())
+            } else if (!tok.startsWith('tag: ')) {
+              refs.push(tok)
+            } else {
+              refs.push(tok)
+            }
+          }
+        }
+        const entry: {
+          sha: string
+          shortSha: string
+          subject: string
+          authorName: string
+          authorEmail: string
+          authoredAt: string
+          parents: string[]
+          refs: string[]
+          files?: Array<{ path: string; added: number; removed: number }>
+        } = { sha, shortSha, subject, authorName, authorEmail, authoredAt, parents, refs }
+        if (p.includeStat) {
+          const files: Array<{ path: string; added: number; removed: number }> = []
+          for (let i = 1; i < lines.length && files.length < 50; i++) {
+            const ln = lines[i]?.trim()
+            if (!ln) continue
+            const tabParts = ln.split('\t')
+            if (tabParts.length < 3) continue
+            const added = tabParts[0] === '-' ? 0 : Math.max(0, Number.parseInt(tabParts[0] ?? '0', 10) || 0)
+            const removed = tabParts[1] === '-' ? 0 : Math.max(0, Number.parseInt(tabParts[1] ?? '0', 10) || 0)
+            const filePath = tabParts.slice(2).join('\t').trim()
+            if (filePath) files.push({ path: filePath, added, removed })
+          }
+          entry.files = files
+        }
+        return entry
       })
     return { verb: 'git.log', repoRoot, commits }
   }
@@ -1184,21 +1246,41 @@ export class GitVerbExecutor {
       })
     }
 
-    // Verify baseRef exists before creating directories or worktrees.
-    const revCheck = await this.runGit(repoRoot, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`], {
-      allowNonZero: true,
-    })
-    if (revCheck.code !== 0) {
-      throw new ProtocolError('E_VALIDATION', `baseRef "${baseRef}" does not resolve to a commit`, { baseRef })
-    }
-
-    // Refuse if branch already exists (avoid silently clobbering or hijacking an existing branch).
-    if (!p.detach) {
+    // Verify baseRef exists (or existingBranch exists and is not checked out elsewhere / protected).
+    if (p.existingBranch && !p.detach) {
+      if (p.branchName === 'main' || p.branchName === 'master') {
+        throw new ProtocolError('E_FORBIDDEN', `refusing to mount protected default branch "${p.branchName}" as a linked worktree`, {
+          branchName: p.branchName,
+        })
+      }
       const branchExists = await this.runGit(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${p.branchName}`], {
         allowNonZero: true,
       })
-      if (branchExists.code === 0) {
-        throw new ProtocolError('E_WORKTREE_BUSY', `branch "${p.branchName}" already exists`, { branchName: p.branchName })
+      if (branchExists.code !== 0) {
+        throw new ProtocolError('E_NOT_FOUND', `branch "${p.branchName}" does not exist`, { branchName: p.branchName })
+      }
+      const listed = await this.execWorktreeList(repoRoot, commonGitDir)
+      if (listed.worktrees.some((w) => w.branch === p.branchName)) {
+        throw new ProtocolError('E_WORKTREE_BUSY', `branch "${p.branchName}" is already checked out by another worktree`, {
+          branchName: p.branchName,
+        })
+      }
+    } else {
+      const revCheck = await this.runGit(repoRoot, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`], {
+        allowNonZero: true,
+      })
+      if (revCheck.code !== 0) {
+        throw new ProtocolError('E_VALIDATION', `baseRef "${baseRef}" does not resolve to a commit`, { baseRef })
+      }
+
+      // Refuse if branch already exists (avoid silently clobbering or hijacking an existing branch).
+      if (!p.detach) {
+        const branchExists = await this.runGit(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${p.branchName}`], {
+          allowNonZero: true,
+        })
+        if (branchExists.code === 0) {
+          throw new ProtocolError('E_WORKTREE_BUSY', `branch "${p.branchName}" already exists`, { branchName: p.branchName })
+        }
       }
     }
 
@@ -1222,7 +1304,9 @@ export class GitVerbExecutor {
 
     const addArgs = p.detach
       ? ['worktree', 'add', '--detach', '--', verifiedTarget, baseRef]
-      : ['worktree', 'add', '-b', p.branchName, '--', verifiedTarget, baseRef]
+      : p.existingBranch
+        ? ['worktree', 'add', '--', verifiedTarget, p.branchName]
+        : ['worktree', 'add', '-b', p.branchName, '--', verifiedTarget, baseRef]
     const addRes = await this.runGit(repoRoot, addArgs, { allowNonZero: true })
     if (addRes.code !== 0) {
       const msg = (addRes.stderr || addRes.stdout).trim()
@@ -1306,13 +1390,21 @@ export class GitVerbExecutor {
       }
     }
 
-    // Enforce branch ownership BEFORE removing worktree so callers cannot delete an unrelated branch.
-    if (p.deleteBranch && p.branchName && (!match.branch || p.branchName !== match.branch)) {
-      throw new ProtocolError('E_FORBIDDEN', `refusing to delete branch "${p.branchName}" not checked out by target worktree`, {
-        worktreePath: targetPath,
-        requestedBranch: p.branchName,
-        worktreeBranch: match.branch,
-      })
+    // Enforce branch ownership & protect default branches BEFORE removing worktree.
+    if (p.deleteBranch) {
+      if (p.branchName && (!match.branch || p.branchName !== match.branch)) {
+        throw new ProtocolError('E_FORBIDDEN', `refusing to delete branch "${p.branchName}" not checked out by target worktree`, {
+          worktreePath: targetPath,
+          requestedBranch: p.branchName,
+          worktreeBranch: match.branch,
+        })
+      }
+      if (match.branch === 'main' || match.branch === 'master') {
+        throw new ProtocolError('E_FORBIDDEN', `refusing to delete protected default branch "${match.branch}"`, {
+          worktreePath: targetPath,
+          worktreeBranch: match.branch,
+        })
+      }
     }
 
     const rmArgs = p.force
@@ -1386,6 +1478,99 @@ export class GitVerbExecutor {
       branch: branchRes.code === 0 ? branchRes.stdout.trim() : null,
       commitSha: shaRes.stdout.trim(),
       summary: commitRes.stdout.trim().slice(0, 500),
+    }
+  }
+
+  /** Hardened fail-closed local merge (`git merge --no-ff --no-edit`), aborting cleanly on conflict or dirty target. */
+  private async execMerge(
+    repoRoot: string,
+    gitDir: string,
+    p: Extract<DeviceVerbParams, { verb: 'git.merge' }>,
+  ): Promise<Extract<DeviceVerbResult, { verb: 'git.merge' }>> {
+    if (!isSafeGitRef(p.sourceBranch)) {
+      throw new ProtocolError('E_VALIDATION', `invalid sourceBranch "${p.sourceBranch}"`)
+    }
+    if (p.targetBranch && !isSafeGitRef(p.targetBranch)) {
+      throw new ProtocolError('E_VALIDATION', `invalid targetBranch "${p.targetBranch}"`)
+    }
+    // Fail closed if another merge/rebase/cherry-pick is already in progress so we NEVER abort a user's manual operation!
+    for (const marker of ['MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PICK_HEAD', 'rebase-merge', 'rebase-apply']) {
+      if (existsSync(join(gitDir, marker))) {
+        throw new ProtocolError('E_WORKTREE_BUSY', `repository already has an in-progress git operation (${marker}); refusing to merge`, {
+          marker,
+          repoRoot,
+        })
+      }
+    }
+    const status = await this.execStatus(repoRoot, join(repoRoot, '.git'), 'verified')
+    if (status.dirty) {
+      throw new ProtocolError(
+        'E_WORKTREE_BUSY',
+        'target checkout has uncommitted changes; commit or clean before merging',
+        { dirty: true, repoRoot },
+      )
+    }
+    if (!status.branch) {
+      throw new ProtocolError('E_WORKTREE_BUSY', 'target checkout is on a detached HEAD; refusing to merge', {
+        repoRoot,
+      })
+    }
+    const targetBranch = p.targetBranch ?? status.branch
+    if (status.branch !== targetBranch) {
+      throw new ProtocolError(
+        'E_WORKTREE_BUSY',
+        `target checkout is currently on "${status.branch}", expected "${targetBranch}"`,
+        { currentBranch: status.branch, targetBranch },
+      )
+    }
+    if (p.sourceBranch === targetBranch) {
+      throw new ProtocolError('E_VALIDATION', `cannot merge branch "${p.sourceBranch}" into itself`)
+    }
+    const srcCheck = await this.runGit(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${p.sourceBranch}`], {
+      allowNonZero: true,
+    })
+    if (srcCheck.code !== 0) {
+      throw new ProtocolError('E_NOT_FOUND', `source branch "${p.sourceBranch}" does not exist`, {
+        sourceBranch: p.sourceBranch,
+      })
+    }
+
+    const localName = (await this.runGit(repoRoot, ['config', '--local', '--get', 'user.name'], { allowNonZero: true })).stdout.trim()
+    const localEmail = (await this.runGit(repoRoot, ['config', '--local', '--get', 'user.email'], { allowNonZero: true })).stdout.trim()
+    const authorName = p.authorName ?? (localName || 'AnywhereAI')
+    const authorEmail = p.authorEmail ?? (localEmail || 'anywhereai@local')
+    const mergeMsg = p.message ?? `Merge branch '${p.sourceBranch}' into ${targetBranch}`
+
+    const mergeArgs = [
+      '-c', `user.name=${authorName}`,
+      '-c', `user.email=${authorEmail}`,
+      'merge',
+      ...(p.noFf !== false ? ['--no-ff'] : []),
+      '--no-edit',
+      '-m', mergeMsg,
+      '--',
+      p.sourceBranch,
+    ]
+    const mergeRes = await this.runGit(repoRoot, mergeArgs, { allowNonZero: true })
+    if (mergeRes.code !== 0) {
+      await this.runGit(repoRoot, ['merge', '--abort'], { allowNonZero: true }).catch(() => undefined)
+      const msg = (mergeRes.stderr || mergeRes.stdout || 'merge conflict').trim().slice(0, 1_000)
+      throw new ProtocolError(
+        'E_WORKTREE_BUSY',
+        `merge failed and was aborted cleanly: ${msg}`,
+        { conflict: true, sourceBranch: p.sourceBranch, targetBranch },
+      )
+    }
+
+    const shaRes = await this.runGit(repoRoot, ['rev-parse', 'HEAD'])
+    return {
+      verb: 'git.merge',
+      repoRoot,
+      sourceBranch: p.sourceBranch,
+      targetBranch,
+      mergeCommitSha: shaRes.stdout.trim(),
+      merged: true,
+      summary: (mergeRes.stdout || mergeRes.stderr || `Merged ${p.sourceBranch} into ${targetBranch}`).trim().slice(0, 500),
     }
   }
 

@@ -1,7 +1,7 @@
 import { useEffect, useState, useCallback } from 'react'
 
-export type PageId = 'today' | 'inbox' | 'chat' | 'calendar' | 'docs' | 'console' | 'sources' | 'settings'
-export const PAGES: PageId[] = ['chat', 'inbox', 'today', 'docs', 'calendar', 'sources', 'console', 'settings']
+export type PageId = 'today' | 'inbox' | 'chat' | 'calendar' | 'docs' | 'console' | 'sources' | 'plugins' | 'settings' | 'p'
+export const PAGES: PageId[] = ['chat', 'inbox', 'today', 'docs', 'calendar', 'sources', 'console', 'plugins', 'settings', 'p']
 export interface Route { page: PageId; param?: string; query?: string }
 export interface GoOptions { replace?: boolean; query?: Record<string, string | number | undefined> | string }
 

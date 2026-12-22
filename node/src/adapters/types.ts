@@ -13,7 +13,7 @@
  *    `prompt` (start a turn), optional `steer` and `cancel`;
  *  - `answer` takes the protocol decision (and optionId / question answers) instead of a bare string.
  */
-import type { SessionEventDraft, ApprovalDecision, AgentCapabilities, InputOrigin, SubagentEntry, SlashCommandDecl, AgentModeDecl, WorkingMode } from '@anywhereai/protocol'
+import type { SessionEventDraft, ApprovalDecision, AgentCapabilities, InputOrigin, SubagentEntry, SlashCommandDecl, AgentModeDecl, WorkingMode, AttachmentMediaError } from '@anywhereai/protocol'
 import type { SupervisedProcess } from '../runtime/supervisor.ts'
 import type { ResolvedBotRuntime } from '../bot-executor-isolation.ts'
 
@@ -22,6 +22,8 @@ export interface LiveCapabilitySnapshot {
   readonly liveVerified: boolean
   /** True when `inspectCapabilities()` already performed stateless live `tools/list` HTTP probes for this turn. */
   readonly liveMcpProbed?: boolean | undefined
+  /** True when the underlying local adapter session/process was already closed or disconnected (caller should reopen once before tripping circuit breaker). */
+  readonly sessionDead?: boolean | undefined
   readonly isolated: boolean
   readonly mountedTools: readonly string[]
   readonly mountedMemoryTools: readonly string[]
@@ -32,6 +34,8 @@ export interface LiveCapabilitySnapshot {
     readonly status: string
     readonly error?: string | undefined
     readonly toolCount?: number | undefined
+    /** True when the probe failure was a transient network/timeout/5xx error (not deterministic auth/capability loss). */
+    readonly transient?: boolean | undefined
   }[]
 }
 
@@ -43,6 +47,12 @@ export interface LocalAttachment {
   size?: number | undefined
   ref?: string | undefined
   localPath: string
+  /** Normalized PNG/JPEG sibling path on disk when an image was transcoded/re-encoded for executor compatibility. */
+  normalizedLocalPath?: string | undefined
+  /** Original declared/sniffed image MIME before automatic normalization (e.g. `image/webp` -> `image/png`). */
+  originalMediaType?: string | undefined
+  /** Structured preflight error when an image attachment is corrupted, mismatched, oversized, or unconvertible. */
+  imageError?: AttachmentMediaError | undefined
   base64Image?: string | undefined
 }
 

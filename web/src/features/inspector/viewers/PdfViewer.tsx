@@ -12,7 +12,7 @@
  * - Page indicator + prev/next page navigation, Find-in-PDF bar (`Cmd/Ctrl+F` inside viewer), Download button
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronDown, ChevronUp, Download, FileWarning, Loader2, RotateCcw, Search, X, ZoomIn, ZoomOut } from 'lucide-react'
+import { ChevronDown, ChevronUp, Download, FileWarning, FolderOpen, Loader2, RotateCcw, Search, X, ZoomIn, ZoomOut } from 'lucide-react'
 import * as pdfjsLib from 'pdfjs-dist'
 import {
   EventBus,
@@ -66,7 +66,11 @@ export interface PdfViewerProps {
   byteSize?: number
   revealTarget?: PdfRevealTarget | null
   onSelectionChange?: (selection: { page: number; text: string }) => void
+  onSelectionClear?: () => void
   onDownload?: () => void
+  onRevealInOs?: () => void
+  revealLabel?: string
+  revealHint?: string
 }
 
 function createEndpointRangeTransport(
@@ -137,7 +141,11 @@ export default function PdfViewer({
   byteSize,
   revealTarget,
   onSelectionChange,
+  onSelectionClear,
   onDownload,
+  onRevealInOs,
+  revealLabel,
+  revealHint,
 }: PdfViewerProps) {
   const t = useT()
   const rootRef = useRef<HTMLDivElement>(null)
@@ -341,20 +349,23 @@ export default function PdfViewer({
 
   // Emit text selection events from the PDF text layer to the `Selection <-> Reveal` bus.
   useEffect(() => {
-    if (!onSelectionChange) return
+    if (!onSelectionChange && !onSelectionClear) return
     const container = containerRef.current
     if (!container) return
     const onMouseUp = () => {
       const sel = typeof window !== 'undefined' ? window.getSelection() : null
       const text = sel?.toString().trim() ?? ''
-      if (!text) return
+      if (!text) {
+        onSelectionClear?.()
+        return
+      }
       const anchor = sel?.anchorNode
       if (anchor && !container.contains(anchor)) return
-      onSelectionChange({ page: pdfViewerRef.current?.currentPageNumber || pageNumber || 1, text })
+      onSelectionChange?.({ page: pdfViewerRef.current?.currentPageNumber || pageNumber || 1, text })
     }
     container.addEventListener('mouseup', onMouseUp)
     return () => container.removeEventListener('mouseup', onMouseUp)
-  }, [onSelectionChange, pageNumber])
+  }, [onSelectionChange, onSelectionClear, pageNumber])
 
   // Dispatch search query changes to pdf.js findController.
   useEffect(() => {
@@ -526,6 +537,18 @@ export default function PdfViewer({
         <button type="button" className="orca-icon-btn" onClick={openFind} title={t('wb.preview.pdfFind')} aria-label={t('wb.preview.pdfFind')}>
           <Search size={13} aria-hidden />
         </button>
+        {onRevealInOs && (
+          <button
+            type="button"
+            className="orca-icon-btn"
+            data-testid="pdf-reveal-btn"
+            onClick={onRevealInOs}
+            title={revealHint || revealLabel || t('wb.reveal.macos')}
+            aria-label={revealLabel || t('wb.reveal.macos')}
+          >
+            <FolderOpen size={13} aria-hidden />
+          </button>
+        )}
         {onDownload && (
           <button type="button" className="orca-icon-btn" onClick={onDownload} title={t('wb.preview.download')} aria-label={t('wb.preview.download')}>
             <Download size={13} aria-hidden />

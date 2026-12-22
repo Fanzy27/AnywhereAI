@@ -15,6 +15,7 @@ import './console.css'
 import type { PageProps } from '../../App'
 import type { Agent, Device, ProjectView, Task, TaskState, Tier } from '../../data/types'
 import { useDemoMode, useLiveMode } from '../../lib/api'
+import { hubKey, useHub } from '../../lib/api/hub'
 import { ServerRequiredState } from '../../features/live/ServerRequiredState'
 import { wireAgentId } from '../../lib/api/mappers'
 import { useLiveProjects } from '../../features/live/useLive'
@@ -25,7 +26,7 @@ import { useLang, useT } from '../../lib/i18n'
 import { useActivePage } from '../../lib/active'
 import { NOW, localIso } from '../../data/mock'
 import { fmtTokens, relTime } from '../../lib/format'
-import { fetchDailyTokenUsage, formatTokenCount } from '../../lib/api/tokenUsage'
+import { fetchDailyTokenUsage, findAgentTodayTokens, formatTokenCount, type DailyTokenUsageReport } from '../../lib/api/tokenUsage'
 import { useBreakpoint } from '../../lib/router'
 import { AgentTile, Button, ConfirmDialog, DeviceTile, Dot, EmptyState, IconButton, Overlay, Progress, SectionHeader, Segmented, StatusLabel, cx } from '../../ui'
 import { SwipeBackLayer } from '../../ui/SwipeBackLayer'
@@ -69,12 +70,32 @@ export default function Page(props: PageProps & { embedded?: boolean }) {
 function ConsolePageInner({ param, go, embedded }: PageProps & { embedded?: boolean }) {
   const onActive = useActivePage()          // keep-alive: hidden pages must not react to global keys
   const live = useLiveMode()
+  const hub = useHub()
+  const activeHub = hub ? hubKey(hub) : ''
   const { agents, devices, tasks, lang, stopAll, stopAgent, toast, putTask, removeTask } = useStore()
   const liveProjects = useLiveProjects({ status: 'active', includeStats: false })
   const projects = live ? liveProjects.data : []
   const projectBotIds = useMemo(() => collectProjectBotIds(projects), [projects])
   const t = useT()
   const bp = useBreakpoint()
+  const [todayTokenReport, setTodayTokenReport] = useState<DailyTokenUsageReport | null>(null)
+
+  useEffect(() => {
+    if (!live || !activeHub) {
+      setTodayTokenReport(null)
+      return
+    }
+    let cancelled = false
+    setTodayTokenReport(null)
+    fetchDailyTokenUsage(1)
+      .then((res) => {
+        if (!cancelled) setTodayTokenReport(res)
+      })
+      .catch(() => {
+        // Non-blocking: fall back to local estimate
+      })
+    return () => { cancelled = true }
+  }, [live, activeHub])
   const [localView, setLocalView] = useState<View>('agents')
   const view: View = embedded ? localView : ((VIEWS as string[]).includes(param ?? '') ? (param as View) : 'agents')
   const setView = (v: View) => { if (embedded) setLocalView(v); else go('console', v) }
@@ -110,13 +131,16 @@ function ConsolePageInner({ param, go, embedded }: PageProps & { embedded?: bool
   const nameOf = (id: string) => agents.find((a) => a.id === id)?.name ?? ''
 
   const selAgentProject = selAgent ? projectForBot(selAgent, projects) : undefined
+  const selAgentTokensToday = selAgent
+    ? (live ? (findAgentTodayTokens(todayTokenReport, selAgent, selAgentProject?.botAgentId) ?? selAgent.tokensToday) : selAgent.tokensToday)
+    : 0
   const detail = selAgent && (
-    <AgentDetail agent={selAgent} project={selAgentProject} onClose={() => setSel(null)} go={go} onPause={() => stopAgent(selAgent.id)} panel={desktop} />
+    <AgentDetail agent={selAgent} project={selAgentProject} tokensToday={selAgentTokensToday} onClose={() => setSel(null)} go={go} onPause={() => stopAgent(selAgent.id)} panel={desktop} />
   )
 
   const content = (
     <>
-      <Summary onStopAll={() => setConfirm(true)} activeN={activeN} go={go} />
+      <Summary onStopAll={() => setConfirm(true)} activeN={activeN} go={go} todayReport={todayTokenReport} />
       <Segmented<View> label={t('console.views')} value={view} onChange={setView}
         options={[{ value: 'agents', label: t('console.view.agents') }, { value: 'devices', label: t('console.view.devices') }, { value: 'tasks', label: t('console.view.tasks') }]} />
       {view === 'agents' ? (
@@ -207,32 +231,16 @@ function ConsolePageInner({ param, go, embedded }: PageProps & { embedded?: bool
 }
 
 /* ---------------- summary + emergency brake ---------------- */
-function Summary({ onStopAll, activeN, go }: { onStopAll: () => void; activeN: number; go: PageProps['go'] }) {
+function Summary({ onStopAll, activeN, go, todayReport }: { onStopAll: () => void; activeN: number; go: PageProps['go']; todayReport: DailyTokenUsageReport | null }) {
   const { agents, devices } = useStore()
-  const live = useLiveMode()
   const t = useT()
-  const [liveTodayTokens, setLiveTodayTokens] = useState<{ total: number; system: number; work: number } | null>(null)
-
-  useEffect(() => {
-    if (!live) {
-      setLiveTodayTokens(null)
-      return
-    }
-    let cancelled = false
-    fetchDailyTokenUsage(1)
-      .then((res) => {
-        if (cancelled) return
-        setLiveTodayTokens({
-          total: res.today.total.total,
-          system: res.today.system.total,
-          work: res.today.workAgents.total,
-        })
-      })
-      .catch(() => {
-        // Non-blocking: fall back to local estimate
-      })
-    return () => { cancelled = true }
-  }, [live])
+  const liveTodayTokens = todayReport
+    ? {
+        total: todayReport.today.total.total,
+        system: todayReport.today.system.total,
+        work: todayReport.today.workAgents.total,
+      }
+    : null
 
   const workingN = agents.filter((a) => a.state === 'working').length
   const waitingN = agents.filter((a) => a.state === 'waiting_user' || a.state === 'blocked').length
@@ -328,7 +336,7 @@ function ToolNames({ tier, names }: { tier: Tier; names: string[] }) {
 
 const TIERS: Tier[] = ['read', 'act', 'control', 'never']
 
-export function AgentDetail({ agent: a, project, onClose, go, onPause, panel }: { agent: Agent; project?: ProjectView; onClose: () => void; go: PageProps['go']; onPause: () => void; panel: boolean }) {
+export function AgentDetail({ agent: a, project, tokensToday, onClose, go, onPause, panel }: { agent: Agent; project?: ProjectView; tokensToday?: number; onClose: () => void; go: PageProps['go']; onPause: () => void; panel: boolean }) {
   const { devices } = useStore()
   const live = useLiveMode()
   const t = useT(); const lang = useLang()
@@ -350,7 +358,7 @@ export function AgentDetail({ agent: a, project, onClose, go, onPause, panel }: 
       <section className="stack gap-2"><div className="eyebrow">{t('console.detail.runtime')}</div>
         <dl className="console-dl">
           <dt>{t('console.detail.model')}</dt><dd><code>{a.model}</code></dd>
-          <dt>{t('console.detail.tokensToday')}</dt><dd>{t('console.agent.tokens', { n: fmtTokens(a.tokensToday) })}</dd>
+          <dt>{t('console.detail.tokensToday')}</dt><dd>{t('console.agent.tokens', { n: fmtTokens(tokensToday ?? a.tokensToday) })}</dd>
         </dl>
         {isolationText && <p className="muted" style={{ fontSize: 'var(--fs-xs)', margin: 0 }}>{isolationText}</p>}
       </section>

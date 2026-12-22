@@ -409,6 +409,7 @@ export function encodeAssetUrlPath(assetPath: string): string {
 
 const HTML_SKIP_BLOCKS_RE = /<!--[\s\S]*?-->|<\s*(script|style|noscript|template)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi
 const HTML_SKIP_NON_SCRIPT_BLOCKS_RE = /<!--[\s\S]*?-->|<\s*(style|noscript|template)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi
+const HTML_SKIP_NON_STYLE_BLOCKS_RE = /<!--[\s\S]*?-->|<\s*(script|noscript|template)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi
 
 /** Transform only HTML markup segments outside comments, `<script>`, `<style>`, `<noscript>`, and `<template>` blocks. */
 function mapHtmlOutsideSkippedTags(html: string, transform: (seg: string) => string): string {
@@ -417,6 +418,21 @@ function mapHtmlOutsideSkippedTags(html: string, transform: (seg: string) => str
   let last = 0
   let m: RegExpExecArray | null
   while ((m = HTML_SKIP_BLOCKS_RE.exec(html)) !== null) {
+    if (m.index > last) out += transform(html.slice(last, m.index))
+    out += m[0]
+    last = m.index + m[0].length
+  }
+  if (last < html.length) out += transform(html.slice(last))
+  return out
+}
+
+/** Transform segments outside comments, `<script>`, `<noscript>`, and `<template>` blocks (retaining real `<style>` tags). */
+function mapHtmlOutsideNonStyleSkippedTags(html: string, transform: (seg: string) => string): string {
+  HTML_SKIP_NON_STYLE_BLOCKS_RE.lastIndex = 0
+  let out = ''
+  let last = 0
+  let m: RegExpExecArray | null
+  while ((m = HTML_SKIP_NON_STYLE_BLOCKS_RE.exec(html)) !== null) {
     if (m.index > last) out += transform(html.slice(last, m.index))
     out += m[0]
     last = m.index + m[0].length
@@ -480,7 +496,7 @@ function inlineCssLocalUrls(css: string, replacements: ReadonlyMap<string, strin
   })
 }
 
-/** Collect unique local/vault/attachment `<img src>`, `<img srcset>`, and CSS `url(...)` references inside an HTML document. */
+/** Collect unique local/vault/attachment `<img src>`, `<img srcset>`, and CSS `url(...)` references inside an HTML document (skipping comments, `<script>`, `<noscript>`, `<template>`). */
 export function findHtmlLocalImgRefs(html: string, docPath?: string): string[] {
   const seen = new Set<string>()
   const out: string[] = []
@@ -493,29 +509,36 @@ export function findHtmlLocalImgRefs(html: string, docPath?: string): string[] {
     }
   }
 
-  HTML_IMG_TAG_RE.lastIndex = 0
-  let m: RegExpExecArray | null
-  while ((m = HTML_IMG_TAG_RE.exec(html)) !== null) {
-    const attrs = m[1] ?? ''
-    const sm = SRC_ATTR_RE.exec(attrs)
-    if (sm) add(decodeBasicHtmlEntities((sm[3] ?? sm[4] ?? sm[5] ?? '').trim()))
-    const ssm = SRCSET_ATTR_RE.exec(attrs)
-    if (ssm) {
-      for (const entry of parseSrcsetEntries(decodeBasicHtmlEntities(ssm[3] ?? ssm[4] ?? ''))) {
-        add(entry.url)
+  mapHtmlOutsideSkippedTags(html, (seg) => {
+    HTML_IMG_TAG_RE.lastIndex = 0
+    let m: RegExpExecArray | null
+    while ((m = HTML_IMG_TAG_RE.exec(seg)) !== null) {
+      const attrs = m[1] ?? ''
+      const sm = SRC_ATTR_RE.exec(attrs)
+      if (sm) add(decodeBasicHtmlEntities((sm[3] ?? sm[4] ?? sm[5] ?? '').trim()))
+      const ssm = SRCSET_ATTR_RE.exec(attrs)
+      if (ssm) {
+        for (const entry of parseSrcsetEntries(decodeBasicHtmlEntities(ssm[3] ?? ssm[4] ?? ''))) {
+          add(entry.url)
+        }
       }
     }
-  }
 
-  STYLE_TAG_RE.lastIndex = 0
-  while ((m = STYLE_TAG_RE.exec(html)) !== null) {
-    collectCssLocalUrls(m[2] ?? '', docPath, add)
-  }
+    STYLE_ATTR_RE.lastIndex = 0
+    while ((m = STYLE_ATTR_RE.exec(seg)) !== null) {
+      collectCssLocalUrls(decodeBasicHtmlEntities(m[2] ?? m[3] ?? ''), docPath, add)
+    }
+    return seg
+  })
 
-  STYLE_ATTR_RE.lastIndex = 0
-  while ((m = STYLE_ATTR_RE.exec(html)) !== null) {
-    collectCssLocalUrls(decodeBasicHtmlEntities(m[2] ?? m[3] ?? ''), docPath, add)
-  }
+  mapHtmlOutsideNonStyleSkippedTags(html, (seg) => {
+    STYLE_TAG_RE.lastIndex = 0
+    let m: RegExpExecArray | null
+    while ((m = STYLE_TAG_RE.exec(seg)) !== null) {
+      collectCssLocalUrls(m[2] ?? '', docPath, add)
+    }
+    return seg
+  })
 
   return out
 }
@@ -653,10 +676,12 @@ export function inlineHtmlImgDataUrls(html: string, replacements: ReadonlyMap<st
     return nextSeg
   })
 
-  out = out.replace(STYLE_TAG_RE, (full, open: string, css: string, close: string) => {
-    const nextCss = inlineCssLocalUrls(css, replacements)
-    return nextCss === css ? full : `${open}${nextCss}${close}`
-  })
+  out = mapHtmlOutsideNonStyleSkippedTags(out, (seg) =>
+    seg.replace(STYLE_TAG_RE, (full, open: string, css: string, close: string) => {
+      const nextCss = inlineCssLocalUrls(css, replacements)
+      return nextCss === css ? full : `${open}${nextCss}${close}`
+    }),
+  )
 
   return out
 }
@@ -756,10 +781,7 @@ export function findHtmlExternalResourceRefs(html: string): string[] {
     seen.add(normalized)
     out.push(normalized)
   }
-  HTML_SKIP_NON_SCRIPT_BLOCKS_RE.lastIndex = 0
-  let last = 0
-  let skip: RegExpExecArray | null
-  const scan = (seg: string) => {
+  mapHtmlOutsideSkippedTags(html, (seg) => {
     HTML_LINK_TAG_RE.lastIndex = 0
     let lm: RegExpExecArray | null
     while ((lm = HTML_LINK_TAG_RE.exec(seg)) !== null) {
@@ -768,6 +790,12 @@ export function findHtmlExternalResourceRefs(html: string): string[] {
       if (!rel.split(/\s+/).includes('stylesheet')) continue
       add(readAttrVal(HREF_ATTR_RE, attrs))
     }
+    return seg
+  })
+  HTML_SKIP_NON_SCRIPT_BLOCKS_RE.lastIndex = 0
+  let last = 0
+  let skip: RegExpExecArray | null
+  const scanScripts = (seg: string) => {
     HTML_SCRIPT_TAG_RE.lastIndex = 0
     let sm: RegExpExecArray | null
     while ((sm = HTML_SCRIPT_TAG_RE.exec(seg)) !== null) {
@@ -775,10 +803,10 @@ export function findHtmlExternalResourceRefs(html: string): string[] {
     }
   }
   while ((skip = HTML_SKIP_NON_SCRIPT_BLOCKS_RE.exec(html)) !== null) {
-    if (skip.index > last) scan(html.slice(last, skip.index))
+    if (skip.index > last) scanScripts(html.slice(last, skip.index))
     last = skip.index + skip[0].length
   }
-  if (last < html.length) scan(html.slice(last))
+  if (last < html.length) scanScripts(html.slice(last))
   return out
 }
 
@@ -956,4 +984,32 @@ export function inlineHtmlLocalAssets(html: string, assets: HtmlLocalAssetBundle
   }
 
   return out
+}
+
+/**
+ * Resolve the URL for `/html-sandbox.html?sid=...` safely across HTTP(S) web/desktop origins (always anchored
+ * to origin root when Vite base is `./` or `/`, preventing nested-route SPA `index.html` fallback) and `file://`.
+ */
+export function resolveHtmlSandboxRunnerUrl(
+  sid: string,
+  opts?: { baseUrl?: string; locationHref?: string },
+): string {
+  const qs = `html-sandbox.html?sid=${encodeURIComponent(sid)}`
+  const base = opts?.baseUrl ?? './'
+  const href = opts?.locationHref ?? (typeof window !== 'undefined' ? window.location?.href : '')
+  if (href) {
+    try {
+      const u = new URL(href)
+      if (u.protocol === 'http:' || u.protocol === 'https:') {
+        if (base === './' || base === '.' || base === '/' || base === '') {
+          return `/${qs}`
+        }
+        const normalizedBase = base.startsWith('/') ? base : `/${base}`
+        const prefix = normalizedBase.endsWith('/') ? normalizedBase : `${normalizedBase}/`
+        return `${prefix}${qs}`
+      }
+    } catch { /* fall through to relative base */ }
+  }
+  const prefix = base.endsWith('/') ? base : `${base}/`
+  return `${prefix}${qs}`
 }

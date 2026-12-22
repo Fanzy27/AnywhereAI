@@ -60,6 +60,7 @@ const makeViteShimPlugin = (): Plugin => ({
         import { buildMock } from '../data/mock'
         let currentLang = 'zh'
         export const __setTestLang = (l) => { currentLang = l }
+        export const useOptionalStoreBox = () => null
         export const useStore = () => {
           const m = buildMock(currentLang)
           return {
@@ -413,7 +414,7 @@ test('DevicesAgentsModal groups Work Agents by computer/SSH device, filters bots
   }
 })
 
-test('Desktop Settings renders searchable 3-group flat nav without blind-box fold and hides mobile-only widgets', async () => {
+test('Desktop Settings renders clean ux-demo 2-group nav (Core System Settings + Installed Plugins Config) without duplicate plugin entries or mobile-only widgets', async () => {
   const mod = await loadBundle()
 
   assert.deepEqual(mod.COMMON_SETTINGS_IDS, ['devices', 'agents', 'server', 'notifications', 'appearance'])
@@ -429,9 +430,12 @@ test('Desktop Settings renders searchable 3-group flat nav without blind-box fol
   }
 
   const desktopIds = mod.DESKTOP_SETTINGS_GROUPS.flatMap((g: { items: readonly string[] }) => [...g.items])
-  assert.equal(desktopIds.length, 16, 'Desktop flat nav covers 16 desktop sections (excludes mobile-only widgets)')
+  assert.equal(desktopIds.length, 12, 'Desktop Core System Settings covers 12 system sections (excludes duplicate plugin entries & mobile-only widgets)')
   assert.ok(!desktopIds.includes('widgets'), 'Desktop nav hides mobile-only widgets item')
-  assert.ok(desktopIds.includes('mcp') && desktopIds.includes('plugins') && desktopIds.includes('autonomy') && desktopIds.includes('about'))
+  for (const dup of ['plugins', 'sources', 'daily', 'home']) {
+    assert.ok(!desktopIds.includes(dup), `Desktop Core System Settings must not duplicate plugin entry "${dup}"`)
+  }
+  assert.ok(desktopIds.includes('mcp') && desktopIds.includes('autonomy') && desktopIds.includes('data') && desktopIds.includes('about'))
 
   ensureDomStubs({ desktop: false, width: 1280 })
   mod.clearHub()
@@ -446,12 +450,16 @@ test('Desktop Settings renders searchable 3-group flat nav without blind-box fol
       ),
     )
     assert.ok(html.includes('data-testid="settings-nav-search"'), 'Desktop settings nav must render search box')
-    assert.ok(html.includes('data-testid="settings-group-connect"'))
-    assert.ok(html.includes('data-testid="settings-group-control"'))
-    assert.ok(html.includes('data-testid="settings-group-app"'))
+    assert.ok(html.includes('data-testid="settings-group-core"'), 'Desktop settings nav must render Core System Settings group')
+    assert.ok(html.includes('data-testid="settings-group-installed-plugins"'), 'Desktop settings nav must render Installed Plugins Config group')
+    assert.ok(html.includes('data-testid="settings-nav-plugins-overview"'), 'Installed Plugins group must include All Plugins Overview')
     assert.ok(html.includes('data-settings-sec="mcp"'), 'MCP must be directly visible without accordion')
     assert.ok(html.includes('data-settings-sec="about"'), 'About must be directly visible without accordion')
     assert.ok(!html.includes('data-settings-sec="widgets"'), 'Mobile-only widgets must not leak into desktop nav')
+    assert.ok(!html.includes('data-settings-sec="plugins"'), 'Duplicate Plugins Marketplace entry must not appear in Core System Settings')
+    assert.ok(!html.includes('data-settings-sec="sources"'), 'Duplicate Sources entry must not appear in Core System Settings')
+    assert.ok(!html.includes('data-settings-sec="daily"'), 'Duplicate Daily Digest entry must not appear in Core System Settings')
+    assert.ok(!html.includes('data-settings-sec="home"'), 'Duplicate Home entry must not appear in Core System Settings')
 
     // Deep-linking directly to widgets still renders cleanly even though hidden from desktop nav
     const widgetsHtml = mod.renderToStaticMarkup(

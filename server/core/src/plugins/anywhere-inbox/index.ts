@@ -55,8 +55,8 @@ export const ANYWHERE_INBOX_MANIFEST: PluginManifest = {
   pluginApiVersion: '1.0',
   displayName: { zh: '统一收件箱与验收台', en: 'Unified Inbox & Acceptance Triage' },
   description: {
-    zh: '管理 Agent 派活提案、交付验收卡、阻塞汇报卡与批量分诊台；停用或卸载不影响内核 HITL 审批、人工停机与顶栏「待你处理」抽屉。',
-    en: 'Manages proposals, delivery acceptance cards, blocker cards, and batch triage. Disabling or uninstalling leaves Kernel HITL approvals, ask_user, Human-Stop, and the topbar "Needs You" drawer 100% intact.',
+    zh: '管理 Agent 派活提案、交付验收卡、阻塞汇报卡与批量分诊台；停用或卸载不影响核心实时审批、人工停机与顶栏「待你处理」抽屉。',
+    en: 'Manages proposals, delivery acceptance cards, blocker cards, and batch triage. Disabling or uninstalling leaves core approval prompts, ask_user, Human-Stop, and the topbar "Needs You" drawer 100% intact.',
   },
   author: { name: 'AnywhereAI' },
   license: 'Apache-2.0',
@@ -65,6 +65,41 @@ export const ANYWHERE_INBOX_MANIFEST: PluginManifest = {
     builtin: true,
     recommended: true,
     category: 'productivity',
+  },
+  presentation: {
+    tagline: {
+      zh: '集中验收 AI 交付成果与任务提案，重要操作由你拍板',
+      en: 'Review AI deliverables, blockers, and task proposals calmly in one inbox',
+    },
+    overview: {
+      zh: '当你把复杂工作交给多个 AI 助手后台推进时，所有交付验收卡、阻塞求助与派活提案都会有序汇集在收件箱里，一屏完成通过、打回修改或补充意见。',
+      en: 'Whenever AI assistants work asynchronously in the background, their deliverables, questions, and dispatch proposals land in one clean triage queue where you approve, request rework, or reply.',
+    },
+    accentColor: '#ea580c',
+    highlights: [
+      {
+        title: { zh: '两段式安全验收', en: 'Two-Step Safe Review' },
+        description: { zh: '提案先审后做、成果先验后落盘，重要动作绝不越权', en: 'Review proposals before execution and verify deliverables before closing' },
+      },
+      {
+        title: { zh: '一键打回返工', en: 'One-Tap Rework Feedback' },
+        description: { zh: '写一句修改意见直接回流给对应 Bot 继续完善', en: 'Send concise feedback straight back to the owning assistant to iterate' },
+      },
+      {
+        title: { zh: '与核心紧急确认解耦', en: 'Core Urgent Prompts Stay Safe' },
+        description: { zh: '即使停用收件箱，顶栏「待你处理」实时确认依然保留', en: 'Disabling Inbox never interrupts urgent live approvals in the top bar' },
+      },
+    ],
+    preview: {
+      title: { zh: '收件箱 · 待你处理', en: 'Inbox · Needs Review' },
+      lines: [
+        { zh: '[验收] 新版本体验环境验收清单 · 通过 / 返工', en: '[Review] Release preview readiness checklist · Approve / Rework' },
+        { zh: '[提案] 为核心模块补充单测并起草 PR · 低风险', en: '[Proposal] Add unit tests and draft PR · Low risk' },
+      ],
+    },
+  },
+  dependencies: {
+    recommended: ['anywhere.docs', 'anywhere.daily'],
   },
   engines: {
     anywhereai: '>=0.2.0-0',

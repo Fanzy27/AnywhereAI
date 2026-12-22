@@ -561,7 +561,7 @@ describe('0.2.0 Phase 3: anywhere.inbox, anywhere.daily SQL SSOT + 6-step migrat
       })
       assert.equal(htmlRes.status, 200)
       assert.equal(htmlRes.headers.get('x-content-type-options'), 'nosniff')
-      assert.match(await htmlRes.text(), /Orca Git Worktree Diff Viewer/)
+      assert.match(await htmlRes.text(), /Git &amp; Worktree Diff Viewer/)
 
       const traversalRes = await fetch(`${env.base}/api/v1/plugins/${ORCA_GIT_PLUGIN_ID}/web/..%2fmanifest.json`, {
         headers: { Authorization: `Bearer ${ADMIN}` },

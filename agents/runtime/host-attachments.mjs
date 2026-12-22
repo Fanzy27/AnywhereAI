@@ -41,8 +41,8 @@ function stripDataUrlPrefix(b64) {
   return payload.replace(/\s+/g, '')
 }
 
-/** Detect true raster image MIME from leading magic bytes so extension/header mismatches do not trigger IMAGE_TYPE_MISMATCH. */
-export function sniffRasterMime(buf) {
+/** Detect true image MIME from leading magic bytes (wide formats) so mismatched/non-raster bytes never claim a false MIME. */
+export function sniffImageMagic(buf) {
   if (!buf || buf.length < 3) return undefined
   const bytes = Buffer.isBuffer(buf) ? buf : Buffer.from(buf)
   if (
@@ -61,7 +61,33 @@ export function sniffRasterMime(buf) {
     bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
     bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
   ) return 'image/webp'
+  if (bytes.length >= 18 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    const dib = bytes.readUInt32LE(14)
+    if (dib === 12 || dib === 40 || dib === 52 || dib === 56 || dib === 108 || dib === 124) return 'image/bmp'
+  }
+  if (
+    bytes.length >= 4 && (
+      (bytes[0] === 0x49 && bytes[1] === 0x49 && (bytes[2] === 0x2a || bytes[2] === 0x2b) && bytes[3] === 0x00) ||
+      (bytes[0] === 0x4d && bytes[1] === 0x4d && bytes[2] === 0x00 && (bytes[3] === 0x2a || bytes[3] === 0x2b))
+    )
+  ) return 'image/tiff'
+  if (bytes.length >= 12 && bytes.subarray(4, 8).toString('ascii') === 'ftyp') {
+    const boxEnd = Math.min(bytes.length, Math.max(12, bytes.readUInt32BE(0)))
+    const brands = [bytes.subarray(8, 12).toString('ascii')]
+    for (let off = 16; off + 4 <= boxEnd && brands.length < 16; off += 4) {
+      brands.push(bytes.subarray(off, off + 4).toString('ascii'))
+    }
+    if (brands.some((b) => b === 'avif' || b === 'avis' || b === 'avio')) return 'image/avif'
+    if (brands.some((b) => b === 'heic' || b === 'heix' || b === 'hevc' || b === 'hevx')) return 'image/heic'
+    if (brands.some((b) => b === 'mif1' || b === 'msf1' || b === 'heif')) return 'image/heif'
+  }
   return undefined
+}
+
+/** Detect true raster image MIME from leading magic bytes so extension/header mismatches do not trigger IMAGE_TYPE_MISMATCH. */
+export function sniffRasterMime(buf) {
+  const magic = sniffImageMagic(buf)
+  return magic && RASTER_IMAGE_MIMES.has(magic) ? magic : undefined
 }
 
 function inferRasterMime(att) {
@@ -78,6 +104,7 @@ function inferRasterMime(att) {
 }
 
 export async function resolveRasterImage(att, fsImpl = DEFAULT_FS, { maxBytes = MAX_SINGLE_INLINE_IMAGE_BYTES } = {}) {
+  if (att?.imageError) return undefined
   const declared = inferRasterMime(att)
   if (!declared) return undefined
   if (typeof att.base64Image === 'string' && att.base64Image.trim() !== '') {
@@ -87,8 +114,10 @@ export async function resolveRasterImage(att, fsImpl = DEFAULT_FS, { maxBytes = 
       if (maxBytes > 0 && approxBytes > maxBytes) return undefined
       let mediaType = declared
       try {
-        const sniffed = sniffRasterMime(Buffer.from(data.slice(0, 32), 'base64'))
-        if (sniffed) mediaType = sniffed
+        const prefix = Buffer.from(data.slice(0, 64), 'base64')
+        const magic = sniffImageMagic(prefix)
+        if (magic && !RASTER_IMAGE_MIMES.has(magic)) return undefined
+        if (magic) mediaType = magic
       } catch { /* ignore invalid prefix during sniff */ }
       return {
         mediaType,
@@ -97,17 +126,22 @@ export async function resolveRasterImage(att, fsImpl = DEFAULT_FS, { maxBytes = 
       }
     }
   }
-  if (typeof att.localPath === 'string' && att.localPath !== '') {
+  const effectivePath = (typeof att.normalizedLocalPath === 'string' && att.normalizedLocalPath !== '')
+    ? att.normalizedLocalPath
+    : att.localPath
+  if (typeof effectivePath === 'string' && effectivePath !== '') {
     try {
       if (maxBytes > 0 && typeof fsImpl.stat === 'function') {
-        const info = await fsImpl.stat(att.localPath).catch(() => undefined)
+        const info = await fsImpl.stat(effectivePath).catch(() => undefined)
         if (info && typeof info.size === 'number' && info.size > maxBytes) return undefined
       }
-      const buf = await fsImpl.readFile(att.localPath)
+      const buf = await fsImpl.readFile(effectivePath)
       if (buf && buf.length > 0) {
         if (maxBytes > 0 && buf.length > maxBytes) return undefined
         const rawBuf = Buffer.isBuffer(buf) ? buf : Buffer.from(buf)
-        const mediaType = sniffRasterMime(rawBuf) ?? declared
+        const magic = sniffImageMagic(rawBuf)
+        if (magic && !RASTER_IMAGE_MIMES.has(magic)) return undefined
+        const mediaType = magic ?? declared
         return {
           mediaType,
           data: rawBuf.toString('base64'),
@@ -333,7 +367,7 @@ export function isUnsupportedImageError(error) {
   const code = error?.code ?? error?.cause?.code
   if (typeof code === 'string' && ATTACHMENT_ERROR_CODES.has(code)) return true
   const msg = String(error?.message ?? '')
-  return /MODEL_DOES_NOT_SUPPORT_IMAGES|UNSUPPORTED_IMAGE_TYPE|IMAGE_TYPE_MISMATCH|INVALID_IMAGE|IMAGE_TOO_LARGE|IMAGE_TOO_MANY_PIXELS|IMAGE_DIMENSION_TOO_LARGE|ATTACHMENT_WRITE_FAILED|FILE_NOT_STAGED|SUBAGENT_FILE_UNSUPPORTED|does not support image input|Image type .* is not accepted|Could not load the "sharp" module|unsupported image format|session\/attachment-invalid/i.test(msg)
+  return /MODEL_DOES_NOT_SUPPORT_IMAGES|UNSUPPORTED_IMAGE_TYPE|IMAGE_TYPE_MISMATCH|INVALID_IMAGE|IMAGE_TOO_LARGE|IMAGE_TOO_MANY_PIXELS|IMAGE_DIMENSION_TOO_LARGE|ATTACHMENT_WRITE_FAILED|FILE_NOT_STAGED|SUBAGENT_FILE_UNSUPPORTED|E_UNSUPPORTED_MEDIA|does not support image input|Image type .* is not accepted|Could not load the "sharp" module|unsupported image format|Unable to process input image|Could not process image|INVALID_ARGUMENT\s*\(code\s+400\)|Request contains an invalid argument|exceeds \d+x expansion limit|session\/attachment-invalid/i.test(msg)
 }
 
 /** Map DSH RemoteError codes onto known AnywhereAI protocol error codes so host failures stay diagnostic instead of opaque E_INTERNAL. */

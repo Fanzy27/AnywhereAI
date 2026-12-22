@@ -64,6 +64,8 @@ export function errText(t: TFn, code: string, details?: unknown, message?: strin
   const mime = typeof d?.mime === 'string' && d.mime
     ? d.mime
     : (typeof d?.mediaType === 'string' && d.mediaType ? d.mediaType : undefined)
+  const fileName = typeof d?.fileName === 'string' && d.fileName.trim() ? d.fileName.trim() : undefined
+  const detectedMime = typeof d?.detectedMediaType === 'string' && d.detectedMediaType.trim() ? d.detectedMediaType.trim() : undefined
 
   if (code === 'E_NOT_FOUND') {
     if (reason === 'no_such_route' || /^no such route$/i.test(rawMsg)) {
@@ -112,9 +114,49 @@ export function errText(t: TFn, code: string, details?: unknown, message?: strin
       ? t('live.err.effortUnsupported.withEffort', { effort })
       : t('live.err.E_EFFORT_UNSUPPORTED')
   }
+  if (code === 'E_UNSUPPORTED_MEDIA') {
+    if (reason === 'mime_mismatch') {
+      return t('live.err.attachment.mimeMismatch', {
+        name: fileName || t('live.err.attachment.unnamed'),
+        declared: mime ?? 'unknown',
+        detected: detectedMime ?? 'unknown',
+      })
+    }
+    if (reason === 'corrupt_image') {
+      return t('live.err.attachment.corruptImage', {
+        name: fileName || t('live.err.attachment.unnamed'),
+        mime: mime ?? 'unknown',
+      })
+    }
+    if (reason === 'transcode_unavailable') {
+      return t('live.err.attachment.transcodeFailed', {
+        name: fileName || t('live.err.attachment.unnamed'),
+        mime: mime ?? 'unknown',
+      })
+    }
+    if (reason === 'blocked_svg' || reason === 'svg_unsafe') {
+      return t('live.err.attachment.svgUnsafe', { name: fileName || 'image.svg' })
+    }
+    if (fileName) {
+      return t('live.err.attachment.unsupportedImageWithFile', {
+        name: fileName,
+        mime: detectedMime ?? mime ?? 'unknown',
+      })
+    }
+    return t('live.err.E_UNSUPPORTED_MEDIA')
+  }
   if (code === 'E_VALIDATION') {
-    if (reason === 'blocked_mime') return t('live.err.attachment.blockedMime', { mime: mime ?? 'unknown' })
-    if (reason === 'unsupported_mime' || reason === 'mime_too_long') return t('live.err.attachment.unsupportedMime', { mime: mime ?? 'unknown' })
+    if (reason === 'svg_unsafe') return t('live.err.attachment.svgUnsafe', { name: fileName || 'image.svg' })
+    if (reason === 'blocked_mime') {
+      return fileName
+        ? t('live.err.attachment.blockedMimeWithFile', { name: fileName, mime: mime ?? 'unknown' })
+        : t('live.err.attachment.blockedMime', { mime: mime ?? 'unknown' })
+    }
+    if (reason === 'unsupported_mime' || reason === 'mime_too_long') {
+      return fileName
+        ? t('live.err.attachment.unsupportedMimeWithFile', { name: fileName, mime: mime ?? 'unknown' })
+        : t('live.err.attachment.unsupportedMime', { mime: mime ?? 'unknown' })
+    }
     if (reason === 'empty_body') return t('live.err.attachment.emptyBody')
     const dirPath = typeof d?.path === 'string' && d.path.trim() ? d.path.trim() : undefined
     if (

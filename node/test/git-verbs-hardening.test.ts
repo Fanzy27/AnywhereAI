@@ -685,3 +685,239 @@ test('Adversarial hardening: comment backslash continuation, quoted "]" subsecti
     fx.cleanup()
   }
 })
+
+test('Scheme C Git verbs: git.log DAG parents/refs/numstat, existingBranch re-mount & hardened fail-closed git.merge', async () => {
+  const fx = makeTempFixture()
+  try {
+    const wtRoot = fx.executor.getWorktreesRoot()
+    mkdirSync(wtRoot, { recursive: true })
+
+    // 1. Create a worktree branch and make a commit inside it
+    const wtPath = join(wtRoot, 'demo-repo', 'wa_scheme_c_1')
+    const created = await fx.executor.execute({
+      verb: 'git.worktree.create',
+      repoPath: fx.repoDir,
+      worktreePath: wtPath,
+      branchName: 'feat/dag-branch',
+      baseRef: 'main',
+    })
+    assert.equal(created.verb, 'git.worktree.create')
+
+    writeFileSync(join(wtPath, 'feature.ts'), 'export const dagOk = true\n', 'utf8')
+    const committed = await fx.executor.execute({
+      verb: 'git.commit',
+      repoPath: wtPath,
+      message: 'feat: add dag feature module',
+      stageAll: true,
+    })
+    assert.equal(committed.verb, 'git.commit')
+
+    // 2. git.log with allBranches + includeStat returns parents, refs, and per-commit changed files
+    const logRes = await fx.executor.execute({
+      verb: 'git.log',
+      repoPath: fx.repoDir,
+      allBranches: true,
+      includeStat: true,
+      limit: 20,
+    })
+    assert.equal(logRes.verb, 'git.log')
+    const featCommit = logRes.commits.find((c) => c.subject === 'feat: add dag feature module')
+    assert.ok(featCommit, 'feature branch commit must appear in allBranches log')
+    assert.ok(Array.isArray(featCommit.parents) && featCommit.parents.length === 1)
+    assert.ok(featCommit.refs?.includes('feat/dag-branch'))
+    assert.ok(featCommit.files?.some((f) => f.path === 'feature.ts' && f.added === 1))
+
+    // 3. Remove worktree directory while preserving branch (`deleteBranch: false`), then re-mount with `existingBranch: true`
+    const removedKeep = await fx.executor.execute({
+      verb: 'git.worktree.remove',
+      repoPath: fx.repoDir,
+      worktreePath: wtPath,
+      deleteBranch: false,
+    })
+    assert.equal(removedKeep.verb, 'git.worktree.remove')
+    assert.equal(removedKeep.removed, true)
+    assert.equal(removedKeep.branchDeleted, false)
+
+    // Missing branch with existingBranch: true fails closed with E_NOT_FOUND
+    await assert.rejects(
+      () => fx.executor.execute({
+        verb: 'git.worktree.create',
+        repoPath: fx.repoDir,
+        worktreePath: join(wtRoot, 'demo-repo', 'wa_missing_br'),
+        branchName: 'feat/does-not-exist',
+        existingBranch: true,
+      }),
+      (err: unknown) => err instanceof ProtocolError && err.code === 'E_NOT_FOUND',
+    )
+
+    const remountPath = join(wtRoot, 'demo-repo', 'wa_remount_1')
+    const remounted = await fx.executor.execute({
+      verb: 'git.worktree.create',
+      repoPath: fx.repoDir,
+      worktreePath: remountPath,
+      branchName: 'feat/dag-branch',
+      existingBranch: true,
+    })
+    assert.equal(remounted.verb, 'git.worktree.create')
+    assert.equal(existsSync(join(remountPath, 'feature.ts')), true)
+
+    // Trying to re-mount a branch already checked out by another worktree fails closed with E_WORKTREE_BUSY
+    await assert.rejects(
+      () => fx.executor.execute({
+        verb: 'git.worktree.create',
+        repoPath: fx.repoDir,
+        worktreePath: join(wtRoot, 'demo-repo', 'wa_remount_dup'),
+        branchName: 'feat/dag-branch',
+        existingBranch: true,
+      }),
+      (err: unknown) => err instanceof ProtocolError && err.code === 'E_WORKTREE_BUSY',
+    )
+
+    // 4. Hardened `git.merge`: refuses dirty target checkout, refuses self-merge, and succeeds with --no-ff merge commit
+    writeFileSync(join(fx.repoDir, 'app.ts'), 'export const dirtyMain = true\n', 'utf8')
+    await assert.rejects(
+      () => fx.executor.execute({
+        verb: 'git.merge',
+        repoPath: fx.repoDir,
+        sourceBranch: 'feat/dag-branch',
+        targetBranch: 'main',
+      }),
+      (err: unknown) => err instanceof ProtocolError && err.code === 'E_WORKTREE_BUSY',
+    )
+    gitSync(fx.repoDir, ['checkout', '--', 'app.ts'])
+
+    await assert.rejects(
+      () => fx.executor.execute({
+        verb: 'git.merge',
+        repoPath: fx.repoDir,
+        sourceBranch: 'main',
+        targetBranch: 'main',
+      }),
+      (err: unknown) => err instanceof ProtocolError && err.code === 'E_VALIDATION',
+    )
+
+    const merged = await fx.executor.execute({
+      verb: 'git.merge',
+      repoPath: fx.repoDir,
+      sourceBranch: 'feat/dag-branch',
+      targetBranch: 'main',
+      noFf: true,
+    })
+    assert.equal(merged.verb, 'git.merge')
+    assert.equal(merged.merged, true)
+    assert.equal(merged.targetBranch, 'main')
+    assert.equal(existsSync(join(fx.repoDir, 'feature.ts')), true)
+
+    // Verify merge commit appears in DAG with 2 parents!
+    const postMergeLog = await fx.executor.execute({
+      verb: 'git.log',
+      repoPath: fx.repoDir,
+      allBranches: true,
+      limit: 10,
+    })
+    assert.equal(postMergeLog.verb, 'git.log')
+    const mergeNode = postMergeLog.commits.find((c) => c.sha === merged.mergeCommitSha)
+    assert.ok(mergeNode && (mergeNode.parents?.length ?? 0) === 2, 'merge commit must have 2 parent SHAs for DAG curve rendering')
+
+    // 5. Merge conflict fail-closed: aborts cleanly leaving main spotless (zero conflict markers left on disk!)
+    const conflictWtPath = join(wtRoot, 'demo-repo', 'wa_conflict_1')
+    await fx.executor.execute({
+      verb: 'git.worktree.create',
+      repoPath: fx.repoDir,
+      worktreePath: conflictWtPath,
+      branchName: 'feat/conflict-branch',
+      baseRef: 'main',
+    })
+    writeFileSync(join(conflictWtPath, 'app.ts'), 'export const v = "branch-side"\n', 'utf8')
+    await fx.executor.execute({
+      verb: 'git.commit',
+      repoPath: conflictWtPath,
+      message: 'feat: branch side edit',
+      stageAll: true,
+    })
+    writeFileSync(join(fx.repoDir, 'app.ts'), 'export const v = "main-side"\n', 'utf8')
+    await fx.executor.execute({
+      verb: 'git.commit',
+      repoPath: fx.repoDir,
+      message: 'chore: main side edit',
+      stageAll: true,
+    })
+
+    await assert.rejects(
+      () => fx.executor.execute({
+        verb: 'git.merge',
+        repoPath: fx.repoDir,
+        sourceBranch: 'feat/conflict-branch',
+        targetBranch: 'main',
+      }),
+      (err: unknown) => err instanceof ProtocolError && err.code === 'E_WORKTREE_BUSY',
+    )
+    // Main checkout MUST remain clean (aborted merge leaves zero MERGE_HEAD or unmerged files)
+    const afterAbort = await fx.executor.execute({ verb: 'git.status', repoPath: fx.repoDir })
+    assert.equal(afterAbort.verb, 'git.status')
+    assert.equal(afterAbort.dirty, false, 'failed merge must abort cleanly without leaving dirty conflict state')
+  } finally {
+    fx.executor.dispose()
+    fx.cleanup()
+  }
+})
+
+test('Non-Git workspace directory stops upward .git traversal at allowedRepoRoots / forbidden boundary (returns E_VALIDATION, never E_FORBIDDEN)', async () => {
+  const fx = makeTempFixture()
+  try {
+    // Initialize an ancestor `.git` repository OUTSIDE `allowedRepoRoots` (`fx.root` is parent of `fx.workspace`).
+    gitSync(fx.root, ['init', '-b', 'host-parent'])
+    const plainNonGitDir = join(fx.workspace, 'plain-docs-project')
+    mkdirSync(plainNonGitDir, { recursive: true })
+    writeFileSync(join(plainNonGitDir, 'notes.md'), '# Plain folder without git\n', 'utf8')
+
+    // Must report `E_VALIDATION` ("not a git repository") so UI hides fake `⎇ main` pill and falls back to Core `Changes`!
+    await assert.rejects(
+      () => fx.executor.execute({ verb: 'git.branches', repoPath: plainNonGitDir }),
+      (err: unknown) =>
+        err instanceof ProtocolError
+        && err.code === 'E_VALIDATION'
+        && /not a git repository/i.test(err.message),
+    )
+    await assert.rejects(
+      () => fx.executor.execute({ verb: 'git.status', repoPath: plainNonGitDir }),
+      (err: unknown) =>
+        err instanceof ProtocolError
+        && err.code === 'E_VALIDATION'
+        && /not a git repository/i.test(err.message),
+    )
+
+    // Symmetric SSH remote bridge check: non-Git directory inside homeDir when homeDir's parent has a `.git`
+    if (process.platform !== 'win32') {
+      const localShellTransport = {
+        execShell: (cmd: string, opts?: { stdin?: string; timeoutMs?: number }) =>
+          new Promise<{ code: number | null; stdout: string; stderr: string }>((resolveP) => {
+            const child = execFile('/bin/sh', ['-c', cmd], {
+              encoding: 'utf8',
+              timeout: opts?.timeoutMs ?? 15_000,
+              maxBuffer: 4 * 1024 * 1024,
+            }, (err, stdout, stderr) => {
+              const code = err ? (typeof (err as { code?: unknown }).code === 'number' ? Number((err as { code: number }).code) : 1) : 0
+              resolveP({ code, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') })
+            })
+            if (opts?.stdin !== undefined && child.stdin) {
+              child.stdin.write(opts.stdin)
+              child.stdin.end()
+            }
+          }),
+      } as unknown as SshTransport
+      const remoteBridge = createRemoteFsBridge(localShellTransport, fx.homeDir)
+      const remotePlainInForbidden = join(fx.aaHome, 'worktrees', 'plain-non-git', 'wa_plain')
+      mkdirSync(remotePlainInForbidden, { recursive: true })
+      // Even if `~/.anywhereai` itself accidentally had a `.git`, upward traversal stops at forbidden `~/.anywhereai`!
+      gitSync(fx.aaHome, ['init', '-b', 'forbidden-parent'])
+      await assert.rejects(
+        () => remoteBridge.executeDeviceVerb!({ verb: 'git.branches', repoPath: remotePlainInForbidden }),
+        (err: unknown) => err instanceof ProtocolError && err.code === 'E_VALIDATION',
+      )
+    }
+  } finally {
+    fx.executor.dispose()
+    fx.cleanup()
+  }
+})

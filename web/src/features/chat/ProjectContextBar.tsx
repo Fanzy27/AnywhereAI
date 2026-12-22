@@ -200,6 +200,7 @@ export function ProjectContextBar({
   onOpenAcceptance,
   onBackToProjectBot,
   ownershipControl,
+  gitControls,
   todos,
   onOpenTodo,
 }: {
@@ -214,6 +215,7 @@ export function ProjectContextBar({
   onOpenAcceptance?: () => void
   onBackToProjectBot?: (project: ProjectView) => void
   ownershipControl?: ReactNode
+  gitControls?: ReactNode
   todos?: TodoItem[]
   onOpenTodo?: () => void
 }) {
@@ -282,6 +284,7 @@ export function ProjectContextBar({
         </span>
       </div>
       <div className="chat-ctx-right">
+        {gitControls}
         {todos && todos.length > 0 && (
           <SessionTodoPill todos={todos} sessionId={session.id} onOpenTodo={onOpenTodo} go={go} />
         )}

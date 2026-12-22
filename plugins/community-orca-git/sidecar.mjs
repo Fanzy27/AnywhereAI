@@ -60,6 +60,9 @@ function handleToolsCall(params) {
     }
 
     case 'submit_pr_verdict': {
+      if (String(ctx?.callerActor ?? '').startsWith('bot:') && !ctx?.humanDecisionId) {
+        return { ok: false, code: 'E_APPROVAL_REQUIRED', message: 'submit_pr_verdict requires explicit human confirmation (strict_confirm)' }
+      }
       const prNumber = Number(args.prNumber)
       const verdict = String(args.verdict ?? '').toUpperCase()
       if (!Number.isInteger(prNumber) || prNumber < 1 || !['APPROVE', 'REQUEST_CHANGES'].includes(verdict)) {

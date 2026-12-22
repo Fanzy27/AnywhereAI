@@ -23,6 +23,8 @@ export interface DraftSessionOptionsSlotProps {
   cwd?: string
   workspaceHints?: readonly string[]
   disabled?: boolean
+  /** Optional plugin IDs rendered by a specialized compact slot (e.g. GitWorktreeContextBar). */
+  excludePluginIds?: readonly string[]
   value: DraftPluginOptionsMap
   onChange: (next: DraftPluginOptionsMap) => void
 }
@@ -104,6 +106,7 @@ export function DraftSessionOptionsSlot({
   cwd,
   workspaceHints,
   disabled = false,
+  excludePluginIds,
   value,
   onChange,
 }: DraftSessionOptionsSlotProps) {
@@ -113,9 +116,10 @@ export function DraftSessionOptionsSlot({
   const matchingOptions = useMemo(
     () =>
       ui.draftSessionOptions.filter((opt) =>
-        matchesDraftSessionOptionContext(opt, { hasProject, cwd, workspaceHints }),
+        (!excludePluginIds || !excludePluginIds.includes(opt.pluginId))
+        && matchesDraftSessionOptionContext(opt, { hasProject, cwd, workspaceHints }),
       ),
-    [ui.draftSessionOptions, hasProject, cwd, workspaceHints],
+    [ui.draftSessionOptions, excludePluginIds, hasProject, cwd, workspaceHints],
   )
 
   useEffect(() => {

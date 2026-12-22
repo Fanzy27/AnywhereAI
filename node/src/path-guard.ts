@@ -144,14 +144,20 @@ export function canonicalizePath(absPath: string): string {
   }
 }
 
-/** Validate a device path lexically (non-empty, no NUL/newlines, absolute, no `..` traversal). */
+const UNC_OR_DEVICE_PREFIX_RE = /^[\\/]{2}/
+const WIN_DRIVE_ABS_RE = /^[A-Za-z]:[\\/]/
+
+/** Validate a device path lexically (non-empty, no NUL/newlines, no UNC/device namespace, absolute, no `..` traversal). */
 export function assertLexicalPath(
   raw: unknown,
   field = 'path',
-  opts: { allowTilde?: boolean; homeDir?: string } = {},
+  opts: { allowTilde?: boolean; homeDir?: string; platform?: string } = {},
 ): string {
   if (typeof raw !== 'string' || raw === '' || raw.includes('\0') || /[\r\n]/.test(raw)) {
     throw validation(`${field} must be a non-empty path`, { field })
+  }
+  if (UNC_OR_DEVICE_PREFIX_RE.test(raw)) {
+    throw validation(`${field} must not be a UNC or device namespace path`, { field })
   }
   if (raw.split(/[\\/]+/).includes('..')) {
     throw validation(`${field} must not contain '..'`, { field })
@@ -159,7 +165,15 @@ export function assertLexicalPath(
   const expanded = opts.allowTilde && opts.homeDir && (raw === '~' || raw.startsWith('~/') || raw.startsWith('~\\'))
     ? expandTilde(raw, opts.homeDir)
     : raw
-  if (!isAbsolute(expanded)) {
+  if (UNC_OR_DEVICE_PREFIX_RE.test(expanded)) {
+    throw validation(`${field} must not be a UNC or device namespace path`, { field })
+  }
+  const effPlatform = opts.platform ?? process.platform
+  if (effPlatform === 'win32') {
+    if (!WIN_DRIVE_ABS_RE.test(expanded) || expanded.includes('"')) {
+      throw validation(`${field} must be a valid Windows drive-letter absolute path`, { field })
+    }
+  } else if (!isAbsolute(expanded)) {
     throw validation(`${field} must be an absolute path`, { field })
   }
   if (expanded.split(/[\\/]+/).includes('..')) {

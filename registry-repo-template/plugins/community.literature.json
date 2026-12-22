@@ -8,7 +8,7 @@
   "trustTier": "verified",
   "capabilityTier": "high_risk_human_gate",
   "categories": ["research", "knowledge"],
-  "tags": ["pdf", "papers", "citations", "research", "companion"],
+  "tags": ["pdf", "papers", "citations", "research", "zotero"],
   "maintainers": [
     {
       "github": "Fanzy27",
@@ -26,27 +26,27 @@
   },
   "localization": {
     "zh": {
-      "name": "文献伴读与引文库",
-      "summary": "单点论文库、HTTP 206 流式 PDF 1:1 伴读分屏、paper:// 深链跳转与 Selection↔Reveal 双向批注。"
+      "name": "文献管理",
+      "summary": "左侧栏轻量 Zotero 文献工作台：依托文档库多端同步，支持 PDF 高亮/划线/批注、论文专属文档、跨库 AI 会话与 paper:// 页码深链。"
     },
     "en": {
-      "name": "Literature Reader & Citations",
-      "summary": "Hub-singleton paper library, HTTP 206 streaming PDF 1:1 companion viewer, paper:// deep links, and Selection↔Reveal highlights."
+      "name": "Literature Manager",
+      "summary": "Lightweight Zotero-style sidebar workbench backed by Docs Vault sync: PDF highlights/notes, dedicated paper docs, library AI chat, and paper:// page deep links."
     }
   },
-  "latestVersion": "1.0.0",
+  "latestVersion": "2.0.0",
   "versions": [
     {
-      "version": "1.0.0",
+      "version": "2.0.0",
       "pluginApiVersion": "1.0",
       "engines": {
         "anywhereai": ">=0.2.0",
         "protocolFeatures": ["plugins.v1", "bot.templates.v1"]
       },
-      "assetUrl": "https://github.com/Fanzy27/anywhereai-plugin-literature/releases/download/v1.0.0/lit-1.0.0.aaplug",
+      "assetUrl": "https://github.com/Fanzy27/anywhereai-plugin-literature/releases/download/v2.0.0/lit-2.0.0.aaplug",
       "assetSha256": "7a1e5c9d3b8f20468a0c2e4f6a8b0c2d4e6f8a0b2c4d6e8f0a1b2c3d4e5f6a7b",
       "manifestSha256": "2b4d6f8a0c2e4f6a8b0c2d4e6f8a0b2c4d6e8f0a1b2c3d4e5f6a7b8c9d0e1f2a",
-      "releaseTag": "v1.0.0",
+      "releaseTag": "v2.0.0",
       "releaseAuthorUserId": 41234567,
       "publishedAt": "2026-12-21T00:00:00Z",
       "reviewed": true

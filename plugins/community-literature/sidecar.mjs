@@ -1,14 +1,37 @@
 #!/usr/bin/env node
 /**
- * Out-of-process stdio JSON-RPC 2.0 Sidecar for `community.literature` v1.0.0.
+ * Out-of-process stdio JSON-RPC 2.0 Sidecar for `community.literature` v2.0.0.
  * Zero external npm dependencies; runs in an isolated child process with sanitized env.
+ * Handles MCP tools (`search_papers`, `read_section`, `add_annotation`, `extract_citation`, `compare_papers`),
+ * HTTP plugin routes (`library`, `papers/*`, `import/resolve`), and symmetric data migration.
  */
 import { createInterface } from 'node:readline'
 
 const PLUGIN_ID = 'community.literature'
-const PLUGIN_VERSION = '1.0.0'
+const PLUGIN_VERSION = '2.0.0'
 
 const papers = new Map([
+  [
+    'chord-2025',
+    {
+      id: 'chord-2025',
+      title: 'On-Policy RL Meets Off-Policy Experts: Harmonizing Supervised Fine-Tuning and Reinforcement Learning via Dynamic Weighting',
+      authors: 'Wenhao Zhang, Yuexiang Xie, Yuchang Sun, Yanxi Chen, Guoyin Wang, Yaliang Li, Bolin Ding, Jingren Zhou',
+      year: '2025',
+      venue: 'arXiv 2025',
+      arxiv: '2508.11408',
+      folder: 'RL & Post-Training',
+      pageCount: 4,
+      blobId: null,
+      abstract: 'We propose CHORD (Controlling Harmonization of Off-policy and On-policy RL via Dynamic Weighting), unifying off-policy SFT and on-policy RL via holistic step-level weighting (CHORD-μ) and granular token-level weighting (CHORD-φ = p_t(1 - p_t)).',
+      pages: {
+        1: 'Post-training of Large Language Models typically relies on Supervised Fine-Tuning (SFT) over off-policy expert demonstrations and on-policy RL such as PPO or GRPO.',
+        2: 'Rather than executing SFT and RL as disjoint sequential phases, CHORD embeds off-policy SFT directly inside the on-policy RL loop via a dynamic coefficient μ: L_CHORD = (1 - μ) L_RL + μ L_SFT.',
+        3: 'At the token level, CHORD-φ modulates each off-policy expert token gradient by φ(y_t*, π_θ) = p_t · (1 - p_t), concentrating learning capacity on uncertain decision boundaries.',
+        4: 'Across mathematical reasoning and complex alignment benchmarks, CHORD consistently outperforms sequential SFT -> RL pipelines and static multi-task mixing.',
+      },
+    },
+  ],
   [
     'attention-is-all-you-need',
     {
@@ -17,6 +40,8 @@ const papers = new Map([
       authors: 'Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit et al.',
       year: '2017',
       venue: 'NeurIPS 2017',
+      arxiv: '1706.03762',
+      folder: 'Attention',
       pageCount: 15,
       blobId: null,
       abstract: 'We propose a new simple network architecture, the Transformer, based solely on attention mechanisms, dispensing with recurrence and convolutions entirely.',
@@ -66,6 +91,224 @@ function sanitizeRect(raw) {
   return undefined
 }
 
+function slugifyPaperId(raw) {
+  const clean = String(raw ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 80)
+  return clean || `paper-${Date.now().toString(36)}`
+}
+
+function parseSimpleBibtex(raw) {
+  const m = /@\w+\s*\{\s*([^,\s]+)\s*,([\s\S]*)\}\s*$/.exec(raw.trim())
+  if (!m) return null
+  const fields = {}
+  const body = m[2] || ''
+  const fieldRe = /(\w+)\s*=\s*(?:\{((?:[^{}]|\{[^{}]*\})*)\}|"([^"]*)"|(\d+))/g
+  let fm
+  while ((fm = fieldRe.exec(body)) !== null) {
+    fields[fm[1].toLowerCase()] = (fm[2] ?? fm[3] ?? fm[4] ?? '').replace(/\s+/g, ' ').trim()
+  }
+  if (!fields.title) return null
+  return {
+    id: slugifyPaperId(m[1]),
+    title: fields.title,
+    authors: fields.author || 'Unknown Authors',
+    year: fields.year || String(new Date().getFullYear()),
+    venue: fields.booktitle || fields.journal || (fields.eprint ? `arXiv ${fields.year || ''}`.trim() : 'Preprint'),
+    arxiv: fields.eprint || undefined,
+    doi: fields.doi || undefined,
+    abstract: fields.abstract || `Imported from BibTeX entry "${m[1]}".`,
+  }
+}
+
+const MAX_REMOTE_FETCH_BYTES = 1_048_576
+
+function decodeXmlEntities(raw) {
+  return String(raw ?? '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_m, code) => {
+      const n = Number.parseInt(code, 10)
+      return Number.isFinite(n) && n >= 32 && n <= 0x10ffff ? String.fromCodePoint(n) : ''
+    })
+}
+
+async function readBoundedResponseText(res, maxBytes = MAX_REMOTE_FETCH_BYTES) {
+  const cl = Number(res.headers.get('content-length') ?? 0)
+  if (Number.isFinite(cl) && cl > maxBytes) {
+    throw new Error('Upstream response exceeded size cap')
+  }
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const text = await res.text()
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) throw new Error('Upstream response exceeded size cap')
+    return text
+  }
+  const reader = res.body.getReader()
+  const chunks = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new Error('Upstream response exceeded size cap')
+      }
+      chunks.push(Buffer.from(value))
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  return Buffer.concat(chunks, total).toString('utf8')
+}
+
+async function resolveExternalIdentifier(rawInput) {
+  const text = String(rawInput ?? '').trim()
+  if (!text) return { ok: false, code: 'E_INVALID_IDENTIFIER', message: 'Input is empty' }
+  if (!text.startsWith('@') && /\.(docx?|pptx?|xlsx?|zip|rar|7z|png|jpe?g|gif|webp|mp4|mov|mp3|wav|exe|dmg|app|sh|txt|csv)$/i.test(text)) {
+    return {
+      ok: false,
+      code: 'E_UNSUPPORTED_FORMAT',
+      message: `Unsupported format "${text}". Supported inputs: PDF, BibTeX (.bib / @article{...}), arXiv ID/URL, and DOI.`,
+    }
+  }
+  if (text.startsWith('@')) {
+    const bib = parseSimpleBibtex(text)
+    if (!bib) return { ok: false, code: 'E_UNSUPPORTED_FORMAT', message: 'Invalid BibTeX entry' }
+    return { ok: true, paper: bib }
+  }
+  const cleanArxiv = text
+    .replace(/^https?:\/\/(?:www\.)?arxiv\.org\/(?:abs|pdf)\//i, '')
+    .replace(/^arXiv:/i, '')
+    .replace(/\.pdf$/i, '')
+    .replace(/v\d+$/i, '')
+    .trim()
+  if (/^\d{4}\.\d{4,5}$/.test(cleanArxiv)) {
+    const ac = new AbortController()
+    const timer = setTimeout(() => ac.abort(), 8000)
+    try {
+      const res = await fetch(`https://export.arxiv.org/api/query?id_list=${encodeURIComponent(cleanArxiv)}`, {
+        signal: ac.signal,
+        redirect: 'error',
+      })
+      if (res.ok) {
+        const xml = await readBoundedResponseText(res)
+        const entryMatch = /<entry>([\s\S]*?)<\/entry>/.exec(xml)
+        if (entryMatch) {
+          const entry = entryMatch[1]
+          const tag = (name) => {
+            const r = new RegExp(`<${name}[^>]*>([\\s\\S]*?)<\\/${name}>`).exec(entry)
+            return r ? decodeXmlEntities(r[1]).replace(/\s+/g, ' ').trim() : ''
+          }
+          const title = tag('title')
+          const summary = tag('summary')
+          const published = tag('published')
+          const year = /^\d{4}/.exec(published)?.[0] || String(new Date().getFullYear())
+          const authorMatches = [...entry.matchAll(/<author>\s*<name>([\s\S]*?)<\/name>/g)].map((a) => decodeXmlEntities(a[1]).trim())
+          if (title) {
+            return {
+              ok: true,
+              paper: {
+                id: slugifyPaperId(`arxiv-${cleanArxiv}`),
+                title,
+                authors: authorMatches.join(', ') || 'arXiv Authors',
+                year,
+                venue: `arXiv ${year}`,
+                arxiv: cleanArxiv,
+                abstract: summary || `arXiv:${cleanArxiv}`,
+              },
+            }
+          }
+        }
+      }
+    } catch {
+      // Offline or rate-limited environment: fall back cleanly to valid identifier stub
+    } finally {
+      clearTimeout(timer)
+    }
+    return {
+      ok: true,
+      paper: {
+        id: slugifyPaperId(`arxiv-${cleanArxiv}`),
+        title: `arXiv:${cleanArxiv}`,
+        authors: 'arXiv Authors',
+        year: '20' + cleanArxiv.slice(0, 2),
+        venue: `arXiv 20${cleanArxiv.slice(0, 2)}`,
+        arxiv: cleanArxiv,
+        abstract: `Imported from arXiv identifier ${cleanArxiv}.`,
+      },
+    }
+  }
+  const cleanDoi = text.replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '').replace(/^doi:/i, '').trim()
+  if (/^10\.\d{4,9}\/[^\s]+$/.test(cleanDoi)) {
+    const ac = new AbortController()
+    const timer = setTimeout(() => ac.abort(), 8000)
+    try {
+      const res = await fetch(`https://api.crossref.org/works/${encodeURIComponent(cleanDoi)}`, {
+        signal: ac.signal,
+        redirect: 'error',
+      })
+      if (res.ok) {
+        const rawJson = await readBoundedResponseText(res)
+        const json = JSON.parse(rawJson)
+        const msg = json?.message
+        const title = Array.isArray(msg?.title) ? decodeXmlEntities(String(msg.title[0] || '')).trim() : ''
+        const authors = Array.isArray(msg?.author)
+          ? msg.author.map((a) => [a.given, a.family].filter(Boolean).join(' ')).filter(Boolean).map(decodeXmlEntities).join(', ')
+          : ''
+        const year = String(msg?.issued?.['date-parts']?.[0]?.[0] || new Date().getFullYear())
+        const venue = Array.isArray(msg?.['container-title']) && msg['container-title'][0]
+          ? `${decodeXmlEntities(msg['container-title'][0])} ${year}`
+          : `DOI ${year}`
+        if (title) {
+          return {
+            ok: true,
+            paper: {
+              id: slugifyPaperId(cleanDoi),
+              title,
+              authors: authors || 'Unknown Authors',
+              year,
+              venue,
+              doi: cleanDoi,
+              abstract: typeof msg?.abstract === 'string'
+                ? decodeXmlEntities(msg.abstract.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim()
+                : `DOI: ${cleanDoi}`,
+            },
+          }
+        }
+      }
+    } catch {
+      // Offline fallback
+    } finally {
+      clearTimeout(timer)
+    }
+    return {
+      ok: true,
+      paper: {
+        id: slugifyPaperId(cleanDoi),
+        title: `DOI ${cleanDoi}`,
+        authors: 'Research Authors',
+        year: String(new Date().getFullYear()),
+        venue: 'DOI Publication',
+        doi: cleanDoi,
+        abstract: `Imported from DOI ${cleanDoi}.`,
+      },
+    }
+  }
+  return {
+    ok: false,
+    code: 'E_INVALID_IDENTIFIER',
+    message: `Unsupported input "${text.slice(0, 80)}". Provide a PDF file, arXiv ID/URL, DOI, or BibTeX entry.`,
+  }
+}
+
 function handleToolsCall(params) {
   const ctx = (params?._verifiedContext && typeof params._verifiedContext === 'object') ? params._verifiedContext : {}
   if (ctx.sessionPrivacy === 'sensitive') {
@@ -80,7 +323,7 @@ function handleToolsCall(params) {
       if (!q || q.length > 500) return { ok: false, code: 'E_VALIDATION', message: 'query is required (<= 500 chars)' }
       const limit = Math.min(50, Math.max(1, Number(args.limit) || 10))
       const hits = [...papers.values()]
-        .filter((p) => `${p.title} ${p.authors} ${p.venue} ${p.abstract}`.toLowerCase().includes(q))
+        .filter((p) => `${p.title} ${p.authors} ${p.venue} ${p.abstract} ${p.folder ?? ''}`.toLowerCase().includes(q))
         .slice(0, limit)
       return {
         ok: true,
@@ -102,7 +345,7 @@ function handleToolsCall(params) {
       const paper = papers.get(String(args.paperId ?? ''))
       if (!paper) return { ok: false, code: 'E_NOT_FOUND', message: 'paper not found' }
       const page = clampPage(args.page)
-      const excerpt = paper.pages[page] ?? paper.abstract
+      const excerpt = paper.pages?.[page] ?? paper.abstract
       return {
         ok: true,
         paperId: paper.id,
@@ -134,6 +377,8 @@ function handleToolsCall(params) {
         page,
         pageLabel: `p.${page}`,
         citationLabel: `${paper.title} (p.${page})`,
+        kind: args.kind === 'underline' ? 'underline' : 'highlight',
+        color: ['yellow', 'green', 'blue', 'ul'].includes(args.color) ? args.color : 'yellow',
         quote,
         note: String(args.note ?? '').slice(0, 4000),
         ...(rect ? { rect } : {}),
@@ -170,36 +415,114 @@ function handleToolsCall(params) {
         ],
       }
     }
+    case 'compare_papers': {
+      const ids = Array.isArray(args.paperIds) ? args.paperIds.map((x) => String(x)).slice(0, 8) : []
+      const matched = ids.map((id) => papers.get(id)).filter(Boolean)
+      if (matched.length < 2) return { ok: false, code: 'E_VALIDATION', message: 'at least 2 valid paperIds are required' }
+      const lines = matched.map((p) => `- ${p.title} (${p.venue}): ${p.abstract}`)
+      return {
+        ok: true,
+        papers: matched,
+        contentParts: [
+          { type: 'text', text: `Comparison (${args.focus ? String(args.focus) : 'overview'}):\n${lines.join('\n')}` },
+          ...matched.map((p) => ({
+            type: 'citation',
+            scheme: 'paper',
+            resourceId: p.id,
+            label: `${p.title} (${p.year})`,
+            quote: p.abstract,
+            locator: { page: 1 },
+          })),
+        ],
+      }
+    }
     default:
       return { ok: false, code: 'E_TOOL_NOT_DECLARED', message: `unknown sidecar tool "${name}"` }
   }
 }
 
-function handleHttp(params) {
+async function handleHttp(params) {
   const ctx = (params?._verifiedContext && typeof params._verifiedContext === 'object') ? params._verifiedContext : {}
   if (ctx.sessionPrivacy === 'sensitive') {
     return { ok: false, code: 'E_FORBIDDEN', message: 'community.literature is blocked in sensitive sessions' }
   }
   const method = String(params?.method ?? 'GET').toUpperCase()
   const path = String(params?.path ?? '').replace(/^\/+/, '')
+  const body = (params?.body && typeof params.body === 'object' && !Array.isArray(params.body)) ? params.body : {}
+
   if (method === 'GET' && path === 'library') {
     const list = [...papers.values()]
     return {
       paperCount: String(list.length),
       annotationCount: String(annotations.length),
       papers: list,
+      annotations,
     }
   }
+  if (method === 'POST' && path === 'import/resolve') {
+    return resolveExternalIdentifier(body.input)
+  }
+  if (method === 'POST' && path === 'papers') {
+    const title = typeof body.title === 'string' ? body.title.trim() : ''
+    if (!title) return { ok: false, code: 'E_VALIDATION', message: 'title is required' }
+    const id = slugifyPaperId(typeof body.id === 'string' && body.id.trim() ? body.id : title)
+    const rec = {
+      id,
+      title: title.slice(0, 500),
+      authors: typeof body.authors === 'string' && body.authors.trim() ? body.authors.trim().slice(0, 500) : 'Unknown Authors',
+      year: String(body.year ?? new Date().getFullYear()).slice(0, 16),
+      venue: typeof body.venue === 'string' && body.venue.trim() ? body.venue.trim().slice(0, 160) : 'Preprint',
+      ...(typeof body.arxiv === 'string' && body.arxiv.trim() ? { arxiv: body.arxiv.trim().slice(0, 64) } : {}),
+      folder: typeof body.folder === 'string' && body.folder.trim() ? body.folder.trim().slice(0, 120) : 'RL & Post-Training',
+      pageCount: Math.max(1, Math.min(10000, Math.floor(Number(body.pageCount) || 1))),
+      blobId: typeof body.blobId === 'string' ? body.blobId : null,
+      abstract: typeof body.abstract === 'string' ? body.abstract.slice(0, 8000) : '',
+      pages: (body.pages && typeof body.pages === 'object' && !Array.isArray(body.pages)) ? body.pages : {},
+    }
+    papers.set(id, rec)
+    return { ok: true, paper: rec }
+  }
   const mPaper = /^papers\/([^/]+)$/.exec(path)
-  if (method === 'GET' && mPaper) {
+  if (mPaper) {
     const paperId = decodeSegment(mPaper[1])
     if (!paperId) return { ok: false, code: 'E_VALIDATION', message: 'invalid paperId' }
     const paper = papers.get(paperId)
     if (!paper) return { ok: false, code: 'E_NOT_FOUND', message: 'paper not found' }
-    return {
-      paper,
-      annotations: annotations.filter((a) => a.paperId === paper.id),
+    if (method === 'GET') {
+      return {
+        paper,
+        annotations: annotations.filter((a) => a.paperId === paper.id),
+      }
     }
+    if (method === 'PATCH') {
+      if (typeof body.folder === 'string' && body.folder.trim()) paper.folder = body.folder.trim().slice(0, 120)
+      if (typeof body.title === 'string' && body.title.trim()) paper.title = body.title.trim().slice(0, 500)
+      if (typeof body.abstract === 'string') paper.abstract = body.abstract.slice(0, 8000)
+      return { ok: true, paper }
+    }
+    if (method === 'DELETE') {
+      papers.delete(paperId)
+      for (let i = annotations.length - 1; i >= 0; i--) {
+        if (annotations[i].paperId === paperId) annotations.splice(i, 1)
+      }
+      return { ok: true, deleted: paperId }
+    }
+  }
+  const mAnns = /^papers\/([^/]+)\/annotations$/.exec(path)
+  if (method === 'POST' && mAnns) {
+    const paperId = decodeSegment(mAnns[1])
+    if (!paperId) return { ok: false, code: 'E_VALIDATION', message: 'invalid paperId' }
+    return handleToolsCall({ name: 'add_annotation', arguments: { ...body, paperId }, _verifiedContext: ctx })
+  }
+  const mAnnDel = /^papers\/([^/]+)\/annotations\/([^/]+)$/.exec(path)
+  if (method === 'DELETE' && mAnnDel) {
+    const paperId = decodeSegment(mAnnDel[1])
+    const annId = decodeSegment(mAnnDel[2])
+    if (!paperId || !annId) return { ok: false, code: 'E_VALIDATION', message: 'invalid id' }
+    const idx = annotations.findIndex((a) => a.paperId === paperId && a.id === annId)
+    if (idx < 0) return { ok: false, code: 'E_NOT_FOUND', message: 'annotation not found' }
+    annotations.splice(idx, 1)
+    return { ok: true, deleted: annId }
   }
   const mPreview = /^papers\/([^/]+)\/preview$/.exec(path)
   if (method === 'GET' && mPreview) {
@@ -241,9 +564,7 @@ function handleMigrationImport(params) {
       papers.clear()
       annotations.length = 0
     }
-    for (const p of inPapers) {
-      papers.set(p.id, { ...p })
-    }
+    for (const p of inPapers) papers.set(p.id, { ...p })
     const annById = new Map(annotations.map((a) => [a.id, a]))
     for (const a of inAnns) annById.set(a.id, { ...a })
     annotations.length = 0
@@ -276,60 +597,50 @@ rl.on('line', (raw) => {
   const id = msg?.id
   if (id === undefined || id === null) return
   const method = String(msg?.method ?? '')
-  try {
-    switch (method) {
-      case 'initialize':
-        writeJson({
-          jsonrpc: '2.0',
-          id,
-          result: {
+  Promise.resolve()
+    .then(async () => {
+      switch (method) {
+        case 'initialize':
+          return {
             protocolVersion: '2025-11-25',
             capabilities: { tools: { listChanged: false } },
             serverInfo: { name: PLUGIN_ID, version: PLUGIN_VERSION },
-          },
-        })
-        return
-      case 'ping':
-        writeJson({ jsonrpc: '2.0', id, result: { ok: true, pluginId: PLUGIN_ID, version: PLUGIN_VERSION } })
-        return
-      case 'tools/list':
-        writeJson({
-          jsonrpc: '2.0',
-          id,
-          result: {
+          }
+        case 'ping':
+          return { ok: true, pluginId: PLUGIN_ID, version: PLUGIN_VERSION }
+        case 'tools/list':
+          return {
             tools: [
               { name: 'search_papers', description: 'Search indexed research papers' },
               { name: 'read_section', description: 'Read a page or section of a paper' },
-              { name: 'add_annotation', description: 'Add a page/rect highlight annotation' },
+              { name: 'add_annotation', description: 'Add a highlight/underline/note annotation' },
               { name: 'extract_citation', description: 'Extract formatted citation' },
+              { name: 'compare_papers', description: 'Compare multiple papers side-by-side' },
             ],
-          },
-        })
-        return
-      case 'tools/call':
-        writeJson({ jsonrpc: '2.0', id, result: handleToolsCall(msg.params) })
-        return
-      case 'http.handle':
-        writeJson({ jsonrpc: '2.0', id, result: handleHttp(msg.params) })
-        return
-      case 'migration.export':
-        writeJson({ jsonrpc: '2.0', id, result: handleMigrationExport() })
-        return
-      case 'migration.import':
-        writeJson({ jsonrpc: '2.0', id, result: handleMigrationImport(msg.params) })
-        return
-      case 'migration.fullResync':
-        writeJson({ jsonrpc: '2.0', id, result: handleMigrationFullResync() })
-        return
-      default:
-        writeJson({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } })
-        return
-    }
-  } catch (err) {
-    writeJson({
-      jsonrpc: '2.0',
-      id,
-      error: { code: -32603, message: err instanceof Error ? err.message : String(err) },
+          }
+        case 'tools/call':
+          return handleToolsCall(msg.params)
+        case 'http.handle':
+          return await handleHttp(msg.params)
+        case 'migration.export':
+          return handleMigrationExport()
+        case 'migration.import':
+          return handleMigrationImport(msg.params)
+        case 'migration.fullResync':
+          return handleMigrationFullResync()
+        default:
+          throw Object.assign(new Error(`Method not found: ${method}`), { rpcCode: -32601 })
+      }
     })
-  }
+    .then((result) => writeJson({ jsonrpc: '2.0', id, result }))
+    .catch((err) => {
+      writeJson({
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code: typeof err?.rpcCode === 'number' ? err.rpcCode : -32603,
+          message: err instanceof Error ? err.message : String(err),
+        },
+      })
+    })
 })

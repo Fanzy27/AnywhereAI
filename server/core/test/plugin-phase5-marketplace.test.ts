@@ -1709,12 +1709,361 @@ describe('0.2.0 Phase 5: Serverless Marketplace, Merkle/Ed25519, Triple-ID, Kill
         assert.equal(confirmWsRes.body.placement.meta.awaitingLocalExecConfirmation, false)
         const readyAfterConfirm = await env.core.sidecars.assertPlacementReady('community.local-ws-gate')
         assert.ok(readyAfterConfirm.localExecConfirmedAt)
+
+        // 5h. Regression: confirming a `device-workspace` community_local plugin in staged `server-unit` mode
+        //     MUST survive `uninstall(keep_data) -> reinstall` AND `AA_PLUGIN_DEV_DIRS` reload without escalating
+        //     to `device-workspace` or throwing `E_APPROVAL_REQUIRED`!
+        const keepUninstRes = await env.http('POST', '/api/v1/plugins/community.local-ws-gate/uninstall', {
+          body: { mode: 'keep_data' },
+        })
+        assert.equal(keepUninstRes.status, 200)
+        const reinstallRes = await env.http('POST', '/api/v1/plugins/marketplace/sideload/archive', {
+          body: { archiveBase64: localWsArchive.toString('base64'), confirmUntrusted: true },
+        })
+        assert.equal(reinstallRes.status, 201, 'Reinstalling a server-unit confirmed device-workspace plugin must succeed')
+        const placementAfterReinstall = await env.core.sidecars.getPlacement('community.local-ws-gate')
+        assert.equal(placementAfterReinstall?.placementMode, 'server-unit')
+        assert.ok(placementAfterReinstall?.localExecConfirmedAt)
+        assert.equal(placementAfterReinstall?.meta['awaitingLocalExecConfirmation'], false)
+        const readyAfterReinstall = await env.core.sidecars.assertPlacementReady('community.local-ws-gate')
+        assert.equal(readyAfterReinstall.placementMode, 'server-unit')
+
+        // Same invariant on `AA_PLUGIN_DEV_DIRS` reload (`loadDevPluginsFromDirs`)
+        const devReloadDir = join(workDir, 'dev-reload-ws')
+        mkdirSync(devReloadDir, { recursive: true })
+        writeFileSync(join(devReloadDir, 'manifest.json'), JSON.stringify(localWsManifest, null, 2))
+        const { loadDevPluginsFromDirs } = await import('../src/kernel/plugins/dev-loader.ts')
+        const devReloadRes = await loadDevPluginsFromDirs({
+          rawDirs: devReloadDir,
+          plugins: env.core.plugins,
+          sidecars: env.core.sidecars,
+        })
+        assert.equal(devReloadRes.errors.length, 0, `dev reload should succeed: ${JSON.stringify(devReloadRes.errors)}`)
+        assert.equal(devReloadRes.loaded.length, 1)
+        const placementAfterDevReload = await env.core.sidecars.getPlacement('community.local-ws-gate')
+        assert.equal(placementAfterDevReload?.placementMode, 'server-unit')
+        assert.ok(placementAfterDevReload?.localExecConfirmedAt)
+        assert.equal(placementAfterDevReload?.meta['awaitingLocalExecConfirmation'], false)
+
+        // Meanwhile, an UNCONFIRMED `device-workspace` plugin reloaded via dev dirs MUST stay fail-closed!
+        const unconfirmedWsManifest = makeSamplePluginManifest({
+          id: 'community.local-ws-unconfirmed',
+          slug: 'locwsu',
+          runtime: {
+            core: {
+              kind: 'out-of-proc-sidecar',
+              stateScope: 'device_workspace',
+              defaultPlacement: 'device-workspace',
+              transport: 'stdio',
+              command: process.execPath,
+              args: ['-e', 'process.exit(0)'],
+            },
+            web: { tier: 'sdui' },
+          },
+          contributes: {},
+        })
+        const devUnconfDir = join(workDir, 'dev-reload-unconf')
+        mkdirSync(devUnconfDir, { recursive: true })
+        writeFileSync(join(devUnconfDir, 'manifest.json'), JSON.stringify(unconfirmedWsManifest, null, 2))
+        const devUnconfRes = await loadDevPluginsFromDirs({
+          rawDirs: devUnconfDir,
+          plugins: env.core.plugins,
+          sidecars: env.core.sidecars,
+        })
+        assert.equal(devUnconfRes.errors.length, 0)
+        await assert.rejects(
+          () => env.core.sidecars.assertPlacementReady('community.local-ws-unconfirmed'),
+          (err: unknown) => (err as { code?: string })?.code === 'E_APPROVAL_REQUIRED',
+          'Unconfirmed dev-loaded device-workspace plugin must stay fail-closed',
+        )
       } finally {
         await env.close()
         await mockSumSrv.close()
       }
     } finally {
       rmSync(workDir, { recursive: true, force: true })
+    }
+  })
+
+  test('6. A+C Store contract: presentation, quickSettings, curated bundles & required dependency cascade guard', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'aa-p5-ac-'))
+    const env = await makeEnv(
+      { AA_DATA_DIR: dataDir },
+      { hostVersion: '0.2.0', allowLoopbackPluginRegistry: true, startRevocationPoller: false },
+    )
+    try {
+      // 6a. `GET /api/v1/plugins` exposes `ui.quickSettings` and tracks `configToggleKey` live
+      const list1 = await env.http('GET', '/api/v1/plugins')
+      assert.equal(list1.status, 200)
+      const qs1 = (list1.body.ui?.quickSettings ?? []) as Array<{ pluginId: string; id: string; kind: string; toggleValue?: boolean }>
+      assert.ok(qs1.some((q) => q.pluginId === 'anywhere.sources' && q.id === 'sources'))
+      assert.ok(qs1.some((q) => q.pluginId === 'anywhere.reports' && q.id === 'daily-digest' && q.kind === 'toggle'))
+
+      const cfgRes = await env.http('PATCH', '/api/v1/plugins/anywhere.reports/config', {
+        body: { dailyEnabled: true },
+      })
+      assert.equal(cfgRes.status, 200)
+      const list2 = await env.http('GET', '/api/v1/plugins')
+      const reportQs = (list2.body.ui?.quickSettings ?? []).find(
+        (q: { pluginId: string; id: string }) => q.pluginId === 'anywhere.reports' && q.id === 'daily-digest',
+      )
+      assert.equal(reportQs?.toggleValue, true)
+
+      // 6b. Discover returns curated bundles & dependency metadata
+      const disc = await env.http('GET', '/api/v1/plugins/marketplace/discover')
+      assert.equal(disc.status, 200)
+      assert.ok(Array.isArray(disc.body.bundles) && disc.body.bundles.length >= 4)
+      const docsItem = disc.body.items.find((i: { id: string }) => i.id === 'anywhere.docs')
+      assert.ok(docsItem?.manifest?.presentation?.tagline)
+      assert.ok(Array.isArray(docsItem?.dependencies?.recommended))
+
+      // 6c. Required dependency conflict protection + cascade disable
+      const depManifest = makeSamplePluginManifest({
+        id: 'community.docs-companion',
+        slug: 'doccomp',
+        dependencies: { required: ['anywhere.docs'] },
+        runtime: { core: { kind: 'none' }, web: { tier: 'sdui' } },
+        contributes: {},
+      })
+      await env.core.plugins.installPlugin({
+        manifest: depManifest,
+        trustTier: 'community_local',
+        enabled: true,
+      })
+      const blockedDisable = await env.http('POST', '/api/v1/plugins/anywhere.docs/disable', { body: {} })
+      assert.equal(blockedDisable.status, 409)
+      assert.equal(blockedDisable.body.error?.code, 'E_CONFLICT')
+
+      const cascadeDisable = await env.http('POST', '/api/v1/plugins/anywhere.docs/disable', {
+        body: { cascade: true },
+      })
+      assert.equal(cascadeDisable.status, 200)
+      assert.equal(env.core.plugins.isEnabled('anywhere.docs'), false)
+      assert.equal(env.core.plugins.isEnabled('community.docs-companion'), false)
+
+      // 6d. Applying curated personal bundle re-enables all 5 official built-ins
+      const applyRes = await env.http('POST', '/api/v1/plugins/marketplace/bundles/anywhere-personal-suite/apply', {
+        body: { confirmRisk: true },
+      })
+      assert.equal(applyRes.status, 200)
+      assert.equal(env.core.plugins.isEnabled('anywhere.docs'), true)
+      assert.equal(env.core.plugins.isEnabled('anywhere.daily'), true)
+    } finally {
+      await env.close()
+      rmSync(dataDir, { recursive: true, force: true })
+    }
+  })
+
+  test('7. Carbon review hardening: cycle guards, dependency risk preview/gate, purged/missing-dep enable guards, schema validation, daily-digest SSOT sync & 0-plugin snapshot', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'aa-p5-hardening-'))
+    const env = await makeEnv(
+      { AA_DATA_DIR: dataDir },
+      { hostVersion: '0.2.0', allowLoopbackPluginRegistry: true, startRevocationPoller: false },
+    )
+    try {
+      // 7a. P0-3: Cycle detection on installPlugin returns 409 E_CONFLICT reason='dependency_cycle'
+      const alphaManifest = makeSamplePluginManifest({
+        id: 'community.cycle-alpha',
+        slug: 'cyca',
+        dependencies: { required: ['community.cycle-beta'] },
+        runtime: { core: { kind: 'none' }, web: { tier: 'sdui' } },
+        contributes: {},
+      })
+      const betaManifest = makeSamplePluginManifest({
+        id: 'community.cycle-beta',
+        slug: 'cycb',
+        dependencies: { required: ['community.cycle-alpha'] },
+        runtime: { core: { kind: 'none' }, web: { tier: 'sdui' } },
+        contributes: {},
+      })
+      await env.core.plugins.installPlugin({ manifest: alphaManifest, trustTier: 'community_local', enabled: false })
+      await assert.rejects(
+        () => env.core.plugins.installPlugin({ manifest: betaManifest, trustTier: 'community_local', enabled: false }),
+        (err: unknown) => {
+          const e = err as { code?: string; details?: { reason?: string } }
+          return e.code === 'E_CONFLICT' && e.details?.reason === 'dependency_cycle'
+        },
+        'Installing a cyclic dependency must fail with E_CONFLICT dependency_cycle',
+      )
+
+      // Even if a cyclic dependency is forced into DB rows directly, cascade disable & uninstall must NOT stack-overflow!
+      const now = Date.now()
+      await env.core.db.query(
+        `INSERT INTO installed_plugins (plugin_id, slug, version, trust_tier, runtime_kind, enabled, installed_at, updated_at, config_json, data_state, manifest_json)
+         VALUES ('community.cycle-beta','cycb','1.0.0','community_local','none',TRUE,$1,$1,'{}'::jsonb,'active',$2::jsonb)`,
+        [now, JSON.stringify(betaManifest)],
+      )
+      await env.core.db.query(
+        `UPDATE installed_plugins SET enabled = TRUE WHERE plugin_id = 'community.cycle-alpha'`,
+      )
+      await env.core.plugins.bootstrap()
+      const casDis = await env.http('POST', '/api/v1/plugins/community.cycle-alpha/disable', { body: { cascade: true } })
+      assert.equal(casDis.status, 200, 'Cascade disable on mutual cycle must succeed without stack overflow')
+      assert.equal(env.core.plugins.isEnabled('community.cycle-alpha'), false)
+      assert.equal(env.core.plugins.isEnabled('community.cycle-beta'), false)
+
+      // Clean up cycle fixtures via purge uninstall
+      await env.core.plugins.uninstall('community.cycle-alpha', { mode: 'purge', cascade: true })
+      await env.core.plugins.uninstall('community.cycle-beta', { mode: 'purge', cascade: true })
+
+      // 7b. P1-2: enable() blocks purged plugin (409) & blocks missing required dependencies (409), supports enableDependencies: true
+      const purgedEnable = await env.http('POST', '/api/v1/plugins/community.cycle-alpha/enable', { body: {} })
+      assert.equal(purgedEnable.status, 409)
+      assert.equal(purgedEnable.body.error?.code, 'E_CONFLICT')
+
+      const baseDep = makeSamplePluginManifest({
+        id: 'community.dep-base',
+        slug: 'depbase',
+        runtime: { core: { kind: 'none' }, web: { tier: 'sdui' } },
+        contributes: {},
+      })
+      const consumerDep = makeSamplePluginManifest({
+        id: 'community.dep-consumer',
+        slug: 'depcons',
+        dependencies: { required: ['community.dep-base'] },
+        runtime: { core: { kind: 'none' }, web: { tier: 'sdui' } },
+        contributes: {},
+      })
+      await env.core.plugins.installPlugin({ manifest: baseDep, trustTier: 'community_local', enabled: false })
+      await env.core.plugins.installPlugin({ manifest: consumerDep, trustTier: 'community_local', enabled: false })
+
+      const missingEnable = await env.http('POST', '/api/v1/plugins/community.dep-consumer/enable', { body: {} })
+      assert.equal(missingEnable.status, 409)
+      assert.equal(missingEnable.body.error?.details?.reason, 'missing_required_dependencies')
+      assert.deepEqual(missingEnable.body.error?.details?.missingDependencies, ['community.dep-base'])
+
+      const chainedEnable = await env.http('POST', '/api/v1/plugins/community.dep-consumer/enable', {
+        body: { enableDependencies: true },
+      })
+      assert.equal(chainedEnable.status, 200)
+      assert.equal(env.core.plugins.isEnabled('community.dep-base'), true)
+      assert.equal(env.core.plugins.isEnabled('community.dep-consumer'), true)
+
+      // 7c. P0-2: Impact preview aggregates uninstalled high-risk required dependency & install gate blocks confirmRisk: false BEFORE mutating
+      const highRiskDep = makeSamplePluginManifest({
+        id: 'community.highrisk-dep',
+        slug: 'hrdep',
+        permissions: [{ kind: 'network:outbound', domains: ['api.example.com'] }, 'ai:inject:user-sessions'],
+        runtime: { core: { kind: 'none' }, web: { tier: 'sdui' } },
+        contributes: {},
+      })
+      const lowRiskTop = makeSamplePluginManifest({
+        id: 'community.lowrisk-top',
+        slug: 'lrtop',
+        dependencies: { required: ['community.highrisk-dep'] },
+        permissions: ['storage:kv'],
+        runtime: { core: { kind: 'none' }, web: { tier: 'sdui' } },
+        contributes: {},
+      })
+      env.core.pluginRegistry.registerFeaturedPlugin({
+        id: highRiskDep.id,
+        slug: highRiskDep.slug,
+        version: highRiskDep.version,
+        trustTier: 'community_local',
+        category: 'devtools',
+        tags: ['test'],
+        manifest: highRiskDep,
+      })
+      env.core.pluginRegistry.registerFeaturedPlugin({
+        id: lowRiskTop.id,
+        slug: lowRiskTop.slug,
+        version: lowRiskTop.version,
+        trustTier: 'verified',
+        category: 'devtools',
+        tags: ['test'],
+        manifest: lowRiskTop,
+      })
+      const prevRes = await env.http('POST', '/api/v1/plugins/marketplace/preview', {
+        body: { pluginId: lowRiskTop.id },
+      })
+      assert.equal(prevRes.status, 200)
+      assert.equal(prevRes.body.preview.requiresRiskConfirmation, true, 'High-risk auto-installed dep must elevate requiresRiskConfirmation')
+      assert.ok(
+        prevRes.body.preview.requiredDependencies.some(
+          (d: { pluginId: string; status: string; requiresRiskConfirmation: boolean; permissions: { outboundDomains: string[] } }) =>
+            d.pluginId === highRiskDep.id
+            && d.status === 'will_install'
+            && d.requiresRiskConfirmation === true
+            && d.permissions.outboundDomains.includes('api.example.com'),
+        ),
+        'Impact preview must disclose auto-installed required dependency permissions & risk',
+      )
+
+      const unconfirmedInstall = await env.http('POST', '/api/v1/plugins/marketplace/install', {
+        body: { pluginId: lowRiskTop.id, sourceId: 'featured-local', confirmRisk: false },
+      })
+      assert.equal(unconfirmedInstall.status, 428, 'Unconfirmed install with high-risk dep must be rejected with E_APPROVAL_REQUIRED')
+      assert.equal(env.core.plugins.isInstalled(highRiskDep.id), false, 'Pre-check must prevent partial dependency installation')
+      assert.equal(env.core.plugins.isInstalled(lowRiskTop.id), false)
+
+      // Bundle apply with uninstalled community plugin must reject confirmRisk: false BEFORE installing anything
+      const unconfirmedBundle = await env.http('POST', '/api/v1/plugins/marketplace/bundles/anywhere-research-suite/apply', {
+        body: { confirmRisk: false },
+      })
+      assert.equal(
+        unconfirmedBundle.status,
+        428,
+        `Unconfirmed community bundle must be rejected with 428 E_APPROVAL_REQUIRED (got ${unconfirmedBundle.status})`,
+      )
+
+      // 7d. P1-5: settingsSchema validation for integer/number/min/max/enum on PATCH /api/v1/plugins/:id/config
+      const schemaPlugin = makeSamplePluginManifest({
+        id: 'community.schema-cfg',
+        slug: 'scfg',
+        runtime: { core: { kind: 'none' }, web: { tier: 'sdui' } },
+        contributes: {},
+        settingsSchema: {
+          type: 'object',
+          properties: {
+            maxItems: { type: 'integer', title: 'Max Items', min: 1, max: 50, default: 10 },
+            ratio: { type: 'number', title: 'Ratio', min: 0.1, max: 1.0, default: 0.5 },
+            mode: { type: 'string', title: 'Mode', enum: ['fast', 'accurate'], default: 'fast' },
+          },
+        },
+      })
+      await env.core.plugins.installPlugin({ manifest: schemaPlugin, trustTier: 'community_local', enabled: true })
+      const badInt = await env.http('PATCH', '/api/v1/plugins/community.schema-cfg/config', { body: { maxItems: 3.5 } })
+      assert.equal(badInt.status, 400)
+      const badRange = await env.http('PATCH', '/api/v1/plugins/community.schema-cfg/config', { body: { maxItems: 100 } })
+      assert.equal(badRange.status, 400)
+      const badEnum = await env.http('PATCH', '/api/v1/plugins/community.schema-cfg/config', { body: { mode: 'invalid' } })
+      assert.equal(badEnum.status, 400)
+      const badType = await env.http('PATCH', '/api/v1/plugins/community.schema-cfg/config', { body: { ratio: '0.5' } })
+      assert.equal(badType.status, 400)
+      const okCfg = await env.http('PATCH', '/api/v1/plugins/community.schema-cfg/config', {
+        body: { maxItems: 25, ratio: 0.75, mode: 'accurate' },
+      })
+      assert.equal(okCfg.status, 200)
+      assert.equal(okCfg.body.plugin.config.maxItems, 25)
+      assert.equal(okCfg.body.plugin.config.ratio, 0.75)
+
+      // 7e. P1-6: Bidirectional SSOT sync between /api/v1/daily-digest and anywhere.reports config_json.dailyEnabled
+      const patchDigestOff = await env.http('PATCH', '/api/v1/daily-digest', { body: { enabled: false } })
+      assert.equal(patchDigestOff.status, 200)
+      assert.equal(patchDigestOff.body.enabled, false)
+      const snapOff = await env.http('GET', '/api/v1/plugins')
+      const qsOff = (snapOff.body.ui.quickSettings as Array<{ pluginId: string; id: string; toggleValue?: boolean }>).find(
+        (q) => q.pluginId === 'anywhere.reports' && q.id === 'daily-digest',
+      )
+      assert.equal(qsOff?.toggleValue, false, 'PATCH /api/v1/daily-digest must sync anywhere.reports quickSettings.toggleValue')
+
+      const patchPluginOn = await env.http('PATCH', '/api/v1/plugins/anywhere.reports/config', { body: { dailyEnabled: true } })
+      assert.equal(patchPluginOn.status, 200)
+      const getDigestOn = await env.http('GET', '/api/v1/daily-digest')
+      assert.equal(getDigestOn.status, 200)
+      assert.equal(getDigestOn.body.enabled, true, 'PATCH anywhere.reports config.dailyEnabled must sync GET /api/v1/daily-digest')
+
+      // 7f. P1-1: Pure microkernel (0 installed plugins) reports installedPluginIds: []
+      for (const p of env.core.plugins.listPlugins({ includeUninstalled: false })) {
+        await env.core.plugins.uninstall(p.pluginId, { mode: 'keep_data', cascade: true })
+      }
+      const zeroSnap = await env.http('GET', '/api/v1/plugins')
+      assert.equal(zeroSnap.status, 200)
+      assert.deepEqual(zeroSnap.body.ui.installedPluginIds, [])
+      assert.deepEqual(zeroSnap.body.ui.enabledPluginIds, [])
+    } finally {
+      await env.close()
+      rmSync(dataDir, { recursive: true, force: true })
     }
   })
 })

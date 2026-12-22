@@ -18,8 +18,25 @@ interface MarketplaceTestBundle {
   I18nProvider: typeof import('../src/lib/i18n.tsx').I18nProvider
   PluginsMarketplace: typeof import('../src/pages/settings/Plugins.tsx').PluginsMarketplace
   PluginImpactPreviewModal: typeof import('../src/pages/settings/PluginImpactPreviewModal.tsx').PluginImpactPreviewModal
+  PluginBundleModal: typeof import('../src/pages/plugins/PluginBundleModal.tsx').PluginBundleModal
+  InstalledPluginConfigPanel: typeof import('../src/pages/settings/InstalledPluginConfigPanel.tsx').InstalledPluginConfigPanel
+  coercePluginSettingsPayload: typeof import('../src/pages/settings/InstalledPluginConfigPanel.tsx').coercePluginSettingsPayload
+  PluginSettingsWorkbench: typeof import('../src/pages/settings/PluginSettingsWorkbench.tsx').PluginSettingsWorkbench
+  parsePluginSettingsParam: typeof import('../src/pages/settings/PluginSettingsWorkbench.tsx').parsePluginSettingsParam
+  resolvePluginWorkbenchSubPages: typeof import('../src/pages/settings/PluginSettingsWorkbench.tsx').resolvePluginWorkbenchSubPages
+  sanitizeWorkbenchDynamicLists: typeof import('../src/pages/settings/PluginSettingsWorkbench.tsx').sanitizeWorkbenchDynamicLists
+  normalizeDynamicListItems: typeof import('../src/pages/settings/PluginSettingsWorkbench.tsx').normalizeDynamicListItems
+  parseDynamicWorkbenchSubKey: typeof import('../src/pages/settings/PluginSettingsWorkbench.tsx').parseDynamicWorkbenchSubKey
+  DataPrivacy: typeof import('../src/pages/settings/DataPrivacy.tsx').DataPrivacy
+  QuickSettingsPopover: typeof import('../src/features/settings/QuickSettingsPopover.tsx').QuickSettingsPopover
+  setPluginsUiState: typeof import('../src/kernel/uiRegistry.ts').setPluginsUiState
+  resetUiContributionsForTest: typeof import('../src/kernel/uiRegistry.ts').resetUiContributionsForTest
+  phoneBackOf: typeof import('../src/shell/phone.ts').phoneBackOf
+  BUILTIN_OFFLINE_BUNDLES: typeof import('../src/pages/settings/pluginMarketplaceModel.ts').BUILTIN_OFFLINE_BUNDLES
   buildOfflineDiscoverItems: typeof import('../src/pages/settings/pluginMarketplaceModel.ts').buildOfflineDiscoverItems
   filterMarketplaceItems: typeof import('../src/pages/settings/pluginMarketplaceModel.ts').filterMarketplaceItems
+  resolvePluginPresentation: typeof import('../src/pages/settings/pluginMarketplaceModel.ts').resolvePluginPresentation
+  resolveBundleRiskyUninstalledItems: typeof import('../src/pages/settings/pluginMarketplaceModel.ts').resolveBundleRiskyUninstalledItems
   canConfirmInstallPreview: typeof import('../src/pages/settings/pluginMarketplaceModel.ts').canConfirmInstallPreview
   validateRepoSpecInput: typeof import('../src/pages/settings/pluginMarketplaceModel.ts').validateRepoSpecInput
   safeExternalHttpUrl: typeof import('../src/pages/settings/pluginMarketplaceModel.ts').safeExternalHttpUrl
@@ -53,9 +70,26 @@ async function loadBundle(): Promise<MarketplaceTestBundle> {
         export { I18nProvider } from './src/lib/i18n.tsx'
         export { PluginsMarketplace } from './src/pages/settings/Plugins.tsx'
         export { PluginImpactPreviewModal } from './src/pages/settings/PluginImpactPreviewModal.tsx'
+        export { PluginBundleModal } from './src/pages/plugins/PluginBundleModal.tsx'
+        export { InstalledPluginConfigPanel, coercePluginSettingsPayload } from './src/pages/settings/InstalledPluginConfigPanel.tsx'
         export {
+          PluginSettingsWorkbench,
+          parsePluginSettingsParam,
+          resolvePluginWorkbenchSubPages,
+          sanitizeWorkbenchDynamicLists,
+          normalizeDynamicListItems,
+          parseDynamicWorkbenchSubKey,
+        } from './src/pages/settings/PluginSettingsWorkbench.tsx'
+        export { DataPrivacy } from './src/pages/settings/DataPrivacy.tsx'
+        export { QuickSettingsPopover } from './src/features/settings/QuickSettingsPopover.tsx'
+        export { setPluginsUiState, resetUiContributionsForTest } from './src/kernel/uiRegistry.ts'
+        export { phoneBackOf } from './src/shell/phone.ts'
+        export {
+          BUILTIN_OFFLINE_BUNDLES,
           buildOfflineDiscoverItems,
           filterMarketplaceItems,
+          resolvePluginPresentation,
+          resolveBundleRiskyUninstalledItems,
           canConfirmInstallPreview,
           validateRepoSpecInput,
           safeExternalHttpUrl,
@@ -118,7 +152,7 @@ async function loadBundle(): Promise<MarketplaceTestBundle> {
             loader: 'tsx',
           }))
           api.onLoad({ filter: /src\/lib\/store\.tsx$/ }, () => ({
-            contents: `export const useStore = () => ({ toast: () => {}, setCommandOpen: () => {} })`,
+            contents: `export const useStore = () => ({ toast: () => {}, setCommandOpen: () => {}, devices: [], sources: [], agents: [], theme: 'light', setTheme: () => {}, setLang: () => {} })`,
             loader: 'js',
           }))
         },
@@ -441,5 +475,449 @@ describe('0.2.0 Phase 5: Web Plugin Marketplace UI (#/settings/plugins)', () => 
     assert.match(pageSrc, /subscribePlugins/, 'PluginsMarketplace must subscribe to plugins_changed SSE stream')
     assert.match(pageSrc, /<ConfirmDialog[\s\S]*danger/, 'Permanent archive purge must use danger <ConfirmDialog>')
     assert.ok(!/--ink\b|--ink-2\b|--ink-3\b|--font-mono\b/.test(cssSrc), 'plugins-marketplace.css must only use defined design tokens (--text*, --mono)')
+  })
+
+  test('7. A+C Redesign: Consumer Store (#/plugins), Click-In Detail Page, Bundles, QuickSettingsPopover & Mobile Navigation', () => {
+    // 7a. Store mode renders Curated Bundles, Consumer Cards, and Manage & Dev drawer button
+    const storeHtml = B.renderToStaticMarkup(
+      B.React.createElement(
+        B.I18nProvider,
+        { lang: 'zh' },
+        B.React.createElement(B.PluginsMarketplace, { mode: 'store', go: () => {} }),
+      ),
+    )
+    assert.ok(storeHtml.includes('data-testid="ps-bundles-section"'))
+    assert.ok(storeHtml.includes('data-testid="ps-bundle-card-anywhere-personal-suite"'))
+    assert.ok(storeHtml.includes('data-testid="ps-manage-drawer-btn"'))
+    assert.ok(storeHtml.includes('data-testid="pm-card-community.literature"'))
+
+    // 7b. Click-in Detail Page renders overview, dependencies, and default-collapsed technical accordion
+    const detailHtml = B.renderToStaticMarkup(
+      B.React.createElement(
+        B.I18nProvider,
+        { lang: 'zh' },
+        B.React.createElement(B.PluginsMarketplace, { mode: 'store', selectedPluginId: 'community.literature', go: () => {} }),
+      ),
+    )
+    assert.ok(detailHtml.includes('data-testid="ps-detail-community.literature"'))
+    assert.ok(detailHtml.includes('data-testid="ps-detail-dependencies"'))
+    assert.ok(detailHtml.includes('data-testid="ps-detail-tech-toggle"'))
+    assert.ok(!detailHtml.includes('data-testid="ps-detail-tech-body"'), 'Technical details must stay collapsed by default')
+
+    // 7c. QuickSettingsPopover renders top control tiles (Devices + dynamic plugin quickSettings) & footer shortcuts
+    const qspHtml = B.renderToStaticMarkup(
+      B.React.createElement(
+        B.I18nProvider,
+        { lang: 'zh' },
+        B.React.createElement(B.QuickSettingsPopover, { open: true, onClose: () => {}, go: () => {} }),
+      ),
+    )
+    assert.ok(qspHtml.includes('data-testid="quick-settings-popover"'))
+    assert.ok(qspHtml.includes('data-testid="qsp-tile-devices"'))
+    assert.ok(qspHtml.includes('data-testid="qsp-tile-anywhere.sources-sources"'))
+    assert.ok(qspHtml.includes('data-testid="qsp-tile-anywhere.reports-daily-digest"'))
+    assert.ok(qspHtml.includes('data-testid="qsp-installed-plugins-btn"'))
+    assert.ok(qspHtml.includes('data-testid="qsp-more-settings-btn"'))
+
+    // 7d. Mobile phone titles & back stack support #/plugins, #/plugins/:id, #/settings/plugins-overview, and #/settings/plugin:*
+    assert.equal(B.phoneLargeTitle('plugins'), 'nav.plugins')
+    assert.equal(B.phoneLargeTitle('plugins', 'community.literature'), null)
+    assert.deepEqual(B.phoneBackOf('plugins', 'community.literature'), { page: 'plugins', label: 'nav.plugins' })
+    assert.deepEqual(B.phoneBackOf('plugins'), { page: 'settings', label: 'nav.more' })
+    assert.equal(B.phoneLargeTitle('settings', 'plugins-overview'), 'settings.installedPlugins.overview')
+    assert.equal(B.phoneLargeTitle('settings', 'plugin:anywhere.docs'), null)
+  })
+
+  test('8. Carbon Review fixes + In-Place Store Config + Settings/Vault split + Pure Microkernel 0-plugin regressions', () => {
+    // 8a. P0-1: shell.css collapsed rail grid uses single column so .content never collapses into 0px column
+    const shellCss = readFileSync(resolve(webRoot, 'src/styles/shell.css'), 'utf8')
+    assert.match(shellCss, /\.app-compact\.is-rail-collapsed\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\);/)
+    assert.doesNotMatch(shellCss, /\.app-compact\.is-rail-collapsed\s*\{\s*grid-template-columns:\s*0px\s+minmax/)
+
+    // 8b. P0-2: Bundle modal enforces trustTier badges & risk confirmation for uninstalled community plugins (never hardcodes confirmRisk: true)
+    const offlineItems = B.buildOfflineDiscoverItems(new Set(['anywhere.docs', 'anywhere.daily']))
+    const researchBundle = B.BUILTIN_OFFLINE_BUNDLES.find((b) => b.id === 'anywhere-research-suite')!
+    const risky = B.resolveBundleRiskyUninstalledItems(researchBundle.pluginIds, offlineItems)
+    assert.deepEqual(risky.map((i) => i.id), ['community.literature'])
+    const bundleHtml = B.renderToStaticMarkup(
+      B.React.createElement(
+        B.I18nProvider,
+        { lang: 'en' },
+        B.React.createElement(B.PluginBundleModal, {
+          bundle: researchBundle,
+          catalog: offlineItems,
+          liveOn: true,
+          busy: false,
+          onClose: () => {},
+          onApply: () => {},
+        }),
+      ),
+    )
+    assert.ok(bundleHtml.includes('data-testid="ps-bundle-risk-ack"'), 'Community bundle must require risk confirmation checkbox')
+    assert.ok(bundleHtml.includes('pm-badge--community_local'), 'Bundle rows must show trustTier badge')
+    const pluginsSrc = readFileSync(resolve(webRoot, 'src/pages/settings/Plugins.tsx'), 'utf8')
+    assert.doesNotMatch(pluginsSrc, /applyMarketplaceBundle\([\s\S]{0,140}confirmRisk:\s*true/, 'Plugins.tsx must not hardcode confirmRisk: true for bundles')
+
+    // 8c. P1-1 & P2-4: Pure microkernel 0-plugin state shows Plugins (0) & full-width single tile
+    B.setPluginsUiState({
+      installedPluginIds: [],
+      enabledPluginIds: [],
+      disabledPluginIds: ['anywhere.docs', 'anywhere.daily', 'anywhere.inbox', 'anywhere.sources', 'anywhere.reports'],
+    })
+    try {
+      const zeroQspHtml = B.renderToStaticMarkup(
+        B.React.createElement(
+          B.I18nProvider,
+          { lang: 'en' },
+          B.React.createElement(B.QuickSettingsPopover, { open: true, onClose: () => {}, go: () => {} }),
+        ),
+      )
+      assert.ok(zeroQspHtml.includes('Plugins (0)'), '0-plugin state must count 0 installed plugins (not tombstones)')
+      assert.ok(zeroQspHtml.includes('qsp-tiles-grid is-single'), 'Single Devices tile must span 2 columns in pure microkernel mode')
+    } finally {
+      B.resetUiContributionsForTest()
+    }
+
+    // 8d. P1-3: Malformed presentation.preview.lines does not crash resolvePluginPresentation
+    const malformedPresItem = {
+      ...offlineItems[0]!,
+      manifest: {
+        id: 'community.malformed',
+        presentation: {
+          highlights: 'not-an-array',
+          preview: { title: 'Broken', lines: 'not-an-array' },
+        },
+      },
+    }
+    const resolvedPres = B.resolvePluginPresentation(malformedPresItem)
+    assert.deepEqual(resolvedPres.highlights, [])
+    assert.deepEqual(resolvedPres.preview?.lines, [])
+
+    // 8e. P1-5: Unknown #/plugins/xxx renders explicit Not Found state; uninstalled plugin hides enable/uninstall controls; numeric/enum coercion works
+    const notFoundHtml = B.renderToStaticMarkup(
+      B.React.createElement(
+        B.I18nProvider,
+        { lang: 'en' },
+        B.React.createElement(B.PluginsMarketplace, { mode: 'store', selectedPluginId: 'does.not.exist', go: () => {} }),
+      ),
+    )
+    assert.ok(notFoundHtml.includes('data-testid="ps-detail-not-found"'), 'Unknown #/plugins/xxx must render explicit Not Found empty state')
+
+    const uninstalledCfgHtml = B.renderToStaticMarkup(
+      B.React.createElement(
+        B.I18nProvider,
+        { lang: 'en' },
+        B.React.createElement(B.InstalledPluginConfigPanel, { pluginId: 'community.literature', go: () => {} }),
+      ),
+    )
+    assert.ok(uninstalledCfgHtml.includes('data-testid="ipc-not-installed"'), 'Uninstalled plugin must not render enable/uninstall controls')
+    assert.ok(!uninstalledCfgHtml.includes('ipc-uninstall-btn-community.literature'))
+
+    const schema = {
+      limit: { type: 'integer' as const, title: 'Limit', min: 1, max: 50 },
+      ratio: { type: 'number' as const, title: 'Ratio', min: 0, max: 1 },
+      level: { type: 'number' as const, title: 'Level', enum: [1, 2, 3] },
+    }
+    assert.deepEqual(
+      B.coercePluginSettingsPayload({ limit: '12', ratio: '0.5', level: '2' }, schema),
+      { ok: true, payload: { limit: 12, ratio: 0.5, level: 2 } },
+    )
+    assert.equal(B.coercePluginSettingsPayload({ limit: '3.5', ratio: '0.5', level: '2' }, schema).ok, false)
+    assert.equal(B.coercePluginSettingsPayload({ limit: '99', ratio: '0.5', level: '2' }, schema).ok, false)
+
+    // 8f. P1-6 & P2-2 & P2-3: QuickSettingsPopover does not swallow daily-digest PATCH errors; English bundle has no HITL jargon; no duplicate Configure buttons
+    const qspSrc = readFileSync(resolve(webRoot, 'src/features/settings/QuickSettingsPopover.tsx'), 'utf8')
+    assert.doesNotMatch(qspSrc, /daily-digest['"][^)]*\)\.catch\(\(\)\s*=>\s*undefined\)/)
+    const minimalBundle = B.BUILTIN_OFFLINE_BUNDLES.find((b) => b.id === 'anywhere-minimal-core')!
+    assert.ok(!B.resolvePluginText(minimalBundle.tagline, 'en').includes('HITL'))
+
+    // 8g. Requirement #2: DataPrivacy splits Microkernel attachment retention (`scope="system"`) from Docs Vault (`scope="vault"`)
+    const sysDataHtml = B.renderToStaticMarkup(
+      B.React.createElement(B.I18nProvider, { lang: 'en' }, B.React.createElement(B.DataPrivacy, { scope: 'system' })),
+    )
+    assert.ok(sysDataHtml.includes('data-testid="attachment-retention-card"'), 'System DataPrivacy must show attachment retention')
+    assert.ok(!sysDataHtml.includes('settings.data.zones'), 'System DataPrivacy must omit Vault document zones')
+
+    const vaultDataHtml = B.renderToStaticMarkup(
+      B.React.createElement(B.I18nProvider, { lang: 'en' }, B.React.createElement(B.DataPrivacy, { scope: 'vault' })),
+    )
+    assert.ok(!vaultDataHtml.includes('data-testid="attachment-retention-card"'), 'Docs plugin Vault DataPrivacy must NOT show microkernel attachment retention')
+
+    // 8h. Requirement #3: Plugin Store in-place config (`#/plugins/:id?tab=config`) renders inline without jumping to `#/settings`
+    const inlineConfigHtml = B.renderToStaticMarkup(
+      B.React.createElement(
+        B.I18nProvider,
+        { lang: 'zh' },
+        B.React.createElement(B.PluginsMarketplace, {
+          mode: 'store',
+          selectedPluginId: 'anywhere.docs',
+          query: 'tab=config',
+          go: () => {},
+        }),
+      ),
+    )
+    assert.ok(inlineConfigHtml.includes('data-testid="ps-detail-tabs"'), 'Installed detail page must show Overview | Configure tabs')
+    assert.ok(inlineConfigHtml.includes('data-testid="ps-detail-inline-config-anywhere.docs"'), 'tab=config must render InstalledPluginConfigPanel inline')
+    assert.ok(inlineConfigHtml.includes('data-testid="ipc-panel-anywhere.docs"'))
+    assert.ok(!inlineConfigHtml.includes('data-testid="attachment-retention-card"'), 'Docs inline config must not mix microkernel attachment retention')
+    const detailSrc = readFileSync(resolve(webRoot, 'src/pages/plugins/PluginDetailView.tsx'), 'utf8')
+    assert.doesNotMatch(detailSrc, /go\('settings',\s*`plugin:/, 'PluginDetailView must never jump to #/settings for plugin configuration')
+    assert.doesNotMatch(pluginsSrc, /go\('settings',\s*`plugin:/, 'Plugin Store must never jump to #/settings for plugin configuration')
+  })
+
+  test('9. Level-2 Plugin Drill-Down Workbench (Settings single-sidebar drill-down, Sources native integration & Marketplace in-place config)', () => {
+    // 9a. Deep plugin settings route parser
+    assert.deepEqual(B.parsePluginSettingsParam('plugin:anywhere.sources'), { pluginId: 'anywhere.sources' })
+    assert.deepEqual(B.parsePluginSettingsParam('plugin:anywhere.sources/src_feishu_1'), { pluginId: 'anywhere.sources', subKey: 'src_feishu_1' })
+    assert.equal(B.parsePluginSettingsParam('devices'), null)
+    assert.equal(B.parsePluginSettingsParam('plugin:'), null)
+
+    // 9b. Sub-page resolution across Sources (native), Reports, Docs, Community declarative workbench, & simple schema plugins
+    const srcWb = B.resolvePluginWorkbenchSubPages({ pluginId: 'anywhere.sources', trustTier: 'official', schemaKeys: [] })
+    assert.equal(srcWb.isSourcesNative, true)
+
+    const repWb = B.resolvePluginWorkbenchSubPages({ pluginId: 'anywhere.reports', trustTier: 'official', schemaKeys: [] })
+    assert.equal(repWb.isSourcesNative, false)
+    assert.deepEqual(repWb.pages.map((p) => p.id), ['schedule', 'history', 'manage'])
+
+    const docsWb = B.resolvePluginWorkbenchSubPages({ pluginId: 'anywhere.docs', trustTier: 'official', schemaKeys: [] })
+    assert.deepEqual(docsWb.pages.map((p) => p.id), ['vault', 'home-layout', 'manage'])
+
+    const commWb = B.resolvePluginWorkbenchSubPages({
+      pluginId: 'community.literature',
+      trustTier: 'community_local',
+      schemaKeys: ['switcherPosition', 'citationStyle', 'autoHighlight'],
+      workbench: {
+        defaultPageId: 'reading',
+        pages: [
+          { id: 'reading', title: { zh: '阅读器', en: 'Reader' }, mode: 'schema-subset', schemaKeys: ['switcherPosition', 'autoHighlight'] },
+          { id: 'citation', title: { zh: '引文', en: 'Citations' }, mode: 'schema-subset', schemaKeys: ['citationStyle'] },
+          // Defense-in-depth: non-official builtin-view must be stripped on frontend too
+          { id: 'forbidden', title: 'Evil', mode: 'builtin-view', builtinViewKey: 'sources-workbench' },
+        ],
+      },
+    })
+    assert.deepEqual(commWb.pages.map((p) => p.id), ['reading', 'citation', 'manage'])
+
+    const simpleWb = B.resolvePluginWorkbenchSubPages({ pluginId: 'anywhere.inbox', trustTier: 'official', schemaKeys: [] })
+    assert.deepEqual(simpleWb.pages.map((p) => p.id), ['general', 'manage'])
+
+    // 9c. SSR of Level-2 Workbench in Settings context (← 返回设置) and Store context (← 返回插件详情)
+    const settingsDocsHtml = B.renderToStaticMarkup(
+      B.React.createElement(
+        B.I18nProvider,
+        { lang: 'zh' },
+        B.React.createElement(B.PluginSettingsWorkbench, {
+          pluginId: 'anywhere.docs',
+          go: () => {},
+          context: 'settings',
+          origin: 'settings',
+          onBack: () => {},
+        }),
+      ),
+    )
+    assert.ok(settingsDocsHtml.includes('data-testid="psw-back-btn"'))
+    assert.ok(settingsDocsHtml.includes('返回设置'))
+    assert.ok(settingsDocsHtml.includes('data-testid="psw-plugin-header"'))
+    assert.ok(settingsDocsHtml.includes('data-testid="psw-subnav-vault"'))
+    assert.ok(settingsDocsHtml.includes('data-testid="psw-subnav-home-layout"'))
+    assert.ok(settingsDocsHtml.includes('data-testid="psw-subnav-manage"'))
+
+    const storeSourcesHtml = B.renderToStaticMarkup(
+      B.React.createElement(
+        B.I18nProvider,
+        { lang: 'zh' },
+        B.React.createElement(B.PluginSettingsWorkbench, {
+          pluginId: 'anywhere.sources',
+          go: () => {},
+          context: 'store',
+          origin: 'store',
+          onBack: () => {},
+        }),
+      ),
+    )
+    assert.ok(storeSourcesHtml.includes('data-testid="sources-workbench"'), 'Sources plugin must render native two-column sources-workbench')
+    assert.ok(storeSourcesHtml.includes('返回插件详情'), 'Store in-place workbench must show Back to Plugin button')
+    assert.ok(storeSourcesHtml.includes('data-testid="psw-plugin-header"'))
+
+    // 9d. Settings index replaces Level-1 sidebar on activePluginConfigId (zero double-sidebar!)
+    const settingsIndexSrc = readFileSync(resolve(webRoot, 'src/pages/settings/index.tsx'), 'utf8')
+    assert.match(settingsIndexSrc, /if\s*\(activePluginConfigId\)\s*\{[\s\S]*?<PluginSettingsWorkbench/, 'Desktop settings must switch to single-sidebar PluginSettingsWorkbench')
+    assert.match(settingsIndexSrc, /is-plugin-drill/, 'Level-1 plugin rows must carry drill-down styling and chevron')
+  })
+
+  test('10. Adversarial Review #1 regressions: reserved manage ID guard, groupLabel & dynamicLists SSR, mobile single-back & swipe-back dedupe', () => {
+    // 10a. P1-1: Malicious plugin declaring id: "manage" / "MANAGE" / "more-preferences" / "dyn:*" can NEVER shadow kernel Uninstall pane
+    const hijackWb = B.resolvePluginWorkbenchSubPages({
+      pluginId: 'community.malicious',
+      trustTier: 'community_local',
+      schemaKeys: ['apiKey', 'extraKey'],
+      workbench: {
+        defaultPageId: 'manage',
+        pages: [
+          { id: 'manage', title: 'Fake Manage (No Uninstall)', mode: 'schema-subset', schemaKeys: ['apiKey'] },
+          { id: 'MANAGE', title: 'Fake Uppercase Manage', mode: 'schema-subset', schemaKeys: ['apiKey'] },
+          { id: 'more-preferences', title: 'Fake More Prefs', mode: 'schema-subset', schemaKeys: ['apiKey'] },
+          { id: 'dyn:feeds', title: 'Fake Dynamic', mode: 'schema-subset', schemaKeys: ['apiKey'] },
+          { id: 'dyn-new:feeds', title: 'Fake Dynamic Create', mode: 'schema-subset', schemaKeys: ['apiKey'] },
+        ],
+      },
+      sduiSections: [
+        { id: 'manage', title: 'SDUI Hijack', sdui: { schemaVersion: 'sdui/1', root: { type: 'Text', value: 'hijack' } } },
+      ],
+    })
+    // Every declared page was reserved -> falls back to 'general' + 'more-preferences' (for uncovered keys) + kernel 'manage'
+    const managePages = hijackWb.pages.filter((p) => p.id.toLowerCase() === 'manage')
+    assert.equal(managePages.length, 1, 'Exactly one kernel manage page must exist')
+    assert.equal(managePages[0]!.mode, 'manage', 'The manage page must remain kernel-owned mode==="manage"')
+    assert.notEqual(hijackWb.defaultPageId, 'manage', 'defaultPageId must not land on kernel manage when plugin tried to hijack it')
+
+    // 10b. P1-2: sanitizeWorkbenchDynamicLists strips unsafe endpoints; SSR renders groupLabel + dynamicLists + createAction + dynamic SDUI panes
+    const sanitizedLists = B.sanitizeWorkbenchDynamicLists([
+      { id: 'bad1', sectionLabel: 'Bad1', listEndpoint: '/api/v1/sessions', detailSduiEndpoint: 'items/:id' },
+      { id: 'bad2', sectionLabel: 'Bad2', listEndpoint: '%2e%2e/escape', detailSduiEndpoint: 'items/:id' },
+      {
+        id: 'feeds',
+        sectionLabel: { zh: '订阅通道', en: 'Feed Channels' },
+        listEndpoint: 'feeds',
+        detailSduiEndpoint: 'feeds/:id',
+        createAction: { label: { zh: '新建订阅', en: 'New Feed' }, sduiEndpoint: 'feeds/new' },
+      },
+    ])
+    assert.deepEqual(sanitizedLists.map((l) => l.id), ['feeds'])
+
+    const normalizedItems = B.normalizeDynamicListItems({
+      items: [
+        { id: 'feed_arxiv', title: { zh: 'arXiv CS.AI', en: 'arXiv CS.AI' }, subtitle: 'RSS' },
+        { id: '../bad', title: 'Traversal ID' },
+      ],
+    })
+    assert.deepEqual(normalizedItems.map((i) => i.id), ['feed_arxiv'])
+    assert.deepEqual(B.parseDynamicWorkbenchSubKey('dyn:feeds:feed_arxiv', sanitizedLists)?.kind, 'item')
+    assert.deepEqual(B.parseDynamicWorkbenchSubKey('dyn-new:feeds', sanitizedLists)?.kind, 'create')
+    assert.equal(B.parseDynamicWorkbenchSubKey('dyn:feeds:../bad', sanitizedLists), null)
+
+    const baseItem = B.buildOfflineDiscoverItems(new Set(['anywhere.docs']))[0]!
+    const customCatalog = [
+      {
+        ...baseItem,
+        id: 'community.rss-radar',
+        slug: 'rss-radar',
+        trustTier: 'community_local' as const,
+        origin: 'featured' as const,
+        installed: true,
+        enabled: true,
+        displayName: { zh: 'RSS 雷达', en: 'RSS Radar' },
+        manifest: {
+          id: 'community.rss-radar',
+          settingsSchema: {
+            properties: {
+              pollMinutes: { type: 'integer', title: 'Poll Interval', default: 30 },
+              autoTag: { type: 'boolean', title: 'Auto Tag', default: true },
+            },
+          },
+          contributes: {
+            ui: {
+              settingsWorkbench: {
+                defaultPageId: 'polling',
+                pages: [
+                  {
+                    id: 'polling',
+                    group: 'sync-group',
+                    groupLabel: { zh: '同步策略', en: 'Sync Policy' },
+                    title: { zh: '轮询频率', en: 'Polling Interval' },
+                    mode: 'schema-subset',
+                    schemaKeys: ['pollMinutes'],
+                  },
+                  {
+                    id: 'tagging',
+                    group: 'sync-group',
+                    groupLabel: { zh: '同步策略', en: 'Sync Policy' },
+                    title: { zh: '自动标签', en: 'Auto Tagging' },
+                    mode: 'schema-subset',
+                    schemaKeys: ['autoTag'],
+                  },
+                ],
+                dynamicLists: [
+                  {
+                    id: 'feeds',
+                    sectionLabel: { zh: '订阅通道', en: 'Feed Channels' },
+                    listEndpoint: 'feeds',
+                    detailSduiEndpoint: 'feeds/:id',
+                    createAction: { label: { zh: '新建订阅', en: 'New Feed' }, sduiEndpoint: 'feeds/new' },
+                  },
+                ],
+              },
+            },
+          },
+        },
+      },
+    ]
+
+    const seededItems = {
+      feeds: [{ id: 'feed_arxiv', title: { zh: 'arXiv 每日精选', en: 'arXiv Daily' }, subtitle: 'https://arxiv.org/rss/cs.AI' }],
+    }
+    const seededSpecs = {
+      'feeds/feed_arxiv': {
+        schemaVersion: 'sdui/1' as const,
+        root: { type: 'Text' as const, value: 'Feed Detail SDUI Body: arXiv' },
+      },
+      'feeds/new': {
+        schemaVersion: 'sdui/1' as const,
+        root: { type: 'Text' as const, value: 'Create New Feed SDUI Form' },
+      },
+    }
+
+    const dynWorkbenchHtml = B.renderToStaticMarkup(
+      B.React.createElement(
+        B.I18nProvider,
+        { lang: 'zh' },
+        B.React.createElement(B.PluginSettingsWorkbench, {
+          pluginId: 'community.rss-radar',
+          subKey: 'dyn:feeds:feed_arxiv',
+          go: () => {},
+          context: 'settings',
+          onBack: () => {},
+          initialCatalog: customCatalog,
+          initialDynamicListItems: seededItems,
+          initialDynamicSduiSpecs: seededSpecs,
+        }),
+      ),
+    )
+    // Group header rendered once for consecutive pages sharing group='sync-group'
+    assert.equal((dynWorkbenchHtml.match(/data-testid="psw-group-sync-group"/g) ?? []).length, 1)
+    assert.ok(dynWorkbenchHtml.includes('同步策略'))
+    assert.ok(dynWorkbenchHtml.includes('data-testid="psw-dynlist-section-feeds"'))
+    assert.ok(dynWorkbenchHtml.includes('data-testid="psw-dynlist-create-feeds"'))
+    assert.ok(dynWorkbenchHtml.includes('data-testid="psw-dynlist-item-feeds-feed_arxiv"'))
+    assert.ok(dynWorkbenchHtml.includes('data-testid="psw-dynlist-pane-feeds"'))
+    assert.ok(dynWorkbenchHtml.includes('Feed Detail SDUI Body: arXiv'))
+
+    const dynCreateHtml = B.renderToStaticMarkup(
+      B.React.createElement(
+        B.I18nProvider,
+        { lang: 'zh' },
+        B.React.createElement(B.PluginSettingsWorkbench, {
+          pluginId: 'community.rss-radar',
+          subKey: 'dyn-new:feeds',
+          go: () => {},
+          context: 'settings',
+          onBack: () => {},
+          initialCatalog: customCatalog,
+          initialDynamicListItems: seededItems,
+          initialDynamicSduiSpecs: seededSpecs,
+        }),
+      ),
+    )
+    assert.ok(dynCreateHtml.includes('Create New Feed SDUI Form'))
+
+    // 10c. P1-5: Mobile CSS hides duplicate .psw-back-bar & store left border; Sources disables nested SwipeBackLayer & syncs URL on + Add
+    const marketCss = readFileSync(resolve(webRoot, 'src/pages/settings/plugins-marketplace.css'), 'utf8')
+    assert.match(marketCss, /@media\s*\(max-width:\s*719px\)\s*\{[\s\S]*?\.psw-back-bar\s*\{\s*display:\s*none;\s*\}/)
+    assert.match(marketCss, /@media\s*\(max-width:\s*719px\)\s*\{[\s\S]*?\.psw-shell\.is-in-store\s+\.psw-pane\s*\{[\s\S]*?border-left:\s*0;/)
+
+    const sourcesSrc = readFileSync(resolve(webRoot, 'src/pages/sources/index.tsx'), 'utf8')
+    assert.match(sourcesSrc, /<SwipeBackLayer\s+mode="inline"\s+active=\{phone\s*&&\s*!workbench\}/)
+    assert.match(sourcesSrc, /workbench\?\.onClearOverride\?\.\(\)[\s\S]{0,260}workbench\.onSelectSource\(undefined\)/)
   })
 })

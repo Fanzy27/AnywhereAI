@@ -46,7 +46,14 @@ import {
   type RegisteredInspectorTab,
 } from '../../kernel/uiRegistry'
 import type { PageProps } from '../../App'
+import type { Agent, ProjectView, Session } from '../../data/types'
 import type { AgentEvent } from '../../lib/agentEvents'
+import {
+  GIT_WORKTREE_PLUGIN_ID,
+  GitWorktreeInspectorTab,
+  isGitWorktreeInspectorTabId,
+  useRepoGitWorkspaceHints,
+} from '../git-worktree'
 import { baseName, entryStatus, type FileOpenRequest } from './model'
 import { FileTypeIcon } from './fileIcons'
 import { FilesTab } from './FilesTab'
@@ -498,6 +505,7 @@ function WorkspaceLauncher({
 
           {pluginTabs.map((pt) => {
             const title = resolvePluginText(pt.title, lang) || pt.id
+            const isGitTab = isGitWorktreeInspectorTabId(pt.id)
             return (
               <button
                 key={pt.id}
@@ -507,10 +515,16 @@ function WorkspaceLauncher({
                 onClick={() => onPickPluginTab(pt.id)}
               >
                 <div className="aa-launcher-card-top">
-                  <span className="aa-launcher-card-ic"><Puzzle size={15} strokeWidth={1.75} aria-hidden /></span>
+                  <span className="aa-launcher-card-ic">
+                    {isGitTab
+                      ? <GitBranch size={15} strokeWidth={1.75} aria-hidden />
+                      : <Puzzle size={15} strokeWidth={1.75} aria-hidden />}
+                  </span>
                 </div>
                 <div className="aa-launcher-card-title">{title}</div>
-                <div className="aa-launcher-card-desc">{pt.pluginId}</div>
+                <div className="aa-launcher-card-desc">
+                  {isGitTab ? t('gitWt.env.newWorktreeSub') : pt.pluginId}
+                </div>
               </button>
             )
           })}
@@ -568,6 +582,7 @@ export const Inspector = memo(function Inspector({
   drawerMode = false,
   acceptanceCtx,
   botInfoCtx,
+  gitWorktreeCtx,
   pendingAcceptancesCount = 0,
   sessionPrivacy = 'normal',
   go,
@@ -600,6 +615,14 @@ export const Inspector = memo(function Inspector({
   }
   /** Context for the concise Bot & Project Info / Memory tab (opened from the floating Bot pill). */
   botInfoCtx?: BotInfoContext
+  /** Context for the native flagship `Git & Worktree` Inspector tab when enabled. */
+  gitWorktreeCtx?: {
+    project?: ProjectView
+    availableAgents?: readonly Agent[]
+    sessions?: readonly Session[]
+    onOpenSession?: (sessionId: string) => void
+    onSendChatFeedback?: (text: string) => void
+  }
   /** Pending acceptances badge count shown on the Acceptance workspace tab & launcher card. */
   pendingAcceptancesCount?: number
   /** Active session privacy level for enforcing `session.privacy === 'sensitive'` gate on plugin views. */
@@ -611,10 +634,19 @@ export const Inspector = memo(function Inspector({
   const uiContrib = useUiContributions()
   const inboxEnabled = usePluginEnabled('anywhere.inbox')
   const inspectorSurface: 'chat' | 'inbox' = fullscreenOverlay ? 'inbox' : 'chat'
-  const hasProject = Boolean(acceptanceCtx?.projectId || botInfoCtx?.project)
+  const hasProject = Boolean(acceptanceCtx?.projectId || botInfoCtx?.project || gitWorktreeCtx?.project)
+  const effectiveProjectId = acceptanceCtx?.projectId ?? botInfoCtx?.project?.id ?? gitWorktreeCtx?.project?.id
+  const effectiveDeviceId = deviceId ?? gitWorktreeCtx?.project?.deviceId ?? botInfoCtx?.project?.deviceId
+  const effectiveRepoPath = cwd ?? gitWorktreeCtx?.project?.rootPath ?? botInfoCtx?.project?.rootPath
+  const workspaceHints = useRepoGitWorkspaceHints({
+    deviceId: effectiveDeviceId,
+    repoPath: effectiveRepoPath,
+    projectId: effectiveProjectId,
+    sessionPrivacy,
+  })
   const changesReplacement = useMemo(
-    () => resolveCoreTabReplacement('changes', { surface: inspectorSurface, hasProject, sessionPrivacy }, uiContrib),
-    [inspectorSurface, hasProject, sessionPrivacy, uiContrib],
+    () => resolveCoreTabReplacement('changes', { surface: inspectorSurface, hasProject, sessionPrivacy, workspaceHints }, uiContrib),
+    [inspectorSurface, hasProject, sessionPrivacy, workspaceHints, uiContrib],
   )
   const replacedChangesTabIdsRef = useRef<Set<string>>(new Set())
   useEffect(() => {
@@ -634,7 +666,7 @@ export const Inspector = memo(function Inspector({
       if (!isEnabled(tab.pluginId)) return false
       const tier = tab.trustTier ?? (tab.pluginId.startsWith('anywhere.') ? 'official' : 'community_local')
       if (sessionPrivacy === 'sensitive' && tier !== 'official') return false
-      return matchesInspectorTabContext(tab, { surface: inspectorSurface, hasProject, sessionPrivacy })
+      return matchesInspectorTabContext(tab, { surface: inspectorSurface, hasProject, sessionPrivacy, workspaceHints })
     })
     const seenIds = new Set(codeTabs.map((tab) => tab.id))
     const manifestTabs: RegisteredInspectorTab[] = []
@@ -661,6 +693,23 @@ export const Inspector = memo(function Inspector({
         keepMounted: raw.keepMounted,
         when,
         render: ({ ctx }) => {
+          if (pluginId === GIT_WORKTREE_PLUGIN_ID && raw.id === 'worktree-pr') {
+            return (
+              <GitWorktreeInspectorTab
+                sessionId={ctx.sessionId ?? sessionId}
+                deviceId={ctx.deviceId}
+                projectId={ctx.projectId}
+                project={gitWorktreeCtx?.project}
+                cwd={ctx.cwd}
+                sessionPrivacy={ctx.sessionPrivacy ?? 'normal'}
+                availableAgents={gitWorktreeCtx?.availableAgents}
+                sessions={gitWorktreeCtx?.sessions}
+                onOpenFile={(req) => store.openFile(req)}
+                onOpenSession={gitWorktreeCtx?.onOpenSession ?? acceptanceCtx?.onOpenWorkSession}
+                onSendChatFeedback={gitWorktreeCtx?.onSendChatFeedback}
+              />
+            )
+          }
           if (hasWebview && raw.view?.entry) {
             return (
               <SandboxedPluginWebview
@@ -739,12 +788,12 @@ export const Inspector = memo(function Inspector({
           )
         },
       }
-      if (matchesInspectorTabContext(tabDef, { surface: inspectorSurface, hasProject, sessionPrivacy })) {
+      if (matchesInspectorTabContext(tabDef, { surface: inspectorSurface, hasProject, sessionPrivacy, workspaceHints })) {
         manifestTabs.push(tabDef)
       }
     }
     return [...codeTabs, ...manifestTabs].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
-  }, [uiContrib, inspectorSurface, hasProject, sessionPrivacy, lang])
+  }, [uiContrib, inspectorSurface, hasProject, sessionPrivacy, workspaceHints, lang, gitWorktreeCtx, acceptanceCtx?.onOpenWorkSession, store])
   const pluginTabById = useMemo(
     () => new Map(pluginInspectorTabs.map((pt) => [pt.id, pt])),
     [pluginInspectorTabs],
@@ -1233,7 +1282,11 @@ export const Inspector = memo(function Inspector({
     if (tab.kind === 'subagents') return <Bot size={13} strokeWidth={1.75} aria-hidden />
     if (tab.kind === 'acceptance') return <PackageCheck size={13} strokeWidth={1.75} aria-hidden />
     if (tab.kind === 'info') return <BookOpen size={13} strokeWidth={1.75} aria-hidden />
-    if (tab.kind === 'plugin') return <Puzzle size={13} strokeWidth={1.75} aria-hidden />
+    if (tab.kind === 'plugin') {
+      return isGitWorktreeInspectorTabId(tab.pluginTabId)
+        ? <GitBranch size={13} strokeWidth={1.75} aria-hidden />
+        : <Puzzle size={13} strokeWidth={1.75} aria-hidden />
+    }
     if (tab.browserLoading) return <Loader2 size={12} className="cx-spin" aria-hidden />
     if (tab.browserError) return <AlertCircle size={12} className="aa-ws-tab-err-ic" aria-hidden />
     return <Globe size={13} strokeWidth={1.75} aria-hidden />
@@ -1432,6 +1485,7 @@ export const Inspector = memo(function Inspector({
               key={store.cacheKey ?? sessionId}
               store={store}
               cwd={cwd}
+              deviceId={deviceId}
               sessionId={sessionId}
               visible={store.visible && activeWsTab.kind === 'files'}
               entry={activeFileEntry ?? { view: 'hub' }}

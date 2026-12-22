@@ -15,7 +15,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type * as ClaudeSdkModule from '@anthropic-ai/claude-agent-sdk'
-import { boundText, classifyFailure, classifyTool, DEFAULT_TOOL_OUTPUT_MAX_BYTES, isNativePermissionMode, subagentCallOf, tierForNativeMode, type AgentCapabilities, type InputOrigin, type SessionEventDraft, type SlashCommandDecl } from '@anywhereai/protocol'
+import { boundText, classifyFailure, classifyTool, classifyUpstreamMediaError, DEFAULT_TOOL_OUTPUT_MAX_BYTES, formatAttachmentMediaError, isNativePermissionMode, subagentCallOf, tierForNativeMode, type AgentCapabilities, type InputOrigin, type SessionEventDraft, type SlashCommandDecl } from '@anywhereai/protocol'
 import { cleanEnv, findExecutable, probeVersion } from './env.ts'
 import { DraftEmitter } from './emitter.ts'
 import { clampChars } from '../link/sanitize.ts'
@@ -234,6 +234,7 @@ class ClaudeSession implements AdapterSession {
   private idWaiters: Array<(id: string | undefined) => void> = []
   private dead = false
   private running = false
+  private lastTurnAttachments: readonly LocalAttachment[] | undefined
   private steeredPending = false
   private awaitingLateSteerTurn = false
   private cancelRequested = false
@@ -275,6 +276,14 @@ class ClaudeSession implements AdapterSession {
   private contextWindow: number | undefined
   /** Latest per-call context token count reported by `assistant`/`stream_event` in the current turn. */
   private turnContextTokens: number | undefined
+  /** True only once actual per-step `usage.tokens` (never `message_start` prelude) was emitted on root in this turn. */
+  private emittedStepTokensThisTurn = false
+  /** Buffered per-lane assistant usage keyed by `JSON.stringify(path)` so multi-block frames sharing `message.id` emit once. */
+  private readonly pendingAssistantUsage = new Map<string, {
+    messageId: string
+    tokens: ReturnType<typeof totals>
+    path: readonly string[]
+  }>()
   /** In-flight `get_context_usage` control requests awaiting `control_response`. */
   private readonly pendingContextRequests = new Set<string>()
   /** Isolated per-Bot runtime configuration (Batch 3). Keeps native tools enabled while enforcing sensitive-path & MCP allowlist guards. */
@@ -298,8 +307,40 @@ class ClaudeSession implements AdapterSession {
     this.send({ type: 'control_request', request_id: requestId, request: { subtype: 'get_context_usage' } })
   }
 
+  /** Flush buffered `assistant` message usage (emitted once per unique API `message.id`). */
+  private flushPendingAssistantUsage(laneKey?: string): void {
+    const keys = laneKey !== undefined ? (this.pendingAssistantUsage.has(laneKey) ? [laneKey] : []) : [...this.pendingAssistantUsage.keys()]
+    for (const k of keys) {
+      const pending = this.pendingAssistantUsage.get(k)
+      if (!pending) continue
+      this.pendingAssistantUsage.delete(k)
+      const { tokens: t, messageId, path } = pending
+      if (t.input <= 0 && t.output <= 0) continue
+      if (path.length === 0) {
+        if (t.input > 0) this.turnContextTokens = t.input
+        this.emittedStepTokensThisTurn = true
+        const win = this.contextWindow ?? null
+        const pct = t.input > 0 && win !== null && win > 0 ? Math.round((t.input / win) * 1000) / 10 : null
+        this.emitter.emit({
+          kind: 'usage',
+          usage: {
+            ...(t.input > 0 ? { context: { tokens: t.input, contextWindow: win, percent: pct } } : {}),
+            tokens: t,
+            messageId,
+          },
+        })
+      } else {
+        this.emitter.emit({
+          kind: 'usage',
+          usage: { tokens: t, messageId },
+        }, path)
+      }
+    }
+  }
+
   /** Extract `modelUsage[].contextWindow` and turn `usage` from a `result` frame (parity with `ClaudeSdkSession.emitResultUsage`). */
   private emitResultUsage(ev: Record<string, unknown>): void {
+    this.flushPendingAssistantUsage()
     let sawModelWindow = false
     const modelUsage = ev['modelUsage'] as Record<string, Record<string, unknown>> | undefined
     if (modelUsage && typeof modelUsage === 'object') {
@@ -313,17 +354,17 @@ class ClaudeSession implements AdapterSession {
     }
     const rawUsage = ev['usage'] as Record<string, number> | undefined
     const t = rawUsage && typeof rawUsage === 'object' ? totals(rawUsage) : undefined
-    const alreadyReportedStepTokens = this.turnContextTokens !== undefined
+    const alreadyReportedStepTokens = this.emittedStepTokensThisTurn
     const ctxTokens = this.turnContextTokens ?? (t && t.input > 0 ? t.input : null)
     const win = this.contextWindow ?? null
-    // Avoid emitting a redundant duplicate usage event when `assistant` already reported per-call context tokens
+    // Avoid emitting a redundant duplicate usage event when `assistant` already reported per-call step tokens
     // and `result` carries no `modelUsage.contextWindow` update.
     if (!sawModelWindow && alreadyReportedStepTokens) return
     if (ctxTokens === null && win === null && (!t || (t.input <= 0 && t.output <= 0))) return
     const pct = ctxTokens !== null && win !== null && win > 0 ? Math.round((ctxTokens / win) * 1000) / 10 : null
     // When `assistant` already emitted per-step `tokens`, emit only `context` here so cumulative `result.usage`
     // does not double-count turn token spend.
-    const includeTokens = !alreadyReportedStepTokens && t !== undefined
+    const includeTokens = !alreadyReportedStepTokens && t !== undefined && (t.input > 0 || t.output > 0)
     this.emitter.emit({
       kind: 'usage',
       usage: {
@@ -1013,25 +1054,67 @@ class ClaudeSession implements AdapterSession {
       case 'stream_event':
       case 'assistant': {
         this.resumeLateSteerTurnIfNeeded(path)
-        const directMsg = ev.message as { usage?: Record<string, number>; content?: unknown[] } | undefined
+        const directMsg = ev.message as { id?: string; stop_reason?: string | null; usage?: Record<string, number>; content?: unknown[] } | undefined
         const streamEvent = ev.event as { type?: string; message?: { usage?: Record<string, number> } } | undefined
         const isStreamPrelude = directMsg?.usage === undefined && streamEvent?.type === 'message_start'
         const msgUsage = directMsg?.usage ?? (isStreamPrelude ? streamEvent?.message?.usage : undefined)
-        if (msgUsage !== undefined && path.length === 0) {
+        if (msgUsage !== undefined) {
           const t = totals(msgUsage)
-          if (t.input > 0) this.turnContextTokens = t.input
           if (t.input > 0 || t.output > 0) {
-            const win = this.contextWindow ?? null
-            const pct = t.input > 0 && win !== null && win > 0 ? Math.round((t.input / win) * 1000) / 10 : null
-            // `message_start` carries prelude context occupancy (output=0); emit `tokens` only on the finalized
-            // `assistant` frame so every model call is counted exactly once in daily token totals.
-            this.emitter.emit({
-              kind: 'usage',
-              usage: {
-                ...(t.input > 0 ? { context: { tokens: t.input, contextWindow: win, percent: pct } } : {}),
-                ...(!isStreamPrelude ? { tokens: t } : {}),
-              },
-            })
+            if (isStreamPrelude) {
+              // `message_start` carries prelude context occupancy (output=0); emit context only and do NOT mark
+              // step tokens emitted, so `result.usage` still serves as fallback if no finalized `assistant` arrives.
+              if (path.length === 0) {
+                if (t.input > 0) this.turnContextTokens = t.input
+                const win = this.contextWindow ?? null
+                const pct = t.input > 0 && win !== null && win > 0 ? Math.round((t.input / win) * 1000) / 10 : null
+                if (t.input > 0) {
+                  this.emitter.emit({
+                    kind: 'usage',
+                    usage: { context: { tokens: t.input, contextWindow: win, percent: pct } },
+                  })
+                }
+              }
+            } else {
+              const msgId = typeof directMsg?.id === 'string' && directMsg.id.trim() !== '' ? directMsg.id.trim() : undefined
+              if (msgId !== undefined) {
+                // Claude CLI emits one `assistant` frame per content block sharing the same API `message.id`.
+                // Buffer per lane and flush once per `message.id` (on non-null `stop_reason`, next `message.id`, or `result`).
+                const laneKey = JSON.stringify(path)
+                const prev = this.pendingAssistantUsage.get(laneKey)
+                if (prev && prev.messageId !== msgId) {
+                  this.flushPendingAssistantUsage(laneKey)
+                }
+                const cur = this.pendingAssistantUsage.get(laneKey)
+                const merged: ReturnType<typeof totals> = cur && cur.messageId === msgId
+                  ? {
+                      input: Math.max(cur.tokens.input, t.input),
+                      output: Math.max(cur.tokens.output, t.output),
+                      ...(Math.max(cur.tokens.cacheRead ?? 0, t.cacheRead ?? 0) > 0 ? { cacheRead: Math.max(cur.tokens.cacheRead ?? 0, t.cacheRead ?? 0) } : {}),
+                      ...(Math.max(cur.tokens.cacheWrite ?? 0, t.cacheWrite ?? 0) > 0 ? { cacheWrite: Math.max(cur.tokens.cacheWrite ?? 0, t.cacheWrite ?? 0) } : {}),
+                    }
+                  : t
+                this.pendingAssistantUsage.set(laneKey, { messageId: msgId, tokens: merged, path: [...path] })
+                if (path.length === 0 && merged.input > 0) this.turnContextTokens = merged.input
+                if (typeof directMsg?.stop_reason === 'string' && directMsg.stop_reason !== '') {
+                  this.flushPendingAssistantUsage(laneKey)
+                }
+              } else if (path.length === 0) {
+                if (t.input > 0) this.turnContextTokens = t.input
+                this.emittedStepTokensThisTurn = true
+                const win = this.contextWindow ?? null
+                const pct = t.input > 0 && win !== null && win > 0 ? Math.round((t.input / win) * 1000) / 10 : null
+                this.emitter.emit({
+                  kind: 'usage',
+                  usage: {
+                    ...(t.input > 0 ? { context: { tokens: t.input, contextWindow: win, percent: pct } } : {}),
+                    tokens: t,
+                  },
+                })
+              } else {
+                this.emitter.emit({ kind: 'usage', usage: { tokens: t } }, path)
+              }
+            }
           }
         }
         const parentId = typeof ev.parent_tool_use_id === 'string' && ev.parent_tool_use_id !== '' ? ev.parent_tool_use_id : undefined
@@ -1205,6 +1288,8 @@ class ClaudeSession implements AdapterSession {
       case 'result': {
         this.emitResultUsage(ev)
         this.turnContextTokens = undefined
+        this.emittedStepTokensThisTurn = false
+        this.pendingAssistantUsage.clear()
         this.content.reset()
         this.toolCallDescriptions.clear()
         this.streamedToolInput.clear()
@@ -1240,11 +1325,17 @@ class ClaudeSession implements AdapterSession {
         this.awaitingLateSteerTurn = hadSteeredPending && !isErr && !aborted
         this.running = false
         for (const r of this.idleWaiters.splice(0)) r()
+        const mediaErr = isErr && !aborted
+          ? classifyUpstreamMediaError(errText, { executor: 'Claude', attachments: this.lastTurnAttachments })
+          : undefined
+        this.lastTurnAttachments = undefined
         const outcome = !isErr
           ? { kind: 'completed' as const }
           : aborted
             ? { kind: 'aborted' as const }
-            : { kind: 'failed' as const, failure: classifyFailure(errText), reason: errText }
+            : mediaErr
+              ? { kind: 'failed' as const, failure: 'invalid_request' as const, reason: formatAttachmentMediaError(mediaErr) }
+              : { kind: 'failed' as const, failure: classifyFailure(errText), reason: errText }
         this.emitter.emit({ kind: 'turn_ended', outcome })
         this.requestContextUsage()
         this.scheduleIdle()
@@ -1297,8 +1388,22 @@ class ClaudeSession implements AdapterSession {
     this.steeredPending = false
     this.awaitingLateSteerTurn = false
     this.cancelRequested = false
+    this.turnContextTokens = undefined
+    this.emittedStepTokensThisTurn = false
+    this.pendingAssistantUsage.clear()
     this.running = true
     const wireAtts = stripLocalAttachments(attachments)
+    const firstMediaError = attachments?.find((a) => a.imageError)?.imageError
+    if (firstMediaError) {
+      const msg = formatAttachmentMediaError({ ...firstMediaError, executor: 'Claude' })
+      this.running = false
+      this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
+      this.emitter.emit({ kind: 'turn_started' })
+      this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'failed', failure: 'invalid_request', reason: msg } })
+      this.scheduleIdle()
+      return
+    }
+    this.lastTurnAttachments = attachments
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
     // The turn boundary is a fact of the engine (print mode starts one per user message).
     this.emitter.emit({ kind: 'turn_started' })
@@ -1634,6 +1739,7 @@ class ClaudeSession implements AdapterSession {
     if (this.dead) {
       return {
         liveVerified: true,
+        sessionDead: true,
         isolated: Boolean(this.botRuntime),
         mountedTools: [],
         mountedMemoryTools: [],
@@ -1728,6 +1834,7 @@ class ClaudeSession implements AdapterSession {
   async close(): Promise<void> {
     clearTimeout(this.idleTimer)
     const wasRunning = this.running
+    this.exitEmitted = true
     this.dead = true
     this.running = false
     this.resolveIds(undefined)
@@ -1738,6 +1845,10 @@ class ClaudeSession implements AdapterSession {
     }
     for (const resolveStop of this.pendingStopRequests.values()) resolveStop(false)
     this.pendingStopRequests.clear()
+    for (const resolveInit of this.pendingInitRequests.values()) resolveInit()
+    this.pendingInitRequests.clear()
+    for (const resolveMcp of this.pendingMcpStatusRequests.values()) resolveMcp([])
+    this.pendingMcpStatusRequests.clear()
     for (const side of this.pendingSideQuestions.values()) {
       clearTimeout(side.timer)
       side.reject(Object.assign(new Error('Claude session closed'), { code: 'E_AGENT_UNAVAILABLE' }))

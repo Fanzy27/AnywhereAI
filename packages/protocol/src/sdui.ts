@@ -138,11 +138,16 @@ export const SduiLocalizedTextSchema = z.union([
 export type SduiLocalizedText = z.infer<typeof SduiLocalizedTextSchema>
 
 export const SduiFormFieldSchema = z.object({
-  type: z.enum(['string', 'number', 'boolean', 'array', 'object']),
+  type: z.enum(['string', 'number', 'integer', 'boolean', 'array', 'object']),
   title: SduiLocalizedTextSchema,
   description: SduiLocalizedTextSchema.optional(),
   default: z.unknown().optional(),
   enum: z.array(z.union([z.string().max(200), z.number(), z.boolean()])).max(100).optional(),
+  min: z.number().finite().optional(),
+  max: z.number().finite().optional(),
+  minimum: z.number().finite().optional(),
+  maximum: z.number().finite().optional(),
+  required: z.boolean().optional(),
   secret: z.boolean().optional(),
   scope: z.enum(['global', 'project', 'bot']).optional(),
   uiWidget: z.enum(['text', 'textarea', 'password', 'select', 'toggle', 'cron', 'path-picker', 'bot-picker']).optional(),

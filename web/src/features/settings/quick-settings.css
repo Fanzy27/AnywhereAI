@@ -1,0 +1,442 @@
+/* A+C Hybrid Quick Settings Secondary Expanding Popover & Mobile Quick Control Tiles.
+ * Warm silver-porcelain Alabaster (light) & Obsidian Frame (dark) glass elevation. */
+
+.qsp-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 68;
+  background: transparent;
+}
+
+.qsp-popover {
+  position: fixed;
+  left: calc(var(--sidebar-w-compact, 50px) + 10px);
+  bottom: 12px;
+  z-index: 70;
+  width: 344px;
+  max-width: calc(100vw - 72px);
+  max-height: min(84vh, 620px);
+  display: flex;
+  flex-direction: column;
+  border-radius: 16px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-float, var(--surface-card));
+  box-shadow: var(--shadow-float);
+  overflow: hidden;
+  transform-origin: bottom left;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .qsp-popover {
+    animation: qsp-in 150ms var(--ease) both;
+  }
+  @keyframes qsp-in {
+    from { opacity: 0; transform: translateY(8px) scale(0.975); }
+    to { opacity: 1; transform: none; }
+  }
+}
+
+/* Header bar: Hub status + quick theme & language toggles */
+.qsp-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-2);
+}
+
+.qsp-hub-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 8px 4px 6px;
+  margin-left: -4px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  min-width: 0;
+  transition: background 110ms ease;
+}
+
+.qsp-hub-btn:hover {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+}
+
+.qsp-hub-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-3);
+  flex: none;
+}
+
+.qsp-hub-dot.is-on {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 20%, transparent);
+}
+
+.qsp-head-utils {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+
+.qsp-util-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 7px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-card);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+
+.qsp-util-btn:hover {
+  background: var(--surface-3);
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
+/* Scrollable body */
+.qsp-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* Top 2-Column Quick Control Tiles (Scheme C Essence!) */
+.qsp-tiles-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.qsp-tiles-grid.is-single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.qsp-tiles-grid > .qsp-tile:only-child {
+  grid-column: 1 / -1;
+}
+
+.qsp-tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface-card);
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, transform 120ms ease;
+}
+
+.qsp-tile:hover {
+  border-color: var(--line-strong);
+  background: var(--surface-2);
+}
+
+.qsp-tile.is-active {
+  border-color: color-mix(in srgb, var(--qsp-accent, var(--accent)) 35%, var(--line));
+  background: color-mix(in srgb, var(--qsp-accent, var(--accent)) 7%, var(--surface-card));
+}
+
+.qsp-tile-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+
+.qsp-tile-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--qsp-accent, var(--accent));
+  background: color-mix(in srgb, var(--qsp-accent, var(--accent)) 13%, var(--surface-card));
+  flex: none;
+}
+
+.qsp-tile-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.qsp-tile-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.qsp-tile-sub {
+  font-size: 11.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.qsp-tile-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-3);
+}
+
+/* Common Settings Rows (Scheme A Essence!) */
+.qsp-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.qsp-sec-label {
+  padding: 0 6px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--text-3);
+}
+
+.qsp-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 9px;
+  border-radius: 10px;
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  color: var(--text);
+  transition: background 110ms ease;
+}
+
+.qsp-row:hover {
+  background: var(--surface-2);
+}
+
+.qsp-row-ic {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface-2);
+  color: var(--text-2);
+  flex: none;
+}
+
+.qsp-row-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.qsp-row-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.qsp-row-sub {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.qsp-row-chev {
+  color: var(--text-3);
+  flex: none;
+}
+
+/* Footer actions: Installed Plugins Config + More Detailed Settings */
+.qsp-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--surface-2);
+}
+
+.qsp-foot-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-card);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 110ms ease, border-color 110ms ease;
+}
+
+.qsp-foot-btn:hover {
+  background: var(--surface-3);
+  border-color: var(--line-strong);
+}
+
+.qsp-foot-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 110ms ease;
+}
+
+.qsp-foot-more:hover {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+/* Mobile `More` tab hero banner + 2-column quick control tiles */
+.ph-store-hero {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  width: 100%;
+  padding: 15px 16px;
+  border-radius: 16px;
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--line));
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--accent) 12%, var(--surface-card)) 0%,
+    var(--surface-card) 100%
+  );
+  text-align: left;
+  cursor: pointer;
+  box-shadow: var(--shadow-card);
+}
+
+.ph-store-hero-ic {
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent);
+  color: var(--on-accent);
+  flex: none;
+}
+
+.ph-store-hero-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.ph-store-hero-copy strong {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.ph-store-hero-copy span {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.ph-quick-tiles {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px;
+}
+
+/* Settings desktop sidebar dynamic installed plugins list */
+.settings-plugin-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-3);
+  opacity: 0.45;
+  flex: none;
+}
+
+.settings-plugin-dot.is-on {
+  background: var(--ok);
+  opacity: 1;
+}
+
+.settings-nav-state {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-3);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  flex: none;
+}
+
+.settings-nav-state.is-on {
+  color: var(--ok);
+  background: var(--ok-soft, color-mix(in srgb, var(--ok) 14%, transparent));
+}
+
+.settings-nav-store-link {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  margin-top: 4px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--line-strong);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 110ms ease, color 110ms ease;
+}
+
+.settings-nav-store-link:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}

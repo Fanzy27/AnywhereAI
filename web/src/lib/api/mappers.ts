@@ -80,12 +80,18 @@ export function mapDevice(d: HubDevice): Device {
   const presenceState = str(p.state)
   const state: DeviceState = !d.online ? 'offline' : presenceState === 'intermittent' ? 'intermittent' : 'online'
   const platform = (PLATFORMS as readonly string[]).includes(d.platform) ? (d.platform as Platform) : 'linux'
+  const rawCaps = Array.isArray(d.meta?.capabilities)
+    ? d.meta!.capabilities.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+    : undefined
+  const isRemoteRelay = d.meta?.transport === 'ssh-relay'
   return {
     id: d.id, name: d.name, platform, state, active: d.online && p.active === true,
     ...(num(p.battery) !== undefined ? { battery: num(p.battery)! } : {}),
     lastSeen: iso(num(p.lastActivityAt) ?? d.createdAt),    // the hub keeps no `last seen`; presence activity, else the pairing time
     ...(str(p.focusApp) ? { focusApp: str(p.focusApp)! } : {}),
     tools: mapTools(d.tools),                                 // declared in node.hello; [] = the device declared none
+    ...(rawCaps ? { capabilities: rawCaps } : {}),
+    ...(isRemoteRelay ? { isRemoteRelay: true } : {}),
   }
 }
 

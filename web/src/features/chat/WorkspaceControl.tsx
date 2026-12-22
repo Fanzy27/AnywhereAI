@@ -4,9 +4,10 @@
  *  Every request carries the session agent's deviceId — a workspace belongs to one device only. */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Button, Menu, MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives'
-import { Eye, FolderOpen, ShieldAlert, ShieldCheck } from 'lucide-react'
+import { Eye, FolderOpen, FolderSymlink, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { Check, ChevronDown, Folder, House, Lock } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
+import { useFileReveal } from '../../lib/fileReveal'
 import { hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { isPathWithinRoot, pickDeepestProject, sameWorkspacePath } from '../../lib/api/projects'
@@ -17,9 +18,9 @@ import { basenameOf, filterLockedWorkspaces, parentPath, workspaceRows } from '.
 import './workspace.css'
 export type WorkspaceMode = 'read' | 'write' | 'full'
 type Defaults = { defaultCwd: string; permissionMode: WorkspaceMode; recentProjects: string[]; home?: string }
-export function WorkspaceControl({ deviceId, cwd, disabled, disabledReason, lockedProject, projects, onChange }: {
+export function WorkspaceControl({ deviceId, cwd, displayName, align = 'right', disabled, disabledReason, lockedProject, projects, onChange }: {
   /** The device of THIS session's agent; absent = no device, so the control stays disabled (never a fallback device). */
-  deviceId?: string; cwd?: string; disabled: boolean; disabledReason?: string
+  deviceId?: string; cwd?: string; displayName?: string; align?: 'left' | 'right'; disabled: boolean; disabledReason?: string
   /** When bound to a Project, restrict workspace selection and DirectoryBrowser to `lockedProject.rootPath`. */
   lockedProject?: { name: string; rootPath: string; deviceId?: string }
   /** Optional active projects on this device so unlocked pickers (e.g. DraftSession) always surface them for quick switching. */
@@ -57,7 +58,7 @@ export function WorkspaceControl({ deviceId, cwd, disabled, disabledReason, lock
     document.addEventListener('pointerdown', outside)
     return () => document.removeEventListener('pointerdown', outside)
   }, [open, close])
-  // Clamp right-anchored picker inside narrow viewports so it never clips off the left edge.
+  // Clamp picker inside narrow viewports so it never clips off either horizontal edge.
   useEffect(() => {
     if (!open) { setPickerShift(0); return }
     const clamp = () => {
@@ -65,16 +66,24 @@ export function WorkspaceControl({ deviceId, cwd, disabled, disabledReason, lock
       if (!r || !p) return
       const rootRect = r.getBoundingClientRect()
       const pickerW = p.offsetWidth || 320
-      const naturalLeft = rootRect.right - pickerW
-      const overflowLeft = Math.max(0, 12 - naturalLeft)
-      const maxShift = Math.max(0, window.innerWidth - 12 - rootRect.right)
-      setPickerShift(Math.round(Math.min(overflowLeft, maxShift)))
+      if (align === 'left') {
+        const naturalRight = rootRect.left + pickerW
+        const overflowRight = Math.max(0, naturalRight - (window.innerWidth - 12))
+        const maxShift = Math.max(0, rootRect.left - 12)
+        setPickerShift(-Math.round(Math.min(overflowRight, maxShift)))
+      } else {
+        const naturalLeft = rootRect.right - pickerW
+        const overflowLeft = Math.max(0, 12 - naturalLeft)
+        const maxShift = Math.max(0, window.innerWidth - 12 - rootRect.right)
+        setPickerShift(Math.round(Math.min(overflowLeft, maxShift)))
+      }
     }
     clamp()
     window.addEventListener('resize', clamp)
     return () => window.removeEventListener('resize', clamp)
-  }, [open])
+  }, [open, align])
   const current = cwd ?? (lockedProject ? lockedProject.rootPath : defaults?.defaultCwd)
+  const fileReveal = useFileReveal({ deviceId, baseDir: current })
   const projectPaths = !lockedProject && projects?.length ? projects.map((p) => p.rootPath) : []
   // Nothing to list until the device answered once (unless unlocked project roots were provided).
   const baseRows = defaults
@@ -98,10 +107,10 @@ export function WorkspaceControl({ deviceId, cwd, disabled, disabledReason, lock
     <button ref={trigger} type="button" className="aa-project-trigger" disabled={disabled} title={triggerTitle || undefined}
       aria-expanded={open} aria-controls="aa-project-picker" aria-haspopup="dialog" aria-label={disabled && disabledReason ? `${t('chat.workspace.menu')} — ${disabledReason}` : lockHint ?? t('chat.workspace.menu')} onClick={toggle}>
       {lockedProject ? <Lock size={12} strokeWidth={1.85} className="aa-project-trigger-icon" aria-hidden /> : <Folder size={14} strokeWidth={1.75} className="aa-project-trigger-icon" aria-hidden />}
-      <span className="aa-project-trigger-name">{cwd ? basenameOf(cwd) : lockedProject ? lockedProject.name : t('chat.workspace.default')}</span>
+      <span className="aa-project-trigger-name">{displayName ?? (cwd ? basenameOf(cwd) : lockedProject ? lockedProject.name : t('chat.workspace.default'))}</span>
       {!disabled && <ChevronDown size={12} strokeWidth={1.85} className={cx('aa-project-trigger-chev', open && 'is-open')} aria-hidden />}
     </button>
-    {open && <div ref={pickerRef} className="aa-project-picker-wrap" style={pickerShift > 0 ? { right: `${-pickerShift}px` } : undefined}><MenuSurface id="aa-project-picker" className="aa-project-picker" role="dialog" aria-label={t('chat.workspace.menu')} onKeyDown={e=>{
+    {open && <div ref={pickerRef} className={cx('aa-project-picker-wrap', align === 'left' && 'is-align-left')} style={pickerShift !== 0 ? (align === 'left' ? { left: `${pickerShift}px` } : { right: `${-pickerShift}px` }) : undefined}><MenuSurface id="aa-project-picker" className="aa-project-picker" role="dialog" aria-label={t('chat.workspace.menu')} onKeyDown={e=>{
       if(e.key==='Escape'){e.preventDefault();close(true)}
       if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();const items=[...root.current!.querySelectorAll<HTMLButtonElement>('[data-project-row]:not(:disabled)')],at=items.indexOf(document.activeElement as HTMLButtonElement);items[(at+(e.key==='ArrowDown'?1:items.length-1)+items.length)%items.length]?.focus()}
     }}>
@@ -125,6 +134,18 @@ export function WorkspaceControl({ deviceId, cwd, disabled, disabledReason, lock
       <div className="aa-project-actions">
         <button type="button" data-project-row onClick={()=>{close();setBrowser(true)}}><FolderOpen size={16}/>{t('chat.workspace.open')}</button>
         {!lockedProject && <button type="button" data-project-row disabled={!defaultAllowed} onClick={()=>{if(defaults?.defaultCwd)choose(defaults.defaultCwd)}}><House size={15}/>{t('chat.workspace.defaultAction')}</button>}
+        {current && (
+          <button
+            type="button"
+            data-project-row
+            data-testid="workspace-reveal-btn"
+            title={fileReveal.hint}
+            onClick={() => { close(); void fileReveal.reveal(current) }}
+          >
+            <FolderSymlink size={15} />
+            {fileReveal.label}
+          </button>
+        )}
       </div>
     </MenuSurface></div>}
     <DirectoryBrowser open={browser} deviceId={deviceId} startPath={cwd ?? lockedProject?.rootPath ?? defaults?.defaultCwd} minRootPath={lockedProject?.rootPath}

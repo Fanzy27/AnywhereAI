@@ -25,6 +25,8 @@ export default {
   "nav.keepers": "管家",
   "nav.calendar": "日历",
   "nav.docs": "文档",
+  "nav.p": "插件工作台",
+  "nav.plugins": "插件市场",
   "nav.console": "控制台",
   "nav.settings": "设置",
   "nav.more": "更多",

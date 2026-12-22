@@ -1127,8 +1127,9 @@ test('WorkspaceControl renders only 1 row per equivalent Windows path and avoids
     assert.deepEqual(winDefaultMatch.changedTo, [], `clicking equivalent unlocked row must not trigger onChange for recentProjects=${JSON.stringify(recentProjects)}`)
     const actionsHtml = winDefaultMatch.html.slice(winDefaultMatch.html.indexOf('class="aa-project-actions"'))
     const actionButtons = actionsHtml.match(/<button\b[^>]*data-project-row[^>]*>/g) ?? []
-    assert.equal(actionButtons.length, 2)
+    assert.equal(actionButtons.length, 3)
     assert.match(actionButtons[1]!, /\bdisabled=""/, 'default action button must be disabled when defaults.defaultCwd equals cwd via Windows case/slash equivalence')
+    assert.match(actionButtons[2]!, /data-testid="workspace-reveal-btn"/, 'workspace picker should expose cross-platform OS reveal action for current cwd')
   }
 
   // Case 3C: Unlocked mode preserves non-absolute '~' fallback equality

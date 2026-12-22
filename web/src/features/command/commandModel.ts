@@ -548,6 +548,7 @@ const NAV_DEFS: { page: PageId; aliases: string[] }[] = [
   { page: 'chat', aliases: ['chat', 'conversations', 'messages', '对话', '聊天', '会话'] },
   { page: 'calendar', aliases: ['calendar', 'schedule', 'events', 'cal', '日历', '日程'] },
   { page: 'docs', aliases: ['docs', 'documents', 'notes', 'vault', 'markdown', '文档', '知识库', '笔记'] },
+  { page: 'plugins', aliases: ['plugins', 'plugin', 'store', 'marketplace', 'bundles', 'extensions', '插件', '插件市场', '插件包', '应用商店', '套装'] },
   { page: 'sources', aliases: ['sources', 'monitor', 'extract', '信源', '信息源', '监控'] },
   { page: 'console', aliases: ['console', 'agents', 'devices', 'tasks', '控制台', '设备', '任务'] },
   { page: 'settings', aliases: ['settings', 'preferences', 'config', '设置', '偏好', '配置'] },

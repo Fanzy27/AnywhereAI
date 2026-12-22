@@ -20,7 +20,15 @@ import { rowToEvent, rowToMeta, sourceKey, splitDraft, isEngineTitle, type Event
 import { applyEvent, deriveState, extractTurnReason, type DerivedState } from './derive.ts'
 import { pickDeepestProject } from '../projects/paths.ts'
 
-export interface CommitInfo { sessionId: string; events: SessionEvent[]; meta: SessionMeta }
+export interface CommitInfo {
+  sessionId: string
+  events: SessionEvent[]
+  meta: SessionMeta
+  /** Originating device id when pushed by a live DeviceNode; `null` for Hub-synthesized reconciliation/notices. */
+  deviceId?: string | null | undefined
+  /** Whether a root turn was active immediately before this commit batch was applied. */
+  prevTurnActive?: boolean | undefined
+}
 export interface StoreListener {
   onEvents?(c: CommitInfo): void
   onMeta?(meta: SessionMeta): void
@@ -851,6 +859,40 @@ export class SessionStore {
           WHERE origin_session_id = $1 OR session_ids ? $1`,
         [sessionId],
       )
+      // Snapshot non-fork token usage events BEFORE CASCADE deletes `session_events`, so deleting old
+      // sessions never erases historical daily token statistics. Fail-open via SAVEPOINT for older schemas.
+      await c.query(`SAVEPOINT sp_archive_token_usage`)
+      try {
+        await c.query(
+          `INSERT INTO deleted_session_token_usage (
+             occurred_at, session_id, seq, bot_id, agent_id, device_id, worker, executor_kind, project_id, usage_payload
+           )
+           SELECT se.received_at, se.session_id, se.seq,
+                  $2, $3, $4, $5, $6, $7, se.payload->'usage'
+             FROM session_events se
+            WHERE se.session_id = $1
+              AND se.kind = 'usage'
+              AND se.payload->'usage'->'tokens' IS NOT NULL
+              AND COALESCE((se.payload->'usage'->>'inheritedFromFork')::boolean, false) = false
+              AND NOT ($8::text IS NOT NULL AND se.source_stream IS NULL AND se.received_at <= $9)
+           ON CONFLICT (session_id, seq) DO NOTHING`,
+          [
+            sessionId,
+            r.bot_id ?? null,
+            r.agent_id,
+            r.device_id ?? null,
+            r.worker === true,
+            r.executor_kind ?? null,
+            r.project_id ?? null,
+            r.parent_session_id ?? null,
+            Number(r.created_at) || 0,
+          ],
+        )
+        await c.query(`RELEASE SAVEPOINT sp_archive_token_usage`)
+      } catch {
+        await c.query(`ROLLBACK TO SAVEPOINT sp_archive_token_usage`).catch(() => undefined)
+        await c.query(`RELEASE SAVEPOINT sp_archive_token_usage`).catch(() => undefined)
+      }
       // Deleting the row cascades to session_events, leases, session_digest_head, session_digest_entry,
       // deliveries, answer_ledger, report_worker_sessions, session_action_confirmations, human_lease_wait_queue,
       // and sets NULL on sessions.parent_session_id, attachments.session_id, bots.primary_session_id, etc.
@@ -1187,7 +1229,7 @@ export class SessionStore {
         else this.turnTextStates.delete(sessionId)
       }
       this.stats.appendBatches++; this.stats.appended += res.accepted; this.stats.duplicates += res.duplicates
-      if (res.events.length > 0) this.emit('onEvents', { sessionId, events: res.events, meta: res.meta })
+      if (res.events.length > 0) this.emit('onEvents', { sessionId, events: res.events, meta: res.meta, deviceId, prevTurnActive: res.cur.turn_active })
       if (res.events.length > 0 && (res.titled || res.meta.state !== res.cur.state || res.metaChanged || res.unreadAdvanced)) this.emit('onMeta', res.meta)
       return { lastSeq: res.meta.lastSeq ?? res.cur.last_seq, accepted: res.accepted, duplicates: res.duplicates }
     })
@@ -1281,10 +1323,18 @@ export class SessionStore {
           await c.query(`UPDATE session_events SET seq = -seq WHERE session_id=$1 AND seq > 0`, [targetId])
         }
         // Server-side INSERT ... SELECT copies JSONB payloads directly inside Postgres without round-tripping MBs through JS.
+        // Tag copied `usage` events with `inheritedFromFork: true` so the forked session keeps its context meter
+        // while token analytics never double-count parent history.
         const ins = isExactPrefix && cutSeq !== undefined
           ? await c.query(
               `INSERT INTO session_events(session_id, seq, agent_path, kind, payload, source, received_at)
-               SELECT $2, ROW_NUMBER() OVER (ORDER BY seq ASC), agent_path, kind, payload, NULL, received_at
+               SELECT $2, ROW_NUMBER() OVER (ORDER BY seq ASC), agent_path, kind,
+                      CASE
+                        WHEN kind = 'usage' AND jsonb_typeof(payload->'usage') = 'object'
+                        THEN jsonb_set(payload, '{usage,inheritedFromFork}', 'true'::jsonb, true)
+                        ELSE payload
+                      END,
+                      NULL, received_at
                  FROM session_events
                 WHERE session_id=$1
                   AND seq <= $3
@@ -1294,7 +1344,13 @@ export class SessionStore {
             )
           : await c.query(
               `INSERT INTO session_events(session_id, seq, agent_path, kind, payload, source, received_at)
-               SELECT $2, ROW_NUMBER() OVER (ORDER BY seq ASC), agent_path, kind, payload, NULL, received_at
+               SELECT $2, ROW_NUMBER() OVER (ORDER BY seq ASC), agent_path, kind,
+                      CASE
+                        WHEN kind = 'usage' AND jsonb_typeof(payload->'usage') = 'object'
+                        THEN jsonb_set(payload, '{usage,inheritedFromFork}', 'true'::jsonb, true)
+                        ELSE payload
+                      END,
+                      NULL, received_at
                  FROM session_events
                 WHERE session_id=$1
                   AND seq = ANY($3::bigint[])

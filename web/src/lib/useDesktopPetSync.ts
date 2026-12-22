@@ -397,7 +397,7 @@ export function useDesktopPetSync(): void {
             const wireAttachments: InputAttachment[] = []
             for (const rawAtt of atts) {
               const file = base64ToFile(rawAtt)
-              const compressed = await compressImageIfNeeded(file)
+              const compressed = await compressImageIfNeeded(file, { rasterizeSvg: true })
               const uploaded = await uploadAttachment(compressed.blob, {
                 name: compressed.name,
                 kind: rawAtt.kind,

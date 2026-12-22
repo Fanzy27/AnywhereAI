@@ -5,7 +5,7 @@
  */
 import { randomUUID, createHash } from 'node:crypto'
 import { projectConfigDocPath, resolveEffectiveCodeWritePolicy, type EffectiveCodeWritePolicy } from '@anywhereai/protocol'
-import { ProtocolError, QUEUE_LIMIT, FEATURES, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, isBuiltinMonitorBotName, isBuiltinReporterBotName, ENGINE_PERMISSION_CATALOGS, isNativePermissionMode, nativeModeForTier, permissionCatalogFor, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, isUserQueueOrigin, type AgentDeliveryCapabilities, type AskMode, type BotExecutionMode, type BotExecutionStance, type BotPermissionMode, type BotRegistryRecord, type BotSwitchModeRequest, type BotSwitchModeResult, type DeliveryMode, type DeviceVerbParams, type DeviceVerbResultOf, type GitVerbName, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type LiveSessionReport, type SessionStatusReport, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
+import { ProtocolError, QUEUE_LIMIT, FEATURES, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, isBuiltinMonitorBotName, isBuiltinReporterBotName, ENGINE_PERMISSION_CATALOGS, isNativePermissionMode, nativeModeForTier, permissionCatalogFor, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, isUserQueueOrigin, type AgentDeliveryCapabilities, type AskMode, type BotCircuitBreakerState, type BotExecutionMode, type BotExecutionStance, type BotPermissionMode, type BotRegistryRecord, type BotSwitchModeRequest, type BotSwitchModeResult, type DeliveryMode, type DeviceVerbParams, type DeviceVerbResultOf, type GitVerbName, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type LiveSessionReport, type SessionStatusReport, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
 import { executeBotFallbackToDefault, executeBotModeSwitch, replayPendingRebindQueuesForDevice } from '../bots/switch.ts'
 import { loadActiveBuiltinBotPrompt } from '../bots/builtin-rules.ts'
 import { expectedMemoryToolsForKind } from '../bots/memory-mcp.ts'
@@ -468,6 +468,53 @@ function formatDeferredConfigSummary(cfg: DeferredSessionConfig): string {
   return parts.join(', ') || 'session settings'
 }
 
+const HARD_CIRCUIT_BREAKER_CAUSE_CODES = new Set([
+  'E_UNAUTHENTICATED',
+  'E_CAPABILITY_UNSUPPORTED',
+  'E_MODEL_UNSUPPORTED',
+  'E_EFFORT_UNSUPPORTED',
+  'E_TOKEN_REVOKED',
+])
+const RECOVERABLE_CIRCUIT_BREAKER_CAUSE_CODES = new Set([
+  'E_DEVICE_OFFLINE',
+  'E_RUNTIME_RESTARTED',
+  'E_RUNTIME_EXITED',
+  'E_AGENT_UNAVAILABLE',
+  'E_OUTCOME_UNKNOWN',
+])
+const HARD_BREAKER_AUTH_OR_DRIFT_RE = /E_TOKEN_REVOKED|token was revoked|HTTP 401|HTTP 403|\b403 Forbidden\b|\(code 403\)|PERMISSION_DENIED|E_UNAUTHENTICATED|E_MODEL_UNSUPPORTED|E_EFFORT_UNSUPPORTED|unauthorized|not mounted|contract_hash_mismatch|bundle_hash_mismatch/i
+const HARD_BREAKER_TOOL_DRIFT_RE = /missing_tools:|missing_memory_tools:|missing_sections:|unauthorized_extra_tools:|drift detected/i
+const DEAD_PROCESS_PROBE_ERR_RE = /ACP executor process is not running|claude(?: sdk)? session closed|codex session closed/i
+const LEGACY_RECOVERABLE_BREAKER_REASON_RE = /^(?:E_DEVICE_OFFLINE|E_RUNTIME_RESTARTED|E_RUNTIME_EXITED|E_AGENT_UNAVAILABLE|E_OUTCOME_UNKNOWN):|ACP executor process is not running|executor process exited|claude(?: sdk)? session closed|codex session closed|HTTP 50[0234]\b|fetch failed|ECONNRESET|ETIMEDOUT|timed out|aborted due to timeout/i
+
+/**
+ * Determine whether an open Bot circuit breaker was caused by a recoverable transient / connectivity / process-exit
+ * condition rather than a hard security, auth, token-revocation, or capability/tool-drift failure.
+ */
+export function isAutoRecoverableCircuitBreaker(
+  breaker: BotCircuitBreakerState | null | undefined,
+): boolean {
+  if (!breaker || breaker.open !== true) return false
+  const causeCode = typeof breaker.causeCode === 'string' ? breaker.causeCode.trim() : ''
+  if (causeCode && HARD_CIRCUIT_BREAKER_CAUSE_CODES.has(causeCode)) return false
+  const combined = [
+    typeof breaker.reason === 'string' ? breaker.reason : '',
+    ...(breaker.mcpServerErrors ?? []),
+  ].join(' ')
+  if (HARD_BREAKER_AUTH_OR_DRIFT_RE.test(combined)) return false
+  if ((breaker.unauthorizedExtraTools?.length ?? 0) > 0 || (breaker.missingSections?.length ?? 0) > 0) return false
+  // Legacy dead-process probe receipts (`inspectCapabilities` seeing a closed local child process before reopen)
+  // populated `missingTools` solely because the child process wasn't running yet.
+  const mcpErrors = breaker.mcpServerErrors ?? []
+  if (mcpErrors.length > 0 && mcpErrors.every((err) => DEAD_PROCESS_PROBE_ERR_RE.test(err))) {
+    return true
+  }
+  if ((breaker.missingTools?.length ?? 0) > 0 || (breaker.missingMemoryTools?.length ?? 0) > 0) return false
+  if (HARD_BREAKER_TOOL_DRIFT_RE.test(combined)) return false
+  if (causeCode && RECOVERABLE_CIRCUIT_BREAKER_CAUSE_CODES.has(causeCode)) return true
+  return !causeCode && LEGACY_RECOVERABLE_BREAKER_REASON_RE.test(combined)
+}
+
 /** A device presence row (`device_presence`); listing it never touches any session timeline (bugfix-contract §3.8). */
 export interface PresenceRow { deviceId: string; state: 'online' | 'intermittent' | 'offline'; lastSeenAt: number | null; offlineSince: number | null; revision: number }
 
@@ -570,6 +617,10 @@ export class Hub {
   private readonly hydratedBotSessionLinks = new Map<string, { link: DeviceLink; botId: string; deviceId: string; agentId: string }>()
   /** Sliding-window counter for transient Bot executor delivery errors (`E_AGENT_UNAVAILABLE` / `E_OUTCOME_UNKNOWN`) before tripping circuit breaker. */
   private readonly transientBotFailureCounts = new Map<string, { count: number; firstAt: number; lastAt: number }>()
+  /** Sliding-window counter for consecutive mid-turn runtime process crashes (`runtime_exited`) cleared only on a completed turn or recovery. */
+  private readonly transientBotRuntimeExitCounts = new Map<string, { count: number; firstAt: number; lastAt: number }>()
+  /** Per-device serialization queue for `recoverOfflineCircuitBreakersForDevice` to prevent duplicate recovery notices on reconnect. */
+  private readonly breakerRecoveryChains = new Map<string, Promise<void>>()
   /** Optional hook set by boot to kick the wake dispatcher when a Bot recovers from circuit_open or switches host. */
   onBotExecutorRecovered: ((botId: string) => void) | undefined
   /** User-configured custom prompt rules for built-in background bots (monitor / reporter). */
@@ -823,6 +874,8 @@ export class Hub {
         }
         return {
           privacy: row.privacy,
+          permissionMode: row.permission_mode ?? null,
+          planMode: row.plan_mode === true,
           projectId: row.project_id,
           deviceId: row.device_id,
           cwd: row.cwd,
@@ -943,17 +996,29 @@ export class Hub {
                 this.botNativeToolDrift.set(c.sessionId, cur)
               }
             }
+            if (isManagedBotSession && e.kind === 'turn_ended' && e.outcome.kind === 'completed') {
+              this.transientBotFailureCounts.delete(c.meta.botId!)
+              this.transientBotRuntimeExitCounts.delete(c.meta.botId!)
+            }
             if (e.kind === 'turn_ended' && e.outcome.kind === 'failed') {
               const fc = e.outcome.failure
               const reason = e.outcome.reason || `turn failed (${fc})`
-              if (fc === 'auth' || fc === 'runtime_exited') {
-                const causeCode = fc === 'auth' ? 'E_UNAUTHENTICATED' : 'E_RUNTIME_EXITED'
-                void this.handleBotSessionRuntimeEventFailure(c.sessionId, causeCode, reason).catch(() => undefined)
+              if (fc === 'auth') {
+                void this.handleBotSessionRuntimeEventFailure(c.sessionId, 'E_UNAUTHENTICATED', reason, { immediate: true }).catch(() => undefined)
                 break
               }
-            } else if (e.kind === 'exited' && (e.code !== 0 || (typeof e.reason === 'string' && e.reason.trim() !== ''))) {
+              if (fc === 'runtime_exited' && c.deviceId !== null) {
+                void this.handleBotSessionRuntimeEventFailure(c.sessionId, 'E_RUNTIME_EXITED', reason, { immediate: false }).catch(() => undefined)
+                break
+              }
+            } else if (
+              e.kind === 'exited'
+              && c.deviceId !== null
+              && c.prevTurnActive === true
+              && (e.code !== 0 || (typeof e.reason === 'string' && e.reason.trim() !== ''))
+            ) {
               const reason = e.reason?.trim() || `executor process exited (${String(e.code ?? 'signal')})`
-              void this.handleBotSessionRuntimeEventFailure(c.sessionId, 'E_RUNTIME_EXITED', reason).catch(() => undefined)
+              void this.handleBotSessionRuntimeEventFailure(c.sessionId, 'E_RUNTIME_EXITED', reason, { immediate: false }).catch(() => undefined)
               break
             }
           }
@@ -1232,18 +1297,21 @@ export class Hub {
         }
       }
     }
+    let prevAgents: AgentDecl[] | undefined
     let prevEligibleKey: string | undefined
-    if (opts.skipMcpSync !== true && this.isOnline(deviceId) && this.mcpSync) {
+    if (this.isOnline(deviceId) && (this.botRegistry || (opts.skipMcpSync !== true && this.mcpSync))) {
       const prevRow = (await this.db.query<{ node_hello: NodeHello | null }>(`SELECT node_hello FROM devices WHERE id=$1`, [deviceId])).rows[0]
-      const prevAgents = prevRow?.node_hello?.agents ?? []
-      const prevIds = prevAgents
-        .filter((a) => isSuperAgentEligibleForMcp(a, {
-          monitorId: this.cfg.AA_MONITOR_AGENT_ID,
-          reporterId: this.cfg.AA_REPORTER_AGENT_ID,
-        }))
-        .map((a) => a.id)
-        .sort()
-      prevEligibleKey = prevIds.join('\0')
+      prevAgents = prevRow?.node_hello?.agents ?? []
+      if (opts.skipMcpSync !== true && this.mcpSync) {
+        const prevIds = prevAgents
+          .filter((a) => isSuperAgentEligibleForMcp(a, {
+            monitorId: this.cfg.AA_MONITOR_AGENT_ID,
+            reporterId: this.cfg.AA_REPORTER_AGENT_ID,
+          }))
+          .map((a) => a.id)
+          .sort()
+        prevEligibleKey = prevIds.join('\0')
+      }
     }
     const apply = opts.force === true ? 'TRUE' : '$3 >= node_rev'
     const r = await this.db.query<{ node_rev: number }>(
@@ -1276,6 +1344,14 @@ export class Hub {
     }
     if (opts.skipBotMirror !== true && this.botRegistry && sanitizedNode.agents.some((a) => a.kind === 'super' || a.kind === 'server-bot')) {
       void this.botRegistry.mirrorFromNodeHello(deviceId, sanitizedNode).catch(() => undefined)
+    }
+    if (this.botRegistry && this.isOnline(deviceId) && !this.shuttingDown) {
+      void this.recoverOfflineCircuitBreakersForDevice(deviceId, {
+        trigger: 'node_update',
+        ...(prevAgents !== undefined ? { prevAgents } : {}),
+      }).catch((err: unknown) => {
+        this.log.warn({ deviceId, err: err instanceof Error ? err.message : String(err) }, 'circuit breaker auto-recovery after node hello failed')
+      })
     }
     return r.rows[0].node_rev
   }
@@ -2087,7 +2163,9 @@ export class Hub {
         const detailStr = e.details ? JSON.stringify(e.details) : ''
         const causeCode = e.code === 'E_CAPABILITY_UNSUPPORTED' && detailStr.includes('executor_not_authenticated')
           ? 'E_UNAUTHENTICATED'
-          : e.code
+          : (e.code === 'E_MODEL_UNSUPPORTED' || e.code === 'E_EFFORT_UNSUPPORTED')
+            ? 'E_CAPABILITY_UNSUPPORTED'
+            : e.code
         // Hard security / auth / capability errors MUST trip the circuit breaker immediately (zero-tolerance fail-closed).
         if (causeCode === 'E_UNAUTHENTICATED' || causeCode === 'E_CAPABILITY_UNSUPPORTED') {
           await this.tripBotCircuitBreakerForRuntimeFailure(s.bot_id, sessionId, causeCode, e.message).catch(() => undefined)
@@ -5427,9 +5505,9 @@ export class Hub {
   ): Promise<number> {
     this.clearHydratedBotSessionsForDevice(deviceId)
     const rows = (await this.db.query<{
-      id: string; started_by: string; engine_ref: string | null; state: string; working_mode: string | null; background_tasks: Array<{ taskId: string }> | null; pending_requests: string[]; last_at: number; bot_id: string | null; executor_kind: string | null
+      id: string; agent_id: string; started_by: string; engine_ref: string | null; state: string; working_mode: string | null; background_tasks: Array<{ taskId: string }> | null; pending_requests: string[]; last_at: number; bot_id: string | null; executor_kind: string | null
     }>(
-      `SELECT id, started_by, engine_ref, state, working_mode, background_tasks, pending_requests, last_at, bot_id, executor_kind
+      `SELECT id, agent_id, started_by, engine_ref, state, working_mode, background_tasks, pending_requests, last_at, bot_id, executor_kind
          FROM sessions
         WHERE device_id=$1
           AND (state IN ('running','waiting_user') OR working_mode IS NOT NULL OR jsonb_array_length(background_tasks) > 0)`,
@@ -5488,14 +5566,42 @@ export class Hub {
         finalized++
         this.log.info({ sessionId: row.id, deviceId, reason }, 'finalized an interrupted turn after a runtime restart')
         if (isTurnRunning && row.bot_id && (row.executor_kind === 'local-cli' || row.executor_kind === 'acp')) {
-          await this.tripBotCircuitBreakerForRuntimeFailure(
-            row.bot_id,
-            row.id,
-            reason === 'runtime_restarted' ? 'E_RUNTIME_RESTARTED' : 'E_DEVICE_OFFLINE',
-            reason === 'runtime_restarted'
-              ? `host device ${deviceId} runtime restarted mid-turn`
-              : `host device ${deviceId} disconnected mid-turn`,
-          ).catch(() => undefined)
+          if (reason === 'runtime_restarted' && this.isOnline(deviceId)) {
+            // The host device just reconnected with a new bootId. Only trip circuit_open when the target executor
+            // itself is missing or unauthenticated on the reconnected host; otherwise keep the Bot healthy so
+            // subsequent messages/wakes seamlessly spawn a fresh process on the new boot.
+            const [bot, dev] = await Promise.all([
+              this.botRegistry?.getBot(row.bot_id).catch(() => undefined) ?? Promise.resolve(undefined),
+              this.auth.getDevice(deviceId).catch(() => undefined),
+            ])
+            const hello = dev?.node_hello as NodeHello | null | undefined
+            const targetAgentId = bot?.hostAgentId ?? row.agent_id
+            const decl = hello?.agents?.find((a) => a.id === targetAgentId)
+            const hasIsolatedAuth = Boolean(bot?.executorAuth?.configured)
+            const executorReady = decl !== undefined && (decl.state === 'ready' || (hasIsolatedAuth && decl.state !== 'unavailable'))
+            if (executorReady) {
+              this.transientBotFailureCounts.delete(row.bot_id)
+              this.transientBotRuntimeExitCounts.delete(row.bot_id)
+              this.log.info({ botId: row.bot_id, sessionId: row.id, deviceId, targetAgentId }, 'finalized interrupted Bot turn after host runtime restart; executor is ready so keeping Bot healthy')
+            } else {
+              const causeCode = decl?.state === 'needs_login' && !hasIsolatedAuth ? 'E_UNAUTHENTICATED' : 'E_RUNTIME_RESTARTED'
+              await this.tripBotCircuitBreakerForRuntimeFailure(
+                row.bot_id,
+                row.id,
+                causeCode,
+                `host device ${deviceId} runtime restarted mid-turn (${decl ? `executor state=${decl.state}` : 'executor missing'})`,
+              ).catch(() => undefined)
+            }
+          } else {
+            await this.tripBotCircuitBreakerForRuntimeFailure(
+              row.bot_id,
+              row.id,
+              reason === 'runtime_restarted' ? 'E_RUNTIME_RESTARTED' : 'E_DEVICE_OFFLINE',
+              reason === 'runtime_restarted'
+                ? `host device ${deviceId} runtime restarted mid-turn`
+                : `host device ${deviceId} disconnected mid-turn`,
+            ).catch(() => undefined)
+          }
         }
       } catch (e) {
         this.log.warn({ sessionId: row.id, err: (e as Error).message }, 'could not finalize an interrupted turn')
@@ -6122,6 +6228,16 @@ export class Hub {
     return this.callDevice(devId, 'node.file.list', { path: cleanPath }, 25_000)
   }
 
+  /** Reveal one existing file or directory in a paired desktop device's native OS file manager. */
+  async revealDeviceFile(deviceId: string, path: string): Promise<ResultOf<'node.file.reveal'>> {
+    if (/[\u0000-\u001f\u007f]/.test(path)) {
+      throw new ProtocolError('E_VALIDATION', 'path must not contain control characters', { field: 'path' })
+    }
+    const devId = await this.resolveDeviceForRead(deviceId)
+    const cleanPath = this.assertDeviceReadPath(path)
+    return this.callDevice(devId, 'node.file.reveal', { path: cleanPath }, 15_000)
+  }
+
   /** Read one file from the session's device (the device's workspace/home scopes apply). No retry ledger: read-only. */
   async readFile(sessionId: string, path: string, maxBytes?: number): Promise<ResultOf<'node.file.read'>> {
     const target = await this.resolveFileTarget(sessionId, path)
@@ -6141,6 +6257,17 @@ export class Hub {
   async listFiles(sessionId: string, path: string): Promise<ResultOf<'node.file.list'>> {
     const target = await this.resolveFileTarget(sessionId, path)
     return this.callDevice(target.deviceId, 'node.file.list', { path: target.path }, 25_000)
+  }
+  /** Reveal one existing file or directory in the session device's native OS file manager. */
+  async revealFile(sessionId: string, path: string): Promise<ResultOf<'node.file.reveal'>> {
+    if (/[\u0000-\u001f\u007f]/.test(path)) {
+      throw new ProtocolError('E_VALIDATION', 'path must not contain control characters', { field: 'path' })
+    }
+    const target = await this.resolveFileTarget(sessionId, path)
+    if (/[\u0000-\u001f\u007f]/.test(target.path)) {
+      throw new ProtocolError('E_VALIDATION', 'path must not contain control characters', { field: 'path' })
+    }
+    return this.callDevice(target.deviceId, 'node.file.reveal', { path: target.path }, 15_000)
   }
 
   // ── subagents (right-hand inspector panel, 2026-11-22 contract §1) ────────────────────────────────────────────
@@ -6201,61 +6328,183 @@ export class Hub {
     this.pluginContextHashes.delete(sessionId)
   }
 
+  resetTransientBotFailures(botId: string): void {
+    this.transientBotFailureCounts.delete(botId)
+    this.transientBotRuntimeExitCounts.delete(botId)
+  }
+
   private recordTransientBotFailure(botId: string): number {
+    return this.bumpSlidingBotFailureCounter(this.transientBotFailureCounts, botId)
+  }
+
+  private recordTransientBotRuntimeExit(botId: string): number {
+    return this.bumpSlidingBotFailureCounter(this.transientBotRuntimeExitCounts, botId)
+  }
+
+  private bumpSlidingBotFailureCounter(
+    store: Map<string, { count: number; firstAt: number; lastAt: number }>,
+    botId: string,
+  ): number {
     const now = this.nowMs()
     const windowMs = 5 * 60_000
-    const prev = this.transientBotFailureCounts.get(botId)
+    const prev = store.get(botId)
     if (!prev || now - prev.firstAt > windowMs) {
-      this.transientBotFailureCounts.set(botId, { count: 1, firstAt: now, lastAt: now })
+      store.set(botId, { count: 1, firstAt: now, lastAt: now })
       return 1
     }
     const next = { count: prev.count + 1, firstAt: prev.firstAt, lastAt: now }
-    this.transientBotFailureCounts.set(botId, next)
+    store.set(botId, next)
     return next.count
   }
 
   /**
-   * Auto-recover Bots whose circuit breaker was opened SOLELY by a host device disconnect (`E_DEVICE_OFFLINE`)
-   * once that host device reconnects cleanly with the target executor declared ready.
-   * Never clears auth, capability, MCP probe, or isolation breakers.
+   * Verify that a Bot's currently bound host device and executor are reachable and authenticated
+   * before allowing an explicit manual `POST /api/v1/bots/:agentId/circuit-breaker/reset` to clear `circuit_open`.
    */
-  async recoverOfflineCircuitBreakersForDevice(deviceId: string): Promise<number> {
-    if (!this.botRegistry || this.shuttingDown || !this.isOnline(deviceId)) return 0
-    const dev = await this.auth.getDevice(deviceId).catch(() => undefined)
-    if (!dev || dev.revoked_at !== null) return 0
-    const hello = dev.node_hello as NodeHello | null | undefined
-    const agents = hello?.agents ?? []
-    const bots = await this.botRegistry.listBots({ includeDeleted: false }).catch(() => [])
-    let recovered = 0
-    for (const bot of bots) {
-      if (bot.hostDeviceId !== deviceId) continue
-      if (bot.runtimeHealth !== 'circuit_open' && bot.circuitBreaker?.open !== true) continue
-      const isOfflineCause = bot.circuitBreaker?.causeCode === 'E_DEVICE_OFFLINE'
-        || (!bot.circuitBreaker?.causeCode && typeof bot.circuitBreaker?.reason === 'string' && bot.circuitBreaker.reason.startsWith('E_DEVICE_OFFLINE:'))
-      if (!isOfflineCause) continue
+  async assertBotCurrentExecutorReadyForReset(bot: BotRegistryRecord): Promise<void> {
+    if (bot.executorKind === 'external-mcp') {
+      const conn = (await this.db.query<{ mcp_token_revoked_at: number | null; last_wake_state: string }>(
+        `SELECT mcp_token_revoked_at, last_wake_state FROM bot_external_connectors WHERE bot_id = $1 LIMIT 1`,
+        [bot.id],
+      )).rows[0]
+      if (!conn) {
+        throw new ProtocolError('E_AGENT_UNAVAILABLE', 'external bot connector is not configured', { botId: bot.id })
+      }
+      if (conn.mcp_token_revoked_at !== null || conn.last_wake_state === 'revoked') {
+        throw new ProtocolError('E_UNAUTHENTICATED', 'external bot callback token is revoked', { botId: bot.id })
+      }
+      return
+    }
+    const deviceId = bot.hostDeviceId
+    if (!deviceId) {
+      throw new ProtocolError('E_AGENT_UNAVAILABLE', 'bot has no bound host device', { botId: bot.id })
+    }
+    await this.ensureDeviceOnline(deviceId)
+    const dev = await this.auth.getDevice(deviceId)
+    if (!dev || dev.revoked_at !== null) {
+      throw new ProtocolError('E_DEVICE_OFFLINE', 'host device is not available', { deviceId })
+    }
+    const agents = ((dev.node_hello as NodeHello | null | undefined)?.agents ?? [])
+    if (bot.executorKind === 'local-cli' || bot.executorKind === 'acp') {
       const targetAgentId = bot.hostAgentId ?? bot.id
       const decl = agents.find((a) => a.id === targetAgentId)
       const hasIsolatedAuth = Boolean(bot.executorAuth?.configured)
-      const ready = decl !== undefined && (decl.state === 'ready' || (hasIsolatedAuth && decl.state !== 'unavailable'))
-      if (!ready) continue
-      await this.botRegistry.clearCircuitBreaker(bot.id)
-      this.transientBotFailureCounts.delete(bot.id)
-      recovered++
-      if (bot.primarySessionId) {
-        await this.store.append(null, bot.primarySessionId, [{
-          sessionId: bot.primarySessionId,
-          agentPath: [],
-          kind: 'notice',
-          tone: 'info',
-          code: 'E_BOT_EXECUTOR_RECOVERED',
-          text: '主机设备已重新上线，执行器连接已自动恢复，排队中的待办/回执唤醒将自动继续。',
-          receivedAt: this.nowMs(),
-        }]).catch(() => undefined)
+      if (!decl || decl.state === 'unavailable') {
+        throw new ProtocolError('E_AGENT_UNAVAILABLE', `executor "${targetAgentId}" is unavailable on host device`, {
+          botId: bot.id,
+          deviceId,
+          agentId: targetAgentId,
+        })
       }
-      this.log.info({ botId: bot.id, deviceId, targetAgentId }, 'auto-recovered E_DEVICE_OFFLINE bot circuit breaker after host reconnect')
-      this.onBotExecutorRecovered?.(bot.id)
+      if (decl.state !== 'ready' && !hasIsolatedAuth) {
+        throw new ProtocolError('E_UNAUTHENTICATED', `executor "${targetAgentId}" requires sign-in before reconnecting`, {
+          botId: bot.id,
+          deviceId,
+          agentId: targetAgentId,
+        })
+      }
+      return
     }
-    return recovered
+    if (agents.length > 0) {
+      const targetAgentId = bot.hostAgentId ?? bot.id
+      const decl = bot.kind === 'chief'
+        ? (agents.find((a) => a.id === targetAgentId) ?? agents.find((a) => a.kind === 'super'))
+        : (agents.find((a) => a.id === targetAgentId) ?? agents.find((a) => a.kind === 'super'))
+      if (!decl || decl.state === 'unavailable') {
+        throw new ProtocolError('E_AGENT_UNAVAILABLE', `executor "${targetAgentId}" is unavailable on host device`, {
+          botId: bot.id,
+          deviceId,
+          agentId: targetAgentId,
+        })
+      }
+      if (decl.state === 'needs_login') {
+        throw new ProtocolError('E_UNAUTHENTICATED', `executor "${targetAgentId}" requires sign-in before reconnecting`, {
+          botId: bot.id,
+          deviceId,
+          agentId: targetAgentId,
+        })
+      }
+    }
+  }
+
+  /**
+   * Auto-recover Bots whose circuit breaker was opened by a recoverable transient/connectivity/runtime-exit cause
+   * (`E_DEVICE_OFFLINE`, `E_RUNTIME_RESTARTED`, `E_RUNTIME_EXITED`, `E_AGENT_UNAVAILABLE`, `E_OUTCOME_UNKNOWN`,
+   * or legacy dead-process probe) once their host device reconnects cleanly with the target executor declared ready.
+   * Incremental `core.node.update` frames on an already-online link NEVER auto-clear 3-strike crash/unavailable
+   * breakers unless the target executor itself just transitioned from not-ready to ready.
+   * NEVER clears hard auth, token-revocation, capability, missing-tool, or isolation breakers.
+   */
+  async recoverOfflineCircuitBreakersForDevice(
+    deviceId: string,
+    opts: { trigger?: 'reconnect' | 'node_update'; prevAgents?: readonly AgentDecl[] } = {},
+  ): Promise<number> {
+    if (!this.botRegistry || this.shuttingDown || !this.isOnline(deviceId)) return 0
+    const prevChain = this.breakerRecoveryChains.get(deviceId) ?? Promise.resolve()
+    let releaseChain!: () => void
+    const myGate = new Promise<void>((resolve) => { releaseChain = resolve })
+    const chained = prevChain.then(() => myGate, () => myGate)
+    this.breakerRecoveryChains.set(deviceId, chained)
+    await prevChain.catch(() => undefined)
+    try {
+      if (!this.botRegistry || this.shuttingDown || !this.isOnline(deviceId)) return 0
+      const dev = await this.auth.getDevice(deviceId).catch(() => undefined)
+      if (!dev || dev.revoked_at !== null) return 0
+      const hello = dev.node_hello as NodeHello | null | undefined
+      const agents = hello?.agents ?? []
+      const bots = await this.botRegistry.listBots({ includeDeleted: false }).catch(() => [])
+      let recovered = 0
+      for (const bot of bots) {
+        if (bot.hostDeviceId !== deviceId) continue
+        if (bot.runtimeHealth !== 'circuit_open' && bot.circuitBreaker?.open !== true) continue
+        if (!isAutoRecoverableCircuitBreaker(bot.circuitBreaker)) continue
+        const targetAgentId = bot.hostAgentId ?? bot.id
+        const decl = agents.find((a) => a.id === targetAgentId)
+        const hasIsolatedAuth = Boolean(bot.executorAuth?.configured)
+        const ready = decl !== undefined && (decl.state === 'ready' || (hasIsolatedAuth && decl.state !== 'unavailable'))
+        if (!ready) continue
+        const isOfflineCause = bot.circuitBreaker?.causeCode === 'E_DEVICE_OFFLINE'
+          || (!bot.circuitBreaker?.causeCode && typeof bot.circuitBreaker?.reason === 'string' && bot.circuitBreaker.reason.startsWith('E_DEVICE_OFFLINE:'))
+        if (opts.trigger === 'node_update' && !isOfflineCause) {
+          // On an already-online device, a routine `core.node.update` (from opening an ordinary session, sibling
+          // capability sync, or project edit) must NEVER clear a 3-strike crash/unavailable breaker unless the
+          // target executor itself genuinely transitioned from not-ready to ready.
+          const prevDecl = opts.prevAgents?.find((a) => a.id === targetAgentId)
+          const wasReady = opts.prevAgents !== undefined
+            && prevDecl !== undefined
+            && (prevDecl.state === 'ready' || (hasIsolatedAuth && prevDecl.state !== 'unavailable'))
+          if (opts.prevAgents === undefined || wasReady) continue
+        }
+        const prevCause = bot.circuitBreaker?.causeCode ?? 'legacy_transient'
+        const cleared = await this.botRegistry.clearCircuitBreaker(bot.id)
+        if (!cleared) continue
+        this.transientBotFailureCounts.delete(bot.id)
+        this.transientBotRuntimeExitCounts.delete(bot.id)
+        this.clearHydratedBotSessionsForBot(bot.id)
+        recovered++
+        if (bot.primarySessionId) {
+          await this.store.append(null, bot.primarySessionId, [{
+            sessionId: bot.primarySessionId,
+            agentPath: [],
+            kind: 'notice',
+            tone: 'info',
+            code: 'E_BOT_EXECUTOR_RECOVERED',
+            text: prevCause === 'E_DEVICE_OFFLINE'
+              ? '主机设备已重新上线，执行器连接已自动恢复，排队中的待办/回执唤醒将自动继续。'
+              : '执行器已确认就绪并自动恢复连接，排队中的待办/回执唤醒将自动继续。',
+            receivedAt: this.nowMs(),
+          }]).catch(() => undefined)
+        }
+        this.log.info({ botId: bot.id, deviceId, targetAgentId, prevCause }, 'auto-recovered transient bot circuit breaker on ready host')
+        this.onBotExecutorRecovered?.(bot.id)
+      }
+      return recovered
+    } finally {
+      releaseChain()
+      if (this.breakerRecoveryChains.get(deviceId) === chained) {
+        this.breakerRecoveryChains.delete(deviceId)
+      }
+    }
   }
 
   /** Trip a non-DSH Bot's circuit breaker idempotently on mid-run disconnect, process crash, or auth expiration. */
@@ -6272,6 +6521,7 @@ export class Hub {
     if (bot.runtimeHealth === 'circuit_open' || bot.circuitBreaker?.open === true) return
 
     this.transientBotFailureCounts.delete(botId)
+    this.transientBotRuntimeExitCounts.delete(botId)
     const fullReason = `${causeCode}: ${reason}`.slice(0, 900)
     await this.botRegistry.tripCircuitBreaker(botId, {
       code: 'E_BOT_CIRCUIT_OPEN',
@@ -6282,7 +6532,7 @@ export class Hub {
       const isAuth = causeCode === 'E_UNAUTHENTICATED'
       const text = isAuth
         ? `执行器认证已失效或过期（${fullReason}），已触发熔断并停止执行，防止静默降级。请重新完成登录/更新独立凭据，或点击「一键切回服务端默认执行器」无损恢复。`
-        : `执行器运行中断连或异常退出（${fullReason}），已触发熔断并停止执行。请点击「一键切回服务端默认执行器」无损恢复。`
+        : `执行器运行中断连或异常退出（${fullReason}），已触发熔断并停止执行。可点击「重试恢复当前执行器」或「一键切回服务端默认执行器」无损恢复。`
       await this.store.append(null, sessionId, [{
         sessionId,
         agentPath: [],
@@ -6295,14 +6545,31 @@ export class Hub {
     }
   }
 
-  private async handleBotSessionRuntimeEventFailure(sessionId: string, causeCode: string, reason: string): Promise<void> {
+  private async handleBotSessionRuntimeEventFailure(
+    sessionId: string,
+    causeCode: string,
+    reason: string,
+    opts: { immediate?: boolean } = {},
+  ): Promise<void> {
     const row = (await this.db.query<{ bot_id: string | null; executor_kind: string | null }>(
       `SELECT bot_id, executor_kind FROM sessions WHERE id = $1 LIMIT 1`,
       [sessionId],
     )).rows[0]
     if (!row?.bot_id) return
     if (row.executor_kind !== 'local-cli' && row.executor_kind !== 'acp') return
-    await this.tripBotCircuitBreakerForRuntimeFailure(row.bot_id, sessionId, causeCode, reason)
+    if (opts.immediate === true || causeCode === 'E_UNAUTHENTICATED') {
+      await this.tripBotCircuitBreakerForRuntimeFailure(row.bot_id, sessionId, causeCode, reason)
+      return
+    }
+    const count = this.recordTransientBotRuntimeExit(row.bot_id)
+    if (count >= 3) {
+      await this.tripBotCircuitBreakerForRuntimeFailure(row.bot_id, sessionId, causeCode, reason)
+    } else {
+      this.log.warn(
+        { botId: row.bot_id, sessionId, causeCode, transientCount: count, threshold: 3, reason },
+        'transient Bot executor runtime exit; keeping Bot online for automatic next-turn respawn',
+      )
+    }
   }
 
   /**
@@ -6329,11 +6596,13 @@ export class Hub {
       [deviceId],
     )).rows
     for (const row of rows) {
+      if (this.isOnline(deviceId) || this.shuttingDown) break
       const open = await this.inspectOpenRootTurn(row.id, Number(row.last_at) || Date.now()).catch(() => ({
         openCalls: [] as Array<{ callId: string; startedAt: number }>,
         hasReplyAfterLastTool: false,
         lastEventAt: Number(row.last_at) || Date.now(),
       }))
+      if (this.isOnline(deviceId) || this.shuttingDown) break
       const endedAt = open.lastEventAt > 0 ? open.lastEventAt : (Number(row.last_at) || Date.now())
       const drafts: SessionEventDraft[] = [
         ...open.openCalls.map((c) => ({
@@ -6354,6 +6623,7 @@ export class Hub {
         })),
       ]
       await this.store.append(null, row.id, drafts).catch(() => undefined)
+      if (this.isOnline(deviceId) || this.shuttingDown) break
       await this.tripBotCircuitBreakerForRuntimeFailure(
         row.bot_id,
         row.id,

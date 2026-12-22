@@ -709,7 +709,7 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
         '          if not os.path.isdir(cdir): print("__AA_UNSAFE_CFG__:commondir not dir"); sys.exit(45)',
         '      root = os.path.realpath(cur); break',
         '  par = os.path.dirname(cur)',
-        '  if par == cur: break',
+        '  if par == cur or aa_is_forbidden(par, ssh_dir): break',
         '  cur = par',
         'if not root: print("__AA_NOT_GIT__"); sys.exit(46)',
         'cfgs = {}',
@@ -888,17 +888,87 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
         return { verb: 'git.worktree.list', repoRoot: meta.repoRoot, gitCommonDir: meta.commonGitDir, worktrees }
       }
 
-      const execRemoteLog = async (baseRef?: string, ref?: string, rawLimit?: number): Promise<Extract<DeviceVerbResult, { verb: 'git.log' }>> => {
+      const execRemoteLog = async (
+        baseRef?: string,
+        ref?: string,
+        rawLimit?: number,
+        opts?: { allBranches?: boolean; includeStat?: boolean },
+      ): Promise<Extract<DeviceVerbResult, { verb: 'git.log' }>> => {
         const limit = Math.min(Math.max(rawLimit ?? 20, 1), 200)
-        const range = baseRef && ref ? [`${baseRef}..${ref}`] : baseRef ? [`${baseRef}..HEAD`] : ref ? [ref] : []
-        const res = await runRemoteGit(meta.repoRoot, ['log', `--max-count=${limit}`, '--format=%H%x1f%h%x1f%s%x1f%an%x1f%ae%x1f%aI%x1e', ...range, '--'], true)
+        const range = baseRef && ref
+          ? [`${baseRef}..${ref}`]
+          : baseRef
+            ? [`${baseRef}..HEAD`]
+            : ref
+              ? [ref]
+              : opts?.allBranches
+                ? ['--branches', '--topo-order']
+                : []
+        const res = await runRemoteGit(
+          meta.repoRoot,
+          [
+            'log',
+            `--max-count=${limit}`,
+            '--format=%x1e%H%x1f%h%x1f%s%x1f%an%x1f%ae%x1f%aI%x1f%P%x1f%D',
+            ...(opts?.includeStat ? ['--numstat'] : []),
+            ...range,
+            '--',
+          ],
+          true,
+        )
         if (res.code !== 0) {
           if (/does not have any commits yet/i.test(res.stderr)) return { verb: 'git.log', repoRoot: meta.repoRoot, commits: [] }
           throw new ProtocolError('E_VALIDATION', `remote git log failed: ${res.stderr.trim().slice(0, 1_500)}`)
         }
-        const commits = res.stdout.split('\x1e').map((x) => x.trim()).filter(Boolean).map((rec) => {
-          const [sha = '', shortSha = '', subject = '', authorName = '', authorEmail = '', authoredAt = ''] = rec.split('\x1f')
-          return { sha, shortSha, subject, authorName, authorEmail, authoredAt }
+        const commits = res.stdout.split('\x1e').map((x) => x.trim()).filter(Boolean).map((chunk) => {
+          const lines = chunk.split(/\r?\n/)
+          const [
+            sha = '',
+            shortSha = '',
+            subject = '',
+            authorName = '',
+            authorEmail = '',
+            authoredAt = '',
+            parentsRaw = '',
+            refsRaw = '',
+          ] = (lines[0] ?? '').split('\x1f')
+          const parents = parentsRaw.trim() ? parentsRaw.trim().split(/\s+/).filter(Boolean) : []
+          const refs: string[] = []
+          if (refsRaw.trim()) {
+            for (const part of refsRaw.split(',')) {
+              const tok = part.trim()
+              if (!tok) continue
+              const headArrow = /^HEAD\s*->\s*(.+)$/.exec(tok)
+              if (headArrow?.[1]) refs.push('HEAD', headArrow[1].trim())
+              else refs.push(tok)
+            }
+          }
+          const entry: {
+            sha: string
+            shortSha: string
+            subject: string
+            authorName: string
+            authorEmail: string
+            authoredAt: string
+            parents: string[]
+            refs: string[]
+            files?: Array<{ path: string; added: number; removed: number }>
+          } = { sha, shortSha, subject, authorName, authorEmail, authoredAt, parents, refs }
+          if (opts?.includeStat) {
+            const files: Array<{ path: string; added: number; removed: number }> = []
+            for (let i = 1; i < lines.length && files.length < 50; i++) {
+              const ln = lines[i]?.trim()
+              if (!ln) continue
+              const tp = ln.split('\t')
+              if (tp.length < 3) continue
+              const added = tp[0] === '-' ? 0 : Math.max(0, Number.parseInt(tp[0] ?? '0', 10) || 0)
+              const removed = tp[1] === '-' ? 0 : Math.max(0, Number.parseInt(tp[1] ?? '0', 10) || 0)
+              const filePath = tp.slice(2).join('\t').trim()
+              if (filePath) files.push({ path: filePath, added, removed })
+            }
+            entry.files = files
+          }
+          return entry
         })
         return { verb: 'git.log', repoRoot: meta.repoRoot, commits }
       }
@@ -917,14 +987,32 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
           if (existsCheck.stdout.trim() === 'EXISTS') {
             throw new ProtocolError('E_WORKTREE_BUSY', `remote worktree target path already exists: ${targetWt}`, { worktreePath: targetWt })
           }
-          const revCheck = await runRemoteGit(meta.repoRoot, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`], true)
-          if (revCheck.code !== 0) {
-            throw new ProtocolError('E_VALIDATION', `baseRef "${baseRef}" does not resolve to a commit`, { baseRef })
-          }
-          if (!p.detach) {
+          if (p.existingBranch && !p.detach) {
+            if (p.branchName === 'main' || p.branchName === 'master') {
+              throw new ProtocolError('E_FORBIDDEN', `refusing to mount protected default branch "${p.branchName}" as a linked worktree`, {
+                branchName: p.branchName,
+              })
+            }
             const brCheck = await runRemoteGit(meta.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${p.branchName}`], true)
-            if (brCheck.code === 0) {
-              throw new ProtocolError('E_WORKTREE_BUSY', `branch "${p.branchName}" already exists`, { branchName: p.branchName })
+            if (brCheck.code !== 0) {
+              throw new ProtocolError('E_NOT_FOUND', `branch "${p.branchName}" does not exist`, { branchName: p.branchName })
+            }
+            const listed = await execRemoteWorktreeList()
+            if (listed.worktrees.some((w) => w.branch === p.branchName)) {
+              throw new ProtocolError('E_WORKTREE_BUSY', `branch "${p.branchName}" is already checked out by another worktree`, {
+                branchName: p.branchName,
+              })
+            }
+          } else {
+            const revCheck = await runRemoteGit(meta.repoRoot, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`], true)
+            if (revCheck.code !== 0) {
+              throw new ProtocolError('E_VALIDATION', `baseRef "${baseRef}" does not resolve to a commit`, { baseRef })
+            }
+            if (!p.detach) {
+              const brCheck = await runRemoteGit(meta.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${p.branchName}`], true)
+              if (brCheck.code === 0) {
+                throw new ProtocolError('E_WORKTREE_BUSY', `branch "${p.branchName}" already exists`, { branchName: p.branchName })
+              }
             }
           }
           let dirtyForkStashSha: string | null = null
@@ -935,7 +1023,9 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
           await transport.execShell(`mkdir -p ${shellQuote(posix.dirname(targetWt))}`, { timeoutMs: 10_000 })
           const addArgs = p.detach
             ? ['worktree', 'add', '--detach', '--', targetWt, baseRef]
-            : ['worktree', 'add', '-b', p.branchName, '--', targetWt, baseRef]
+            : p.existingBranch
+              ? ['worktree', 'add', '--', targetWt, p.branchName]
+              : ['worktree', 'add', '-b', p.branchName, '--', targetWt, baseRef]
           const added = await runRemoteGit(meta.repoRoot, addArgs, true)
           if (added.code !== 0) {
             const msg = (added.stderr || added.stdout).trim()
@@ -984,12 +1074,29 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
           if (match.locked && !p.force) {
             throw new ProtocolError('E_WORKTREE_BUSY', 'remote worktree is locked; unlock or pass force after confirmation', { worktreePath: targetWt })
           }
-          if (p.deleteBranch && p.branchName && (!match.branch || p.branchName !== match.branch)) {
-            throw new ProtocolError('E_FORBIDDEN', `refusing to delete branch "${p.branchName}" not checked out by target worktree`, {
-              worktreePath: targetWt,
-              requestedBranch: p.branchName,
-              worktreeBranch: match.branch,
-            })
+          if (p.deleteBranch) {
+            if (p.branchName && (!match.branch || p.branchName !== match.branch)) {
+              throw new ProtocolError('E_FORBIDDEN', `refusing to delete branch "${p.branchName}" not checked out by target worktree`, {
+                worktreePath: targetWt,
+                requestedBranch: p.branchName,
+                worktreeBranch: match.branch,
+              })
+            }
+            if (match.branch === 'main' || match.branch === 'master') {
+              throw new ProtocolError('E_FORBIDDEN', `refusing to delete protected default branch "${match.branch}"`, {
+                worktreePath: targetWt,
+                worktreeBranch: match.branch,
+              })
+            }
+          }
+          if (!p.force) {
+            const wtSt = await runRemoteGit(targetWt, ['status', '--porcelain'], true)
+            if (wtSt.code === 0 && wtSt.stdout.trim().length > 0) {
+              throw new ProtocolError('E_WORKTREE_BUSY', 'remote worktree has uncommitted changes; explicit confirmation required', {
+                worktreePath: targetWt,
+                dirty: true,
+              })
+            }
           }
           const rmArgs = p.force ? ['worktree', 'remove', '--force', '--', targetWt] : ['worktree', 'remove', '--', targetWt]
           const rm = await runRemoteGit(meta.repoRoot, rmArgs, true)
@@ -1029,7 +1136,67 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
           return { verb: 'git.branches', repoRoot: meta.repoRoot, currentBranch, branches }
         }
         case 'git.log':
-          return execRemoteLog(p.baseRef, p.ref, p.limit)
+          return execRemoteLog(p.baseRef, p.ref, p.limit, {
+            allBranches: p.allBranches === true,
+            includeStat: p.includeStat === true,
+          })
+        case 'git.merge': {
+          if (!isSafeGitRef(p.sourceBranch)) throw new ProtocolError('E_VALIDATION', `invalid sourceBranch "${p.sourceBranch}"`)
+          if (p.targetBranch && !isSafeGitRef(p.targetBranch)) throw new ProtocolError('E_VALIDATION', `invalid targetBranch "${p.targetBranch}"`)
+          const inProg = await transport.execShell(
+            `for m in MERGE_HEAD REBASE_HEAD CHERRY_PICK_HEAD rebase-merge rebase-apply; do [ -e ${shellQuote(meta.gitDir)}/"$m" ] && { echo "$m"; exit 1; }; done; exit 0`,
+            { timeoutMs: 10_000 },
+          )
+          if (inProg.code !== 0) {
+            throw new ProtocolError('E_WORKTREE_BUSY', `remote repository already has an in-progress git operation (${inProg.stdout.trim() || 'merge/rebase'}); refusing to merge`)
+          }
+          const st = await execRemoteStatus()
+          if (st.dirty) {
+            throw new ProtocolError('E_WORKTREE_BUSY', 'remote target checkout has uncommitted changes; commit or clean before merging', { dirty: true })
+          }
+          if (!st.branch) {
+            throw new ProtocolError('E_WORKTREE_BUSY', 'remote target checkout is on detached HEAD; refusing to merge')
+          }
+          const targetBranch = p.targetBranch ?? st.branch
+          if (st.branch !== targetBranch) {
+            throw new ProtocolError('E_WORKTREE_BUSY', `remote target checkout is on "${st.branch}", expected "${targetBranch}"`)
+          }
+          if (p.sourceBranch === targetBranch) {
+            throw new ProtocolError('E_VALIDATION', `cannot merge branch "${p.sourceBranch}" into itself`)
+          }
+          const srcCheck = await runRemoteGit(meta.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${p.sourceBranch}`], true)
+          if (srcCheck.code !== 0) {
+            throw new ProtocolError('E_NOT_FOUND', `source branch "${p.sourceBranch}" does not exist`)
+          }
+          const localName = (await runRemoteGit(meta.repoRoot, ['config', '--local', '--get', 'user.name'], true)).stdout.trim()
+          const localEmail = (await runRemoteGit(meta.repoRoot, ['config', '--local', '--get', 'user.email'], true)).stdout.trim()
+          const name = p.authorName ?? (localName || 'AnywhereAI')
+          const email = p.authorEmail ?? (localEmail || 'anywhereai@local')
+          const mergeMsg = p.message ?? `Merge branch '${p.sourceBranch}' into ${targetBranch}`
+          const mr = await runRemoteGit(
+            meta.repoRoot,
+            ['-c', `user.name=${name}`, '-c', `user.email=${email}`, 'merge', ...(p.noFf !== false ? ['--no-ff'] : []), '--no-edit', '-m', mergeMsg, '--', p.sourceBranch],
+            true,
+          )
+          if (mr.code !== 0) {
+            await runRemoteGit(meta.repoRoot, ['merge', '--abort'], true).catch(() => undefined)
+            throw new ProtocolError('E_WORKTREE_BUSY', `remote merge failed and was aborted cleanly: ${scrubSecrets((mr.stderr || mr.stdout).trim(), []).slice(0, 1_000)}`, {
+              conflict: true,
+              sourceBranch: p.sourceBranch,
+              targetBranch,
+            })
+          }
+          const sha = (await runRemoteGit(meta.repoRoot, ['rev-parse', 'HEAD'])).stdout.trim()
+          return {
+            verb: 'git.merge',
+            repoRoot: meta.repoRoot,
+            sourceBranch: p.sourceBranch,
+            targetBranch,
+            mergeCommitSha: sha,
+            merged: true,
+            summary: scrubSecrets((mr.stdout || mr.stderr || `Merged ${p.sourceBranch} into ${targetBranch}`).trim(), []).slice(0, 500),
+          }
+        }
         case 'git.commit': {
           const safePaths = await guardRemoteRelPaths(p.paths)
           if (safePaths.length) await runRemoteGit(meta.repoRoot, ['add', '--', ...safePaths])
@@ -1050,6 +1217,29 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
         case 'git.push': {
           if (!isSafeGitRemoteUrl(p.remoteUrl, { allowLoopbackHttp: false })) {
             throw new ProtocolError('E_FORBIDDEN', 'remoteUrl must be an explicit HTTPS URL with no embedded credentials or private/loopback host')
+          }
+          // Layer 4 SSRF parity: resolve remoteUrl hostname on the SSH host and reject private/loopback/CGNAT/metadata IPs.
+          const remoteHost = new URL(p.remoteUrl).hostname.replace(/^\[|\]$/g, '')
+          const dnsGuardPy = [
+            'import ipaddress, socket, sys',
+            'host = sys.argv[1]',
+            'try:',
+            '  infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)',
+            'except Exception:',
+            '  print("__AA_DNS_FAIL__"); sys.exit(47)',
+            'if not infos: print("__AA_DNS_FAIL__"); sys.exit(47)',
+            'for info in infos:',
+            '  raw = info[4][0].split("%", 1)[0]',
+            '  ip = ipaddress.ip_address(raw)',
+            '  if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped: ip = ip.ipv4_mapped',
+            '  if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:',
+            '    print("__AA_SSRF__:" + raw); sys.exit(48)',
+            '  if isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.ip_network("100.64.0.0/10"):',
+            '    print("__AA_SSRF__:" + raw); sys.exit(48)',
+          ].join('\n')
+          const dnsRes = await transport.execShell(`python3 -c ${shellQuote(dnsGuardPy)} ${shellQuote(remoteHost)}`, { timeoutMs: 10_000 })
+          if (dnsRes.code !== 0) {
+            throw new ProtocolError('E_FORBIDDEN', `remote host "${remoteHost}" failed SSRF DNS validation`)
           }
           const remoteBranch = p.remoteBranch ?? p.branchName
           const refspec = `refs/heads/${p.branchName}:refs/heads/${remoteBranch}`
@@ -1091,7 +1281,7 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
         case 'git.pr.prepare': {
           const st = await execRemoteStatus()
           const headBranch = p.headBranch ?? st.branch
-          if (!headBranch) throw new ProtocolError('E_VALIDATION', 'detached HEAD requires explicit headBranch')
+          if (!headBranch || !isSafeGitRef(headBranch)) throw new ProtocolError('E_VALIDATION', 'detached HEAD or unsafe branch requires explicit valid headBranch')
           const headSha = (await runRemoteGit(meta.repoRoot, ['rev-parse', '--verify', '--end-of-options', `${headBranch}^{commit}`])).stdout.trim()
           const cnt = (await runRemoteGit(meta.repoRoot, ['rev-list', '--left-right', '--count', `${p.baseRef}...${headBranch}`])).stdout.trim().split(/\s+/)
           const logRes = await execRemoteLog(p.baseRef, headBranch, 50)

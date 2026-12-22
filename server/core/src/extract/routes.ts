@@ -19,6 +19,8 @@ import { listCandidates, getCandidate, viewOf, markCandidate, applyCandidate, ba
 import { windowStats, retryWindow } from './windows.ts'
 import { closePendingTail } from './windows.ts'
 import { loadPolicy, savePolicy } from './policy.ts'
+import { resolveTimezone } from '../analytics/aggregator.ts'
+import { localDayStart, localParts } from '../util/time.ts'
 import type { SourceRow } from '../sources/types.ts'
 import {
   listProposals,
@@ -550,14 +552,15 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
     const last = (await hub.db.query<{ at: number | null }>(
       `SELECT GREATEST((SELECT max(ended_at) FROM extraction_runs), (SELECT max(processed_at) FROM source_windows)) AS at`)).rows[0]
     const lastError = (await hub.db.query<{ error_code: string }>(`SELECT error_code FROM extraction_runs WHERE error_code IS NOT NULL ORDER BY started_at DESC LIMIT 1`)).rows[0]
-    const dayStart = new Date(); dayStart.setHours(0, 0, 0, 0)
-    const counts = (await hub.db.query<{ kind: string; n: string }>(`SELECT kind, count(*)::text AS n FROM candidates WHERE created_at >= $1 GROUP BY kind`, [dayStart.getTime()])).rows
+    const tz = await resolveTimezone(hub.db).catch(() => 'Asia/Shanghai')
+    const dayStartMs = localDayStart(localParts(Date.now(), tz).date, tz)
+    const counts = (await hub.db.query<{ kind: string; n: string }>(`SELECT kind, count(*)::text AS n FROM candidates WHERE created_at >= $1 GROUP BY kind`, [dayStartMs])).rows
     const today: Record<string, number> = { doc_patch: 0, todo: 0, task: 0 }
     for (const c of counts) today[c.kind] = Number(c.n)
-    const tokens = (await hub.db.query<{ n: string }>(`SELECT COALESCE(sum(tokens_in+tokens_out),0)::text AS n FROM extraction_runs WHERE started_at >= $1`, [dayStart.getTime()])).rows[0]
+    const tokens = (await hub.db.query<{ n: string }>(`SELECT COALESCE(sum(tokens_in+tokens_out),0)::text AS n FROM extraction_runs WHERE started_at >= $1`, [dayStartMs])).rows[0]
     /** today's finished windows (done + skipped) — the "自动整理" card shows this next to the candidate counts */
     const doneWindows = (await hub.db.query<{ n: string }>(
-      `SELECT count(*)::text AS n FROM source_windows WHERE state IN ('done','skipped') AND processed_at >= $1`, [dayStart.getTime()])).rows[0]
+      `SELECT count(*)::text AS n FROM source_windows WHERE state IN ('done','skipped') AND processed_at >= $1`, [dayStartMs])).rows[0]
     /** windows currently handled in their own worker session (context isolation) */
     const activeWorkerSessions = (await hub.db.query<{ n: string }>(
       `SELECT count(*)::text AS n FROM source_windows WHERE state='processing' AND session_id IS NOT NULL`)).rows[0]

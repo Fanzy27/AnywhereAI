@@ -36,7 +36,13 @@ const reportStateTone = (state: RecentReportItem['state']): 'ok' | 'warn' | 'dan
 const handoffStateTone = (status: ReportHandoffStatus): 'ok' | 'warn' | 'danger' =>
   status === 'acked' ? 'ok' : (status === 'failed' || status === 'dropped' || status === 'expired' || status === 'skipped' || status === 'missing') ? 'danger' : 'warn'
 
-export function DailyDigestSettings({ go }: { go?: PageProps['go'] }) {
+export function DailyDigestSettings({
+  go,
+  section = 'all',
+}: {
+  go?: PageProps['go']
+  section?: 'all' | 'schedule' | 'history'
+}) {
   const t = useT()
   const lang = useLang()
   const live = useLiveMode()
@@ -132,6 +138,47 @@ export function DailyDigestSettings({ go }: { go?: PageProps['go'] }) {
     }
   }
 
+  const workerRunsList = (
+    <KernelWorkerRunsList
+      runs={recent.map((r): KernelWorkerRunItem => ({
+        id: r.id,
+        botTemplateId: 'anywhere.reports:reporter',
+        statusLabel: t(`reports.runState.${r.state}`),
+        statusTone: reportStateTone(r.state),
+        ...(r.handoffStatus ? {
+          secondaryLabel: t(`reports.handoff.${r.handoffStatus}`),
+          secondaryTone: handoffStateTone(r.handoffStatus),
+        } : {}),
+        title: `${t(`cx.hub.type.${r.reportKind}`)} · ${r.periodKey}`,
+        timestampMs: r.deliveredAt ?? r.startedAt,
+        summary: r.headline,
+        error: r.handoffError || r.error,
+        workerSessionId: r.workerSessionId,
+        workerState: r.workerState,
+        targetDocPath: r.targetDocPath,
+        canRetry: r.canRetryHandoff === true,
+      }))}
+      loading={loadingRecent}
+      subtitle={t('settings.daily.history.sub')}
+      emptyText={t('settings.daily.history.empty')}
+      retryingId={retryingId}
+      onRefresh={loadRecent}
+      onRetry={(runId) => void retryHandoff(runId)}
+      onInspect={(run) => {
+        const orig = recent.find((x) => x.id === run.id)
+        if (!orig?.workerSessionId) return
+        openWorkerDrawer(orig.workerSessionId, {
+          title: run.title,
+          scopeKind: orig.scopeKind,
+          periodLabel: orig.periodKey,
+          reportsIncluded: [orig.reportKind],
+          targetDocPath: orig.targetDocPath,
+          workerState: orig.workerState,
+        })
+      }}
+    />
+  )
+
   return (
     <div className="settings-stack">
       {!live ? (
@@ -142,6 +189,11 @@ export function DailyDigestSettings({ go }: { go?: PageProps['go'] }) {
           </div>
           {go && <Button size="sm" icon={Cloud} onClick={() => go('settings', 'server')}>{t('settings.notif.offline.action')}</Button>}
         </div>
+      ) : section === 'history' ? (
+        <Card className="settings-card">
+          <SectionHeader title={t('settings.daily.history.title')} sub={t('settings.daily.history.sub')} />
+          {workerRunsList}
+        </Card>
       ) : (
         <>
         <Card className="settings-card">
@@ -254,46 +306,11 @@ export function DailyDigestSettings({ go }: { go?: PageProps['go'] }) {
                 </div>
               )}
 
-              <Advanced title={t('settings.daily.history.title')}>
-                <KernelWorkerRunsList
-                  runs={recent.map((r): KernelWorkerRunItem => ({
-                    id: r.id,
-                    botTemplateId: 'anywhere.reports:reporter',
-                    statusLabel: t(`reports.runState.${r.state}`),
-                    statusTone: reportStateTone(r.state),
-                    ...(r.handoffStatus ? {
-                      secondaryLabel: t(`reports.handoff.${r.handoffStatus}`),
-                      secondaryTone: handoffStateTone(r.handoffStatus),
-                    } : {}),
-                    title: `${t(`cx.hub.type.${r.reportKind}`)} · ${r.periodKey}`,
-                    timestampMs: r.deliveredAt ?? r.startedAt,
-                    summary: r.headline,
-                    error: r.handoffError || r.error,
-                    workerSessionId: r.workerSessionId,
-                    workerState: r.workerState,
-                    targetDocPath: r.targetDocPath,
-                    canRetry: r.canRetryHandoff === true,
-                  }))}
-                  loading={loadingRecent}
-                  subtitle={t('settings.daily.history.sub')}
-                  emptyText={t('settings.daily.history.empty')}
-                  retryingId={retryingId}
-                  onRefresh={loadRecent}
-                  onRetry={(runId) => void retryHandoff(runId)}
-                  onInspect={(run) => {
-                    const orig = recent.find((x) => x.id === run.id)
-                    if (!orig?.workerSessionId) return
-                    openWorkerDrawer(orig.workerSessionId, {
-                      title: run.title,
-                      scopeKind: orig.scopeKind,
-                      periodLabel: orig.periodKey,
-                      reportsIncluded: [orig.reportKind],
-                      targetDocPath: orig.targetDocPath,
-                      workerState: orig.workerState,
-                    })
-                  }}
-                />
-              </Advanced>
+              {section === 'all' && (
+                <Advanced title={t('settings.daily.history.title')}>
+                  {workerRunsList}
+                </Advanced>
+              )}
             </>
           )}
         </Card>

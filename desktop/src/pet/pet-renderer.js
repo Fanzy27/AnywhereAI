@@ -904,9 +904,18 @@
         const comma = res.indexOf(',')
         if (comma >= 0) {
           const b64 = res.slice(comma + 1)
-          const rawType = (f.type || '').trim()
-          const inferredImg = /\.(png|jpe?g|webp|gif|bmp|heic|heif|avif|tiff?)$/i.test(f.name || '')
-          const mediaType = rawType || (inferredImg ? 'image/png' : 'application/octet-stream')
+          const rawType = (f.type || '').trim().toLowerCase()
+          const extMatch = /\.([a-z0-9]+)$/i.exec(f.name || '')
+          const ext = extMatch ? extMatch[1].toLowerCase() : ''
+          const EXT_MIMES = {
+            png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', jpe: 'image/jpeg', jfif: 'image/jpeg',
+            webp: 'image/webp', gif: 'image/gif', bmp: 'image/bmp', dib: 'image/bmp',
+            heic: 'image/heic', heif: 'image/heif', hif: 'image/heif', avif: 'image/avif',
+            tif: 'image/tiff', tiff: 'image/tiff', ico: 'image/x-icon', svg: 'image/svg+xml',
+          }
+          const mediaType = (rawType && rawType !== 'application/octet-stream')
+            ? rawType
+            : (EXT_MIMES[ext] || 'application/octet-stream')
           const kind = mediaType === 'image/svg+xml' ? 'file' : (mediaType.startsWith('image/') ? 'image' : 'file')
           const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, '')
           loaded.push({

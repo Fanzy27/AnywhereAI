@@ -10,7 +10,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
-import { boundText, canonicalizeToolStart, classifyFailure, DEFAULT_TOOL_OUTPUT_MAX_BYTES, deriveDiffs, tierForNativeMode, type AgentCapabilities, type AgentModeDecl, type CommandScope, type InputOrigin, type SessionEventDraft, type SlashCommandDecl } from '@anywhereai/protocol'
+import { boundText, canonicalizeToolStart, classifyFailure, classifyUpstreamMediaError, DEFAULT_TOOL_OUTPUT_MAX_BYTES, deriveDiffs, formatAttachmentMediaError, tierForNativeMode, type AgentCapabilities, type AgentModeDecl, type CommandScope, type InputOrigin, type SessionEventDraft, type SlashCommandDecl } from '@anywhereai/protocol'
 import { findExecutable, probeVersion } from './env.ts'
 import { DraftEmitter } from './emitter.ts'
 import { clampChars } from '../link/sanitize.ts'
@@ -73,13 +73,17 @@ export function buildCodexUserInputs(
   }
   const images: Array<Record<string, unknown>> = []
   for (const att of attachments ?? []) {
-    const isImg = att.kind === 'image' || att.mediaType?.toLowerCase().startsWith('image/') === true
-    if (isImg && att.localPath) {
-      images.push({ type: 'localImage', path: att.localPath })
-      const note = `[Attached image: ${att.name} at ${att.localPath}]`
+    const effectivePath = att.normalizedLocalPath || att.localPath
+    const mt = att.mediaType?.toLowerCase()
+    const isSafeImg = !att.imageError
+      && mt !== 'image/svg+xml'
+      && (att.kind === 'image' || mt?.startsWith('image/') === true)
+    if (isSafeImg && effectivePath) {
+      images.push({ type: 'localImage', path: effectivePath })
+      const note = `[Attached image: ${att.name} at ${effectivePath}]`
       enriched = enriched ? `${enriched}\n${note}` : note
     } else {
-      const note = att.localPath ? `[Attached file: ${att.name} at ${att.localPath}]` : `[Attached file: ${att.name}]`
+      const note = effectivePath ? `[Attached file: ${att.name} at ${effectivePath}]` : `[Attached file: ${att.name}]`
       enriched = enriched ? `${enriched}\n${note}` : note
     }
   }
@@ -348,6 +352,7 @@ class CodexSession implements AdapterSession {
   /** Working directory of this thread (children inherit it for the sub-agent card). */
   cwd: string | undefined
   turnId: string | undefined
+  lastTurnAttachments: readonly LocalAttachment[] | undefined
   notifiedTurnId: string | undefined
   lastCompletedTurnId: string | undefined
   turnStartedAtMs: number | undefined
@@ -357,6 +362,8 @@ class CodexSession implements AdapterSession {
   readonly pending = new Map<string, (input: AnswerInput | undefined) => void>()
   /** Live background subagent child thread IDs owned by this root session. */
   readonly tasks = new Set<string>()
+  /** Last cumulative `tokenUsage.total` observed on this thread (deduplicates repeated Codex notifications). */
+  lastTokenTotal: { input: number; output: number; cacheRead: number; reasoning: number; total: number } | undefined
   /** In-flight foreground tool item IDs for the current turn (cleared on `turn/completed`). */
   readonly activeCalls = new Set<string>()
   /** Tool calls already announced by `tool_call_started` (a late subscriber that only sees `item/completed` still gets one). */
@@ -451,6 +458,16 @@ class CodexSession implements AdapterSession {
       }
       if (this.model !== undefined) this.emit({ kind: 'model', model: this.model })
       const wireAtts = stripLocalAttachments(attachments)
+      const firstMediaError = attachments?.find((a) => a.imageError)?.imageError
+      if (firstMediaError) {
+        const msg = formatAttachmentMediaError({ ...firstMediaError, executor: 'Codex' })
+        this.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
+        this.emit({ kind: 'turn_started' })
+        this.emit({ kind: 'turn_ended', outcome: { kind: 'failed', failure: 'invalid_request', reason: msg } })
+        this.scheduleIdle()
+        return
+      }
+      this.lastTurnAttachments = attachments
       this.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
       const skills = promptText.trimStart().startsWith('/') ? await this.host.listSkills(this.cwd) : undefined
       const collab = this.planMode || this.modeId !== undefined
@@ -976,6 +993,7 @@ class CodexSession implements AdapterSession {
     if (this.dead) {
       return {
         liveVerified: true,
+        sessionDead: true,
         isolated: Boolean(this.botRuntime),
         mountedTools: [],
         mountedMemoryTools: [],
@@ -1862,7 +1880,20 @@ class CodexHost {
         if (turn.id === undefined || t.turnId === turn.id) t.turnId = undefined
         const status = turn.status === 'failed' ? 'failed' : turn.status === 'interrupted' ? 'interrupted' : 'completed'
         const errMsg = turn.error?.message ?? 'the turn failed'
-        const endedDraft = t.emit({ kind: 'turn_ended', outcome: status === 'failed' ? { kind: 'failed', failure: classifyFailure(errMsg), reason: errMsg } : status === 'interrupted' ? { kind: 'aborted' } : { kind: 'completed' } })
+        const mediaErr = status === 'failed'
+          ? classifyUpstreamMediaError(errMsg, { executor: 'Codex', attachments: t.lastTurnAttachments })
+          : undefined
+        t.lastTurnAttachments = undefined
+        const endedDraft = t.emit({
+          kind: 'turn_ended',
+          outcome: status === 'failed'
+            ? (mediaErr
+              ? { kind: 'failed', failure: 'invalid_request', reason: formatAttachmentMediaError(mediaErr) }
+              : { kind: 'failed', failure: classifyFailure(errMsg), reason: errMsg })
+            : status === 'interrupted'
+              ? { kind: 'aborted' }
+              : { kind: 'completed' },
+        })
         if (t.childOf === undefined && turn.id !== undefined && turn.status !== 'inProgress') {
           const completedAtMs = endedDraft.receivedAt
           const startedAtMs = t.turnStartedAtMs ?? completedAtMs
@@ -1925,30 +1956,85 @@ class CodexHost {
         break
       }
       case 'thread/tokenUsage/updated': {
+        type CodexUsageBucket = {
+          inputTokens?: number
+          outputTokens?: number
+          cachedInputTokens?: number
+          reasoningOutputTokens?: number
+          totalTokens?: number
+        }
         const tu = p.tokenUsage as {
-          last?: {
-            inputTokens?: number
-            outputTokens?: number
-            cachedInputTokens?: number
-            reasoningOutputTokens?: number
-            totalTokens?: number
-          }
+          total?: CodexUsageBucket
+          last?: CodexUsageBucket
           modelContextWindow?: number
         } | undefined
+        const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : 0)
+        const totalB = tu?.total
         const last = tu?.last
+        const curTotal = totalB !== undefined
+          ? {
+              input: num(totalB.inputTokens),
+              output: num(totalB.outputTokens),
+              cacheRead: num(totalB.cachedInputTokens),
+              reasoning: num(totalB.reasoningOutputTokens),
+              total: num(totalB.totalTokens),
+            }
+          : undefined
+        const prevTotal = t.lastTokenTotal
+        // Codex frequently re-emits `thread/tokenUsage/updated` with an unchanged cumulative `total` (e.g. on rate-limit
+        // or turn-status ticks). Suppress duplicate token accounting while updating baseline on any real step change.
+        if (
+          curTotal !== undefined
+          && prevTotal !== undefined
+          && curTotal.input === prevTotal.input
+          && curTotal.output === prevTotal.output
+          && curTotal.cacheRead === prevTotal.cacheRead
+          && curTotal.reasoning === prevTotal.reasoning
+          && curTotal.total === prevTotal.total
+        ) {
+          break
+        }
+        let stepInput = 0
+        let stepOutput = 0
+        let stepCacheRead = 0
+        let stepReasoning = 0
+        let stepCtxTokens: number | null = null
         if (last !== undefined) {
-          const cacheRead = typeof last.cachedInputTokens === 'number' && last.cachedInputTokens > 0 ? last.cachedInputTokens : undefined
-          const reasoning = typeof last.reasoningOutputTokens === 'number' && last.reasoningOutputTokens > 0 ? last.reasoningOutputTokens : undefined
+          stepInput = num(last.inputTokens)
+          stepOutput = num(last.outputTokens)
+          stepCacheRead = num(last.cachedInputTokens)
+          stepReasoning = num(last.reasoningOutputTokens)
+          stepCtxTokens = typeof last.totalTokens === 'number' && Number.isFinite(last.totalTokens) && last.totalTokens >= 0
+            ? Math.round(last.totalTokens)
+            : (stepInput + stepOutput > 0 ? stepInput + stepOutput : null)
+        } else if (curTotal !== undefined) {
+          const reset = prevTotal !== undefined && curTotal.total < prevTotal.total
+          stepInput = reset || !prevTotal ? curTotal.input : Math.max(0, curTotal.input - prevTotal.input)
+          stepOutput = reset || !prevTotal ? curTotal.output : Math.max(0, curTotal.output - prevTotal.output)
+          stepCacheRead = reset || !prevTotal ? curTotal.cacheRead : Math.max(0, curTotal.cacheRead - prevTotal.cacheRead)
+          stepReasoning = reset || !prevTotal ? curTotal.reasoning : Math.max(0, curTotal.reasoning - prevTotal.reasoning)
+          stepCtxTokens = stepInput + stepOutput > 0 ? stepInput + stepOutput : null
+        }
+        if (curTotal !== undefined) t.lastTokenTotal = curTotal
+        const win = typeof tu?.modelContextWindow === 'number' && Number.isFinite(tu.modelContextWindow) && tu.modelContextWindow > 0
+          ? Math.round(tu.modelContextWindow)
+          : null
+        const pct = stepCtxTokens !== null && win !== null && win > 0
+          ? Math.min(100, Math.round((stepCtxTokens / win) * 1000) / 10)
+          : null
+        if (stepInput > 0 || stepOutput > 0 || stepCtxTokens !== null || win !== null) {
           t.emit({
             kind: 'usage',
             usage: {
-              tokens: {
-                input: last.inputTokens ?? 0,
-                output: last.outputTokens ?? 0,
-                ...(cacheRead !== undefined ? { cacheRead } : {}),
-                ...(reasoning !== undefined ? { reasoning } : {}),
-              },
-              context: { tokens: last.totalTokens ?? null, contextWindow: tu?.modelContextWindow ?? null, percent: null },
+              ...(stepInput > 0 || stepOutput > 0 ? {
+                tokens: {
+                  input: stepInput,
+                  output: stepOutput,
+                  ...(stepCacheRead > 0 ? { cacheRead: stepCacheRead } : {}),
+                  ...(stepReasoning > 0 ? { reasoning: stepReasoning } : {}),
+                },
+              } : {}),
+              context: { tokens: stepCtxTokens, contextWindow: win, percent: pct },
             },
           })
         }

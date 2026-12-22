@@ -23,10 +23,12 @@ import {
   boundText,
   canonicalizeToolStart,
   classifyFailure,
+  classifyUpstreamMediaError,
   compactDiffToHunks,
   DEFAULT_TOOL_OUTPUT_MAX_BYTES,
   deriveDiffs,
   extractSubagentIdsFromOutput,
+  formatAttachmentMediaError,
   subagentCallOf,
   utf8ByteLength,
   type AgentCapabilities,
@@ -95,6 +97,7 @@ import type {
   SubagentListOutcome,
 } from './types.ts'
 import { stripLocalAttachments } from '../attachments.ts'
+import { resolveVerifiedBase64ImageMime, transcodeImageToSafeJpeg } from '../image-normalize.ts'
 import { evaluateBotToolPermission, extractAcpMcpCallTarget, extractNonMcpNativeTools, isBotRuntimeReadOnlyClamped, probeLiveMcpServerTools, resolveBotSafeRuntimeDirs, resolveBotWorkingDir, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
 
 export function buildAcpPromptBlocks(
@@ -105,18 +108,20 @@ export function buildAcpPromptBlocks(
   let enriched = text
   const images: Array<Record<string, unknown>> = []
   for (const att of attachments ?? []) {
-    if (supportsImage && att.base64Image) {
+    const effectivePath = att.normalizedLocalPath || att.localPath
+    if (supportsImage && att.base64Image && !att.imageError) {
+      const verifiedMime = resolveVerifiedBase64ImageMime(att.base64Image, att.mediaType ?? 'image/png')
       images.push({
         type: 'image',
-        mimeType: att.mediaType ?? 'image/png',
+        mimeType: verifiedMime,
         data: att.base64Image,
       })
-      if (att.localPath) {
-        const note = `[Attached image: ${att.name} at ${att.localPath}]`
+      if (effectivePath) {
+        const note = `[Attached image: ${att.name} at ${effectivePath}]`
         enriched = enriched ? `${enriched}\n${note}` : note
       }
     } else {
-      const note = att.localPath ? `[Attached file: ${att.name} at ${att.localPath}]` : `[Attached file: ${att.name}]`
+      const note = effectivePath ? `[Attached file: ${att.name} at ${effectivePath}]` : `[Attached file: ${att.name}]`
       enriched = enriched ? `${enriched}\n${note}` : note
     }
   }
@@ -840,6 +845,80 @@ function buildAntigravitySandboxRecoveryPrompt(
   return `[System sandbox notice] Your previous tool call (${clean}) was blocked by AnywhereAI's Bot security boundary (sensitive host credential/config/system paths and unbound personal MCP servers are denied), which halted the step before you could reply. Do NOT retry the blocked call. Continue using authorized \`anywhere\` and \`anywhere-memory\` MCP tools (or allowed non-sensitive workspace tools), or reply concisely in text explaining the limitation.`
 }
 
+/**
+ * Parse token usage fields from an ACP `PromptResponse.usage` / `Usage` / `_meta.usage` object.
+ * Supports both camelCase (ACP SDK `Usage`: `inputTokens`, `outputTokens`, `cachedReadTokens`,
+ * `cachedWriteTokens`, `thoughtTokens`, `totalTokens`) and snake_case variants.
+ * Returns normalized inclusive `input` (`uncached + cacheRead + cacheWrite`) + `output` totals,
+ * or `undefined` when no positive token counts are present (never reads context-only `used`/`size`).
+ */
+export function extractAcpTokenUsage(raw: unknown): {
+  input: number
+  output: number
+  cacheRead?: number
+  cacheWrite?: number
+  reasoning?: number
+} | undefined {
+  if (!isRec(raw)) return undefined
+  const num = (v: unknown): number | undefined => {
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) return undefined
+    return Math.round(v)
+  }
+  const pick = (...keys: string[]): number | undefined => {
+    for (const k of keys) {
+      const n = num(raw[k])
+      if (n !== undefined) return n
+    }
+    return undefined
+  }
+  const rawInput = pick('inputTokens', 'input_tokens', 'promptTokens', 'prompt_tokens')
+  const rawOutput = pick('outputTokens', 'output_tokens', 'completionTokens', 'completion_tokens')
+  const cacheRead = pick('cachedReadTokens', 'cached_read_tokens', 'cacheReadTokens', 'cache_read_input_tokens', 'cachedInputTokens', 'cached_input_tokens') ?? 0
+  const cacheWrite = pick('cachedWriteTokens', 'cached_write_tokens', 'cacheWriteTokens', 'cache_creation_input_tokens') ?? 0
+  const reasoning = pick('thoughtTokens', 'thought_tokens', 'reasoningTokens', 'reasoning_tokens', 'reasoningOutputTokens', 'reasoning_output_tokens') ?? 0
+  const totalTokens = pick('totalTokens', 'total_tokens')
+
+  // Require at least one explicit token counter so context-only `{ used, size }` objects are ignored.
+  if (rawInput === undefined && rawOutput === undefined && cacheRead === 0 && cacheWrite === 0 && reasoning === 0) {
+    return undefined
+  }
+
+  const inBase = rawInput ?? 0
+  const outBase = rawOutput ?? 0
+  const cacheSum = cacheRead + cacheWrite
+
+  // Disambiguate whether ACP server's `inputTokens` already includes cached tokens or is disjoint.
+  let isInputDisjoint = cacheSum > 0 && inBase < cacheSum
+  if (!isInputDisjoint && cacheSum > 0 && totalTokens !== undefined && totalTokens > 0) {
+    const inclusiveNoThought = inBase + outBase
+    const inclusiveWithThought = inBase + outBase + reasoning
+    const disjointNoThought = inBase + cacheSum + outBase
+    const disjointWithThought = inBase + cacheSum + outBase + reasoning
+    const matchesInclusive = Math.abs(totalTokens - inclusiveNoThought) <= 2 || (reasoning > 0 && Math.abs(totalTokens - inclusiveWithThought) <= 2)
+    const matchesDisjoint = Math.abs(totalTokens - disjointNoThought) <= 2 || (reasoning > 0 && Math.abs(totalTokens - disjointWithThought) <= 2)
+    if (matchesDisjoint && !matchesInclusive) isInputDisjoint = true
+  }
+  const input = isInputDisjoint ? inBase + cacheSum : inBase
+
+  // If `thoughtTokens` is reported separately from `outputTokens` (e.g. totalTokens == input + outputTokens + thoughtTokens),
+  // fold it into `output` so `input + output` matches actual billed tokens while preserving `reasoning`.
+  let output = outBase
+  if (reasoning > 0 && totalTokens !== undefined && totalTokens > 0) {
+    const withoutThought = Math.abs(totalTokens - (input + outBase)) <= 2
+    const withThought = Math.abs(totalTokens - (input + outBase + reasoning)) <= 2
+    if (withThought && !withoutThought) output = outBase + reasoning
+  }
+
+  if (input + output <= 0) return undefined
+  return {
+    input,
+    output,
+    ...(cacheRead > 0 ? { cacheRead } : {}),
+    ...(cacheWrite > 0 ? { cacheWrite } : {}),
+    ...(reasoning > 0 ? { reasoning } : {}),
+  }
+}
+
 /** Per-turn fork & cursor anchor metadata recorded on an ACP session (live or via `session/load` replay). */
 export interface AcpCompletedTurn {
   startedAtMs: number
@@ -1099,6 +1178,12 @@ class AcpSession implements AdapterSession {
   botDeniedStewardInAttempt = false
   /** True once non-whitespace assistant text arrived after the latest Bot-sandbox tool denial in this attempt. */
   producedTextSinceBotDenial = false
+  /** True once token usage (`usage.tokens`) was already emitted during the current `session/prompt` attempt. */
+  attemptEmittedTokens = false
+  /** Buffered root `usage_update` token snapshot during an active `session/prompt` attempt (flushed once when the attempt settles). */
+  pendingAttemptTokens: ReturnType<typeof extractAcpTokenUsage> | undefined
+  /** Last emitted subagent token signature per subagent lane (`path.join('\0')`), preventing duplicate ticks. */
+  readonly lastSubagentUsageSig = new Map<string, string>()
   /** Suppress replayed `session/update` frames while `session/load` is re-attaching an existing session. */
   suppressReplay = false
   pendingCommandsUpdate = false
@@ -1461,10 +1546,19 @@ class AcpSession implements AdapterSession {
   whenEngineRef(): Promise<string | undefined> { return Promise.resolve(this.acpId) }
   currentModel(): string | undefined { return this.model }
   currentEffort(): string | undefined { return this.effort }
-  state(): 'idle' | 'running' | 'closed' { return this.dead ? 'closed' : this.running ? 'running' : 'idle' }
+  state(): 'idle' | 'running' | 'closed' { return (this.dead || !this.host.isPeerAlive()) ? 'closed' : this.running ? 'running' : 'idle' }
   canSteer(): boolean { return false }
   activeTasks(): number { return this.bgTasks.size }
   pendingRequests(): number { return this.pending.size }
+
+  flushPendingAttemptTokens(preferTokens?: ReturnType<typeof extractAcpTokenUsage>): void {
+    const chosen = preferTokens ?? this.pendingAttemptTokens
+    this.pendingAttemptTokens = undefined
+    if (chosen && !this.attemptEmittedTokens) {
+      this.attemptEmittedTokens = true
+      this.emitter.emit({ kind: 'usage', usage: { tokens: chosen } })
+    }
+  }
   onEvent(cb: (d: SessionEventDraft) => void): () => void { return this.emitter.onEvent(cb) }
 
   async prompt(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<void> {
@@ -1482,12 +1576,38 @@ class AcpSession implements AdapterSession {
     this.botDeniedReadOnlyInAttempt = false
     this.botDeniedStewardInAttempt = false
     this.producedTextSinceBotDenial = false
+    this.attemptEmittedTokens = false
+    this.pendingAttemptTokens = undefined
+    this.lastSubagentUsageSig.clear()
     const wireAtts = stripLocalAttachments(attachments)
+    const executorName = this.host.displayName()
+    const firstMediaError = attachments?.find((a) => a.imageError)?.imageError
+    if (firstMediaError) {
+      const msg = formatAttachmentMediaError({ ...firstMediaError, executor: executorName })
+      this.running = false
+      this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
+      const startedDraft = this.emitter.emit({ kind: 'turn_started' })
+      this.turnStartedAtMs = startedDraft.receivedAt
+      const endedDraft = this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'failed', failure: 'invalid_request', reason: msg } })
+      this.recordCompletedTurn(endedDraft.receivedAt)
+      this.scheduleIdle()
+      return
+    }
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
     const startedDraft = this.emitter.emit({ kind: 'turn_started' })
     this.turnStartedAtMs = startedDraft.receivedAt
-    const initialBlocks = buildAcpPromptBlocks(text, attachments, this.host.imageAdvertised === true)
+    const supportsImage = this.host.imageAdvertised === true
+    if (!supportsImage && attachments?.some((a) => a.kind === 'image' || a.mediaType?.toLowerCase().startsWith('image/') === true)) {
+      this.emitter.emit({
+        kind: 'notice',
+        tone: 'warn',
+        code: 'E_MEDIA_FALLBACK_TEXT',
+        text: `${executorName} does not advertise direct image input; attached image(s) were passed as local file paths.`,
+      })
+    }
+    const initialBlocks = buildAcpPromptBlocks(text, attachments, supportsImage)
     const retryDelays = this.host.transientRetryDelaysMs()
+    let mediaFallbackTried = false
 
     const finishFailed = (failure: ReturnType<typeof classifyFailure>, reason: string): void => {
       if (!this.running || this.turnEpoch !== myEpoch) return
@@ -1497,9 +1617,62 @@ class AcpSession implements AdapterSession {
       this.toolCallDescriptions.clear()
       this.turnTailText = ''
       this.flushPendingErrorBanner()
+      this.flushPendingAttemptTokens()
       const endedDraft = this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'failed', failure, reason } })
       this.recordCompletedTurn(endedDraft.receivedAt)
       this.scheduleIdle()
+    }
+
+    const trySafeJpegFallback = async (retryIdx: number, sandboxRecoveryIdx: number): Promise<boolean> => {
+      if (mediaFallbackTried || !supportsImage || !attachments?.some((a) => a.base64Image && !a.imageError)) return false
+      if (this.dead || !this.running || this.turnEpoch !== myEpoch || rpc.closed) return false
+      mediaFallbackTried = true
+      let changed = false
+      const rebuilt: LocalAttachment[] = []
+      for (const att of attachments) {
+        if (att.base64Image && !att.imageError) {
+          const rawBuf = Buffer.from(att.base64Image, 'base64')
+          const safe = await transcodeImageToSafeJpeg(
+            att.normalizedLocalPath || att.localPath,
+            rawBuf,
+            att.mediaType ?? 'image/png',
+            { maxDimension: 1600, quality: 80 },
+          ).catch(() => undefined)
+          if (safe && safe.data.length > 0) {
+            changed = true
+            rebuilt.push({
+              ...att,
+              mediaType: safe.mediaType,
+              base64Image: safe.data.toString('base64'),
+            })
+            continue
+          }
+        }
+        rebuilt.push(att)
+      }
+      if (!changed || this.dead || !this.running || this.turnEpoch !== myEpoch || rpc.closed) return false
+      this.pendingErrorBanner = ''
+      this.turnTailText = ''
+      this.calls.clear()
+      this.toolCallDescriptions.clear()
+      runAttempt(buildAcpPromptBlocks(text, rebuilt, true), retryIdx, sandboxRecoveryIdx)
+      return true
+    }
+
+    const handlePossibleMediaFailure = (rawReason: string, retryIdx: number, sandboxRecoveryIdx: number): boolean => {
+      const mediaErr = classifyUpstreamMediaError(rawReason, { executor: executorName, attachments })
+      if (!mediaErr) return false
+      // Never flush raw `⚠ INVALID_ARGUMENT (code 400): ...` into assistant bubbles when we surface a structured media error.
+      this.pendingErrorBanner = ''
+      const friendly = formatAttachmentMediaError(mediaErr)
+      if (!mediaFallbackTried && supportsImage && attachments?.some((a) => a.base64Image && !a.imageError)) {
+        void trySafeJpegFallback(retryIdx, sandboxRecoveryIdx).then((retried) => {
+          if (!retried) finishFailed('invalid_request', friendly)
+        })
+        return true
+      }
+      finishFailed('invalid_request', friendly)
+      return true
     }
 
     const scheduleTransientRetry = (retryIdx: number, failure: ReturnType<typeof classifyFailure>, reason: string): boolean => {
@@ -1532,14 +1705,22 @@ class AcpSession implements AdapterSession {
     }
 
     const runAttempt = (promptBlocks: unknown[], retryIdx: number, sandboxRecoveryIdx = 0): void => {
+      this.flushPendingAttemptTokens()
       this.turnTailText = ''
       this.pendingErrorBanner = ''
       this.botDeniedToolsInAttempt = []
       this.botDeniedReadOnlyInAttempt = false
       this.producedTextSinceBotDenial = false
+      this.attemptEmittedTokens = false
+      this.pendingAttemptTokens = undefined
       void rpc.request('session/prompt', { sessionId: this.acpId, prompt: promptBlocks }, { timeoutMs: null }).then(
         (r) => {
           if (!this.running || this.turnEpoch !== myEpoch) return
+          const respRec = isRec(r) ? r : undefined
+          const promptTokens = extractAcpTokenUsage(
+            respRec?.['usage'] ?? (isRec(respRec?.['_meta']) ? respRec['_meta']['usage'] : undefined),
+          )
+          this.flushPendingAttemptTokens(promptTokens)
           const stop = (r as { stopReason?: string } | undefined)?.stopReason
           const tailText = this.turnTailText
           this.turnTailText = ''
@@ -1547,6 +1728,7 @@ class AcpSession implements AdapterSession {
             ? detectAntigravityErrorText(tailText)
             : undefined
           if (agyErr !== undefined) {
+            if (handlePossibleMediaFailure(agyErr, retryIdx, sandboxRecoveryIdx)) return
             const failure = classifyFailure(agyErr)
             if (scheduleTransientRetry(retryIdx, failure, agyErr)) return
             finishFailed(failure, agyErr)
@@ -1613,6 +1795,7 @@ class AcpSession implements AdapterSession {
         (e: unknown) => {
           if (!this.running || this.turnEpoch !== myEpoch) return
           const reason = clampChars(e instanceof Error ? e.message : String(e), 8_000)
+          if (handlePossibleMediaFailure(reason, retryIdx, sandboxRecoveryIdx)) return
           const failure = classifyFailure(reason)
           if (scheduleTransientRetry(retryIdx, failure, reason)) return
           finishFailed(failure, reason)
@@ -1966,6 +2149,7 @@ class AcpSession implements AdapterSession {
       return {
         liveVerified: true,
         liveMcpProbed: true,
+        sessionDead: true,
         isolated: true,
         mountedTools: [],
         mountedMemoryTools: [],
@@ -1977,30 +2161,42 @@ class AcpSession implements AdapterSession {
     }
     const mountedSet = new Set(this.mountedAcpMcpServers)
     const unauthorized = this.mountedAcpMcpServers.filter((name) => !rt.allowedMcpServerNames.includes(name))
-    const statuses: Array<{ name: string; status: string; error?: string; toolCount?: number }> = []
+    const statuses: Array<{ name: string; status: string; error?: string; toolCount?: number; transient?: boolean }> = []
     let mountedTools: string[] = []
     let mountedMemoryTools: string[] = []
 
     const [hubProbe, memProbe] = await Promise.all([
       mountedSet.has('anywhere')
         ? probeLiveMcpServerTools(rt.mcpUrl, rt.botToken)
-        : Promise.resolve({ ok: false, tools: [] as readonly string[], error: 'MCP server anywhere not mounted in ACP session' }),
+        : Promise.resolve({ ok: false, tools: [] as readonly string[], error: 'MCP server anywhere not mounted in ACP session', transient: false }),
       mountedSet.has('anywhere-memory')
         ? probeLiveMcpServerTools(rt.memoryMcpUrl, rt.botToken)
-        : Promise.resolve({ ok: false, tools: [] as readonly string[], error: 'MCP server anywhere-memory not mounted in ACP session' }),
+        : Promise.resolve({ ok: false, tools: [] as readonly string[], error: 'MCP server anywhere-memory not mounted in ACP session', transient: false }),
     ])
 
     if (hubProbe.ok) {
       mountedTools = [...hubProbe.tools]
       statuses.push({ name: 'anywhere', status: 'connected', toolCount: mountedTools.length })
     } else {
-      statuses.push({ name: 'anywhere', status: 'failed', error: hubProbe.error ?? 'unreachable', toolCount: 0 })
+      statuses.push({
+        name: 'anywhere',
+        status: 'failed',
+        error: hubProbe.error ?? 'unreachable',
+        toolCount: 0,
+        ...(hubProbe.transient === true ? { transient: true } : {}),
+      })
     }
     if (memProbe.ok) {
       mountedMemoryTools = [...memProbe.tools]
       statuses.push({ name: 'anywhere-memory', status: 'connected', toolCount: mountedMemoryTools.length })
     } else {
-      statuses.push({ name: 'anywhere-memory', status: 'failed', error: memProbe.error ?? 'unreachable', toolCount: 0 })
+      statuses.push({
+        name: 'anywhere-memory',
+        status: 'failed',
+        error: memProbe.error ?? 'unreachable',
+        toolCount: 0,
+        ...(memProbe.transient === true ? { transient: true } : {}),
+      })
     }
     for (const ext of rt.externalMcpServers) {
       if (!mountedSet.has(ext.name)) {
@@ -2110,6 +2306,7 @@ class AcpSession implements AdapterSession {
     this.stopSubagentTailers({ clearCursors: true, settleRunning: 'stopped' })
     this.host.sessions.delete(this)
     if (wasRunning) {
+      this.flushPendingAttemptTokens()
       this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'aborted' } })
     }
     if (this.acpId !== undefined) {
@@ -2269,6 +2466,10 @@ class AcpHost {
 
   currentAgentSpec(): AcpAgentSpec | undefined {
     return this.opts.agentSpec
+  }
+
+  displayName(): string {
+    return this.opts.agentSpec?.name ?? (this.isAntigravity() ? 'Antigravity' : 'ACP')
   }
 
   currentDialect(): AcpDialectHooks | undefined {
@@ -2952,6 +3153,7 @@ class AcpHost {
         s.stopSubagentTailers({ clearCursors: true, settleRunning: info.code === 0 && !info.signal && !info.stderr ? 'stopped' : 'failed' })
         this.sessions.delete(s)
         if (wasRunning) {
+          s.flushPendingAttemptTokens()
           const turnReason = clampChars(
             info.code === 0 && !info.signal && !info.stderr
               ? 'ACP agent exited (0) before completing the turn'
@@ -2960,7 +3162,7 @@ class AcpHost {
           )
           s.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'failed', failure: failureClass, reason: turnReason } })
           s.emitter.emit({ kind: 'exited', code: info.code, reason: clampChars(turnReason, 2_000) })
-        } else if (info.code === 0 && !info.signal && !info.stderr) {
+        } else if (info.code === 0 && !info.signal) {
           s.emitter.emit({ kind: 'exited', code: 0 })
         } else {
           s.emitter.emit({ kind: 'exited', code: info.code, reason: clampChars(rawReason, 2_000) })
@@ -4745,17 +4947,24 @@ class AcpHost {
         break
       }
       case 'usage_update': {
-        const used = typeof u['used'] === 'number' ? u['used'] : typeof u['tokens'] === 'number' ? u['tokens'] : undefined
-        const size = typeof u['size'] === 'number' ? u['size'] : typeof u['contextWindow'] === 'number' ? u['contextWindow'] : undefined
-        if (used !== undefined || size !== undefined) {
+        const nonNeg = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : undefined)
+        const used = nonNeg(u['used']) ?? nonNeg(u['tokens'])
+        const size = nonNeg(u['size']) ?? nonNeg(u['contextWindow'])
+        const embeddedTokens = extractAcpTokenUsage(
+          u['usage'] ?? (isRec(u['_meta']) ? u['_meta']['usage'] : undefined) ?? u,
+        )
+        if (used !== undefined || size !== undefined || embeddedTokens !== undefined) {
           push({
             kind: 'usage',
             usage: {
-              context: {
-                tokens: used ?? null,
-                contextWindow: size ?? null,
-                percent: used !== undefined && size !== undefined && size > 0 ? Math.min(100, Math.round((used / size) * 1000) / 10) : null,
-              },
+              ...(used !== undefined || size !== undefined ? {
+                context: {
+                  tokens: used ?? null,
+                  contextWindow: size ?? null,
+                  percent: used !== undefined && size !== undefined && size > 0 ? Math.min(100, Math.round((used / size) * 1000) / 10) : null,
+                },
+              } : {}),
+              ...(embeddedTokens !== undefined ? { tokens: embeddedTokens } : {}),
             },
           })
         }
@@ -5222,19 +5431,64 @@ class AcpHost {
         break
       }
       case 'usage_update': {
-        const used = typeof u['used'] === 'number' ? u['used'] : typeof u['tokens'] === 'number' ? u['tokens'] : undefined
-        const size = typeof u['size'] === 'number' ? u['size'] : typeof u['contextWindow'] === 'number' ? u['contextWindow'] : undefined
-        if (used !== undefined || size !== undefined) {
-          s.emitter.emit({
-            kind: 'usage',
-            usage: {
-              context: {
-                tokens: used ?? null,
-                contextWindow: size ?? null,
-                percent: used !== undefined && size !== undefined && size > 0 ? Math.min(100, Math.round((used / size) * 1000) / 10) : null,
+        const nonNeg = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : undefined)
+        const used = nonNeg(u['used']) ?? nonNeg(u['tokens'])
+        const size = nonNeg(u['size']) ?? nonNeg(u['contextWindow'])
+        const embeddedTokens = extractAcpTokenUsage(
+          u['usage'] ?? (isRec(u['_meta']) ? u['_meta']['usage'] : undefined) ?? u,
+        )
+        if (!isRoot) {
+          // Subagent `usage_update` must never poison the root attempt's `attemptEmittedTokens` flag
+          // or overwrite the root session's context occupancy bar.
+          if (embeddedTokens !== undefined) {
+            const sig = `${embeddedTokens.input}:${embeddedTokens.output}:${embeddedTokens.cacheRead ?? 0}:${embeddedTokens.cacheWrite ?? 0}:${embeddedTokens.reasoning ?? 0}`
+            const laneKey = path.join('\u0000')
+            if (s.lastSubagentUsageSig.get(laneKey) !== sig) {
+              if (s.lastSubagentUsageSig.size >= 128) s.lastSubagentUsageSig.clear()
+              s.lastSubagentUsageSig.set(laneKey, sig)
+              s.emitter.emit({ kind: 'usage', usage: { tokens: embeddedTokens } }, path)
+            }
+          }
+          break
+        }
+        const hasContext = used !== undefined || size !== undefined
+        if (s.running) {
+          // Buffer root `embeddedTokens` until the active `session/prompt` attempt settles so cumulative/repeated
+          // `usage_update` ticks and `PromptResponse.usage` never double-count, while streaming `context` live.
+          if (embeddedTokens !== undefined && !s.attemptEmittedTokens) {
+            s.pendingAttemptTokens = embeddedTokens
+          }
+          if (hasContext) {
+            s.emitter.emit({
+              kind: 'usage',
+              usage: {
+                context: {
+                  tokens: used ?? null,
+                  contextWindow: size ?? null,
+                  percent: used !== undefined && size !== undefined && size > 0 ? Math.min(100, Math.round((used / size) * 1000) / 10) : null,
+                },
               },
-            },
-          })
+            })
+          }
+        } else {
+          // Post-response `usage_update`: only emit `tokens` when `PromptResponse.usage` did not already settle them.
+          const includeLateTokens = embeddedTokens !== undefined && !s.attemptEmittedTokens
+          if (includeLateTokens) s.attemptEmittedTokens = true
+          if (hasContext || includeLateTokens) {
+            s.emitter.emit({
+              kind: 'usage',
+              usage: {
+                ...(hasContext ? {
+                  context: {
+                    tokens: used ?? null,
+                    contextWindow: size ?? null,
+                    percent: used !== undefined && size !== undefined && size > 0 ? Math.min(100, Math.round((used / size) * 1000) / 10) : null,
+                  },
+                } : {}),
+                ...(includeLateTokens ? { tokens: embeddedTokens! } : {}),
+              },
+            })
+          }
         }
         break
       }

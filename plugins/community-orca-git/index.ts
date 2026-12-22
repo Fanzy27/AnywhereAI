@@ -211,10 +211,10 @@ export const orcaGitPlugin = definePlugin({
     slug: ORCA_GIT_PLUGIN_SLUG,
     version: ORCA_GIT_VERSION,
     pluginApiVersion: PLUGIN_API_VERSION,
-    displayName: { zh: 'Orca Git & Worktree 工作流', en: 'Orca Git & Worktree DevOps' },
+    displayName: { zh: 'Git & Worktree 工作流', en: 'Git & Worktree' },
     description: {
-      zh: '每会话隔离 Git Worktree、沙箱 Webview Diff 查看器（替换核心 Changes 并在停用时自动恢复）、安全 Git 动词与每项目 PR 审查 Bot（v1.0）。',
-      en: 'Isolated git worktrees per session, sandboxed Webview Diff viewer replacing Core Changes (with graceful disable fallback), hardened git verbs, and PR Reviewer Bot (v1.0).',
+      zh: '每会话隔离 Git Worktree、SVG 分支与提交图、行级批注回灌 Diff 面板（替换核心变更并在停用时自动恢复）、多 Agent 并发冲突预警与人工确认合并/PR 闭环。',
+      en: 'Isolated git worktrees per session, SVG branch & commit DAG, inline-annotated Diff inspector replacing Core Changes (with graceful disable fallback), multi-agent conflict alerts, and human-gated merge/PR closure.',
     },
     author: { name: 'AnywhereAI Community', url: 'https://github.com/Fanzy27/anywhereai-plugins' },
     license: 'Apache-2.0',
@@ -223,6 +223,41 @@ export const orcaGitPlugin = definePlugin({
       builtin: false,
       recommended: false,
       category: 'devtools',
+    },
+    presentation: {
+      tagline: {
+        zh: '每次编码对话独立 Git Worktree 隔离开发，集成提交分支图、行级批注、跨分支冲突预警与安全合并/PR 闭环',
+        en: 'Isolated Git worktree per chat with commit DAG, line-level review feedback, cross-worktree conflict alerts, and human-gated merge/PR closure',
+      },
+      overview: {
+        zh: '在输入框上方极简分支条一键后台新建独立 Worktree，保持主工作区始终干净；右侧统一工作台内置 SVG 分支提交图、行级批注回灌 Diff、跨分支同文件冲突预警与安全收尾闭环。',
+        en: 'Create isolated Git worktrees right above the composer while keeping your main checkout clean. Inspect live commit DAGs and diffs with inline review feedback, catch cross-worktree file overlaps, and merge or ship safely.',
+      },
+      accentColor: '#059669',
+      highlights: [
+        {
+          title: { zh: '每会话独立隔离工作区', en: 'Isolated Worktree Per Chat' },
+          description: { zh: '每个会话拥有独立分支与工作目录，互不干扰，主分支始终干净无污染', en: 'Each coding session runs in its own isolated branch and checkout while keeping main spotless' },
+        },
+        {
+          title: { zh: '沉浸式代码 Diff 面板', en: 'Rich Diff & Line Quoting' },
+          description: { zh: '点击代码行即可引用到对话讨论，停用后自动恢复原版变更面板', en: 'Click any diff line to quote it in chat; disabling seamlessly restores the built-in Changes tab' },
+        },
+        {
+          title: { zh: '推送与 PR 人工拍板护栏', en: 'Human-Gated Push & PRs' },
+          description: { zh: '远端 Push 与 PR 结论均需你亲手确认，绝不私自推送代码', en: 'Remote pushes and PR approvals always require your explicit confirmation' },
+        },
+      ],
+      preview: {
+        title: { zh: 'feat/worktree-demo · +12 / -3', en: 'feat/worktree-demo · +12 / -3' },
+        lines: [
+          { zh: '+ export function resolveRoute(routes, path) {', en: '+ export function resolveRoute(routes, path) {' },
+          { zh: '  [点击代码行引用到对话]  [一键整理 PR 草案]', en: '  [Quote line in chat]  [Draft Pull Request]' },
+        ],
+      },
+    },
+    dependencies: {
+      recommended: ['anywhere.inbox', 'anywhere.daily'],
     },
     engines: {
       anywhereai: '>=0.2.0-0',
@@ -282,6 +317,29 @@ export const orcaGitPlugin = definePlugin({
     }),
     contributes: {
       ui: {
+        settingsWorkbench: {
+          defaultPageId: 'worktree',
+          pages: [
+            {
+              id: 'worktree',
+              title: { zh: 'Worktree 与默认分支', en: 'Worktrees & Base Branch' },
+              subtitle: { zh: '控制新建会话自动隔离工作区与基线分支', en: 'Configure default isolated worktrees and base git ref' },
+              icon: 'git-branch',
+              order: 10,
+              mode: 'schema-subset',
+              schemaKeys: ['autoWorktree', 'baseBranch'],
+            },
+            {
+              id: 'safety',
+              title: { zh: '未提交改动与安全策略', en: 'Uncommitted Edits & Safety' },
+              subtitle: { zh: '配置脏工作区快照策略与安全护栏说明', en: 'Configure dirty checkout snapshot policy and safety guardrails' },
+              icon: 'shield-check',
+              order: 20,
+              mode: 'schema-subset',
+              schemaKeys: ['forkDirty'],
+            },
+          ],
+        },
         draftSessionOptions: [
           {
             id: 'worktree-opts',
@@ -318,7 +376,7 @@ export const orcaGitPlugin = definePlugin({
         inspectorTabs: [
           {
             id: 'worktree-pr',
-            title: { zh: 'Worktree & PR', en: 'Worktree & PR' },
+            title: { zh: 'Git', en: 'Git' },
             icon: 'git-branch',
             order: 25,
             replacesCoreTab: 'changes',
@@ -352,6 +410,19 @@ export const orcaGitPlugin = definePlugin({
             scheme: 'worktree',
             icon: 'git-branch',
             onClick: { kind: 'open_viewer', viewerId: 'worktree-diff' },
+          },
+        ],
+        quickSettings: [
+          {
+            id: 'worktree',
+            title: { zh: 'Worktree', en: 'Worktree' },
+            subtitle: { zh: '会话隔离分支', en: 'Isolated branches' },
+            icon: 'git-branch',
+            accentColor: '#059669',
+            kind: 'tile',
+            order: 40,
+            targetSection: 'plugin:community.orca-git',
+            configToggleKey: 'autoWorktree',
           },
         ],
       },
@@ -526,7 +597,7 @@ export const orcaGitPlugin = definePlugin({
         }),
         defineTool({
           name: 'push_branch',
-          description: 'Push the session worktree branch via hardened git.push (requires human confirmation under external taint).',
+          description: 'Push the session worktree branch via hardened git.push (always requires explicit human confirmation).',
           inputSchema: {
             type: 'object',
             properties: {
@@ -541,6 +612,7 @@ export const orcaGitPlugin = definePlugin({
           },
           tier: 'act',
           taintPolicy: 'strict_confirm',
+          requiresHumanApproval: true,
           executor: { kind: 'device_verb', verb: 'git.push' },
           recommendedTargets: {
             scopes: ['workspace_sessions'],
@@ -549,7 +621,7 @@ export const orcaGitPlugin = definePlugin({
         }),
         defineTool({
           name: 'submit_pr_verdict',
-          description: 'Submit APPROVE or REQUEST_CHANGES verdict on a PR (always requires human confirmation under external taint).',
+          description: 'Submit APPROVE or REQUEST_CHANGES verdict on a PR (always requires explicit human confirmation).',
           inputSchema: {
             type: 'object',
             properties: {
@@ -563,6 +635,7 @@ export const orcaGitPlugin = definePlugin({
           },
           tier: 'act',
           taintPolicy: 'strict_confirm',
+          requiresHumanApproval: true,
           idempotent: true,
           executor: { kind: 'sidecar_mcp', toolName: 'submit_pr_verdict' },
           recommendedTargets: {
@@ -583,11 +656,38 @@ export const orcaGitPlugin = definePlugin({
             workspaceContains: ['.git'],
           },
           template: {
-            zh: 'Orca Git 插件已启用：在独立 Git Worktree 分支中开发时，通过 {{tool:worktree_status}} 与 {{tool:worktree_diff}} 核对改动，禁止强推 main/master，完成后通过 {{tool:prepare_pr}} 准备 PR 审查。',
-            en: 'Orca Git active: inspect changes via {{tool:worktree_status}} and {{tool:worktree_diff}}, never force-push main/master, and prepare PRs via {{tool:prepare_pr}}.',
+            zh: 'Git & Worktree 插件已启用：在独立 Git Worktree 分支中开发时，通过 {{tool:worktree_status}} 与 {{tool:worktree_diff}} 核对改动，禁止强推 main/master，完成后通过 {{tool:prepare_pr}} 准备 PR 审查。',
+            en: 'Git & Worktree active: inspect changes via {{tool:worktree_status}} and {{tool:worktree_diff}}, never force-push main/master, and prepare PRs via {{tool:prepare_pr}}.',
           },
         }),
       ],
+    },
+    settingsSchema: {
+      type: 'object',
+      properties: {
+        autoWorktree: {
+          type: 'boolean',
+          title: { zh: '新建项目会话默认开启隔离 Worktree', en: 'Enable isolated worktree by default on new sessions' },
+          description: { zh: '也可在每次新建对话的插件选项里临时勾选或关闭', en: 'Can still be overridden per new chat in draft options' },
+          default: true,
+          uiWidget: 'toggle',
+        },
+        baseBranch: {
+          type: 'string',
+          title: { zh: '默认基线分支', en: 'Default base branch' },
+          description: { zh: '创建新隔离分支时默认基于该分支切出', en: 'Base git ref used when creating new worktrees' },
+          default: 'HEAD',
+          enum: ['HEAD', 'main', 'develop'],
+          uiWidget: 'select',
+        },
+        forkDirty: {
+          type: 'boolean',
+          title: { zh: '自动携带当前未提交改动', en: 'Carry uncommitted changes into new worktrees' },
+          description: { zh: '以只读快照方式复制到新工作区，不改动原目录状态', en: 'Copies uncommitted edits read-only without modifying the original checkout' },
+          default: false,
+          uiWidget: 'toggle',
+        },
+      },
     },
   },
 })

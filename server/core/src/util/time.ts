@@ -22,8 +22,8 @@ export function cachedDateTimeFormat(shape: 'minute' | 'second', timeZone: strin
   let fmt = fmtCache.get(key)
   if (fmt === undefined) {
     fmt = new Intl.DateTimeFormat('en-CA', shape === 'second'
-      ? { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }
-      : { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
+      ? { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }
+      : { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
     if (fmtCache.size >= FMT_CACHE_MAX) fmtCache.clear()
     fmtCache.set(key, fmt)
   }
@@ -39,18 +39,25 @@ export function localParts(now: number, timeZone: string): { date: string; time:
   return { date: dateKey(get('year'), get('month'), get('day')), time: `${pad(hour)}:${pad(minute)}`, hour, minute }
 }
 
-/** Epoch ms of local midnight for a `YYYY-MM-DD` in an IANA timezone. */
+/** Epoch ms of local midnight for a `YYYY-MM-DD` in an IANA timezone (DST-safe even when 00:00 is skipped). */
 export function localDayStart(date: string, timeZone: string): number {
   const { y, m, d } = dateFromKey(date)
   const base = Date.UTC(y, m - 1, d)
   let guess = base
   const fmt = cachedDateTimeFormat('second', timeZone)
-  for (let i = 0; i < 4; i++) {
+  let prevDelta = 0
+  for (let i = 0; i < 6; i++) {
     const p = fmt.formatToParts(new Date(guess))
     const get = (type: string): number => Number(p.find((x) => x.type === type)?.value ?? 0)
     const reconstructed = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour') % 24, get('minute'), get('second'))
     const delta = base - reconstructed
-    if (delta === 0) break
+    if (delta === 0) return guess
+    // Midnight DST spring-forward (e.g. 00:00 jumps directly to 01:00): `guess` oscillates around the gap;
+    // return the first instant belonging to `date` (where reconstructed > base).
+    if (i > 0 && Math.sign(delta) !== Math.sign(prevDelta) && Math.abs(delta) === Math.abs(prevDelta)) {
+      return delta < 0 ? guess : guess + delta
+    }
+    prevDelta = delta
     guess += delta
   }
   return guess

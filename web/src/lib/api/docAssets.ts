@@ -36,6 +36,7 @@ interface DemoAssetEntry {
   path: string
   blobUrl: string
   dataUrl: string
+  bytes?: Uint8Array
   mediaType: string
   size: number
 }
@@ -455,4 +456,123 @@ export async function uploadDocAsset(
     setBlobLru(canonicalKey(hubUrl, asset.path), warmUrl)
   }
   return asset
+}
+
+/**
+ * Upload a raw PDF binary to the Vault document asset library (`POST /api/v1/docs/assets`).
+ * Skips raster image compression and validates `%PDF-` header locally before uploading.
+ */
+export async function uploadVaultPdfAsset(
+  file: File | Blob,
+  opts: { fileName?: string; docPath?: string; assetPath: string; signal?: AbortSignal },
+): Promise<{ asset: UploadedDocAsset; bytes: Uint8Array }> {
+  const buf = await file.arrayBuffer()
+  const bytes = new Uint8Array(buf)
+  const isPdfHeader =
+    bytes.length >= 5 &&
+    bytes[0] === 0x25 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x44 &&
+    bytes[3] === 0x46 &&
+    bytes[4] === 0x2d
+  if (!isPdfHeader) {
+    throw new ApiError('E_VALIDATION', 'File does not have a valid %PDF- signature', 400)
+  }
+  const safePath = opts.assetPath.trim().replace(/^\/+|\/+$/g, '')
+  const rawName = (opts.fileName ?? ('name' in file && typeof file.name === 'string' ? file.name : 'paper.pdf')) || 'paper.pdf'
+  const safeName = rawName.toLowerCase().endsWith('.pdf') ? rawName : `${rawName}.pdf`
+
+  if (!getHub()) {
+    const reqEpoch = cacheEpoch
+    if (reqEpoch === cacheEpoch) {
+      const blob = new Blob([bytes], { type: 'application/pdf' })
+      const blobUrl = typeof URL.createObjectURL === 'function' ? URL.createObjectURL(blob) : ''
+      setDemoAssetLru(safePath, {
+        path: safePath,
+        blobUrl,
+        dataUrl: '',
+        bytes,
+        mediaType: 'application/pdf',
+        size: bytes.byteLength,
+      })
+    }
+    return {
+      asset: {
+        path: safePath,
+        mediaType: 'application/pdf',
+        size: bytes.byteLength,
+        sha256: 'demo',
+        url: `/api/v1/docs/assets/${encodeAssetUrlPath(safePath)}`,
+        updatedAt: Date.now(),
+      },
+      bytes,
+    }
+  }
+
+  const { token } = hubClient.connection()
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${token}`,
+    'content-type': 'application/pdf',
+    'x-asset-name': encodeURIComponent(safeName),
+    'x-asset-path': encodeURIComponent(safePath),
+  }
+  if (opts.docPath) headers['x-doc-path'] = encodeURIComponent(opts.docPath)
+
+  const res = await fetch(hubClient.urlOf('/api/v1/docs/assets'), {
+    method: 'POST',
+    headers,
+    body: bytes,
+    ...(opts.signal ? { signal: opts.signal } : {}),
+  })
+  let json: unknown = null
+  const text = await res.text()
+  if (text) { try { json = JSON.parse(text) } catch { json = null } }
+  if (!res.ok) throw errorFromResponse(res.status, json)
+
+  const asset = (json as { asset?: UploadedDocAsset } | null)?.asset
+  if (!asset || typeof asset.path !== 'string') {
+    throw new ApiError('E_VALIDATION', 'invalid document asset response', res.status)
+  }
+  return { asset, bytes }
+}
+
+/**
+ * Fetch raw binary bytes of a Vault document asset (e.g. a stored PDF at `literature/_assets/<id>.pdf`).
+ * Works seamlessly in both Live Hub mode (Bearer auth) and Demo mode (in-memory store).
+ */
+export async function fetchVaultAssetBytes(
+  assetPath: string,
+  fromDoc?: string,
+  client: { connection(): { url: string; token: string }; urlOf(path: string, query?: Record<string, string | undefined>): string } = hubClient,
+): Promise<Uint8Array> {
+  if (!getHub()) {
+    const demo = lookupDemoAsset(assetPath, fromDoc)
+    if (demo?.bytes) return demo.bytes.slice()
+    throw new ApiError('E_NOT_FOUND', 'document asset not found', 404)
+  }
+  const { blob } = await fetchDocAssetBlob(assetPath, fromDoc, client)
+  return new Uint8Array(await blob.arrayBuffer())
+}
+
+/**
+ * Best-effort delete a Vault document binary asset (e.g. when deleting a paper with an uploaded PDF).
+ */
+export async function deleteVaultDocAsset(
+  assetPath: string,
+  client: { connection(): { url: string; token: string }; urlOf(path: string): string } = hubClient,
+): Promise<void> {
+  const safePath = assetPath.trim().replace(/^\/+|\/+$/g, '')
+  if (!safePath) return
+  invalidateDocAssetUrl(safePath)
+  if (!getHub()) {
+    const prev = demoAssets.get(safePath)
+    if (prev?.blobUrl && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(prev.blobUrl)
+    demoAssets.delete(safePath)
+    return
+  }
+  const { token } = client.connection()
+  await fetch(client.urlOf(`/api/v1/docs/assets/${encodeAssetUrlPath(safePath)}`), {
+    method: 'DELETE',
+    headers: { authorization: `Bearer ${token}` },
+  }).catch(() => undefined)
 }

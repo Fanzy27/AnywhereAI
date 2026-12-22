@@ -594,10 +594,12 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
     const p = await userAuth(req, 'write')
     const { agentId } = parse(AgentIdParam, req.params)
     const bot = await resolveBotOrThrow(agentId)
+    await hub.assertBotCurrentExecutorReadyForReset(bot)
     await registry.clearCircuitBreaker(bot.id)
     // Evict any cached/hydrated revoked executor token so the next turn re-hydrates a fresh valid token cleanly.
     await hub.invalidateRevokedExecutorTokenCache(bot.id).catch(() => undefined)
     hub.clearHydratedBotSessionsForBot(bot.id)
+    hub.resetTransientBotFailures(bot.id)
     hub.onBotExecutorRecovered?.(bot.id)
     await hub.auth.audit(p, 'bot.circuit_breaker.reset', 'bot', bot.id, {})
     return { ok: true, bot: (await registry.getBot(bot.id))! }

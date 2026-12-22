@@ -49,6 +49,8 @@ export interface WorkspaceAllocationRecord {
   errorCode: string | null
   errorMessage: string | null
   meta: Record<string, unknown>
+  /** Active (unreleased) session IDs currently bound to this worktree allocation. */
+  activeSessionIds?: string[]
   createdAt: number
   updatedAt: number
   releasedAt: number | null
@@ -130,6 +132,8 @@ export interface AllocateWorktreeInput {
   projectSlug?: string | undefined
   branchName?: string | undefined
   baseRef?: string | undefined
+  /** Attach an existing un-checked-out local branch (e.g. restoring a kept branch) instead of creating a new branch. */
+  existingBranch?: boolean | undefined
   forkPolicy?: WorkspaceForkPolicy | undefined
   forkDirty?: boolean | undefined
   /** Bind this existing session immediately upon reaching `ready`. */
@@ -137,6 +141,24 @@ export interface AllocateWorktreeInput {
   /** Optional session ID for SSE `workspace_allocation_progress` without prematurely writing `session_workspace_bindings`. */
   progressSessionId?: string | undefined
   meta?: Record<string, unknown> | undefined
+}
+
+export interface MergeWorktreeInput {
+  allocationId: string
+  targetBranch?: string | undefined
+  noFf?: boolean | undefined
+  message?: string | undefined
+  confirmMerge?: boolean | undefined
+  humanDecisionId?: string | undefined
+}
+
+export interface MergeWorktreeResult {
+  ok: true
+  allocation: WorkspaceAllocationRecord
+  sourceBranch: string
+  targetBranch: string
+  mergeCommitSha: string
+  summary: string
 }
 
 export interface ReleaseWorktreeInput {
@@ -308,6 +330,52 @@ export class WorkspaceAllocationService {
     }
   }
 
+  /** Enforce that a plugin-initiated `git.push` targets only domains declared in the plugin's `network:outbound` permissions. */
+  private assertPluginOutboundPushDomain(pluginId: string, remoteUrl: string): void {
+    const rec = this.plugins.getPlugin(pluginId)
+    if (!rec) {
+      throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${pluginId}" is not installed`, { pluginId })
+    }
+    let parsed: URL
+    try {
+      parsed = new URL(remoteUrl)
+    } catch {
+      throw new ProtocolError('E_VALIDATION', 'invalid git.push remoteUrl')
+    }
+    const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+    // Allow explicit HTTP loopback ONLY when testing against local loopback git harness (`isSafeGitRemoteUrl` blocks HTTP in prod).
+    if (parsed.protocol === 'http:' && (host === '127.0.0.1' || host === 'localhost' || host === '::1')) {
+      return
+    }
+    const declared = new Set<string>()
+    for (const p of rec.manifest.permissions ?? []) {
+      if (typeof p === 'object' && p !== null && p.kind === 'network:outbound' && Array.isArray(p.domains)) {
+        for (const d of p.domains) {
+          if (typeof d !== 'string') continue
+          const norm = d.trim().toLowerCase()
+          if (!norm) continue
+          declared.add(norm)
+          // `api.github.com` REST permission also pairs with `github.com` HTTPS git smart-HTTP transport.
+          if (norm === 'api.github.com') declared.add('github.com')
+        }
+      }
+    }
+    const allowed = [...declared].some((dom) => {
+      if (dom.startsWith('*.')) {
+        const suffix = dom.slice(1) // `.example.com`
+        return host.endsWith(suffix) && host.length > suffix.length
+      }
+      return host === dom
+    })
+    if (!allowed) {
+      throw new ProtocolError(
+        'E_FORBIDDEN',
+        `git.push remoteUrl host "${host}" is not permitted by plugin "${pluginId}" network:outbound domains`,
+        { pluginId, host, allowedDomains: [...declared] },
+      )
+    }
+  }
+
   /** Fail-closed check: device MUST be online AND advertise `FEATURES.deviceVerbsGitV1`. */
   assertDeviceReadyForGitVerbs(deviceId: string): void {
     if (!this.transport.isDeviceOnline(deviceId)) {
@@ -371,6 +439,9 @@ export class WorkspaceAllocationService {
     const clean = parsed.data
     if (opts.pluginId) {
       this.assertPluginPermissions(opts.pluginId, { requiredVerb: clean.verb })
+      if (clean.verb === 'git.push' && opts.pluginId !== 'kernel') {
+        this.assertPluginOutboundPushDomain(opts.pluginId, clean.remoteUrl)
+      }
     }
     this.assertDeviceReadyForGitVerbs(deviceId)
 
@@ -430,6 +501,28 @@ export class WorkspaceAllocationService {
     if (!isSafeGitRef(branchName)) {
       throw new ProtocolError('E_VALIDATION', `invalid branchName "${branchName}"`, { branchName })
     }
+    if (input.existingBranch && (branchName === 'main' || branchName === 'master')) {
+      throw new ProtocolError('E_FORBIDDEN', `refusing to attach protected default branch "${branchName}" as a worktree`, {
+        branchName,
+      })
+    }
+    // Enforce session.privacy === 'sensitive' gate BEFORE creating any disk worktree when sessionId is passed.
+    if (input.sessionId && input.pluginId !== 'kernel') {
+      const allocPlugin = this.plugins.getPlugin(input.pluginId)
+      if (allocPlugin?.trustTier !== 'official') {
+        const sRow = (await this.db.query<{ privacy: string | null }>(
+          `SELECT privacy FROM sessions WHERE id = $1 LIMIT 1`,
+          [input.sessionId],
+        )).rows[0]
+        if (sRow?.privacy === 'sensitive') {
+          throw new ProtocolError('E_FORBIDDEN', `non-official plugin "${input.pluginId}" cannot allocate a worktree for a sensitive session`, {
+            pluginId: input.pluginId,
+            sessionId: input.sessionId,
+            reason: 'sensitive_session_privacy_gate',
+          })
+        }
+      }
+    }
     const baseRef = input.baseRef?.trim() || 'HEAD'
     if (!isSafeGitRef(baseRef)) {
       throw new ProtocolError('E_VALIDATION', `invalid baseRef "${baseRef}"`, { baseRef })
@@ -454,7 +547,7 @@ export class WorkspaceAllocationService {
         branchName,
         baseRef,
         forkPolicy,
-        JSON.stringify({ ...(input.meta ?? {}), forkDirty: Boolean(input.forkDirty) }),
+        JSON.stringify({ ...(input.meta ?? {}), forkDirty: Boolean(input.forkDirty), ...(input.existingBranch ? { existingBranch: true } : {}) }),
         now,
       ],
     )
@@ -480,6 +573,7 @@ export class WorkspaceAllocationService {
           worktreePath,
           branchName,
           baseRef,
+          ...(input.existingBranch ? { existingBranch: true } : {}),
           ...(input.forkDirty ? { forkDirty: true } : {}),
         },
         45_000,
@@ -490,6 +584,7 @@ export class WorkspaceAllocationService {
       const mergedMeta = {
         ...(input.meta ?? {}),
         forkDirty: Boolean(input.forkDirty),
+        ...(input.existingBranch ? { existingBranch: true } : {}),
         headSha: created.headSha,
         dirtyApplied: created.dirtyApplied,
       }
@@ -555,7 +650,8 @@ export class WorkspaceAllocationService {
             repoPath: createdOnDevice.repoRoot,
             worktreePath: createdOnDevice.worktreePath,
             force: true,
-            deleteBranch: true,
+            // Never delete a pre-existing branch during compensating cleanup!
+            deleteBranch: !input.existingBranch,
             branchName: createdOnDevice.branchName,
           },
           30_000,
@@ -599,9 +695,9 @@ export class WorkspaceAllocationService {
         status: allocation.status,
       })
     }
-    // Verify session exists, is active, and belongs to the same device (and project when both scoped).
-    const sessRow = (await tx.query<{ id: string; device_id: string | null; project_id: string | null; state: string }>(
-      `SELECT id, device_id, project_id, state FROM sessions WHERE id = $1 LIMIT 1`,
+    // Verify session exists, is active, respects sensitive privacy gate, and belongs to the same device (and project when both scoped).
+    const sessRow = (await tx.query<{ id: string; device_id: string | null; project_id: string | null; state: string; privacy: string | null }>(
+      `SELECT id, device_id, project_id, state, privacy FROM sessions WHERE id = $1 LIMIT 1`,
       [sessionId],
     )).rows[0]
     if (!sessRow) {
@@ -609,6 +705,17 @@ export class WorkspaceAllocationService {
     }
     if (sessRow.state === 'archived') {
       throw new ProtocolError('E_CONFLICT', `session "${sessionId}" is archived and cannot bind to a worktree`, { sessionId })
+    }
+    if (sessRow.privacy === 'sensitive' && allocation.pluginId && allocation.pluginId !== 'kernel') {
+      const allocPlugin = this.plugins.getPlugin(allocation.pluginId)
+      if (allocPlugin?.trustTier !== 'official') {
+        throw new ProtocolError('E_FORBIDDEN', `non-official plugin workspace allocation "${allocation.id}" cannot bind to a sensitive session`, {
+          allocationId: allocation.id,
+          pluginId: allocation.pluginId,
+          sessionId,
+          reason: 'sensitive_session_privacy_gate',
+        })
+      }
     }
     if (sessRow.device_id !== allocation.deviceId) {
       throw new ProtocolError('E_FORBIDDEN', `session "${sessionId}" belongs to a different device than allocation "${allocation.id}"`, {
@@ -784,7 +891,32 @@ export class WorkspaceAllocationService {
     args.push(limit)
     const sql = `SELECT a.* FROM workspace_allocations a ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY a.created_at DESC LIMIT $${String(args.length)}`
     const rows = (await this.db.query<AllocationRow>(sql, args)).rows
-    return rows.map(rowToAllocation)
+    const records = rows.map(rowToAllocation)
+    if (records.length > 0) {
+      const ids = records.map((r) => r.id)
+      const bindings = (await this.db.query<{ allocation_id: string; session_id: string; privacy: string | null }>(
+        `SELECT b.allocation_id, b.session_id, s.privacy
+           FROM session_workspace_bindings b
+           JOIN sessions s ON s.id = b.session_id
+          WHERE b.allocation_id = ANY($1::text[]) AND b.released_at IS NULL
+          ORDER BY b.bound_at DESC`,
+        [ids],
+      )).rows
+      const byAlloc = new Map<string, string[]>()
+      for (const b of bindings) {
+        if (b.privacy === 'sensitive') continue
+        let arr = byAlloc.get(b.allocation_id)
+        if (!arr) {
+          arr = []
+          byAlloc.set(b.allocation_id, arr)
+        }
+        arr.push(b.session_id)
+      }
+      for (const rec of records) {
+        rec.activeSessionIds = byAlloc.get(rec.id) ?? []
+      }
+    }
+    return records
   }
 
   async getActiveSessionBinding(
@@ -872,7 +1004,7 @@ export class WorkspaceAllocationService {
       if (alloc.status === 'released') {
         return { kind: 'already_released', allocation: alloc }
       }
-      if (alloc.status === 'preparing' || alloc.status === 'releasing') {
+      if (alloc.status === 'preparing' || alloc.status === 'releasing' || alloc.meta?.['merging'] === true) {
         throw new ProtocolError(
           'E_WORKTREE_BUSY',
           `worktree allocation "${alloc.id}" is already transitioning (status=${alloc.status})`,
@@ -947,12 +1079,22 @@ export class WorkspaceAllocationService {
     const destructive = dirty || input.deleteBranch === true
     let confirmed = input.confirmDestructive === true
     if (!confirmed && input.humanDecisionId?.trim()) {
-      // Strictly verify `humanDecisionId` against an approved kernel confirmation record — never trust arbitrary strings!
+      // Strictly verify `humanDecisionId` is approved, recent (<15m), bound to a session of THIS allocation, and unconsumed!
+      const minDecidedAt = this.now() - 15 * 60_000
       const decRow = (await this.db.query<{ id: string }>(
-        `SELECT id FROM session_action_confirmations WHERE id = $1 AND status = 'approved' LIMIT 1`,
-        [input.humanDecisionId.trim()],
+        `SELECT c.id
+           FROM session_action_confirmations c
+           JOIN session_workspace_bindings b ON b.session_id = c.session_id
+          WHERE c.id = $1
+            AND b.allocation_id = $2
+            AND c.status = 'approved'
+            AND c.action = 'session_archive'
+            AND COALESCE(c.decided_at, c.created_at) >= $3
+          LIMIT 1`,
+        [input.humanDecisionId.trim(), existing.id, minDecidedAt],
       )).rows[0]
-      confirmed = Boolean(decRow)
+      const alreadyConsumed = existing.meta?.['consumedDecisionId'] === input.humanDecisionId.trim()
+      confirmed = Boolean(decRow) && !alreadyConsumed
     }
     if (destructive && !confirmed) {
       await revertReleasing()
@@ -1013,6 +1155,12 @@ export class WorkspaceAllocationService {
     }
 
     const releasedAt = this.now()
+    const releasedMetaPatch = {
+      keptBranch: !branchDeleted,
+      branchDeleted,
+      releasedAt,
+      ...(input.humanDecisionId?.trim() ? { consumedDecisionId: input.humanDecisionId.trim() } : {}),
+    }
     const released = await this.db.tx(async (tx) => {
       await tx.query(`SELECT id FROM workspace_allocations WHERE id = $1 FOR UPDATE`, [existing.id])
       await tx.query(
@@ -1025,11 +1173,12 @@ export class WorkspaceAllocationService {
                 refcount = 0,
                 error_code = NULL,
                 error_message = NULL,
+                meta_json = COALESCE(meta_json, '{}'::jsonb) || $3::jsonb,
                 released_at = $2,
                 updated_at = $2
           WHERE id = $1 AND status = 'releasing'
           RETURNING *`,
-        [existing.id, releasedAt],
+        [existing.id, releasedAt, JSON.stringify(releasedMetaPatch)],
       )).rows[0]
       if (!upd) {
         const cur = (await tx.query<AllocationRow>(`SELECT * FROM workspace_allocations WHERE id = $1`, [existing.id])).rows[0]!
@@ -1060,5 +1209,149 @@ export class WorkspaceAllocationService {
     })
     await this.outbox?.drainMatchingConsumers('workspace.released').catch(() => undefined)
     return { ok: true, allocation: released, removed, branchDeleted }
+  }
+
+  /**
+   * Human-confirmed fail-closed merge of a worktree branch back into its repository's main/target checkout.
+   * Acquires `FOR UPDATE` row lock + claims durable `meta_json.merging = true` guard to prevent concurrent
+   * `mergeBranch`/`release` races, checks plugin enablement & device readiness, runs hardened `git.merge`,
+   * and records merge metadata atomically (reverting the `merging` flag cleanly on any error).
+   */
+  async mergeBranch(input: MergeWorktreeInput): Promise<MergeWorktreeResult> {
+    const claimed = await this.db.tx(async (tx): Promise<WorkspaceAllocationRecord> => {
+      const row = (await tx.query<AllocationRow>(
+        `SELECT * FROM workspace_allocations WHERE id = $1 FOR UPDATE`,
+        [input.allocationId],
+      )).rows[0]
+      if (!row) {
+        throw new ProtocolError('E_NOT_FOUND', `workspace allocation "${input.allocationId}" not found`, {
+          allocationId: input.allocationId,
+        })
+      }
+      const existing = rowToAllocation(row)
+      if (existing.status !== 'ready') {
+        throw new ProtocolError(
+          'E_WORKTREE_BUSY',
+          `workspace allocation "${existing.id}" must be ready to merge (status=${existing.status})`,
+          { allocationId: existing.id, status: existing.status },
+        )
+      }
+      if (existing.meta?.['merging'] === true) {
+        throw new ProtocolError('E_WORKTREE_BUSY', `workspace allocation "${existing.id}" is already merging`, {
+          allocationId: existing.id,
+        })
+      }
+      if (existing.meta?.['merged'] === true) {
+        throw new ProtocolError('E_CONFLICT', `workspace allocation "${existing.id}" has already been merged`, {
+          allocationId: existing.id,
+        })
+      }
+
+      this.assertPluginPermissions(existing.pluginId, { requiredVerb: 'git.merge' })
+      this.assertDeviceReadyForGitVerbs(existing.deviceId)
+      if (existing.projectId) {
+        await this.resolveOwnedProject(existing.projectId, existing.deviceId, tx)
+      }
+
+      let confirmed = input.confirmMerge === true
+      if (!confirmed && input.humanDecisionId?.trim()) {
+        const minDecidedAt = this.now() - 15 * 60_000
+        const decRow = (await tx.query<{ id: string }>(
+          `SELECT c.id
+             FROM session_action_confirmations c
+             JOIN session_workspace_bindings b ON b.session_id = c.session_id
+            WHERE c.id = $1
+              AND b.allocation_id = $2
+              AND c.status = 'approved'
+              AND COALESCE(c.decided_at, c.created_at) >= $3
+            LIMIT 1`,
+          [input.humanDecisionId.trim(), existing.id, minDecidedAt],
+        )).rows[0]
+        const alreadyConsumed = existing.meta?.['consumedMergeDecisionId'] === input.humanDecisionId.trim()
+        confirmed = Boolean(decRow) && !alreadyConsumed
+      }
+      if (!confirmed) {
+        throw new ProtocolError(
+          'E_APPROVAL_REQUIRED',
+          `merging branch "${existing.branchName}" requires explicit human confirmation`,
+          {
+            allocationId: existing.id,
+            sourceBranch: existing.branchName,
+            targetBranch: input.targetBranch ?? existing.baseRef,
+            requiresConfirmation: true,
+          },
+        )
+      }
+
+      const claimAt = this.now()
+      await tx.query(
+        `UPDATE workspace_allocations
+            SET meta_json = COALESCE(meta_json, '{}'::jsonb) || '{"merging":true}'::jsonb,
+                updated_at = $2
+          WHERE id = $1`,
+        [existing.id, claimAt],
+      )
+      return existing
+    })
+
+    const clearMerging = async (): Promise<void> => {
+      await this.db.query(
+        `UPDATE workspace_allocations
+            SET meta_json = COALESCE(meta_json, '{}'::jsonb) - 'merging',
+                updated_at = $2
+          WHERE id = $1`,
+        [claimed.id, this.now()],
+      ).catch(() => undefined)
+    }
+
+    let res: DeviceVerbResultOf<'git.merge'>
+    try {
+      res = await this.transport.callDeviceVerbRaw(
+        claimed.deviceId,
+        {
+          verb: 'git.merge',
+          repoPath: claimed.repoRoot,
+          sourceBranch: claimed.branchName,
+          ...(input.targetBranch ? { targetBranch: input.targetBranch } : {}),
+          noFf: input.noFf !== false,
+          ...(input.message ? { message: input.message } : {}),
+        },
+        45_000,
+      ) as DeviceVerbResultOf<'git.merge'>
+    } catch (err) {
+      await clearMerging()
+      throw err
+    }
+
+    const mergedAt = this.now()
+    const updatedRow = (await this.db.query<AllocationRow>(
+      `UPDATE workspace_allocations
+          SET meta_json = (COALESCE(meta_json, '{}'::jsonb) - 'merging') || $2::jsonb,
+              updated_at = $3
+        WHERE id = $1
+        RETURNING *`,
+      [
+        claimed.id,
+        JSON.stringify({
+          merged: true,
+          mergedCommitSha: res.mergeCommitSha,
+          mergedTargetBranch: res.targetBranch,
+          mergedAt,
+          ...(input.humanDecisionId?.trim() ? { consumedMergeDecisionId: input.humanDecisionId.trim() } : {}),
+        }),
+        mergedAt,
+      ],
+    )).rows[0]
+    if (!updatedRow) {
+      throw new ProtocolError('E_NOT_FOUND', `workspace allocation "${claimed.id}" not found`, { allocationId: claimed.id })
+    }
+    return {
+      ok: true,
+      allocation: rowToAllocation(updatedRow),
+      sourceBranch: res.sourceBranch,
+      targetBranch: res.targetBranch,
+      mergeCommitSha: res.mergeCommitSha,
+      summary: res.summary,
+    }
   }
 }

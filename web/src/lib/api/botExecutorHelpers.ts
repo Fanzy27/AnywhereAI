@@ -150,6 +150,7 @@ export interface CapabilityParityReport {
 export interface BotCircuitBreakerState {
   open: boolean
   code: string
+  causeCode?: string
   reason: string
   triggeredAt: number
   receiptId?: string
@@ -472,7 +473,7 @@ export function collectBreakerIssues(breaker: BotCircuitBreakerState | null | un
 
 export interface ParsedCircuitBreakerDiagnostics {
   /** High-level cause bucket for crisp, localized primary headlines. */
-  cause: 'token_revoked' | 'mcp_error' | 'missing_tools' | 'generic'
+  cause: 'token_revoked' | 'auth_expired' | 'device_offline' | 'runtime_exited' | 'mcp_error' | 'missing_tools' | 'generic'
   missingTools: string[]
   missingMemoryTools: string[]
   unauthorizedExtraTools: string[]
@@ -570,14 +571,28 @@ export function parseCircuitBreakerDiagnostics(input: {
   const uMcpErrors = uniqueStrings(mcpServerErrors)
 
   const combinedErrText = [inner, ...uMcpErrors].join(' ')
+  const causeCode = (breaker?.causeCode ?? '').trim()
   const hasTokenRevoked = /E_TOKEN_REVOKED|token was revoked|HTTP 401/i.test(combinedErrText)
+  const hasAuthExpired = causeCode === 'E_UNAUTHENTICATED' || /^E_UNAUTHENTICATED:/i.test(inner)
+  const hasDeviceOffline = causeCode === 'E_DEVICE_OFFLINE' || /^E_DEVICE_OFFLINE:/i.test(inner)
+  const hasRuntimeExited =
+    causeCode === 'E_RUNTIME_EXITED'
+    || causeCode === 'E_RUNTIME_RESTARTED'
+    || causeCode === 'E_AGENT_UNAVAILABLE'
+    || /^(?:E_RUNTIME_EXITED|E_RUNTIME_RESTARTED|E_AGENT_UNAVAILABLE):/i.test(inner)
   const cause: ParsedCircuitBreakerDiagnostics['cause'] = hasTokenRevoked
     ? 'token_revoked'
-    : uMcpErrors.length > 0
-      ? 'mcp_error'
-      : (uMissingTools.length + uMissingMem.length) > 0
-        ? 'missing_tools'
-        : 'generic'
+    : hasAuthExpired
+      ? 'auth_expired'
+      : hasDeviceOffline
+        ? 'device_offline'
+        : hasRuntimeExited
+          ? 'runtime_exited'
+          : uMcpErrors.length > 0
+            ? 'mcp_error'
+            : (uMissingTools.length + uMissingMem.length) > 0
+              ? 'missing_tools'
+              : 'generic'
 
   const hasStructured =
     uMissingTools.length > 0

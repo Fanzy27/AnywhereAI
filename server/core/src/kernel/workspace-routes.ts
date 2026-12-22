@@ -4,7 +4,7 @@
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
-import { DeviceVerbParamsSchema, Id, ProtocolError, issuesOf, type JsonValue } from '@anywhereai/protocol'
+import { DeviceVerbParamsSchema, Id, ProtocolError, issuesOf, requiredScopeForDeviceVerb, type JsonValue } from '@anywhereai/protocol'
 import type { Principal } from '../auth/service.ts'
 import type { WorkspaceAllocationService, WorkspaceAllocationStatus } from './workspace-allocations.ts'
 
@@ -23,11 +23,12 @@ const ListAllocationsQuery = z.object({
 const CreateAllocationBody = z.object({
   deviceId: Id,
   projectId: Id.optional(),
-  pluginId: z.string().min(3).max(85).default('kernel'),
+  pluginId: z.string().min(3).max(85),
   repoRoot: z.string().min(1).max(4_096).optional(),
   projectSlug: z.string().min(1).max(80).optional(),
   branchName: z.string().min(1).max(256).optional(),
   baseRef: z.string().min(1).max(256).optional(),
+  existingBranch: z.boolean().optional(),
   forkPolicy: z.enum(['clone', 'share', 'deny']).optional(),
   forkDirty: z.boolean().optional(),
   sessionId: Id.optional(),
@@ -36,6 +37,25 @@ const CreateAllocationBody = z.object({
 
 const BindSessionBody = z.object({
   sessionId: Id,
+}).strict()
+
+const MergeAllocationBody = z.object({
+  targetBranch: z.string().min(1).max(256).optional(),
+  noFf: z.boolean().optional(),
+  message: z.string().min(1).max(2_000).optional(),
+  confirmMerge: z.boolean().optional(),
+  humanDecisionId: z.string().min(1).max(120).optional(),
+}).strict().default({})
+
+/** Strictly non-authoritative workflow metadata only; server-owned fields (`merged`, `keptBranch`, etc.) are forbidden here. */
+const PatchAllocationMetaBody = z.object({
+  prNumber: z.number().int().min(1).max(1_000_000).optional(),
+  prTitle: z.string().min(1).max(240).optional(),
+  prBaseRef: z.string().min(1).max(256).optional(),
+  raceGroupId: z.string().min(1).max(120).optional(),
+  racePrompt: z.string().min(1).max(600).optional(),
+  agentId: z.string().min(1).max(160).optional(),
+  agentName: z.string().min(1).max(160).optional(),
 }).strict()
 
 const ReleaseAllocationBody = z.object({
@@ -93,6 +113,11 @@ export function registerWorkspaceRoutes(app: FastifyInstance, d: WorkspaceRouteD
   app.post('/api/v1/workspaces/allocations', async (req, reply) => {
     const p = await clientAuth(req, 'write')
     const b = parse(CreateAllocationBody, req.body ?? {})
+    if (b.pluginId === 'kernel' && p.kind !== 'admin') {
+      throw new ProtocolError('E_FORBIDDEN', 'pluginId "kernel" is reserved for admin callers; specify an enabled pluginId', {
+        pluginId: b.pluginId,
+      })
+    }
     const out = await workspaces.allocate(b)
     await audit(p, 'workspace.allocate', 'workspace_allocation', out.allocation.id, {
       deviceId: out.allocation.deviceId,
@@ -137,10 +162,58 @@ export function registerWorkspaceRoutes(app: FastifyInstance, d: WorkspaceRouteD
   app.post('/api/v1/workspaces/allocations/:id/release', handleRelease)
   app.delete('/api/v1/workspaces/allocations/:id', handleRelease)
 
-  app.post('/api/v1/devices/:id/verbs', async (req) => {
+  app.post('/api/v1/workspaces/allocations/:id/merge', async (req) => {
     const p = await clientAuth(req, 'write')
+    const { id } = parse(AllocationIdParam, req.params)
+    const b = parse(MergeAllocationBody, req.body ?? {})
+    const out = await workspaces.mergeBranch({
+      allocationId: id,
+      targetBranch: b.targetBranch,
+      noFf: b.noFf,
+      message: b.message,
+      confirmMerge: b.confirmMerge,
+      humanDecisionId: b.humanDecisionId,
+    })
+    await audit(p, 'workspace.merge', 'workspace_allocation', id, {
+      sourceBranch: out.sourceBranch,
+      targetBranch: out.targetBranch,
+      mergeCommitSha: out.mergeCommitSha,
+    })
+    return out
+  })
+
+  app.patch('/api/v1/workspaces/allocations/:id/meta', async (req) => {
+    const p = await clientAuth(req, 'write')
+    const { id } = parse(AllocationIdParam, req.params)
+    const b = parse(PatchAllocationMetaBody, req.body ?? {})
+    const existing = await workspaces.getAllocation(id)
+    if (!existing) throw new ProtocolError('E_NOT_FOUND', `workspace allocation "${id}" not found`, { allocationId: id })
+    if (existing.status !== 'ready') {
+      throw new ProtocolError('E_CONFLICT', `workspace allocation "${id}" is not ready (status=${existing.status})`, {
+        allocationId: id,
+        status: existing.status,
+      })
+    }
+    if (existing.pluginId && existing.pluginId !== 'kernel') {
+      workspaces.assertPluginPermissions(existing.pluginId, {})
+    }
+    const allocation = await workspaces.updateAllocationMeta(id, b)
+    await audit(p, 'workspace.meta', 'workspace_allocation', id, { keys: Object.keys(b) })
+    return { ok: true, allocation }
+  })
+
+  app.post('/api/v1/devices/:id/verbs', async (req) => {
+    let p = await clientAuth(req, 'read')
     const { id } = parse(DeviceIdParam, req.params)
     const b = parse(CallDeviceVerbBody, req.body ?? {})
+    if (requiredScopeForDeviceVerb(b.params.verb) !== 'git.inspect') {
+      p = await clientAuth(req, 'write')
+    }
+    if ((!b.pluginId || b.pluginId === 'kernel') && p.kind !== 'admin') {
+      throw new ProtocolError('E_FORBIDDEN', 'an enabled pluginId is required to invoke device verbs', {
+        verb: b.params.verb,
+      })
+    }
     const result = await workspaces.callDeviceVerb(id, b.params as never, {
       pluginId: b.pluginId,
       projectId: b.projectId,

@@ -33,6 +33,8 @@ import { newId } from '../util/ids.ts'
 import type { ChiefEvents } from '../chief/events.ts'
 import { buildMonitorSessionContext } from '../chief/board.ts'
 import { loadActiveBuiltinBotPrompt } from '../bots/builtin-rules.ts'
+import { resolveTimezone } from '../analytics/aggregator.ts'
+import { localDayStart, localParts } from '../util/time.ts'
 import { dispatchTodoCandidatePush, emitTaskCandidate, maybeEmitPendingPatchHandoff, type PendingPatchHandoffCandidate } from './notify.ts'
 
 export const MONITOR_BOT_NAME = BUILTIN_MONITOR_BOT_NAME
@@ -572,10 +574,11 @@ export class ExtractionWorker {
   }
 
   private async overBudget(): Promise<boolean> {
-    const start = new Date(this.now()); start.setHours(0, 0, 0, 0)
+    const tz = await resolveTimezone(this.d.db).catch(() => 'Asia/Shanghai')
+    const startMs = localDayStart(localParts(this.now(), tz).date, tz)
     const r = (await this.d.db.query<{ tokens: string; n: string }>(
       `SELECT COALESCE(sum(tokens_in+tokens_out),0)::text AS tokens,
-              (SELECT count(*)::text FROM candidates WHERE created_at >= $1) AS n FROM extraction_runs WHERE started_at >= $1`, [start.getTime()])).rows[0]
+              (SELECT count(*)::text FROM candidates WHERE created_at >= $1) AS n FROM extraction_runs WHERE started_at >= $1`, [startMs])).rows[0]
     const tokens = Number(r?.tokens ?? 0)
     const n = Number(r?.n ?? 0)
     return tokens >= this.d.cfg.AA_EXTRACT_TOKENS_PER_DAY || n >= this.d.cfg.AA_EXTRACT_CANDIDATES_PER_DAY

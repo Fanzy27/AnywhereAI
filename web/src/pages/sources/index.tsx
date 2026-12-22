@@ -1,5 +1,5 @@
 /** Sources: configured connections on the left, monitoring & dual-placement connector settings on the right. */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { BookOpen, CheckCircle2, Cloud, Download, ExternalLink, FileUp, Search, Send } from 'lucide-react'
 import { AiMark, AlertTriangle, Copy, Laptop, MessageCircle, Plus, Radio, RefreshCw } from '../../ui/icons'
 import type { PageProps } from '../../App'
@@ -75,7 +75,26 @@ const imported = (t: TFn, r: ImportResult) =>
 const RETENTION_OPTIONS = [7, 30, 90, 365] as const
 const SILENCE_OPTIONS = [15, 60, 360, 1440, 10080] as const
 
-export default function Sources({ param, go }: PageProps) {
+export interface SourcesWorkbenchHostProps {
+  /** Top slot rendered inside `.sources-sidebar` (Back bar + Plugin Header Card). */
+  sidebarTop?: ReactNode
+  /** Footer slot rendered below connected channels in `.sources-sidebar` (e.g. Data & Uninstall nav item). */
+  sidebarFooter?: ReactNode
+  /** Optional replacement content for `.sources-content` (e.g. Data & Uninstall or Disabled state). */
+  overridePane?: ReactNode
+  /** Called when the user selects a channel or "+ Add source" to exit `overridePane`. */
+  onClearOverride?: () => void
+  /** In-place source selection handler (keeps Settings / Store context instead of jumping to `#/sources`). */
+  onSelectSource?: (sourceId?: string) => void
+  /** Custom back handler for mobile SwipeBackLayer. */
+  onBack?: () => void
+}
+
+export default function Sources({
+  param,
+  go,
+  workbench,
+}: PageProps & { workbench?: SourcesWorkbenchHostProps }) {
   const t = useT()
   const lang = useLang()
   const hub = useHub()
@@ -211,28 +230,48 @@ export default function Sources({ param, go }: PageProps) {
   }, [live, agents, sessions, go])
 
   const selected = sources.find((s) => s.id === openId)
-  const showCatalog = panel === 'catalog'
+  const hasOverride = Boolean(workbench?.overridePane)
+  const showCatalog = !hasOverride && panel === 'catalog'
+  const navigateSource = (id?: string) => {
+    if (workbench?.onSelectSource) {
+      workbench.onSelectSource(id)
+    } else {
+      go('sources', id)
+    }
+  }
 
   if (!hub) {
-    return (
-      <div className="page">
-        <EmptyState
-          icon={Radio}
-          title={t('sources.title')}
-          body={t('sources.connectFirst')}
-          action={
-            <Button onClick={() => go('settings', 'server')}>
-              {t('sources.server')}
-            </Button>
-          }
-        />
-      </div>
+    const offlineState = (
+      <EmptyState
+        icon={Radio}
+        title={t('sources.title')}
+        body={t('sources.connectFirst')}
+        action={
+          <Button onClick={() => go('settings', 'server')}>
+            {t('sources.server')}
+          </Button>
+        }
+      />
     )
+    if (workbench) {
+      return (
+        <div className="sources-page sources-workspace is-workbench" data-testid="sources-workbench">
+          <aside className="sources-sidebar" aria-label={t('sources.connected')}>
+            {workbench.sidebarTop}
+            {workbench.sidebarFooter}
+          </aside>
+          <section className="sources-content" aria-label={t('sources.configuration')}>
+            {workbench.overridePane ?? offlineState}
+          </section>
+        </div>
+      )
+    }
+    return <div className="page">{offlineState}</div>
   }
 
   if (!sourcesEnabled) {
-    return (
-      <div className="page" data-testid="sources-plugin-disabled">
+    const disabledState = (
+      <div data-testid="sources-plugin-disabled">
         <EmptyState
           icon={Radio}
           title={t('plugins.disabled.sectionTitle')}
@@ -240,22 +279,39 @@ export default function Sources({ param, go }: PageProps) {
         />
       </div>
     )
+    if (workbench) {
+      return (
+        <div className="sources-page sources-workspace is-workbench" data-testid="sources-workbench">
+          <aside className="sources-sidebar" aria-label={t('sources.connected')}>
+            {workbench.sidebarTop}
+            {workbench.sidebarFooter}
+          </aside>
+          <section className="sources-content" aria-label={t('sources.configuration')}>
+            {workbench.overridePane ?? disabledState}
+          </section>
+        </div>
+      )
+    }
+    return <div className="page">{disabledState}</div>
   }
 
   return (
-    <SwipeBackLayer mode="inline" active={phone} onBack={() => go('settings')}>
-    <div className="sources-page sources-workspace">
+    <SwipeBackLayer mode="inline" active={phone && !workbench} onBack={() => (workbench?.onBack ? workbench.onBack() : go('settings'))}>
+    <div className={cx('sources-page sources-workspace', workbench && 'is-workbench')} data-testid={workbench ? 'sources-workbench' : undefined}>
       <aside className="sources-sidebar" aria-label={t('sources.connected')}>
-        <div className="sources-sidebar-head">
-          <h1>{t('sources.title')}</h1>
-          <IconButton
-            icon={RefreshCw}
-            size={15}
-            label={t('sources.refresh')}
-            disabled={loading}
-            onClick={() => void refresh(false)}
-          />
-        </div>
+        {workbench?.sidebarTop}
+        {!workbench?.sidebarTop && (
+          <div className="sources-sidebar-head">
+            <h1>{t('sources.title')}</h1>
+            <IconButton
+              icon={RefreshCw}
+              size={15}
+              label={t('sources.refresh')}
+              disabled={loading}
+              onClick={() => void refresh(false)}
+            />
+          </div>
+        )}
         <MonitorCard />
         <Button
           className="sources-add"
@@ -263,18 +319,33 @@ export default function Sources({ param, go }: PageProps) {
           icon={Plus}
           onClick={() => {
             guardLeave(() => {
+              workbench?.onClearOverride?.()
               setDetailsDirty(false)
               setPanel('catalog')
               setError('')
+              if (workbench?.onSelectSource) {
+                workbench.onSelectSource(undefined)
+              }
             })
           }}
         >
           {t('sources.add')}
         </Button>
-        {sources.length > 0 && (
+        {(sources.length > 0 || workbench?.sidebarTop) && (
           <div className="sources-sidebar-section-label">
             <span>{t('sources.sidebarConnectedLabel')}</span>
-            <span className="tabular">{sources.length}</span>
+            <span className="row gap-1" style={{ alignItems: 'center' }}>
+              <span className="tabular">{sources.length}</span>
+              {workbench?.sidebarTop && (
+                <IconButton
+                  icon={RefreshCw}
+                  size={13}
+                  label={t('sources.refresh')}
+                  disabled={loading}
+                  onClick={() => void refresh(false)}
+                />
+              )}
+            </span>
           </div>
         )}
         <nav className="sources-connections">
@@ -283,24 +354,24 @@ export default function Sources({ param, go }: PageProps) {
             const placement = s.placement ?? 'manual'
             const parts = splitSourceDisplay(s, t('sources.kind.' + s.kind), lang)
             const secondary = parts.subtitle || t('sources.placement.' + placement)
+            const isCurrent = !hasOverride && !showCatalog && selected?.id === s.id
             return (
               <button
                 key={s.id}
                 type="button"
                 className={cx(
                   'sources-connection',
-                  !showCatalog && selected?.id === s.id && 'active',
+                  isCurrent && 'active',
                 )}
-                aria-current={
-                  !showCatalog && selected?.id === s.id ? 'page' : undefined
-                }
+                aria-current={isCurrent ? 'page' : undefined}
                 onClick={() => {
-                  if (!showCatalog && selected?.id === s.id) return
+                  if (isCurrent) return
                   guardLeave(() => {
+                    workbench?.onClearOverride?.()
                     setDetailsDirty(false)
                     setPanel('details')
                     setOpenId(s.id)
-                    go('sources', s.id)
+                    navigateSource(s.id)
                   })
                 }}
               >
@@ -325,12 +396,17 @@ export default function Sources({ param, go }: PageProps) {
         {ready && sources.length === 0 && (
           <p className="sources-sidebar-empty">{t('sources.onlyConfigured')}</p>
         )}
+        {workbench?.sidebarFooter}
         <p className="sources-sidebar-note">{t('sources.sidebarHint')}</p>
       </aside>
       <section
         className="sources-content"
         aria-label={t('sources.configuration')}
       >
+        {workbench?.overridePane ? (
+          workbench.overridePane
+        ) : (
+        <>
         {error && (
           <div className="sources-error" role="alert">
             {t('sources.error', { code: error })}
@@ -348,7 +424,7 @@ export default function Sources({ param, go }: PageProps) {
               if (getHub() !== hub) return
               setOpenId(source.id)
               setPanel('details')
-              go('sources', source.id)
+              navigateSource(source.id)
               if (source.connectionMode === 'bridge' || source.placement === 'bridge') {
                 setCredential({ source, token })
               }
@@ -373,7 +449,7 @@ export default function Sources({ param, go }: PageProps) {
               setOpenId(undefined)
               setPanel('catalog')
               await refresh(true)
-              go('sources')
+              navigateSource(undefined)
             }}
           />
         ) : (
@@ -381,6 +457,8 @@ export default function Sources({ param, go }: PageProps) {
             icon={Radio}
             title={t('common.loading')}
           />
+        )}
+        </>
         )}
       </section>
       <CredentialDialog

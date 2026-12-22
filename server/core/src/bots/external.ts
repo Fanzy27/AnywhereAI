@@ -289,6 +289,24 @@ const HeartbeatArgsSchema = z.object({
   progress: z.string().max(1_000).optional(),
 }).strict()
 
+const ExternalUsageSchema = z.object({
+  input_tokens: z.number().nonnegative().finite().optional(),
+  output_tokens: z.number().nonnegative().finite().optional(),
+  cache_read_tokens: z.number().nonnegative().finite().optional(),
+  cache_write_tokens: z.number().nonnegative().finite().optional(),
+  reasoning_tokens: z.number().nonnegative().finite().optional(),
+  input: z.number().nonnegative().finite().optional(),
+  output: z.number().nonnegative().finite().optional(),
+  cacheRead: z.number().nonnegative().finite().optional(),
+  cacheWrite: z.number().nonnegative().finite().optional(),
+  reasoning: z.number().nonnegative().finite().optional(),
+  inputTokens: z.number().nonnegative().finite().optional(),
+  outputTokens: z.number().nonnegative().finite().optional(),
+  cachedReadTokens: z.number().nonnegative().finite().optional(),
+  cachedWriteTokens: z.number().nonnegative().finite().optional(),
+  thoughtTokens: z.number().nonnegative().finite().optional(),
+}).strict()
+
 const CompleteArgsSchema = z.object({
   job_id: z.string().min(1).max(120),
   claim_token: z.string().min(1).max(120),
@@ -300,6 +318,7 @@ const CompleteArgsSchema = z.object({
   mounted_tools: z.array(z.string().max(120)).max(300).optional(),
   mounted_memory_tools: z.array(z.string().max(120)).max(50).optional(),
   acceptance_card_id: z.string().min(1).max(120).optional(),
+  usage: ExternalUsageSchema.optional(),
 }).strict()
 
 const FailArgsSchema = z.object({
@@ -353,6 +372,17 @@ const EXTERNAL_LIFECYCLE_TOOL_DEFS = [
         mounted_tools: { type: 'array', items: { type: 'string' } },
         mounted_memory_tools: { type: 'array', items: { type: 'string' } },
         acceptance_card_id: { type: 'string', description: 'Optional acceptance card ID (acc_...) emitted via review_request during this job.' },
+        usage: {
+          type: 'object',
+          description: 'Optional LLM token usage reported by the external executor for this job (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens).',
+          properties: {
+            input_tokens: { type: 'number' },
+            output_tokens: { type: 'number' },
+            cache_read_tokens: { type: 'number' },
+            cache_write_tokens: { type: 'number' },
+            reasoning_tokens: { type: 'number' },
+          },
+        },
       },
       required: ['job_id', 'claim_token', 'reply'],
       additionalProperties: false,
@@ -2159,6 +2189,32 @@ export class ExternalBotService {
           text: trimmedReply,
           receivedAt: now,
         })
+      }
+      if (a.usage) {
+        const u = a.usage
+        const inp = Math.round(u.input_tokens ?? u.inputTokens ?? u.input ?? 0)
+        const out = Math.round(u.output_tokens ?? u.outputTokens ?? u.output ?? 0)
+        const cr = Math.round(u.cache_read_tokens ?? u.cachedReadTokens ?? u.cacheRead ?? 0)
+        const cw = Math.round(u.cache_write_tokens ?? u.cachedWriteTokens ?? u.cacheWrite ?? 0)
+        const rs = Math.round(u.reasoning_tokens ?? u.thoughtTokens ?? u.reasoning ?? 0)
+        const totalIn = inp >= cr + cw ? inp : inp + cr + cw
+        if (totalIn > 0 || out > 0) {
+          evs.push({
+            sessionId: row.session_id,
+            agentPath: [],
+            kind: 'usage',
+            usage: {
+              tokens: {
+                input: totalIn,
+                output: out,
+                ...(cr > 0 ? { cacheRead: cr } : {}),
+                ...(cw > 0 ? { cacheWrite: cw } : {}),
+                ...(rs > 0 ? { reasoning: rs } : {}),
+              },
+            },
+            receivedAt: now,
+          })
+        }
       }
       evs.push({
         sessionId: row.session_id,

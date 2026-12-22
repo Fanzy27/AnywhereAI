@@ -543,10 +543,32 @@ test('Bug 1 & Bug 3: parseCircuitBreakerDiagnostics parses long unbroken drift/4
   const bannerSrc = readFileSync(resolve(here, '..', 'src/features/bots/BotCircuitBreakerBanner.tsx'), 'utf8')
   const transcriptSrc = readFileSync(resolve(here, '..', 'src/features/orca-chat/OrcaTranscript.tsx'), 'utf8')
   assert.ok(bannerSrc.includes('parseCircuitBreakerDiagnostics'))
+  assert.ok(bannerSrc.includes('resetBotCircuitBreaker'))
+  assert.ok(bannerSrc.includes('data-testid="bot-circuit-reset-btn"'))
   assert.ok(bannerSrc.includes('data-testid="bot-circuit-breaker-details"'))
   assert.ok(bannerSrc.includes('data-testid="bot-circuit-fallback-btn"'))
   assert.ok(transcriptSrc.includes('parseCircuitBreakerDiagnostics'))
   assert.ok(transcriptSrc.includes('cx-notice-details'))
+
+  // Specific circuit-breaker cause classification for runtime exit, offline disconnect, and expired auth
+  assert.equal(
+    parseCircuitBreakerDiagnostics({
+      breaker: { open: true, code: 'E_BOT_CIRCUIT_OPEN', causeCode: 'E_RUNTIME_EXITED', reason: 'E_RUNTIME_EXITED: ACP exited (1)', triggeredAt: Date.now() },
+    }).cause,
+    'runtime_exited',
+  )
+  assert.equal(
+    parseCircuitBreakerDiagnostics({
+      breaker: { open: true, code: 'E_BOT_CIRCUIT_OPEN', causeCode: 'E_DEVICE_OFFLINE', reason: 'E_DEVICE_OFFLINE: host disconnected mid-turn', triggeredAt: Date.now() },
+    }).cause,
+    'device_offline',
+  )
+  assert.equal(
+    parseCircuitBreakerDiagnostics({
+      breaker: { open: true, code: 'E_BOT_CIRCUIT_OPEN', causeCode: 'E_UNAUTHENTICATED', reason: 'E_UNAUTHENTICATED: API_KEY_INVALID', triggeredAt: Date.now() },
+    }).cause,
+    'auth_expired',
+  )
 
   for (const rel of [
     'src/features/bots/bot-executors.css',

@@ -23,7 +23,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  ArrowLeft, ChevronDown, ChevronLeft, ChevronsDownUp, ChevronRight, Copy, Crosshair, Download, ExternalLink, Eye, FileCode2,
+  ArrowLeft, BookOpen, ChevronDown, ChevronLeft, ChevronsDownUp, ChevronRight, Copy, Crosshair, Download, ExternalLink, Eye, FileCode2,
   FilePlus2, FolderInput, FolderPlus, Home, ImagePlus, LayoutTemplate, MoreHorizontal, PanelLeft, PanelLeftClose, PanelLeftOpen,
   PanelRightClose, PanelRightOpen, Pin, PinOff, ScrollText, Sparkles, Undo2, Upload,
 } from 'lucide-react'
@@ -249,6 +249,7 @@ export default function Page(props: PageProps) {
 
 function DocsPageInner({ param, query, go }: PageProps) {
   const live = useLiveMode()
+  const literatureEnabled = usePluginEnabled('community.literature')
   const onActive = useActivePage()          // keep-alive: hidden pages must not react to global keys
   const { docs: baseDocs, todos, toggleTodo, toast, documentBodies: edits, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc, setCommandOpen } = useStore()
   const liveProjects = useLiveProjects({ status: 'all', includeStats: true })
@@ -2266,6 +2267,38 @@ function DocsPageInner({ param, query, go }: PageProps) {
             </button>
           </div>
         )}
+        {(() => {
+          if (!literatureEnabled) return null
+          const fm = parseFrontmatter(curBody)
+          if (!fm || 'unclosed' in fm) return null
+          const unquoteFm = (raw: string | undefined): string => {
+            const s = (raw ?? '').trim()
+            if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+              try { return String(JSON.parse(s)) } catch { /* fallback */ }
+            }
+            return s.replace(/^["']|["']$/g, '').trim()
+          }
+          const rawLinked = unquoteFm(fm.fields['linked_paper'])
+          if (!rawLinked || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(rawLinked)) return null
+          const linkedTitle = unquoteFm(fm.fields['linked_paper_title']) || rawLinked
+          return (
+            <div className="docs-paper-link-bar" data-testid="docs-linked-paper-bar">
+              <span className="docs-paper-link-copy">
+                <BookOpen size={14} aria-hidden />
+                <span>{lang === 'en' ? 'Linked paper:' : '关联论文：'}</span>
+                <strong>{linkedTitle}</strong>
+              </span>
+              <button
+                type="button"
+                className="docs-paper-link-btn"
+                data-testid="docs-open-linked-paper"
+                onClick={() => go('p', `lit/library/${encodeURIComponent(rawLinked)}`)}
+              >
+                {lang === 'en' ? 'Open PDF' : '打开 PDF 原文'}
+              </button>
+            </div>
+          )
+        })()}
         {sourceMode && afterH1Content}
         {(!showAllTodosFirst || showInboxSource) && (
         <LiveDoc

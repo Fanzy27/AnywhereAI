@@ -1,7 +1,9 @@
 .app { display: grid; grid-template-columns: var(--sidebar-w) minmax(0, 1fr); grid-template-rows: auto 1fr; height: 100dvh; background: var(--bg); }
 .app-compact { grid-template-columns: var(--sidebar-w-compact) minmax(0, 1fr); }
-.app-compact.is-rail-collapsed { grid-template-columns: 0px minmax(0, 1fr); }
+.app-compact.is-rail-collapsed { grid-template-columns: minmax(0, 1fr); }
 .app-compact.is-rail-collapsed > .sidebar { display: none; }
+.app-compact.is-settings-immersive { grid-template-columns: minmax(0, 1fr); }
+.app-compact.is-settings-immersive > .sidebar { display: none; }
 /* Desktop Chat single-rail merge: outer 50px rail glides smoothly 50px -> 0px in 1:1 sync with Chat sidebar morph */
 .app-compact.app-desktop.app-chat:not(.is-rail-collapsed) {
   grid-template-columns: var(--chat-rail-w, var(--sidebar-w-compact)) minmax(0, 1fr);
@@ -32,6 +34,9 @@
 .side-sep { height: 1px; width: 20px; background: var(--line-strong); opacity: .7; margin: 5px auto; flex: none; }
 .side-item { display: flex; align-items: center; gap: var(--s3); min-height: 36px; padding: 0 var(--s3); border-radius: 9px; border: 1px solid transparent; color: var(--text-2); font-size: var(--fs-ui); font-weight: var(--fw-ui); transition: background var(--t-micro), color var(--t-micro), border-color var(--t-micro), box-shadow var(--t-micro); width: 100%; }
 .side-item.is-system:not(.active):not(:hover) { color: var(--text-3); }
+.side-item.is-plugins-entry { color: var(--text-2); }
+.side-item.is-plugins-entry:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); color: var(--accent); }
+.side-item.is-plugins-entry.active { background: color-mix(in srgb, var(--accent) 13%, var(--surface-card)); border-color: color-mix(in srgb, var(--accent) 32%, var(--line)); color: var(--accent); }
 .app-compact .side-item { justify-content: center; padding: 0; width: 36px; height: 36px; min-height: 36px; border-radius: 9px; }
 .app-compact .side-item svg { width: 17px; height: 17px; stroke-width: 1.8; }
 .side-item:hover { background: color-mix(in srgb, var(--text) 5%, transparent); color: var(--text); }
@@ -212,12 +217,25 @@
   border-radius: 12px;
   border: 1px solid var(--line);
 }
-.app:not(.app-phone) .page-slot:is([data-page="settings"], [data-page="sources"]) {
+.app:not(.app-phone) .page-slot:is([data-page="settings"], [data-page="sources"], [data-page="plugins"]) {
   overflow-x: hidden;
   scrollbar-gutter: stable;
 }
 .app:not(.app-phone).is-rail-collapsed .page-slot[data-active="on"]:not([data-page="chat"]):not([data-page="docs"]):not([data-page="inbox"]) {
   margin-left: 7px;
+}
+/* Full-screen immersive Settings Space (Scheme C): warm-gray outer shell owns its own borderless left sidebar + elevated rounded white right canvas */
+.app:not(.app-phone).is-settings-immersive > .topstrip,
+.app:not(.app-phone).is-settings-immersive .main {
+  background: var(--settings-frame, var(--bg));
+}
+.app:not(.app-phone).is-settings-immersive .page-slot[data-active="on"][data-page="settings"] {
+  margin: 0;
+  border-radius: 0;
+  border: 0;
+  background: var(--settings-frame, var(--bg));
+  overflow: hidden;
+  scrollbar-gutter: auto;
 }
 .app:not(.app-phone):has(> .topstrip[data-platform="web"]:not(:has(button, a, input, [role="tab"]))) .page-slot[data-active="on"]:not([data-page="chat"]):not([data-page="docs"]):not([data-page="inbox"]) {
   margin-top: 7px;

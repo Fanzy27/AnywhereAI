@@ -1139,9 +1139,13 @@ rl.on('line', (line) => {
       const remainingSources = await env.db.query(`SELECT id FROM information_sources WHERE id = $1`, [srcId])
       assert.equal(remainingSources.rows.length, 0, 'purge uninstall must clean information_sources rows')
 
-      // 4) Re-enable restores routes cleanly!
-      const reEnableRes = await env.http('POST', '/api/v1/plugins/anywhere.sources/enable', { body: {} })
-      assert.equal(reEnableRes.status, 200)
+      // 4) Direct /enable on a purged plugin is rejected (409 E_CONFLICT); reinstalling restores routes cleanly!
+      const purgedEnableRes = await env.http('POST', '/api/v1/plugins/anywhere.sources/enable', { body: {} })
+      assert.equal(purgedEnableRes.status, 409)
+      const reInstallRes = await env.http('POST', '/api/v1/plugins/marketplace/install', {
+        body: { pluginId: 'anywhere.sources' },
+      })
+      assert.equal(reInstallRes.status, 201)
       const listRestored = await env.http('GET', '/api/v1/sources')
       assert.equal(listRestored.status, 200)
     } finally {

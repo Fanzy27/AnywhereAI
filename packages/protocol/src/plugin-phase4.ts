@@ -408,10 +408,10 @@ export function validatePluginCapabilities(
   return issues.length === 0 ? { ok: true } : { ok: false, issues }
 }
 
-/** Validate `manifest.contributes.ui.navItems` safely (route traversal/XSS & officialRouteAlias gate). */
+/** Validate `manifest.contributes.ui.navItems` safely (route traversal/XSS, slug binding & officialRouteAlias gate). */
 export function validatePluginNavItems(
   raw: unknown,
-  opts: { isOfficial: boolean },
+  opts: { isOfficial: boolean; slug?: string },
 ): { ok: true } | { ok: false; issues: string[] } {
   if (raw === undefined) return { ok: true }
   if (!Array.isArray(raw) || raw.length > 16) {
@@ -420,6 +420,7 @@ export function validatePluginNavItems(
   const issues: string[] = []
   const seenIds = new Set<string>()
   const placements = new Set(['primary', 'secondary', 'mobile-more'])
+  const cleanSlug = typeof opts.slug === 'string' ? opts.slug.trim().toLowerCase() : ''
   for (let i = 0; i < raw.length; i++) {
     const item = raw[i] as Record<string, unknown> | null
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
@@ -442,6 +443,17 @@ export function validatePluginNavItems(
       || route.includes('//')
     ) {
       issues.push(`ui.navItems[${i}].route "${String(route)}" is unsafe`)
+    } else if (!opts.isOfficial && cleanSlug) {
+      const norm = route.replace(/^\/+/, '')
+      if (!norm.startsWith(`p/${cleanSlug}/`) || norm.length <= `p/${cleanSlug}/`.length) {
+        issues.push(`ui.navItems[${i}].route "${route}" must stay scoped under "p/${cleanSlug}/" for non-official plugins`)
+      }
+    }
+    if (item['order'] !== undefined) {
+      const ord = item['order']
+      if (typeof ord !== 'number' || !Number.isFinite(ord) || !Number.isInteger(ord) || ord < -1000 || ord > 10000) {
+        issues.push(`ui.navItems[${i}].order must be an integer between -1000 and 10000`)
+      }
     }
     if (item['officialRouteAlias'] !== undefined) {
       if (!opts.isOfficial) {

@@ -257,6 +257,40 @@ export class DigestService {
     return this.aiSettings.syncFromGateway(input, Boolean(this.d.embedder?.configured))
   }
 
+  async completeAssistantPrompt(input: {
+    systemPrompt: string
+    userPrompt: string
+    maxTokens?: number
+  }): Promise<{ configured: boolean; text?: string; model?: string }> {
+    const cfg = await this.aiSettings.resolve()
+    const client = new GatewaySummaryClient({
+      protocol: cfg.llmProtocol,
+      baseUrl: cfg.llmBaseUrl.trim(),
+      apiKey: cfg.llmApiKey.trim(),
+      model: cfg.llmModel.trim(),
+      timeoutMs: 30_000,
+      fetch: this.d.llmFetch,
+      onUsage: (u) => recordSystemTokenUsage(this.d.db, {
+        occurredAt: this.now(),
+        source: 'digest',
+        model: u.model,
+        tokensIn: u.tokensIn,
+        tokensOut: u.tokensOut,
+        cacheRead: u.cacheRead,
+        cacheWrite: u.cacheWrite,
+        reasoning: u.reasoning,
+      }),
+    })
+    if (!client.configured) return { configured: false }
+    try {
+      const out = await client.completePrompt(input.systemPrompt, input.userPrompt, input.maxTokens ?? 1400)
+      return { configured: true, text: out.text, model: out.model }
+    } catch (err) {
+      this.d.log.warn({ err: err instanceof Error ? err.message : String(err) }, 'assistant completion failed')
+      throw new ProtocolError('E_ANALYSIS_UNAVAILABLE', 'assistant completion failed')
+    }
+  }
+
   async testAiSummarizer(override: {
     protocol?: DigestLlmProtocol | undefined
     baseUrl?: string | undefined

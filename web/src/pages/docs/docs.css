@@ -1033,10 +1033,56 @@ button.docs-live-status:hover { text-decoration: underline; }
 }
 .docs-html-script-btn:hover { border-color: var(--line-strong); color: var(--text); }
 .docs-html-script-btn.is-on {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--line));
+  background: color-mix(in srgb, var(--ok) 12%, var(--surface));
+  color: var(--text);
+}
+.docs-html-script-btn.is-warn {
   border-color: color-mix(in srgb, var(--warn) 55%, var(--line));
   background: var(--warn-soft);
   color: var(--text);
 }
+.docs-html-diag {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line));
+  background: color-mix(in srgb, var(--warn) 10%, var(--surface));
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.docs-html-diag-ic { color: var(--warn); flex: none; }
+.docs-html-diag-msg { flex: 1; min-width: 0; }
+.docs-html-diag-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.docs-html-diag-btn:hover { background: var(--surface-3); }
+.docs-html-diag-x {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.docs-html-diag-x:hover { background: var(--surface-3); color: var(--text); }
 .docs-html-status {
   display: inline-flex;
   align-items: center;
@@ -3008,6 +3054,64 @@ button.docs-html-status { border: 0; background: none; font: inherit; font-size:
 }
 .docs-about-cleanup-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
 .docs-about-cleanup-meta { display: flex; flex-direction: column; font-size: 11.5px; }
+
+.docs-paper-link-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 0 12px;
+  padding: 9px 13px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--terra-soft) 55%, var(--surface-card));
+  border: 1px solid color-mix(in srgb, var(--terra) 24%, var(--line));
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+:root[data-theme="dark"] .docs-paper-link-bar {
+  background: color-mix(in srgb, var(--terra-soft) 45%, var(--surface-card));
+  border-color: color-mix(in srgb, var(--terra) 28%, var(--line));
+}
+.docs-paper-link-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.docs-paper-link-copy strong {
+  color: var(--text);
+  font-weight: 560;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.docs-paper-link-btn {
+  flex: none;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 560;
+  background: var(--terra-soft);
+  color: var(--terra-ink);
+  border: 1px solid color-mix(in srgb, var(--terra) 30%, transparent);
+  cursor: pointer;
+  transition: background 90ms ease;
+}
+.docs-paper-link-btn:hover {
+  background: color-mix(in srgb, var(--terra) 20%, var(--terra-soft));
+}
+:root[data-theme="dark"] .docs-paper-link-btn {
+  background: var(--terra-soft);
+  color: var(--terra-ink);
+  border-color: color-mix(in srgb, var(--terra) 36%, transparent);
+}
+:root[data-theme="dark"] .docs-paper-link-btn:hover {
+  background: color-mix(in srgb, var(--terra) 26%, var(--terra-soft));
+}
+
 
 
 

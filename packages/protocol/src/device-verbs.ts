@@ -22,6 +22,7 @@ export const GIT_VERB_NAMES = [
   'git.worktree.create',
   'git.worktree.remove',
   'git.commit',
+  'git.merge',
   'git.push',
   'git.pr.prepare',
 ] as const
@@ -38,6 +39,7 @@ export const DEVICE_VERB_REQUIRED_SCOPE: Readonly<Record<GitVerbName, DeviceVerb
   'git.worktree.list': 'git.worktree',
   'git.worktree.create': 'git.worktree',
   'git.worktree.remove': 'git.worktree',
+  'git.merge': 'git.worktree',
   'git.commit': 'git.push',
   'git.push': 'git.push',
 }
@@ -118,9 +120,9 @@ export function isPrivateOrLoopbackHost(rawHost: string): boolean {
   if (h.includes(':')) {
     if (h.includes('%')) return true // zone ID
     if (h === '::' || h === '::1' || /^0*(?::0*)+:0*1$/.test(h) || /^0*(?::0*)+$/.test(h)) return true
-    const mappedV4 = /^(?:::ffff:|::)(\d+\.\d+\.\d+\.\d+)$/i.exec(h)
+    const mappedV4 = /^(?:::ffff:|0*(?::0*){4}:ffff:|::|64:ff9b::)(\d+\.\d+\.\d+\.\d+)$/i.exec(h)
     if (mappedV4?.[1]) return isPrivateOrLoopbackHost(mappedV4[1])
-    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(h)
+    const mappedHex = /^(?:::ffff:|0*(?::0*){4}:ffff:|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(h)
     if (mappedHex?.[1] && mappedHex[2]) {
       const hi = Number.parseInt(mappedHex[1], 16)
       const lo = Number.parseInt(mappedHex[2], 16)
@@ -219,6 +221,10 @@ export const GitLogParamsSchema = z.object({
   repoPath: SafeAbsPath,
   ref: SafeGitRef.optional(),
   baseRef: SafeGitRef.optional(),
+  /** Include all local branches in topological order (`--branches --topo-order`) for DAG branch visualization. */
+  allBranches: z.boolean().optional(),
+  /** Include per-commit changed file stats (`--numstat`, bounded to 50 files per commit). */
+  includeStat: z.boolean().optional(),
   limit: z.number().int().min(1).max(200).optional(),
 }).strict()
 
@@ -239,6 +245,8 @@ export const GitWorktreeCreateParamsSchema = z.object({
   worktreePath: SafeAbsPath,
   branchName: SafeGitRef,
   baseRef: SafeGitRef.optional(),
+  /** When true, attaches to an existing un-checked-out local branch (e.g. restoring a kept branch) instead of `-b`. */
+  existingBranch: z.boolean().optional(),
   /** When true, creates a read-only snapshot via `git stash create` (zero mutation to source repo) and applies it in the new worktree. */
   forkDirty: z.boolean().optional(),
   detach: z.boolean().optional(),
@@ -259,6 +267,17 @@ export const GitCommitParamsSchema = z.object({
   message: z.string().trim().min(1).max(8_000).refine((s) => !s.includes('\0'), 'commit message must not contain NUL'),
   paths: z.array(SafeGitRelPath).max(200).optional(),
   stageAll: z.boolean().optional(),
+  authorName: z.string().trim().min(1).max(120).refine((s) => !CONTROL_CHAR_RE.test(s) && !s.startsWith('-'), 'invalid authorName').optional(),
+  authorEmail: z.string().trim().min(3).max(200).refine((s) => !CONTROL_CHAR_RE.test(s) && !s.startsWith('-') && s.includes('@'), 'invalid authorEmail').optional(),
+}).strict()
+
+export const GitMergeParamsSchema = z.object({
+  verb: z.literal('git.merge'),
+  repoPath: SafeAbsPath,
+  sourceBranch: SafeGitRef,
+  targetBranch: SafeGitRef.optional(),
+  noFf: z.boolean().optional(),
+  message: z.string().trim().min(1).max(2_000).refine((s) => !s.includes('\0') && !CONTROL_CHAR_RE.test(s), 'invalid merge message').optional(),
   authorName: z.string().trim().min(1).max(120).refine((s) => !CONTROL_CHAR_RE.test(s) && !s.startsWith('-'), 'invalid authorName').optional(),
   authorEmail: z.string().trim().min(3).max(200).refine((s) => !CONTROL_CHAR_RE.test(s) && !s.startsWith('-') && s.includes('@'), 'invalid authorEmail').optional(),
 }).strict()
@@ -291,6 +310,7 @@ export const DeviceVerbParamsSchema = z.discriminatedUnion('verb', [
   GitWorktreeCreateParamsSchema,
   GitWorktreeRemoveParamsSchema,
   GitCommitParamsSchema,
+  GitMergeParamsSchema,
   GitPushParamsSchema,
   GitPrPrepareParamsSchema,
 ])
@@ -329,6 +349,12 @@ export const GitDiffResultSchema = looseObject({
   bytes: z.number().int().min(0),
 })
 
+export const GitLogFileStatSchema = looseObject({
+  path: z.string(),
+  added: z.number().int().min(0),
+  removed: z.number().int().min(0),
+})
+
 export const GitLogEntrySchema = looseObject({
   sha: z.string(),
   shortSha: z.string(),
@@ -336,6 +362,9 @@ export const GitLogEntrySchema = looseObject({
   authorName: z.string(),
   authorEmail: z.string(),
   authoredAt: z.string(),
+  parents: z.array(z.string()).optional(),
+  refs: z.array(z.string()).optional(),
+  files: z.array(GitLogFileStatSchema).optional(),
 })
 
 export const GitLogResultSchema = looseObject({
@@ -404,6 +433,16 @@ export const GitCommitResultSchema = looseObject({
   summary: z.string(),
 })
 
+export const GitMergeResultSchema = looseObject({
+  verb: z.literal('git.merge'),
+  repoRoot: z.string(),
+  sourceBranch: z.string(),
+  targetBranch: z.string(),
+  mergeCommitSha: z.string(),
+  merged: z.boolean(),
+  summary: z.string(),
+})
+
 export const GitPushResultSchema = looseObject({
   verb: z.literal('git.push'),
   repoRoot: z.string(),
@@ -437,6 +476,7 @@ export const DeviceVerbResultSchema = z.discriminatedUnion('verb', [
   GitWorktreeCreateResultSchema,
   GitWorktreeRemoveResultSchema,
   GitCommitResultSchema,
+  GitMergeResultSchema,
   GitPushResultSchema,
   GitPrPrepareResultSchema,
 ])

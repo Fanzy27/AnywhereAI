@@ -114,3 +114,52 @@ export function normalizeMarkdownBareUrls(text: string): string {
     })
     .join('')
 }
+
+const VALID_PLUGIN_SCHEME_URI_RE = /^(?:paper|worktree):\/\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}(?:#[A-Za-z0-9._=&,-]{1,120})?$/
+const MD_PLUGIN_URI_TOKEN_RE = /(!?\[(?:[^\]\\]|\\.)*\]\((?:<[^>\n]+>|[^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'))?\))|(^[ \t]{0,3}\[[^\]]+\]:[ \t]*\S+)|(<(?:paper|worktree):\/\/[^>\s]+>)|(`[^`\n]+`)|((?:paper|worktree):\/\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}(?:#[A-Za-z0-9._=&,-]{1,120})?)/gim
+
+function cleanTrailingPluginUriPunct(rawUri: string): { uri: string; trailing: string } {
+  let uri = rawUri
+  while (uri.length > 0 && /[.,;:!?-]$/.test(uri) && !/#(?:p|page)=\d+$/.test(uri)) {
+    if (uri.endsWith('-') && !/\.$/.test(uri)) break
+    uri = uri.slice(0, -1)
+  }
+  return { uri, trailing: rawUri.slice(uri.length) }
+}
+
+/**
+ * Turn backtick-wrapped `` `paper://<id>#p=<page>` `` citations, `<paper://...>` autolinks, and bare `paper://...` /
+ * `worktree://...` URIs outside fenced code blocks and existing Markdown links into clickable Markdown links.
+ * Instructional placeholders like `` `paper://<paperId>#p=<page>` `` stay literal `<code>` spans.
+ */
+export function normalizeMarkdownPluginLinks(text: string): string {
+  if (!text || (!text.includes('paper://') && !text.includes('worktree://'))) return text
+  const fenceParts = text.split(/(```[\s\S]*?```|~~~[\s\S]*?~~~)/g)
+  return fenceParts
+    .map((part, idx) => {
+      if (idx % 2 === 1 || (!part.includes('paper://') && !part.includes('worktree://'))) return part
+      MD_PLUGIN_URI_TOKEN_RE.lastIndex = 0
+      return part.replace(
+        MD_PLUGIN_URI_TOKEN_RE,
+        (full, mdLink, refDef, angleUri, codeSpan, bareUri, offset: number, src: string) => {
+          if (mdLink || refDef) return full
+          if (angleUri) {
+            const inner = angleUri.slice(1, -1).trim()
+            return VALID_PLUGIN_SCHEME_URI_RE.test(inner) ? `[${inner}](${inner})` : full
+          }
+          if (codeSpan) {
+            const inner = codeSpan.slice(1, -1).trim()
+            return VALID_PLUGIN_SCHEME_URI_RE.test(inner) ? `[${codeSpan}](${inner})` : full
+          }
+          if (bareUri) {
+            const prevChar = offset > 0 ? src[offset - 1]! : ''
+            if (/[A-Za-z0-9+/=._-]/.test(prevChar)) return full
+            const { uri, trailing } = cleanTrailingPluginUriPunct(bareUri)
+            return VALID_PLUGIN_SCHEME_URI_RE.test(uri) ? `[${uri}](${uri})${trailing}` : full
+          }
+          return full
+        },
+      )
+    })
+    .join('')
+}

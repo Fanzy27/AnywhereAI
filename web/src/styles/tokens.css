@@ -88,6 +88,17 @@
   --sidebar-w: 228px; --sidebar-w-compact: 50px; --tabbar-h: 50px; --topbar-h: 44px; --detail-w: 380px;
   --strip-h: 38px;
   --tap: 44px;
+
+  /* Settings v2 Scheme C immersive space tokens (warm alabaster frame + elevated pure-white canvas + whisper-light object cards) */
+  --settings-frame: #f3f3f1;
+  --settings-canvas: #ffffff;
+  --settings-obj-bg: #fcfcfb;
+  --settings-obj-border: #e6e6e1;
+  --settings-hairline: #ecece8;
+  --settings-nav-hover: rgba(0, 0, 0, 0.036);
+  --settings-nav-active: rgba(0, 0, 0, 0.062);
+  --settings-search-bg: rgba(255, 255, 255, 0.76);
+  --settings-canvas-shadow: 0 1px 2px rgba(0, 0, 0, 0.028), 0 0 0 1px rgba(0, 0, 0, 0.055);
   /* env() on iOS/modern WebViews; Capacitor injects --safe-area-inset-* for older Android WebViews. Take the larger. */
   --safe-top: max(env(safe-area-inset-top, 0px), var(--safe-area-inset-top, 0px));
   --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--safe-area-inset-bottom, 0px));
@@ -143,6 +154,17 @@
 
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.55);
   --shadow-float: 0 16px 44px rgba(0, 0, 0, 0.72), 0 2px 10px rgba(0, 0, 0, 0.45);
+
+  /* Settings v2 Scheme C Dark Mode (deep warm charcoal frame + elevated #1d1d20 rounded canvas) */
+  --settings-frame: #141416;
+  --settings-canvas: #1d1d20;
+  --settings-obj-bg: #222226;
+  --settings-obj-border: rgba(255, 255, 255, 0.082);
+  --settings-hairline: rgba(255, 255, 255, 0.075);
+  --settings-nav-hover: rgba(255, 255, 255, 0.048);
+  --settings-nav-active: rgba(255, 255, 255, 0.088);
+  --settings-search-bg: rgba(255, 255, 255, 0.06);
+  --settings-canvas-shadow: 0 0 0 1px rgba(255, 255, 255, 0.068), 0 4px 16px rgba(0, 0, 0, 0.22);
 }
 
 /* ---------------- Curated Color Palettes (whisper-tinted paper + high-contrast accent) ---------------- */
@@ -295,4 +317,13 @@
 
 @media (prefers-reduced-motion: reduce) {
   :root { --t-micro: 1ms; --t-panel: 1ms; --t-page: 1ms; }
+}
+
+/* Harmonize curated accent palettes with Scheme C immersive Settings Space */
+:root:is([data-accent="terracotta"], [data-accent="sage"], [data-accent="cobalt"], [data-accent="iris"]) {
+  --settings-frame: var(--bg);
+  --settings-canvas: var(--surface-card);
+  --settings-obj-bg: color-mix(in srgb, var(--surface) 70%, var(--surface-card));
+  --settings-obj-border: var(--line);
+  --settings-hairline: var(--line);
 }

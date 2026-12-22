@@ -21,7 +21,7 @@ import type { InstalledPluginRecord, PluginManifest } from '../../kernel/plugins
 
 export const LITERATURE_PLUGIN_ID = 'community.literature' as const
 export const LITERATURE_PLUGIN_SLUG = 'lit' as const
-export const LITERATURE_VERSION = '1.0.0' as const
+export const LITERATURE_VERSION = '2.0.0' as const
 
 export interface LiteraturePaperRecord {
   id: string
@@ -83,7 +83,26 @@ export async function installLiteraturePlugin(
   }
 
   const state: LiteratureBridgeState = {
-    papers: new Map([
+    papers: new Map<string, LiteraturePaperRecord>([
+      [
+        'chord-2025',
+        {
+          id: 'chord-2025',
+          title: 'On-Policy RL Meets Off-Policy Experts: Harmonizing Supervised Fine-Tuning and Reinforcement Learning via Dynamic Weighting',
+          authors: 'Wenhao Zhang, Yuexiang Xie, Yuchang Sun, Yanxi Chen, Guoyin Wang, Yaliang Li, Bolin Ding, Jingren Zhou',
+          year: '2025',
+          venue: 'arXiv 2025',
+          pageCount: 4,
+          abstract: 'We propose CHORD (Controlling Harmonization of Off-policy and On-policy RL via Dynamic Weighting), unifying off-policy SFT and on-policy RL via holistic step-level weighting (CHORD-μ) and granular token-level weighting (CHORD-φ = p_t(1 - p_t)).',
+          blobId: null,
+          pages: {
+            1: 'Post-training of Large Language Models typically relies on Supervised Fine-Tuning (SFT) over off-policy expert demonstrations and on-policy RL such as PPO or GRPO.',
+            2: 'Rather than executing SFT and RL as disjoint sequential phases, CHORD embeds off-policy SFT directly inside the on-policy RL loop via a dynamic coefficient μ.',
+            3: 'At the token level, CHORD-φ modulates each off-policy expert token gradient by φ(y_t*, π_θ) = p_t · (1 - p_t).',
+            4: 'Across mathematical reasoning and complex alignment benchmarks, CHORD consistently outperforms sequential SFT -> RL pipelines.',
+          },
+        },
+      ],
       [
         'attention-is-all-you-need',
         {
@@ -258,10 +277,33 @@ export async function installLiteraturePlugin(
         return { ok: true, format, citation, contentParts }
       },
 
+      compare_papers: async (args, ctx) => {
+        assertNotSensitive(ctx)
+        const ids = Array.isArray(args['paperIds']) ? args['paperIds'].map((x) => String(x)).slice(0, 8) : []
+        const matched = ids.map((id) => state.papers.get(id)).filter((p): p is LiteraturePaperRecord => Boolean(p))
+        if (matched.length < 2) throw new ProtocolError('E_VALIDATION', 'at least 2 valid paperIds are required')
+        const focus = typeof args['focus'] === 'string' && args['focus'].trim() ? args['focus'].trim() : 'overview'
+        const contentParts: PluginContentPart[] = [
+          { type: 'text', text: `Comparison (${focus}):\n${matched.map((p) => `- ${p.title} (${p.venue}): ${p.abstract}`).join('\n')}` },
+          ...matched.map((p): PluginContentPart => ({
+            type: 'citation',
+            scheme: 'paper',
+            resourceId: p.id,
+            label: `${p.title} (${p.year})`,
+            quote: p.abstract,
+            locator: { page: 1 },
+          })),
+        ]
+        return { ok: true, papers: matched, contentParts }
+      },
+
       'http:*': async (args, ctx) => {
         assertNotSensitive(ctx)
         const method = String(args['method'] ?? 'GET').toUpperCase()
         const path = String(args['path'] ?? '').replace(/^\/+/, '')
+        const body = (args['body'] && typeof args['body'] === 'object' && !Array.isArray(args['body'])
+          ? args['body']
+          : {}) as Record<string, unknown>
         if (method === 'GET' && path === 'library') {
           const list = [...state.papers.values()]
           return {
@@ -269,6 +311,92 @@ export async function installLiteraturePlugin(
             annotationCount: String(state.annotations.length),
             papers: list,
           }
+        }
+        if (method === 'POST' && path === 'import/resolve') {
+          const input = typeof body['input'] === 'string' ? body['input'].trim() : ''
+          if (!input) return { ok: false, code: 'E_INVALID_IDENTIFIER', message: 'Input is empty' }
+          if (!input.startsWith('@') && /\.(docx?|pptx?|xlsx?|zip|rar|7z|png|jpe?g|gif|webp|mp4|mov|mp3|wav|exe|dmg|app|sh|txt|csv)$/i.test(input)) {
+            return { ok: false, code: 'E_UNSUPPORTED_FORMAT', message: `Unsupported format "${input}"` }
+          }
+          if (input.startsWith('@')) {
+            const mTitle = /title\s*=\s*(?:\{([^}]*)\}|"([^"]*)")/i.exec(input)
+            const mAuthor = /author\s*=\s*(?:\{([^}]*)\}|"([^"]*)")/i.exec(input)
+            const mYear = /year\s*=\s*(?:\{([^}]*)\}|"([^"]*)"|(\d{4}))/i.exec(input)
+            const mVenue = /(?:booktitle|journal)\s*=\s*(?:\{([^}]*)\}|"([^"]*)")/i.exec(input)
+            const title = (mTitle?.[1] ?? mTitle?.[2] ?? '').replace(/\s+/g, ' ').trim()
+            if (!title) return { ok: false, code: 'E_UNSUPPORTED_FORMAT', message: 'Invalid BibTeX entry' }
+            const year = (mYear?.[1] ?? mYear?.[2] ?? mYear?.[3] ?? String(new Date().getFullYear())).trim()
+            return {
+              ok: true,
+              paper: {
+                id: title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || `bib-${Date.now().toString(36)}`,
+                title,
+                authors: (mAuthor?.[1] ?? mAuthor?.[2] ?? 'Unknown Authors').replace(/\s+and\s+/gi, ', ').trim(),
+                year,
+                venue: (mVenue?.[1] ?? mVenue?.[2] ?? `Preprint ${year}`).trim(),
+                abstract: `Imported from BibTeX: ${title}`,
+              },
+            }
+          }
+          const cleanArxiv = input
+            .replace(/^https?:\/\/(?:www\.)?arxiv\.org\/(?:abs|pdf)\//i, '')
+            .replace(/^arXiv:/i, '')
+            .replace(/\.pdf$/i, '')
+            .replace(/v\d+$/i, '')
+            .trim()
+          if (/^\d{4}\.\d{4,5}$/.test(cleanArxiv)) {
+            const yr = `20${cleanArxiv.slice(0, 2)}`
+            return {
+              ok: true,
+              paper: {
+                id: `arxiv-${cleanArxiv.replace(/[^a-z0-9]+/g, '-')}`,
+                title: `arXiv:${cleanArxiv}`,
+                authors: 'arXiv Authors',
+                year: yr,
+                venue: `arXiv ${yr}`,
+                arxiv: cleanArxiv,
+                abstract: `Imported from arXiv:${cleanArxiv}.`,
+              },
+            }
+          }
+          const cleanDoi = input.replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '').replace(/^doi:/i, '').trim()
+          if (/^10\.\d{4,9}\/[^\s]+$/.test(cleanDoi)) {
+            return {
+              ok: true,
+              paper: {
+                id: `doi-${cleanDoi.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 48)}`,
+                title: `DOI ${cleanDoi}`,
+                authors: 'Research Authors',
+                year: String(new Date().getFullYear()),
+                venue: 'DOI Publication',
+                doi: cleanDoi,
+                abstract: `Imported from DOI ${cleanDoi}.`,
+              },
+            }
+          }
+          return { ok: false, code: 'E_INVALID_IDENTIFIER', message: `Unsupported input "${input.slice(0, 80)}"` }
+        }
+        if (method === 'POST' && path === 'papers') {
+          const title = typeof body['title'] === 'string' ? body['title'].trim().slice(0, 500) : ''
+          if (!title) throw new ProtocolError('E_VALIDATION', 'title is required')
+          const rawId = typeof body['id'] === 'string' && body['id'].trim()
+            ? body['id'].trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-').slice(0, 80)
+            : `paper-${Date.now().toString(36)}`
+          const paper: LiteraturePaperRecord = {
+            id: rawId,
+            title,
+            authors: typeof body['authors'] === 'string' && body['authors'].trim() ? body['authors'].trim().slice(0, 500) : 'Unknown Authors',
+            year: String(body['year'] ?? new Date().getFullYear()).slice(0, 12),
+            venue: typeof body['venue'] === 'string' && body['venue'].trim() ? body['venue'].trim().slice(0, 120) : 'Preprint',
+            pageCount: Math.max(1, Math.min(5000, Number(body['pageCount']) || 1)),
+            abstract: typeof body['abstract'] === 'string' ? body['abstract'].trim().slice(0, 4000) : '',
+            blobId: typeof body['blobId'] === 'string' ? body['blobId'] : null,
+            pages: body['pages'] && typeof body['pages'] === 'object' && !Array.isArray(body['pages'])
+              ? (body['pages'] as Record<number, string>)
+              : { 1: typeof body['abstract'] === 'string' ? body['abstract'].trim().slice(0, 4000) : '' },
+          }
+          state.papers.set(paper.id, paper)
+          return { ok: true, paper }
         }
         const mPaper = /^papers\/([^/]+)$/.exec(path)
         if (method === 'GET' && mPaper) {
@@ -279,6 +407,55 @@ export async function installLiteraturePlugin(
             paper,
             annotations: state.annotations.filter((a) => a.paperId === paper.id),
           }
+        }
+        if (method === 'PATCH' && mPaper) {
+          const paperId = decodeSegment(mPaper[1]!, 'paperId')
+          const paper = state.papers.get(paperId)
+          if (!paper) throw new ProtocolError('E_NOT_FOUND', `paper "${paperId}" not found`)
+          if (typeof body['title'] === 'string' && body['title'].trim()) paper.title = body['title'].trim().slice(0, 500)
+          if (typeof body['authors'] === 'string') paper.authors = body['authors'].trim().slice(0, 500)
+          if (typeof body['venue'] === 'string') paper.venue = body['venue'].trim().slice(0, 120)
+          if (body['year'] !== undefined) paper.year = String(body['year']).slice(0, 12)
+          if (typeof body['abstract'] === 'string') paper.abstract = body['abstract'].trim().slice(0, 4000)
+          return { ok: true, paper }
+        }
+        if (method === 'DELETE' && mPaper) {
+          const paperId = decodeSegment(mPaper[1]!, 'paperId')
+          if (!state.papers.has(paperId)) throw new ProtocolError('E_NOT_FOUND', `paper "${paperId}" not found`)
+          state.papers.delete(paperId)
+          state.annotations = state.annotations.filter((a) => a.paperId !== paperId)
+          return { ok: true, deletedId: paperId }
+        }
+        const mAnn = /^papers\/([^/]+)\/annotations$/.exec(path)
+        if (method === 'POST' && mAnn) {
+          const paperId = decodeSegment(mAnn[1]!, 'paperId')
+          const paper = state.papers.get(paperId)
+          if (!paper) throw new ProtocolError('E_NOT_FOUND', `paper "${paperId}" not found`)
+          const quote = typeof body['quote'] === 'string' ? body['quote'].trim().slice(0, 4_000) : ''
+          if (!quote) throw new ProtocolError('E_VALIDATION', 'quote is required')
+          const page = clampPage(body['page'])
+          const rect = sanitizeRect(body['rect'])
+          const ann: LiteratureAnnotationRecord = {
+            id: `ann_${Date.now()}_${state.annotations.length + 1}`,
+            paperId: paper.id,
+            page,
+            pageLabel: `p.${page}`,
+            citationLabel: `${paper.title} (p.${page})`,
+            quote,
+            note: typeof body['note'] === 'string' ? body['note'].slice(0, 4_000) : '',
+            ...(rect ? { rect } : {}),
+            createdAt: Date.now(),
+          }
+          state.annotations.push(ann)
+          return { ok: true, annotation: ann }
+        }
+        const mAnnDel = /^papers\/([^/]+)\/annotations\/([^/]+)$/.exec(path)
+        if (method === 'DELETE' && mAnnDel) {
+          const paperId = decodeSegment(mAnnDel[1]!, 'paperId')
+          const annId = decodeSegment(mAnnDel[2]!, 'annId')
+          const before = state.annotations.length
+          state.annotations = state.annotations.filter((a) => !(a.paperId === paperId && a.id === annId))
+          return { ok: true, removed: before - state.annotations.length }
         }
         const mPreview = /^papers\/([^/]+)\/preview$/.exec(path)
         if (method === 'GET' && mPreview) {

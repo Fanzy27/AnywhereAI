@@ -42,12 +42,19 @@
     } catch (_) {}
   }
 
-  function installZoomListener() {
+  /**
+   * Re-installed after `document.open()`/`document.close()` (HTML spec clears all window listeners on `document.open()`).
+   * MUST continue answering `aa-html-sandbox:ping` with `rendered` so React StrictMode double-effects, tab switches,
+   * or delayed parent pings never falsely time out and trigger static fallback.
+   */
+  function installPostRenderBridge() {
     window.addEventListener('message', function (ev) {
       if (ev.source !== window.parent) return;
       var data = ev.data;
       if (!data || typeof data !== 'object' || data.sid !== sid) return;
-      if (data.type === 'aa-html-sandbox:zoom') {
+      if (data.type === 'aa-html-sandbox:ping') {
+        try { window.parent.postMessage({ type: 'aa-html-sandbox:rendered', sid: sid }, '*'); } catch (_) {}
+      } else if (data.type === 'aa-html-sandbox:zoom') {
         applyZoom(data.zoom);
       } else if (data.type === 'aa-html-sandbox:scroll-heading') {
         scrollToHeading(data.id, data.index);
@@ -160,30 +167,58 @@
         'var u=String((ev&&ev.blockedURI)||"").slice(0,220);' +
         'var k=d+"|"+u;if(!d||cspSeen[k]||csp.length>=12)return;cspSeen[k]=1;csp.push({directive:d,uri:u});scheduleDiag(80);' +
       '});' +
-      'window.addEventListener("load",function(){scheduleDiag(180);});' +
+      'if(document.readyState==="complete"){scheduleDiag(180);}else{window.addEventListener("load",function(){scheduleDiag(180);});}' +
       'setTimeout(function(){if(errs.length>0||csp.length>0||isBodyEmpty())emitDiag();},450);' +
     '})();<' + '/script>';
   }
 
-  function injectBootstrapShim(html, shim) {
-    var headRe = /<head\b[^>]*>/i;
+  /**
+   * Inject the bootstrap shim inside `<head>` AFTER leading `<meta>` tags (charset + Content-Security-Policy)
+   * and BEFORE any author `<script>` tags, skipping comments/scripts/styles/templates so literal HTML strings
+   * inside JS code can never fool the insertion point. Never prepends before `<!doctype html>` (avoids Quirks Mode).
+   */
+  function findFirstTagOutsideSkipped(html, tagRe) {
     var skipRe = /<!--[\s\S]*?-->|<\s*(script|style|noscript|template)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi;
     var last = 0;
     var m;
     while ((m = skipRe.exec(html)) !== null) {
       var seg = html.slice(last, m.index);
-      var hit = headRe.exec(seg);
-      if (hit) {
-        var pos = last + hit.index + hit[0].length;
-        return html.slice(0, pos) + '\n' + shim + html.slice(pos);
-      }
+      var hit = tagRe.exec(seg);
+      if (hit) return { start: last + hit.index, end: last + hit.index + hit[0].length };
       last = m.index + m[0].length;
     }
     var tail = html.slice(last);
-    var tailHit = headRe.exec(tail);
-    if (tailHit) {
-      var tpos = last + tailHit.index + tailHit[0].length;
-      return html.slice(0, tpos) + '\n' + shim + html.slice(tpos);
+    var tailHit = tagRe.exec(tail);
+    if (tailHit) return { start: last + tailHit.index, end: last + tailHit.index + tailHit[0].length };
+    return null;
+  }
+
+  function advancePastLeadingHeadMeta(html, pos) {
+    var cursor = pos;
+    var metaOrWsRe = /(?:\s+|<!--[\s\S]*?-->|<meta\b[^>]*>|<style\b[^>]*data-aa-sandbox-perf[^>]*>[\s\S]*?<\/style>)/iy;
+    while (cursor < html.length) {
+      metaOrWsRe.lastIndex = cursor;
+      var m = metaOrWsRe.exec(html);
+      if (!m || m[0].length === 0) break;
+      cursor = metaOrWsRe.lastIndex;
+    }
+    return cursor;
+  }
+
+  function injectBootstrapShim(html, shim) {
+    var headHit = findFirstTagOutsideSkipped(html, /<head\b[^>]*>/i);
+    if (headHit) {
+      var insertPos = advancePastLeadingHeadMeta(html, headHit.end);
+      return html.slice(0, insertPos) + '\n' + shim + '\n' + html.slice(insertPos);
+    }
+    var htmlHit = findFirstTagOutsideSkipped(html, /<html\b[^>]*>/i);
+    if (htmlHit) {
+      return html.slice(0, htmlHit.end) + '\n<head>' + shim + '</head>\n' + html.slice(htmlHit.end);
+    }
+    var doctypeHit = /^\s*<!doctype\b[^>]*>/i.exec(html);
+    if (doctypeHit) {
+      var dpos = doctypeHit[0].length;
+      return html.slice(0, dpos) + '\n' + shim + '\n' + html.slice(dpos);
     }
     return shim + html;
   }
@@ -207,19 +242,26 @@
     if (data.type === 'aa-html-sandbox:render' && typeof data.html === 'string' && !rendered) {
       rendered = true;
       window.removeEventListener('message', onInit);
-      var prepared = injectBootstrapShim(data.html, buildBootstrapShim(sid));
-      document.open();
-      document.write(prepared);
-      document.close();
-      // `document.open()` clears window event listeners per HTML spec, so re-attach zoom & copy bridges afterwards.
-      installZoomListener();
-      installSelectionEnhancements();
-      if (typeof data.zoom === 'number' && data.zoom !== 1) {
-        applyZoom(data.zoom);
-      }
+      // Immediately acknowledge receipt BEFORE synchronous `document.write()` parses/executes large single-file HTML.
       try {
-        window.parent.postMessage({ type: 'aa-html-sandbox:rendered', sid: sid }, '*');
+        window.parent.postMessage({ type: 'aa-html-sandbox:ack', sid: sid }, '*');
       } catch (_) {}
+      var prepared = injectBootstrapShim(data.html, buildBootstrapShim(sid));
+      try {
+        document.open();
+        document.write(prepared);
+        document.close();
+      } finally {
+        // `document.open()` clears window event listeners per HTML spec, so re-attach ping/zoom/scroll & copy bridges afterwards.
+        installPostRenderBridge();
+        installSelectionEnhancements();
+        if (typeof data.zoom === 'number' && data.zoom !== 1) {
+          applyZoom(data.zoom);
+        }
+        try {
+          window.parent.postMessage({ type: 'aa-html-sandbox:rendered', sid: sid }, '*');
+        } catch (_) {}
+      }
     }
   });
 

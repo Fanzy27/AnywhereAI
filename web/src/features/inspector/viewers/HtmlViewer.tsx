@@ -13,7 +13,7 @@
  * - Supports instant zero-reload zoom (`50%`–`200%`) via `postMessage`.
  */
 import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { AlertTriangle, Code2, Loader2, Maximize2, Minimize2, ShieldCheck, ShieldOff, X, ZoomIn, ZoomOut } from 'lucide-react'
+import { AlertTriangle, Code2, FolderOpen, Loader2, Maximize2, Minimize2, RotateCw, ShieldCheck, ShieldOff, X, ZoomIn, ZoomOut } from 'lucide-react'
 import { useT } from '../../../lib/i18n'
 import { cx } from '../../../ui'
 import { dirnameOfPath, resolveChatFilePath } from '../../chat/fileLinks'
@@ -236,6 +236,10 @@ export const HtmlViewer = memo(function HtmlViewer({
   resolveLocalImage,
   resolveLocalText,
   onShowSource,
+  onRevealInOs,
+  revealLabel,
+  revealHint,
+  revealInFullscreenOnly = false,
   extraActions,
 }: {
   filePath: string
@@ -243,11 +247,16 @@ export const HtmlViewer = memo(function HtmlViewer({
   resolveLocalImage?: (rawSrc: string) => Promise<string | null>
   resolveLocalText?: (rawRef: string, baseDir?: string) => Promise<ResolvedLocalTextFile | null>
   onShowSource?: () => void
+  onRevealInOs?: () => void
+  revealLabel?: string
+  revealHint?: string
+  revealInFullscreenOnly?: boolean
   extraActions?: ReactNode
 }) {
   const t = useT()
   // Interactive scripts are enabled by default inside our strictly locked-down CSP sandbox.
   const [allowScripts, setAllowScripts] = useState(true)
+  const [retryNonce, setRetryNonce] = useState(0)
   const [fullscreen, setFullscreen] = useState(false)
   const [zoom, setZoom] = useState(1)
   const [diag, setDiag] = useState<HtmlSandboxDiagnostic | null>(null)
@@ -269,7 +278,7 @@ export const HtmlViewer = memo(function HtmlViewer({
   useEffect(() => {
     setDiag(null)
     setDiagDismissed(false)
-  }, [filePath, text, allowScripts])
+  }, [filePath, text, allowScripts, retryNonce])
 
   useEffect(() => {
     if (!resolveLocalText || !needsLocalTextBundle) {
@@ -368,6 +377,15 @@ export const HtmlViewer = memo(function HtmlViewer({
     setDiag(next)
   }, [])
 
+  const retryRunner = useCallback(() => {
+    setDiag(null)
+    setDiagDismissed(false)
+    setAllowScripts(true)
+    setRetryNonce((n) => n + 1)
+  }, [])
+
+  const isRunnerFallback = Boolean(allowScripts && diag?.runnerFallback)
+
   const diagnosticSummary = useMemo(() => {
     if (diagDismissed) return null
     const externalHosts = [...new Set([
@@ -418,14 +436,26 @@ export const HtmlViewer = memo(function HtmlViewer({
         {hasScripts && (
           <button
             type="button"
-            className={cx('orca-html-script-btn', allowScripts && 'is-on')}
-            aria-pressed={allowScripts}
+            className={cx('orca-html-script-btn', isRunnerFallback ? 'is-warn' : (allowScripts && 'is-on'))}
+            aria-pressed={allowScripts && !isRunnerFallback}
             data-testid="html-scripts-toggle"
-            onClick={() => setAllowScripts((v) => !v)}
-            title={t(allowScripts ? 'docs.html.scriptsOnHint' : 'docs.html.scriptsOffHint')}
+            data-runner-state={isRunnerFallback ? 'fallback' : (allowScripts ? 'active' : 'off')}
+            onClick={() => {
+              if (isRunnerFallback) retryRunner()
+              else setAllowScripts((v) => !v)
+            }}
+            title={t(
+              isRunnerFallback
+                ? 'wb.html.scriptsFallbackHint'
+                : (allowScripts ? 'docs.html.scriptsOnHint' : 'docs.html.scriptsOffHint'),
+            )}
           >
-            {allowScripts ? <ShieldCheck size={13} aria-hidden /> : <ShieldOff size={13} aria-hidden />}
-            <span>{t(allowScripts ? 'docs.html.scriptsOn' : 'docs.html.scriptsOff')}</span>
+            {isRunnerFallback
+              ? <AlertTriangle size={13} aria-hidden />
+              : allowScripts
+                ? <ShieldCheck size={13} aria-hidden />
+                : <ShieldOff size={13} aria-hidden />}
+            <span>{t(isRunnerFallback ? 'wb.html.scriptsFallback' : (allowScripts ? 'docs.html.scriptsOn' : 'docs.html.scriptsOff'))}</span>
           </button>
         )}
         <span className="grow" />
@@ -464,6 +494,18 @@ export const HtmlViewer = memo(function HtmlViewer({
           </button>
         </div>
         {extraActions}
+        {onRevealInOs && (!revealInFullscreenOnly || fullscreen) && (
+          <button
+            type="button"
+            className="orca-icon-btn"
+            data-testid="html-reveal-btn"
+            onClick={onRevealInOs}
+            title={revealHint || revealLabel || t('wb.reveal.macos')}
+            aria-label={revealLabel || t('wb.reveal.macos')}
+          >
+            <FolderOpen size={13} aria-hidden />
+          </button>
+        )}
         <button
           type="button"
           className="orca-icon-btn"
@@ -479,6 +521,12 @@ export const HtmlViewer = memo(function HtmlViewer({
         <div className="orca-html-diag" role="status" data-testid="html-preview-diagnostic">
           <AlertTriangle size={13} className="orca-html-diag-ic" aria-hidden />
           <span className="orca-html-diag-msg">{diagnosticSummary}</span>
+          {isRunnerFallback && (
+            <button type="button" className="orca-html-diag-btn" data-testid="html-runner-retry" onClick={retryRunner}>
+              <RotateCw size={12} aria-hidden />
+              <span>{t('wb.html.retryRunner')}</span>
+            </button>
+          )}
           {onShowSource && (
             <button type="button" className="orca-html-diag-btn" onClick={onShowSource}>
               <Code2 size={12} aria-hidden />
@@ -503,6 +551,7 @@ export const HtmlViewer = memo(function HtmlViewer({
             title={title}
             allowScripts={allowScripts}
             zoom={zoom}
+            retryNonce={retryNonce}
             onDiagnostic={handleDiagnostic}
             className="orca-html-frame"
           />

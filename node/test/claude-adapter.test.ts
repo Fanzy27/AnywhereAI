@@ -76,7 +76,8 @@ test('claude adapter: idle reclaim ends the process; blocked while a request is 
   s.onEvent((e) => evs.push(e))
   await s.prompt('55555555-5555-4555-8555-555555555555', 'hi')
   await waitFor(() => s.state() === 'closed', 3000)
-  await waitFor(() => evs.some((e) => e.kind === 'exited'), 3000) // exit event follows the SIGTERM asynchronously
+  await new Promise((r) => setTimeout(r, 150))
+  assert.equal(evs.some((e) => e.kind === 'exited'), false, 'intentional idle reclaim closes cleanly without emitting a spurious exited(signal SIGTERM) event')
   // pending approval blocks reclaim
   const s2 = await a.open({ sessionId: 's5', cwd: cwd() })
   s2.onEvent((e) => evs.push(e))

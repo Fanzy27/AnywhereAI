@@ -85,8 +85,8 @@ export const ANYWHERE_SOURCES_MANIFEST: PluginManifest = {
   pluginApiVersion: '1.0',
   displayName: { zh: '信息源与监控提取', en: 'Information Sources & Monitor' },
   description: {
-    zh: '接入邮件、飞书、Slack、Discord、Telegram、本地桥接与开放摄入 API，并由信息源Bot 自动切窗提取候选待办与知识更新。',
-    en: 'Cloud & local source connectors, open ingest APIs, and the built-in Monitor Bot that windows incoming streams into structured candidates.',
+    zh: '接入邮件、飞书、Slack、Discord、Telegram、本地桥接与开放摄入 API，并由信息源监控助手自动切窗提取候选待办与知识更新。',
+    en: 'Cloud & local source connectors, open ingest APIs, and the built-in Monitor Assistant that windows incoming streams into structured candidates.',
   },
   author: { name: 'AnywhereAI' },
   license: 'Apache-2.0',
@@ -95,6 +95,41 @@ export const ANYWHERE_SOURCES_MANIFEST: PluginManifest = {
     builtin: true,
     recommended: true,
     category: 'integration',
+  },
+  presentation: {
+    tagline: {
+      zh: '接入邮件、飞书、Slack 与 Webhook，让助手替你盯重要消息',
+      en: 'Connect email, Feishu, Slack & webhooks so AI tracks important updates for you',
+    },
+    overview: {
+      zh: '把散落在邮箱、飞书群、Slack、Telegram 或自定义 Webhook 里的信息流安全接入平台，由只读监控助手自动提炼值得关注的待办与动态，减少高频刷消息的焦虑。',
+      en: 'Safely connect email, Feishu, Slack, Discord, Telegram, or custom webhooks. A strictly read-only Monitor Bot filters noise and extracts actionable updates and todos.',
+    },
+    accentColor: '#0284c7',
+    highlights: [
+      {
+        title: { zh: '主流渠道开箱即连', en: 'Connect Major Channels' },
+        description: { zh: '支持 Gmail、Outlook、IMAP、飞书、Slack、Discord 与 Webhook', en: 'Works with Gmail, Outlook, read-only IMAP, Feishu, Slack, Discord & webhooks' },
+      },
+      {
+        title: { zh: '只读监控员助手', en: 'Read-Only Monitor Bot' },
+        description: { zh: '严格只读权限过滤噪音，绝不擅自向外发消息', en: 'Operates strictly read-only to surface key items without sending external replies' },
+      },
+      {
+        title: { zh: '快捷设置浮层直达', en: 'Quick Settings Shortcut' },
+        description: { zh: '在左下角设置浮层即可查看连接入口并直达配置', en: 'Reach source health and settings straight from the Quick Settings popover' },
+      },
+    ],
+    preview: {
+      title: { zh: '已连接信息源', en: 'Connected Sources' },
+      lines: [
+        { zh: '● 动态订阅流 (Webhook) · 同步正常', en: '● Updates Feed (Webhook) · Syncing normally' },
+        { zh: '● 工作邮箱 (只读监控) · 自动提炼关键待办', en: '● Work Inbox (Read-only) · Extracting key action items' },
+      ],
+    },
+  },
+  dependencies: {
+    recommended: ['anywhere.inbox', 'anywhere.reports'],
   },
   engines: {
     anywhereai: '>=0.2.0-0',
@@ -160,6 +195,32 @@ export const ANYWHERE_SOURCES_MANIFEST: PluginManifest = {
           title: { zh: '信息源提取配额', en: 'Source Extraction Policies' },
           icon: 'shield-check',
           mode: 'custom-view',
+        },
+      ],
+      settingsWorkbench: {
+        defaultPageId: 'channels',
+        pages: [
+          {
+            id: 'channels',
+            title: { zh: '信息源连接与监控', en: 'Source Channels & Monitor' },
+            subtitle: { zh: '管理已接入频道、实时消息流水与凭据检测', en: 'Manage connected channels, live event stream, and credentials' },
+            icon: 'radio',
+            order: 10,
+            mode: 'builtin-view',
+            builtinViewKey: 'sources-workbench',
+          },
+        ],
+      },
+      quickSettings: [
+        {
+          id: 'sources',
+          title: { zh: '信息源', en: 'Sources' },
+          subtitle: { zh: '连接与监控', en: 'Connectors' },
+          icon: 'radio',
+          accentColor: '#0284c7',
+          kind: 'tile',
+          order: 20,
+          targetSection: 'plugin:anywhere.sources',
         },
       ],
       mobileWidgets: [

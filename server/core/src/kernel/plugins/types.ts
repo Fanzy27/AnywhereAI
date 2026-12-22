@@ -9,6 +9,7 @@ import {
   ProtocolError,
   ReplacesCoreTabSchema,
   SUPPORTED_PLUGIN_API_VERSIONS,
+  isSafeSduiApiPath,
   isValidSemverRangeSyntax,
   validateDraftSessionOption,
   validateLinkSchemeContribution,
@@ -72,6 +73,7 @@ export const DEFAULT_PLUGIN_TOOL_MAX_RESULT_BYTES = 8_192
 export const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{2,80}$/
 export const PLUGIN_SLUG_RE = /^[a-z0-9]{2,16}$/
 export const PLUGIN_TOOL_NAME_RE = /^[a-z][a-z0-9_]{0,50}$/
+export const RESERVED_SETTINGS_WORKBENCH_PAGE_IDS: ReadonlySet<string> = new Set(['manage', 'more-preferences'])
 
 export type PluginPermission =
   | 'storage:kv'
@@ -135,6 +137,8 @@ export interface PluginToolContribution {
   tier: 'none' | 'read' | 'act'
   taintPolicy?: 'strict_confirm' | 'safe_scoped_sink'
   taintScope?: SafeScopedSinkPolicy
+  /** When true, AI MCP `tools/call` ALWAYS requires an explicit verified human approval decision (even in untainted sessions). */
+  requiresHumanApproval?: boolean
   stewardControlPlane?: boolean
   idempotent?: boolean
   maxResultBytes?: number
@@ -202,6 +206,74 @@ export interface PluginUiSettingsSectionContribution {
   mode: 'auto-schema' | 'custom-view'
 }
 
+export interface PluginQuickSettingContribution {
+  id: string
+  title: LocalizedText
+  subtitle?: LocalizedText
+  icon: string
+  accentColor?: string
+  kind: 'tile' | 'row' | 'toggle'
+  order?: number
+  targetSection?: string
+  configToggleKey?: string
+}
+
+export interface PluginSettingsSubPage {
+  id: string
+  group?: string
+  groupLabel?: LocalizedText
+  title: LocalizedText
+  subtitle?: LocalizedText
+  icon?: string
+  order?: number
+  mode: 'schema-subset' | 'sdui' | 'builtin-view'
+  schemaKeys?: string[]
+  sdui?: SduiViewSpec
+  builtinViewKey?: string
+}
+
+export interface PluginSettingsDynamicListSource {
+  id: string
+  sectionLabel: LocalizedText
+  listEndpoint: string
+  detailSduiEndpoint: string
+  createAction?: {
+    label: LocalizedText
+    icon?: string
+    sduiEndpoint: string
+  }
+}
+
+export interface PluginSettingsWorkbenchSpec {
+  defaultPageId?: string
+  sidebarHeaderCard?: SduiViewSpec
+  pages: PluginSettingsSubPage[]
+  dynamicLists?: PluginSettingsDynamicListSource[]
+}
+
+export interface PluginStoreHighlight {
+  title: LocalizedText
+  description: LocalizedText
+}
+
+export interface PluginStorePreview {
+  title: LocalizedText
+  lines: LocalizedText[]
+}
+
+export interface PluginStorePresentation {
+  tagline?: LocalizedText
+  overview?: LocalizedText
+  accentColor?: string
+  highlights?: PluginStoreHighlight[]
+  preview?: PluginStorePreview
+}
+
+export interface PluginDependencies {
+  required?: string[]
+  recommended?: string[]
+}
+
 export interface PluginUiInspectorTabContribution {
   id: string
   title: LocalizedText
@@ -237,6 +309,8 @@ export interface PluginUiContributions {
   linkSchemes?: LinkSchemeContribution[]
   starterPrompts?: StarterPromptContribution[]
   settingsSections?: Array<PluginUiSettingsSectionContribution & { sdui?: SduiViewSpec }>
+  settingsWorkbench?: PluginSettingsWorkbenchSpec
+  quickSettings?: PluginQuickSettingContribution[]
   homeWidgets?: Array<{
     id: string
     title: LocalizedText
@@ -319,6 +393,10 @@ export interface PluginManifest {
     optional?: CapabilityRequirement[]
     conflicts?: string[]
   }
+  /** Consumer-facing store presentation metadata (tagline, overview, highlights, visual preview). */
+  presentation?: PluginStorePresentation
+  /** Explicit plugin-to-plugin required & recommended dependencies (supplements capability declarations). */
+  dependencies?: PluginDependencies
   /** Symmetric portable plugin data migration contract (`export` / `import` / `fullResyncMethod`). */
   migration?: PluginMigrationContract
   contributes: PluginContributions
@@ -428,6 +506,8 @@ export interface BuiltinPluginRegistration {
   /** Post-commit lifecycle hooks (safe for starting/stopping background pollers or sidecars outside PG tx). */
   onAfterEnable?: () => Promise<void> | void
   onAfterDisable?: () => Promise<void> | void
+  /** Optional hook invoked after `PluginManager.updateConfig()` persists a config change. */
+  onConfigUpdated?: (config: Record<string, unknown>, patch: Record<string, unknown>) => Promise<void> | void
   onUninstall?: (opts: { mode: 'keep_data' | 'purge'; tx: Tx }) => Promise<void> | void
   purge?: (tx: Tx) => Promise<void> | void
   /** Post-commit purge hook for removing external on-disk blobs only after the DB purge tx commits. */
@@ -638,6 +718,90 @@ export function validatePluginManifest(
       pluginId: manifest.id,
     })
   }
+  const isValidLocalizedText = (val: unknown, maxLen = 1000): boolean => {
+    if (typeof val === 'string') return val.trim().length > 0 && val.length <= maxLen
+    if (!val || typeof val !== 'object' || Array.isArray(val)) return false
+    const rec = val as Record<string, unknown>
+    const zh = rec['zh']
+    const en = rec['en']
+    if (typeof zh !== 'string' || typeof en !== 'string') return false
+    return zh.trim().length > 0 && en.trim().length > 0 && zh.length <= maxLen && en.length <= maxLen
+  }
+  if (manifest.dependencies !== undefined) {
+    const deps = manifest.dependencies
+    if (!deps || typeof deps !== 'object' || Array.isArray(deps)) {
+      throw new ProtocolError('E_VALIDATION', `invalid dependencies in plugin "${manifest.id}"`, { pluginId: manifest.id })
+    }
+    for (const key of ['required', 'recommended'] as const) {
+      const arr = deps[key]
+      if (arr === undefined) continue
+      if (!Array.isArray(arr) || arr.length > 16) {
+        throw new ProtocolError('E_VALIDATION', `dependencies.${key} in plugin "${manifest.id}" must be an array of <= 16 plugin IDs`, {
+          pluginId: manifest.id,
+        })
+      }
+      const seenDeps = new Set<string>()
+      for (const depId of arr) {
+        if (typeof depId !== 'string' || !PLUGIN_ID_RE.test(depId) || depId === manifest.id || depId.includes('..')) {
+          throw new ProtocolError('E_VALIDATION', `invalid dependency "${String(depId)}" in plugin "${manifest.id}"`, {
+            pluginId: manifest.id,
+          })
+        }
+        if (seenDeps.has(depId)) {
+          throw new ProtocolError('E_VALIDATION', `duplicate dependency "${depId}" in dependencies.${key} of plugin "${manifest.id}"`, {
+            pluginId: manifest.id,
+          })
+        }
+        seenDeps.add(depId)
+      }
+    }
+  }
+  if (manifest.presentation !== undefined) {
+    const pres = manifest.presentation
+    if (!pres || typeof pres !== 'object' || Array.isArray(pres)) {
+      throw new ProtocolError('E_VALIDATION', `invalid presentation in plugin "${manifest.id}"`, { pluginId: manifest.id })
+    }
+    if (pres.tagline !== undefined && !isValidLocalizedText(pres.tagline, 300)) {
+      throw new ProtocolError('E_VALIDATION', `invalid presentation.tagline in plugin "${manifest.id}"`, { pluginId: manifest.id })
+    }
+    if (pres.overview !== undefined && !isValidLocalizedText(pres.overview, 2000)) {
+      throw new ProtocolError('E_VALIDATION', `invalid presentation.overview in plugin "${manifest.id}"`, { pluginId: manifest.id })
+    }
+    if (pres.accentColor !== undefined && (typeof pres.accentColor !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(pres.accentColor))) {
+      throw new ProtocolError('E_VALIDATION', `invalid presentation.accentColor in plugin "${manifest.id}"`, {
+        pluginId: manifest.id,
+      })
+    }
+    if (pres.highlights !== undefined) {
+      if (!Array.isArray(pres.highlights) || pres.highlights.length > 12) {
+        throw new ProtocolError('E_VALIDATION', `presentation.highlights in plugin "${manifest.id}" must be an array of <= 12 items`, {
+          pluginId: manifest.id,
+        })
+      }
+      for (const hl of pres.highlights) {
+        if (!hl || typeof hl !== 'object' || Array.isArray(hl) || !isValidLocalizedText(hl.title, 160) || !isValidLocalizedText(hl.description, 400)) {
+          throw new ProtocolError('E_VALIDATION', `invalid presentation.highlights entry in plugin "${manifest.id}"`, {
+            pluginId: manifest.id,
+          })
+        }
+      }
+    }
+    if (pres.preview !== undefined) {
+      const pv = pres.preview
+      if (!pv || typeof pv !== 'object' || Array.isArray(pv) || !isValidLocalizedText(pv.title, 200) || !Array.isArray(pv.lines) || pv.lines.length > 20) {
+        throw new ProtocolError('E_VALIDATION', `invalid presentation.preview in plugin "${manifest.id}"`, {
+          pluginId: manifest.id,
+        })
+      }
+      for (const line of pv.lines) {
+        if (!isValidLocalizedText(line, 400)) {
+          throw new ProtocolError('E_VALIDATION', `invalid presentation.preview.lines entry in plugin "${manifest.id}"`, {
+            pluginId: manifest.id,
+          })
+        }
+      }
+    }
+  }
   if (manifest.migration !== undefined) {
     const migRes = validatePluginMigrationContract(manifest.migration)
     if (!migRes.ok) {
@@ -699,7 +863,7 @@ export function validatePluginManifest(
   // Validate any declared SDUI/v1 trees strictly against the closed 16-primitive schema.
   const ui = manifest.contributes.ui
   if (ui) {
-    const navRes = validatePluginNavItems(ui.navItems, { isOfficial: trustTier === 'official' })
+    const navRes = validatePluginNavItems(ui.navItems, { isOfficial: trustTier === 'official', slug: manifest.slug })
     if (!navRes.ok) {
       throw new ProtocolError('E_VALIDATION', `invalid navItems in plugin "${manifest.id}": ${navRes.issues.join('; ')}`, {
         pluginId: manifest.id,
@@ -768,6 +932,193 @@ export function validatePluginManifest(
       }
     }
     for (const sec of ui.settingsSections ?? []) checkSdui(`settingsSections:${sec.id}`, sec.sdui)
+    if (ui.settingsWorkbench !== undefined) {
+      const wb = ui.settingsWorkbench
+      const forbiddenKeys = new Set(['__proto__', 'constructor', 'prototype'])
+      const isSafeRelEndpoint = (ep: unknown): ep is string =>
+        typeof ep === 'string'
+        && ep.length > 0
+        && ep.length <= 160
+        && !/\s/.test(ep)
+        && isSafeSduiApiPath(ep)
+      if (!wb || typeof wb !== 'object' || Array.isArray(wb) || !Array.isArray(wb.pages) || wb.pages.length === 0 || wb.pages.length > 16) {
+        throw new ProtocolError('E_VALIDATION', `plugin "${manifest.id}" settingsWorkbench.pages must be an array of 1..16 entries`, {
+          pluginId: manifest.id,
+        })
+      }
+      if (wb.sidebarHeaderCard !== undefined) checkSdui('settingsWorkbench.sidebarHeaderCard', wb.sidebarHeaderCard)
+      const seenPages = new Set<string>()
+      for (const page of wb.pages) {
+        if (
+          !page
+          || typeof page !== 'object'
+          || Array.isArray(page)
+          || typeof page.id !== 'string'
+          || !/^[a-z0-9][a-z0-9._-]{0,48}$/i.test(page.id)
+          || !isValidLocalizedText(page.title, 120)
+          || (page.subtitle !== undefined && !isValidLocalizedText(page.subtitle, 240))
+          || (page.groupLabel !== undefined && !isValidLocalizedText(page.groupLabel, 120))
+          || (page.icon !== undefined && (typeof page.icon !== 'string' || !page.icon.trim() || page.icon.length > 48))
+          || !['schema-subset', 'sdui', 'builtin-view'].includes(page.mode)
+        ) {
+          throw new ProtocolError('E_VALIDATION', `invalid settingsWorkbench page in plugin "${manifest.id}"`, {
+            pluginId: manifest.id,
+          })
+        }
+        const lowerPageId = page.id.toLowerCase()
+        if (RESERVED_SETTINGS_WORKBENCH_PAGE_IDS.has(lowerPageId) || lowerPageId.startsWith('dyn:') || lowerPageId.startsWith('dyn-new:')) {
+          throw new ProtocolError('E_VALIDATION', `reserved settingsWorkbench page id "${page.id}" in plugin "${manifest.id}"`, {
+            pluginId: manifest.id,
+          })
+        }
+        if (seenPages.has(lowerPageId)) {
+          throw new ProtocolError('E_VALIDATION', `duplicate settingsWorkbench page id "${page.id}" in plugin "${manifest.id}"`, {
+            pluginId: manifest.id,
+          })
+        }
+        seenPages.add(lowerPageId)
+        if (page.mode === 'builtin-view' && trustTier !== 'official') {
+          throw new ProtocolError('E_FORBIDDEN', `non-official plugin "${manifest.id}" may not use settingsWorkbench mode "builtin-view"`, {
+            pluginId: manifest.id,
+          })
+        }
+        if (page.mode === 'builtin-view' && (typeof page.builtinViewKey !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,64}$/i.test(page.builtinViewKey))) {
+          throw new ProtocolError('E_VALIDATION', `invalid builtinViewKey on settingsWorkbench page "${page.id}" in plugin "${manifest.id}"`, {
+            pluginId: manifest.id,
+          })
+        }
+        if (page.mode === 'sdui') {
+          if (!page.sdui) {
+            throw new ProtocolError('E_VALIDATION', `settingsWorkbench page "${page.id}" with mode "sdui" must provide sdui spec`, {
+              pluginId: manifest.id,
+            })
+          }
+          checkSdui(`settingsWorkbench.pages:${page.id}`, page.sdui)
+        }
+        if (page.schemaKeys !== undefined) {
+          if (!Array.isArray(page.schemaKeys) || page.schemaKeys.length > 32) {
+            throw new ProtocolError('E_VALIDATION', `invalid schemaKeys on settingsWorkbench page "${page.id}" in plugin "${manifest.id}"`, {
+              pluginId: manifest.id,
+            })
+          }
+          for (const k of page.schemaKeys) {
+            if (typeof k !== 'string' || !/^[a-zA-Z0-9_.-]{1,64}$/.test(k) || forbiddenKeys.has(k)) {
+              throw new ProtocolError('E_VALIDATION', `invalid schemaKey "${String(k)}" in settingsWorkbench page "${page.id}"`, {
+                pluginId: manifest.id,
+              })
+            }
+          }
+        }
+      }
+      if (wb.defaultPageId !== undefined && (typeof wb.defaultPageId !== 'string' || !seenPages.has(wb.defaultPageId.toLowerCase()))) {
+        throw new ProtocolError('E_VALIDATION', `settingsWorkbench.defaultPageId "${String(wb.defaultPageId)}" must reference a declared page in plugin "${manifest.id}"`, {
+          pluginId: manifest.id,
+        })
+      }
+      if (wb.dynamicLists !== undefined) {
+        if (!Array.isArray(wb.dynamicLists) || wb.dynamicLists.length > 4) {
+          throw new ProtocolError('E_VALIDATION', `settingsWorkbench.dynamicLists in plugin "${manifest.id}" must have at most 4 entries`, {
+            pluginId: manifest.id,
+          })
+        }
+        const seenLists = new Set<string>()
+        for (const dl of wb.dynamicLists) {
+          if (
+            !dl
+            || typeof dl !== 'object'
+            || Array.isArray(dl)
+            || typeof dl.id !== 'string'
+            || !/^[a-z0-9][a-z0-9._-]{0,48}$/i.test(dl.id)
+            || !isValidLocalizedText(dl.sectionLabel, 120)
+            || !isSafeRelEndpoint(dl.listEndpoint)
+            || !isSafeRelEndpoint(dl.detailSduiEndpoint)
+          ) {
+            throw new ProtocolError('E_VALIDATION', `invalid settingsWorkbench dynamicList entry in plugin "${manifest.id}"`, {
+              pluginId: manifest.id,
+            })
+          }
+          if (seenLists.has(dl.id)) {
+            throw new ProtocolError('E_VALIDATION', `duplicate settingsWorkbench dynamicList id "${dl.id}" in plugin "${manifest.id}"`, {
+              pluginId: manifest.id,
+            })
+          }
+          seenLists.add(dl.id)
+          if (dl.createAction !== undefined) {
+            if (
+              !dl.createAction
+              || typeof dl.createAction !== 'object'
+              || !isValidLocalizedText(dl.createAction.label, 80)
+              || !isSafeRelEndpoint(dl.createAction.sduiEndpoint)
+            ) {
+              throw new ProtocolError('E_VALIDATION', `invalid createAction on dynamicList "${dl.id}" in plugin "${manifest.id}"`, {
+                pluginId: manifest.id,
+              })
+            }
+          }
+        }
+      }
+    }
+    if (ui.quickSettings !== undefined) {
+      if (!Array.isArray(ui.quickSettings) || ui.quickSettings.length > 4) {
+        throw new ProtocolError('E_VALIDATION', `plugin "${manifest.id}" quickSettings must be an array of at most 4 entries`, {
+          pluginId: manifest.id,
+        })
+      }
+      const seenQs = new Set<string>()
+      const forbiddenConfigKeys = new Set(['__proto__', 'constructor', 'prototype'])
+      for (const qs of ui.quickSettings) {
+        if (
+          !qs
+          || typeof qs !== 'object'
+          || Array.isArray(qs)
+          || typeof qs.id !== 'string'
+          || !/^[a-z0-9][a-z0-9._-]{0,48}$/i.test(qs.id)
+          || !['tile', 'row', 'toggle'].includes(qs.kind)
+          || !isValidLocalizedText(qs.title, 120)
+          || (qs.subtitle !== undefined && !isValidLocalizedText(qs.subtitle, 200))
+          || typeof qs.icon !== 'string'
+          || !qs.icon.trim()
+          || qs.icon.length > 48
+        ) {
+          throw new ProtocolError('E_VALIDATION', `invalid quickSettings entry in plugin "${manifest.id}"`, {
+            pluginId: manifest.id,
+          })
+        }
+        if (seenQs.has(qs.id)) {
+          throw new ProtocolError('E_VALIDATION', `duplicate quickSettings id "${qs.id}" in plugin "${manifest.id}"`, {
+            pluginId: manifest.id,
+          })
+        }
+        seenQs.add(qs.id)
+        if (qs.order !== undefined && (typeof qs.order !== 'number' || !Number.isFinite(qs.order))) {
+          throw new ProtocolError('E_VALIDATION', `invalid quickSettings order in plugin "${manifest.id}"`, {
+            pluginId: manifest.id,
+          })
+        }
+        if (qs.accentColor !== undefined && (typeof qs.accentColor !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(qs.accentColor))) {
+          throw new ProtocolError('E_VALIDATION', `invalid quickSettings accentColor in plugin "${manifest.id}"`, {
+            pluginId: manifest.id,
+          })
+        }
+        if (qs.targetSection !== undefined && (typeof qs.targetSection !== 'string' || !/^[a-z0-9][a-z0-9.:_-]{0,96}$/i.test(qs.targetSection))) {
+          throw new ProtocolError('E_VALIDATION', `invalid quickSettings targetSection in plugin "${manifest.id}"`, {
+            pluginId: manifest.id,
+          })
+        }
+        if (
+          qs.configToggleKey !== undefined
+          && (
+            typeof qs.configToggleKey !== 'string'
+            || !/^[a-zA-Z0-9_.-]{1,64}$/.test(qs.configToggleKey)
+            || forbiddenConfigKeys.has(qs.configToggleKey)
+          )
+        ) {
+          throw new ProtocolError('E_VALIDATION', `invalid quickSettings configToggleKey in plugin "${manifest.id}"`, {
+            pluginId: manifest.id,
+          })
+        }
+      }
+    }
     for (const w of ui.homeWidgets ?? []) checkSdui(`homeWidgets:${w.id}`, w.sdui)
     for (const opt of ui.draftSessionOptions ?? []) {
       const res = validateDraftSessionOption(opt)

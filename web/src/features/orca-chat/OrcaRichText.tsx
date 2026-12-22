@@ -8,11 +8,17 @@ import { useT } from '../../lib/i18n'
 import { usePluginEnabled } from '../../kernel/uiRegistry'
 import { encodeInternalMarkdownLinks, linkifyDocRefs } from '../chat/wikilinks'
 import { normalizeMarkdownFileLinks } from '../chat/fileLinks'
-import { normalizeMarkdownBareUrls } from '../chat/urlLinks'
+import { normalizeMarkdownBareUrls, normalizeMarkdownPluginLinks } from '../chat/urlLinks'
 import { IncrementalMarkdownBlocks } from '../chat/engine/markdownBlocks'
 
 function normalizeMarkdownChunk(chunk: string, docsEnabled = true): string {
-  return normalizeMarkdownBareUrls(normalizeMarkdownFileLinks(encodeInternalMarkdownLinks(linkifyDocRefs(chunk, { docsEnabled }), { docsEnabled })))
+  return normalizeMarkdownPluginLinks(
+    normalizeMarkdownBareUrls(
+      normalizeMarkdownFileLinks(
+        encodeInternalMarkdownLinks(linkifyDocRefs(chunk, { docsEnabled }), { docsEnabled }),
+      ),
+    ),
+  )
 }
 
 const MemoMarkdownBlock = memo(function MemoMarkdownBlock({

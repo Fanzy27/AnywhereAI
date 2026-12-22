@@ -241,7 +241,7 @@ test('file preview omits provenance pills (由你打开 / Opened by you) and pre
   // Issue 2: Shell/App preserve Chat route param on top-level return, mobile Chat reuses OrcaFilePreviewPane, and useInspector keys panel storage by stableHubKey.
   assert.ok(appSrc.includes('lastParamByPageRef.current.chat'), 'App remembers last Chat route param across page switches')
   assert.ok(shellSrc.includes('onSelectPage'), 'Shell routes top-level nav through onSelectPage')
-  assert.ok(chatSrc.includes('<OrcaFilePreviewPane store={inspector} file={modalActiveFile} hideBack />'), 'Mobile Chat reuses OrcaFilePreviewPane')
+  assert.match(chatSrc, /<OrcaFilePreviewPane[\s\S]*?store=\{inspector\}[\s\S]*?file=\{modalActiveFile\}[\s\S]*?hideBack\b/, 'Mobile Chat reuses OrcaFilePreviewPane')
   assert.ok(hookSrc.includes('stableHubKey(hub)'), 'useInspector keys persistent storage by stableHubKey')
 
   // Per-session UI state (Explorer, view mode, subagent, diffs, browser tabs, mobile modal) stays isolated & survives simulated reload.

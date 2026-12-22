@@ -2181,15 +2181,27 @@ export class BotRegistryService {
     return fullState
   }
 
-  /** Clear a Bot's open circuit breaker (called on one-click fallback, executor switch, or explicit operator reset). */
-  async clearCircuitBreaker(botId: string): Promise<void> {
+  /**
+   * Clear a Bot's open circuit breaker atomically.
+   * Returns `true` only when this call transitioned an open breaker to `healthy` (suppressing duplicate notices/SSE on races).
+   */
+  async clearCircuitBreaker(botId: string): Promise<boolean> {
     const now = this.now()
-    await this.db.query(
-      `UPDATE bots SET runtime_health = 'healthy', circuit_breaker = NULL, version = version + 1, updated_at = $2 WHERE id = $1`,
+    const r = await this.db.query<{ id: string }>(
+      `UPDATE bots
+          SET runtime_health = 'healthy',
+              circuit_breaker = NULL,
+              version = version + 1,
+              updated_at = $2
+        WHERE id = $1
+          AND (runtime_health = 'circuit_open' OR circuit_breaker IS NOT NULL)
+        RETURNING id`,
       [botId, now],
     )
+    if ((r.rowCount ?? 0) === 0) return false
     this.hub.fanout.publishGlobal({ type: 'bot_circuit_breaker', botId, open: false, at: now })
     this.hub.fanout.publishGlobal({ type: 'bot_registry_updated', botId, at: now })
+    return true
   }
 
   /**

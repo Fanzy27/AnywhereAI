@@ -42,6 +42,7 @@ export interface FrozenPluginToolEntry {
   tier: 'none' | 'read' | 'act'
   taintPolicy: 'strict_confirm' | 'safe_scoped_sink'
   taintScope?: SafeScopedSinkPolicy | undefined
+  requiresHumanApproval?: boolean | undefined
   executor?: PluginToolContribution['executor'] | undefined
   maxResultBytes?: number | undefined
   schemaTokens: number
@@ -429,6 +430,7 @@ export class ToolEpochService {
         tier: item.tool.tier,
         taintPolicy: item.tool.taintPolicy ?? 'strict_confirm',
         ...(item.tool.taintScope ? { taintScope: item.tool.taintScope } : {}),
+        ...(item.tool.requiresHumanApproval === true ? { requiresHumanApproval: true } : {}),
         ...(item.tool.executor ? { executor: item.tool.executor } : {}),
         ...(item.tool.maxResultBytes !== undefined ? { maxResultBytes: item.tool.maxResultBytes } : {}),
         schemaTokens,

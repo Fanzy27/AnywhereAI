@@ -224,5 +224,65 @@ describe('@anywhereai/plugin-sdk', () => {
       }),
       /invalid draftSessionOptions/,
     )
+
+    // `requiresHumanApproval: true` is valid on `strict_confirm` `act` tools and forbidden on `safe_scoped_sink`
+    const okConfirm = definePlugin({
+      manifest: {
+        id: 'community.strict-push',
+        slug: 'strictpush',
+        version: '0.1.0',
+        pluginApiVersion: '0.2-beta',
+        displayName: 'Strict Push',
+        description: 'Strict confirm test',
+        author: { name: 'Test' },
+        license: 'MIT',
+        runtime: { core: { kind: 'none' } },
+        permissions: [{ kind: 'device:verbs', verbs: ['git.push'] }],
+        contributes: {
+          tools: [
+            defineTool({
+              name: 'push_branch',
+              description: 'Push branch with human confirmation',
+              inputSchema: { type: 'object' },
+              tier: 'act',
+              taintPolicy: 'strict_confirm',
+              requiresHumanApproval: true,
+              recommendedTargets: { scopes: ['workspace_sessions'] },
+            }),
+          ],
+        },
+      },
+    })
+    assert.equal(okConfirm.manifest.contributes?.tools?.[0]?.requiresHumanApproval, true)
+
+    assert.throws(
+      () => definePlugin({
+        manifest: {
+          id: 'community.bad-confirm',
+          slug: 'badconfirm',
+          version: '0.1.0',
+          pluginApiVersion: '0.2-beta',
+          displayName: 'Bad Confirm',
+          description: 'Conflicting taintPolicy and requiresHumanApproval',
+          author: { name: 'Test' },
+          license: 'MIT',
+          runtime: { core: { kind: 'none' } },
+          permissions: [],
+          contributes: {
+            tools: [{
+              name: 'bad_sink',
+              description: 'bad',
+              inputSchema: { type: 'object' },
+              tier: 'act',
+              taintPolicy: 'safe_scoped_sink',
+              taintScope: { boundary: 'bound_worktree' },
+              requiresHumanApproval: true,
+              recommendedTargets: { scopes: ['workspace_sessions'] },
+            }],
+          },
+        },
+      }),
+      /requiresHumanApproval=true must use taintPolicy="strict_confirm"/,
+    )
   })
 })

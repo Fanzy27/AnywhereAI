@@ -170,6 +170,10 @@ html { touch-action: manipulation; }
   background: var(--ph-canvas); border-bottom: .5px solid transparent;
   transition: background-color .2s, border-color .2s;
 }
+/* Pushed sub-pages with a back button (e.g. plugin detail / settings sub-page): keep center title strictly between back & right actions without overlap. */
+.app-phone > .topstrip.phone-bar:has(.phone-back) {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+}
 /* Narrow desktop Electron window (<720px): keep macOS traffic lights & Win/Linux caption buttons clear of phone chrome. */
 :root:is([data-chrome="hiddenInset"], [data-chrome="overlay"]):not([data-fullscreen="on"]) .app-phone > .topstrip.phone-bar {
   padding-left: calc(max(var(--strip-inset-left, 0px), env(titlebar-area-x, 0px)) + 8px);
@@ -186,8 +190,9 @@ html { touch-action: manipulation; }
 .app-phone > .phone-bar.is-scrolled { background: var(--ph-frost); -webkit-backdrop-filter: blur(12px) saturate(140%); backdrop-filter: blur(12px) saturate(140%); border-bottom-color: var(--ph-hair); }
 .phone-bar-side { display: flex; align-items: center; gap: 0; min-width: 0; height: var(--ph-bar); }
 .phone-bar-side.is-end { justify-content: flex-end; }
-.phone-bar-title { min-width: 0; max-width: 62vw; display: flex; justify-content: center; }
-.app-phone .phone-bar .strip-title { font-size: 16px; font-weight: 400; letter-spacing: -.01em; opacity: 0; transform: translateY(4px); transition: opacity .18s, transform .18s; }
+.phone-bar-title { min-width: 0; max-width: 100%; overflow: hidden; display: flex; justify-content: center; }
+.app-phone .phone-bar .strip-title-slot { min-width: 0; max-width: 100%; overflow: hidden; display: flex; align-items: center; justify-content: center; }
+.app-phone .phone-bar .strip-title { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; font-weight: 400; letter-spacing: -.01em; opacity: 0; transform: translateY(4px); transition: opacity .18s, transform .18s; }
 .app-phone .phone-bar.show-title .strip-title { opacity: 1; transform: none; }
 .app-phone .phone-bar .strip-title-slot:not(:empty) + .strip-title { display: none; }
 .app-phone .phone-bar .strip-title-slot:empty { display: none; }

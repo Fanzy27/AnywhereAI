@@ -21,9 +21,10 @@ import { stripLocalAttachments } from '../attachments.ts'
 export function appendOarAttachmentNotes(text: string, attachments?: readonly LocalAttachment[]): string {
   let enriched = text
   for (const att of attachments ?? []) {
+    const effectivePath = att.normalizedLocalPath || att.localPath
     const kindLabel = att.mediaType ?? att.kind
-    const note = att.localPath
-      ? `[Attached file: ${att.name} (${kindLabel}) at ${att.localPath}]`
+    const note = effectivePath
+      ? `[Attached file: ${att.name} (${kindLabel}) at ${effectivePath}]`
       : `[Attached file: ${att.name} (${kindLabel})]`
     enriched = enriched ? `${enriched}\n${note}` : note
   }

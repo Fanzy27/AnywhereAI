@@ -331,6 +331,25 @@
   white-space: nowrap;
 }
 
+.tu-agent-badge-engine {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  opacity: 0.9;
+}
+
+.tu-agent-row.is-muted .tu-agent-name {
+  color: var(--text-2);
+}
+
+.tu-agent-total-zero {
+  color: var(--text-3);
+  font-weight: var(--fw-normal);
+}
+
+.tu-agent-status-warn {
+  color: var(--warn, #b45309);
+}
+
 .tu-agent-total {
   font-size: var(--fs-sm);
   font-weight: var(--fw-semi);

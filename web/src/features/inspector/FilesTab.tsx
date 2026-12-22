@@ -35,10 +35,12 @@ import {
 import { ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, RefreshCw, X } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
+import { useFileReveal } from '../../lib/fileReveal'
 import { browserAvailable } from '../../lib/browserNative'
 import { openDownloadedFile, revealDownloadedFile } from '../../lib/native'
 import { cx } from '../../ui'
 import { FileTypeIcon, FolderTypeIcon } from './fileIcons'
+import { FileContextMenu, type FileContextMenuState } from './FileContextMenu'
 import { baseName, type FileOpenRequest } from './model'
 import { openFileKey, type DirEntry, type InspectorStore, type OpenFile } from './useInspector'
 import {
@@ -256,21 +258,30 @@ interface FileTreeRowProps {
   status: 'A' | 'M' | undefined
   isCurrent: boolean
   newTabLabel: string
+  revealLabel: string
+  revealHint: string
   errorText: string | null
   measureRef?: Ref<HTMLDivElement>
   onActivate: (row: TreeRow, ev: MouseEvent) => void
   onOpenNewTab: (path: string) => void
+  onReveal: (path: string) => void
+  onContextMenu: (row: TreeRow, ev: MouseEvent) => void
   onHover: (row: TreeRow) => void
   onLeave: () => void
 }
 
 /** One Explorer row. Memoized with stable handlers so streaming store updates don't re-render every row. */
 const FileTreeRow = memo(function FileTreeRow({
-  row, index, status, isCurrent, newTabLabel, errorText, measureRef, onActivate, onOpenNewTab, onHover, onLeave,
+  row, index, status, isCurrent, newTabLabel, revealLabel, revealHint, errorText, measureRef, onActivate, onOpenNewTab, onReveal, onContextMenu, onHover, onLeave,
 }: FileTreeRowProps) {
   const isDir = row.kind === 'dir'
   return (
-    <div ref={measureRef} data-index={index} className={cx('orca-fe-row-wrap', isCurrent && 'is-current-row')}>
+    <div
+      ref={measureRef}
+      data-index={index}
+      className={cx('orca-fe-row-wrap', isCurrent && 'is-current-row')}
+      onContextMenu={(ev) => onContextMenu(row, ev)}
+    >
       <button
         type="button"
         role="treeitem"
@@ -305,17 +316,35 @@ const FileTreeRow = memo(function FileTreeRow({
           </span>
         )}
       </button>
-      {!isDir && (
+      <div className="aa-fe-row-actions">
         <button
           type="button"
-          className="aa-fe-row-newtab"
-          title={newTabLabel}
-          aria-label={newTabLabel}
-          onClick={() => onOpenNewTab(row.path)}
+          className="aa-fe-row-act"
+          data-testid="tree-row-reveal"
+          title={revealHint}
+          aria-label={revealLabel}
+          onClick={(ev) => {
+            ev.stopPropagation()
+            onReveal(row.path)
+          }}
         >
-          <ExternalLink size={11} aria-hidden />
+          <FolderOpen size={11} aria-hidden />
         </button>
-      )}
+        {!isDir && (
+          <button
+            type="button"
+            className="aa-fe-row-act"
+            title={newTabLabel}
+            aria-label={newTabLabel}
+            onClick={(ev) => {
+              ev.stopPropagation()
+              onOpenNewTab(row.path)
+            }}
+          >
+            <ExternalLink size={11} aria-hidden />
+          </button>
+        )}
+      </div>
       {errorText && (
         <div className="orca-fe-row-err" style={{ paddingLeft: `${(row.depth + 1) * 14 + 8}px` }}>
           {errorText}
@@ -397,12 +426,15 @@ function useFilePreviewController(store: InspectorStore, file: OpenFile | undefi
     file && (file.text || file.blobUrl || file.pdfBytes || file.pdfRange || file.tooLarge || effectiveKind === 'binary'),
   )
 
+  const storeRef = useRef(store)
+  storeRef.current = store
+
   const resolvePreviewTarget = useCallback(() => {
     if (!file) return undefined
-    const resolved = store.resolveFileTarget?.(file.deviceId)
+    const resolved = storeRef.current.resolveFileTarget?.(file.deviceId)
     if (resolved) return resolved.online ? resolved.target : undefined
     return file.deviceId ? ({ kind: 'device' as const, deviceId: file.deviceId }) : undefined
-  }, [file?.deviceId, store])
+  }, [file?.deviceId])
 
   const resolvedPreviewTarget = file && (effectiveKind === 'html' || effectiveKind === 'markdown')
     ? resolvePreviewTarget()
@@ -490,9 +522,30 @@ function useFilePreviewController(store: InspectorStore, file: OpenFile | undefi
 }
 
 /** Standalone Orca File Preview pane (used by mobile Chat & mobile Inbox overlay previews). */
-export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: InspectorStore; file: OpenFile; hideBack?: boolean }) {
+export function OrcaFilePreviewPane({
+  store,
+  file,
+  sessionDeviceId,
+  sessionId,
+  hideBack = false,
+}: {
+  store: InspectorStore
+  file: OpenFile
+  sessionDeviceId?: string
+  sessionId?: string
+  hideBack?: boolean
+}) {
   const t = useT()
   const ctrl = useFilePreviewController(store, file)
+  const effectiveDeviceId = file.deviceId ?? sessionDeviceId
+  const fileReveal = useFileReveal({
+    deviceId: effectiveDeviceId,
+    sessionId,
+    attachmentOnly: Boolean(file.attachmentId && !effectiveDeviceId),
+  })
+  const handleRevealCurrent = useCallback(() => {
+    void fileReveal.reveal(file.path)
+  }, [fileReveal, file.path])
 
   return (
     <div className="cx-file-view orca-fe-preview" data-path={file.path} data-device={file.deviceId || undefined} data-source={file.source}>
@@ -569,6 +622,16 @@ export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: 
           <button
             type="button"
             className="orca-icon-btn"
+            data-testid="files-preview-reveal-btn"
+            aria-label={fileReveal.label}
+            title={fileReveal.hint}
+            onClick={handleRevealCurrent}
+          >
+            <FolderOpen size={13} aria-hidden />
+          </button>
+          <button
+            type="button"
+            className="orca-icon-btn"
             aria-label={t('wb.preview.download')}
             title={t('wb.preview.download')}
             disabled={ctrl.downloadState.busy}
@@ -630,6 +693,9 @@ export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: 
               onDownload={() => { void ctrl.handleDownload() }}
               onRevealDownloaded={ctrl.downloadState.savedPath ? () => { void revealDownloadedFile(ctrl.downloadState.savedPath!) } : undefined}
               onOpenDownloaded={ctrl.downloadState.savedPath ? () => { void openDownloadedFile(ctrl.downloadState.savedPath!) } : undefined}
+              onRevealInOs={handleRevealCurrent}
+              revealLabel={fileReveal.label}
+              revealHint={fileReveal.hint}
               onOpenLinkedFile={(req) => store.openFile({
                 ...req,
                 ...(file.deviceId ? { deviceId: file.deviceId } : {}),
@@ -652,6 +718,7 @@ export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: 
 export interface FilesTabProps {
   store: InspectorStore
   cwd?: string
+  deviceId?: string
   sessionId: string
   visible: boolean
   /** Current navigation entry for this `files` tab (defaults to hub). */
@@ -672,6 +739,7 @@ export interface FilesTabProps {
 export function FilesTab({
   store,
   cwd,
+  deviceId,
   sessionId,
   visible,
   entry = { view: 'hub' },
@@ -701,6 +769,10 @@ export function FilesTab({
   const [deliveredOpen, setDeliveredOpen] = useState(() => initialExplorer?.deliveredOpen ?? true)
   const [collapseAllTick, setCollapseAllTick] = useState(0)
   const [isWidePane, setIsWidePane] = useState(false)
+  const [ctxMenu, setCtxMenu] = useState<FileContextMenuState | null>(null)
+  const fileReveal = useFileReveal({ deviceId, sessionId, baseDir: rootPath })
+  const fileRevealRef = useRef(fileReveal)
+  fileRevealRef.current = fileReveal
 
   const shellRef = useRef<HTMLDivElement>(null)
   const hubInputRef = useRef<HTMLInputElement>(null)
@@ -1053,6 +1125,163 @@ export function FilesTab({
     else triggerOpenFileRef.current({ path: row.path }, Boolean(ev.metaKey || ev.ctrlKey))
   }, [clearPrefetch, handleToggleDir])
   const onRowOpenNewTab = useCallback((path: string) => triggerOpenFileRef.current({ path }, true), [])
+  const onRowReveal = useCallback((path: string) => {
+    void fileRevealRef.current.reveal(path)
+  }, [])
+  const onRowContextMenu = useCallback((row: TreeRow, ev: MouseEvent) => {
+    ev.preventDefault()
+    ev.stopPropagation()
+    const isDir = row.kind === 'dir'
+    const curReveal = fileRevealRef.current
+    setCtxMenu({
+      x: ev.clientX,
+      y: ev.clientY,
+      items: isDir
+        ? [
+            {
+              id: 'toggle-dir',
+              label: t('wb.reveal.openDir'),
+              icon: <FolderOpen size={13} />,
+              onSelect: () => handleToggleDir(row.path),
+            },
+            {
+              id: 'set-root',
+              label: t('wb.reveal.setAsRoot'),
+              icon: <FolderSearch size={13} />,
+              onSelect: () => jumpToRoot(row.path),
+            },
+            {
+              id: 'reveal',
+              label: curReveal.label,
+              hint: curReveal.hint,
+              disabled: !curReveal.canRevealNative,
+              icon: <FolderOpen size={13} />,
+              separatorBefore: true,
+              onSelect: () => { void fileRevealRef.current.reveal(row.path) },
+            },
+            {
+              id: 'copy-path',
+              label: t('wb.reveal.fallbackCopy'),
+              icon: <Copy size={13} />,
+              onSelect: () => { void fileRevealRef.current.copyPath(row.path) },
+            },
+          ]
+        : [
+            {
+              id: 'open',
+              label: t('wb.reveal.openFile'),
+              icon: <Eye size={13} />,
+              onSelect: () => triggerOpenFileRef.current({ path: row.path }, false),
+            },
+            {
+              id: 'open-newtab',
+              label: t('wb.fe.openInNewTab'),
+              icon: <ExternalLink size={13} />,
+              onSelect: () => triggerOpenFileRef.current({ path: row.path }, true),
+            },
+            {
+              id: 'reveal',
+              label: curReveal.label,
+              hint: curReveal.hint,
+              disabled: !curReveal.canRevealNative,
+              icon: <FolderOpen size={13} />,
+              separatorBefore: true,
+              onSelect: () => { void fileRevealRef.current.reveal(row.path) },
+            },
+            {
+              id: 'copy-path',
+              label: t('wb.reveal.fallbackCopy'),
+              icon: <Copy size={13} />,
+              onSelect: () => { void fileRevealRef.current.copyPath(row.path) },
+            },
+          ],
+    })
+  }, [t, handleToggleDir, jumpToRoot])
+  const openHubItemMenu = useCallback((
+    item: { path: string; kind?: 'file' | 'dir'; presentedKey?: string; deviceId?: string; deviceName?: string; attachmentId?: string },
+    ev: MouseEvent,
+  ) => {
+    ev.preventDefault()
+    ev.stopPropagation()
+    const isDir = item.kind === 'dir'
+    const override = item.deviceId || item.attachmentId
+      ? { deviceId: item.deviceId, attachmentOnly: Boolean(item.attachmentId && !item.deviceId) }
+      : undefined
+    const itemReveal = fileRevealRef.current.capabilityFor(override)
+    setCtxMenu({
+      x: ev.clientX,
+      y: ev.clientY,
+      items: isDir
+        ? [
+            {
+              id: 'set-root',
+              label: t('wb.reveal.setAsRoot'),
+              icon: <FolderSearch size={13} />,
+              onSelect: () => { jumpToRoot(item.path); onToggleTree?.(true) },
+            },
+            {
+              id: 'reveal',
+              label: itemReveal.label,
+              hint: itemReveal.hint,
+              disabled: !itemReveal.canRevealNative,
+              icon: <FolderOpen size={13} />,
+              separatorBefore: true,
+              onSelect: () => { void fileRevealRef.current.reveal(item.path, override) },
+            },
+            {
+              id: 'copy-path',
+              label: t('wb.reveal.fallbackCopy'),
+              icon: <Copy size={13} />,
+              onSelect: () => { void fileRevealRef.current.copyPath(item.path) },
+            },
+          ]
+        : [
+            {
+              id: 'open',
+              label: t('wb.reveal.openFile'),
+              icon: <Eye size={13} />,
+              onSelect: () => {
+                if (item.presentedKey) triggerOpenPresented(item.presentedKey, false)
+                else triggerOpenFile({
+                  path: item.path,
+                  ...(item.deviceId ? { deviceId: item.deviceId } : {}),
+                  ...(item.deviceName ? { deviceName: item.deviceName } : {}),
+                  ...(item.attachmentId ? { attachmentId: item.attachmentId } : {}),
+                }, false)
+              },
+            },
+            {
+              id: 'open-newtab',
+              label: t('wb.fe.openInNewTab'),
+              icon: <ExternalLink size={13} />,
+              onSelect: () => {
+                if (item.presentedKey) triggerOpenPresented(item.presentedKey, true)
+                else triggerOpenFile({
+                  path: item.path,
+                  ...(item.deviceId ? { deviceId: item.deviceId } : {}),
+                  ...(item.deviceName ? { deviceName: item.deviceName } : {}),
+                  ...(item.attachmentId ? { attachmentId: item.attachmentId } : {}),
+                }, true)
+              },
+            },
+            {
+              id: 'reveal',
+              label: itemReveal.label,
+              hint: itemReveal.hint,
+              disabled: !itemReveal.canRevealNative,
+              icon: <FolderOpen size={13} />,
+              separatorBefore: true,
+              onSelect: () => { void fileRevealRef.current.reveal(item.path, override) },
+            },
+            {
+              id: 'copy-path',
+              label: t('wb.reveal.fallbackCopy'),
+              icon: <Copy size={13} />,
+              onSelect: () => { void fileRevealRef.current.copyPath(item.path) },
+            },
+          ],
+    })
+  }, [t, jumpToRoot, onToggleTree, triggerOpenPresented, triggerOpenFile])
   const newTabLabel = t('wb.fe.openInNewTab')
 
   // Virtualize long trees (a few hundred expanded entries made every keystroke/stream tick re-render them all).
@@ -1283,6 +1512,18 @@ export function FilesTab({
               <span className="orca-fe-root-name">{rootLabel}</span>
             </button>
             <div className="orca-pane-actions">
+              {rootPath && rootPath !== '.' && (
+                <button
+                  type="button"
+                  className="orca-icon-btn"
+                  data-testid="files-tree-reveal-root"
+                  title={fileReveal.hint}
+                  aria-label={fileReveal.label}
+                  onClick={() => { void fileReveal.reveal(rootPath) }}
+                >
+                  <FolderOpen size={13} aria-hidden />
+                </button>
+              )}
               <button
                 type="button"
                 className="orca-icon-btn"
@@ -1412,10 +1653,14 @@ export function FilesTab({
               status={resolveFileRowChangeStatus(changeByPath, rootPath, row)}
               isCurrent={row.kind !== 'dir' && entry.view === 'file' && (entry.path === row.path || activeFile?.path === row.path)}
               newTabLabel={newTabLabel}
+              revealLabel={fileReveal.label}
+              revealHint={fileReveal.hint}
               errorText={row.kind === 'dir' && row.isExpanded && row.error ? t('insp.files.browser.error', { code: fileReadErrorText(t, row.error, row.errorDetails, row.errorMessage) }) : null}
               {...(measured ? { measureRef: treeVirtualizer.measureElement } : {})}
               onActivate={onRowActivate}
               onOpenNewTab={onRowOpenNewTab}
+              onReveal={onRowReveal}
+              onContextMenu={onRowContextMenu}
               onHover={onRowHover}
               onLeave={clearPrefetch}
             />
@@ -1529,6 +1774,21 @@ export function FilesTab({
                 <RefreshCw size={12} className={cx(activeFile.loading && 'cx-spin')} aria-hidden />
               </button>
               {!ctrl.isBinary && activeFile.text && <FileCopyButton text={activeFile.text} />}
+              <button
+                type="button"
+                className="orca-icon-btn"
+                data-testid="files-preview-reveal-btn"
+                aria-label={fileReveal.label}
+                title={fileReveal.hint}
+                onClick={() => {
+                  void fileReveal.reveal(activeFile.path, {
+                    ...(activeFile.deviceId ? { deviceId: activeFile.deviceId } : {}),
+                    attachmentOnly: Boolean(activeFile.attachmentId && !activeFile.deviceId),
+                  })
+                }}
+              >
+                <FolderOpen size={13} aria-hidden />
+              </button>
               <button
                 type="button"
                 className="orca-icon-btn"
@@ -1658,7 +1918,7 @@ export function FilesTab({
                       </button>
                     )}
                     {hubMatches.map((item) => (
-                      <div key={item.key} className="aa-hub-file-wrap">
+                      <div key={item.key} className="aa-hub-file-wrap" onContextMenu={(ev) => openHubItemMenu(item, ev)}>
                         <button
                           type="button"
                           className="aa-hub-file-row"
@@ -1702,6 +1962,15 @@ export function FilesTab({
                             <ExternalLink size={12} aria-hidden />
                           </button>
                         )}
+                        <button
+                          type="button"
+                          className="aa-hub-row-ext"
+                          title={fileReveal.hint}
+                          aria-label={fileReveal.label}
+                          onClick={() => { void fileReveal.reveal(item.path) }}
+                        >
+                          <FolderOpen size={12} aria-hidden />
+                        </button>
                       </div>
                     ))}
                     {hubMatches.length === 0 && !isPathJumpQuery(hubQuery) && (
@@ -1768,7 +2037,7 @@ export function FilesTab({
                               const name = item.title?.trim() || baseName(item.path)
                               const pathHint = item.deviceName ? `${item.deviceName} · ${item.path}` : relativeDisplayPath(item.path, rootPath)
                               return (
-                                <div key={`${item.toolId}:${itemKey}`} className="aa-hub-file-wrap">
+                                <div key={`${item.toolId}:${itemKey}`} className="aa-hub-file-wrap" onContextMenu={(ev) => openHubItemMenu({ path: item.path, presentedKey: itemKey, deviceId: item.deviceId, deviceName: item.deviceName, attachmentId: item.attachmentId }, ev)}>
                                   <button
                                     type="button"
                                     className="aa-hub-file-row"
@@ -1784,6 +2053,20 @@ export function FilesTab({
                                         <span className="aa-hub-file-hint">{pathHint}</span>
                                       ) : null}
                                     </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="aa-hub-row-ext"
+                                    title={fileReveal.hint}
+                                    aria-label={fileReveal.label}
+                                    onClick={() => {
+                                      void fileReveal.reveal(item.path, {
+                                        ...(item.deviceId ? { deviceId: item.deviceId } : {}),
+                                        attachmentOnly: Boolean(item.attachmentId && !item.deviceId),
+                                      })
+                                    }}
+                                  >
+                                    <FolderOpen size={12} aria-hidden />
                                   </button>
                                   <button
                                     type="button"
@@ -1812,7 +2095,7 @@ export function FilesTab({
                       ) : (
                         <div className="aa-hub-list">
                           {recentFiles.map((item) => (
-                            <div key={item.key} className="aa-hub-file-wrap">
+                            <div key={item.key} className="aa-hub-file-wrap" onContextMenu={(ev) => openHubItemMenu(item, ev)}>
                               <button
                                 type="button"
                                 className="aa-hub-file-row"
@@ -1832,6 +2115,20 @@ export function FilesTab({
                                     {item.status}
                                   </span>
                                 )}
+                              </button>
+                              <button
+                                type="button"
+                                className="aa-hub-row-ext"
+                                title={fileReveal.hint}
+                                aria-label={fileReveal.label}
+                                onClick={() => {
+                                  void fileReveal.reveal(item.path, {
+                                    ...(item.deviceId ? { deviceId: item.deviceId } : {}),
+                                    attachmentOnly: Boolean(item.attachmentId && !item.deviceId),
+                                  })
+                                }}
+                              >
+                                <FolderOpen size={12} aria-hidden />
                               </button>
                               <button
                                 type="button"
@@ -1874,6 +2171,9 @@ export function FilesTab({
               store={store}
               embedded
               collapseAllTick={collapseAllTick}
+              deviceId={deviceId}
+              sessionId={sessionId}
+              cwd={rootPath !== '.' ? rootPath : cwd}
               onOpenFile={(path, opts) => triggerOpenFile({ path }, Boolean(opts?.newTab))}
             />
           )}
@@ -1929,6 +2229,14 @@ export function FilesTab({
                       onDownload={() => { void ctrl.handleDownload() }}
                       onRevealDownloaded={ctrl.downloadState.savedPath ? () => { void revealDownloadedFile(ctrl.downloadState.savedPath!) } : undefined}
                       onOpenDownloaded={ctrl.downloadState.savedPath ? () => { void openDownloadedFile(ctrl.downloadState.savedPath!) } : undefined}
+                      onRevealInOs={() => {
+                        void fileReveal.reveal(activeFile.path, {
+                          ...(activeFile.deviceId ? { deviceId: activeFile.deviceId } : {}),
+                          attachmentOnly: Boolean(activeFile.attachmentId && !activeFile.deviceId),
+                        })
+                      }}
+                      revealLabel={fileReveal.label}
+                      revealHint={fileReveal.hint}
                       onOpenLinkedFile={(req) => triggerOpenFile({
                         ...req,
                         ...(activeFile.deviceId ? { deviceId: activeFile.deviceId } : {}),
@@ -1962,6 +2270,7 @@ export function FilesTab({
           </>
         )}
       </div>
+      <FileContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />
     </div>
   )
 }

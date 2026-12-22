@@ -385,3 +385,12 @@ contextBridge.exposeInMainWorld('aaPlugin', {
     hubUrl: typeof input.hubUrl === 'string' ? input.hubUrl.slice(0, 500) : '',
   } : {}),
 })
+
+// Local OS file manager reveal (separate global so aaNative/aaDevice/aaStorage smoke allow-lists stay intact; main-frame only).
+contextBridge.exposeInMainWorld('aaFileReveal', {
+  getLocalDevice: () => call('aa:fs:local-device-id'),
+  reveal: (input) => call('aa:fs:reveal', input && typeof input === 'object' ? {
+    path: typeof input.path === 'string' ? input.path.slice(0, 4096) : '',
+    ...(typeof input.deviceId === 'string' && input.deviceId.trim() ? { deviceId: input.deviceId.trim().slice(0, 160) } : {}),
+  } : { path: '' }),
+})

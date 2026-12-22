@@ -435,7 +435,7 @@ function isAllowedAnySubframeNavigation(currentFrameUrl, targetUrl, allowedAppOr
       return false;
     }
   }
-  if (allowedSet.has(dst.origin) && dst.pathname === "/html-sandbox.html") {
+  if (allowedSet.has(dst.origin) && (dst.pathname === "/html-sandbox.html" || dst.pathname.endsWith("/html-sandbox.html"))) {
     return true;
   }
   return false;

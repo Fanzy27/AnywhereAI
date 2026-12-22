@@ -25,6 +25,8 @@ export default {
   "nav.keepers": "Keepers",
   "nav.calendar": "Calendar",
   "nav.docs": "Docs",
+  "nav.p": "Plugin",
+  "nav.plugins": "Plugin Store",
   "nav.console": "Console",
   "nav.settings": "Settings",
   "nav.more": "More",

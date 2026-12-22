@@ -12,6 +12,90 @@ export type LocalizedText = string | { zh: string; en: string }
 export type PluginTrustTier = 'official' | 'verified' | 'community_local'
 export type PluginDataState = 'active' | 'kept' | 'purged'
 
+export interface PluginQuickSettingView {
+  pluginId: string
+  slug: string
+  trustTier: PluginTrustTier
+  id: string
+  title: LocalizedText
+  subtitle?: LocalizedText
+  icon: string
+  accentColor?: string
+  kind: 'tile' | 'row' | 'toggle'
+  order: number
+  targetSection?: string
+  configToggleKey?: string
+  toggleValue?: boolean
+}
+
+export interface PluginSettingsSubPageView {
+  id: string
+  group?: string
+  groupLabel?: LocalizedText
+  title: LocalizedText
+  subtitle?: LocalizedText
+  icon?: string
+  order?: number
+  mode: 'schema-subset' | 'sdui' | 'builtin-view'
+  schemaKeys?: string[]
+  sdui?: SduiViewSpec
+  builtinViewKey?: string
+}
+
+export interface PluginSettingsDynamicListView {
+  id: string
+  sectionLabel: LocalizedText
+  listEndpoint: string
+  detailSduiEndpoint: string
+  createAction?: {
+    label: LocalizedText
+    icon?: string
+    sduiEndpoint: string
+  }
+}
+
+export interface PluginSettingsWorkbenchView {
+  defaultPageId?: string
+  sidebarHeaderCard?: SduiViewSpec
+  pages: PluginSettingsSubPageView[]
+  dynamicLists?: PluginSettingsDynamicListView[]
+}
+
+export interface PluginStoreHighlightView {
+  title: LocalizedText
+  description: LocalizedText
+}
+
+export interface PluginStorePreviewView {
+  title: LocalizedText
+  lines: LocalizedText[]
+}
+
+export interface PluginStorePresentationView {
+  tagline?: LocalizedText
+  overview?: LocalizedText
+  accentColor?: string
+  highlights?: PluginStoreHighlightView[]
+  preview?: PluginStorePreviewView
+}
+
+export interface PluginDependenciesView {
+  required: string[]
+  recommended: string[]
+  missingRequired: string[]
+  activeDependents: string[]
+}
+
+export interface MarketplaceBundleView {
+  id: string
+  name: LocalizedText
+  tag: LocalizedText
+  tagline: LocalizedText
+  gradient: string
+  pluginIds: string[]
+  mode?: 'install' | 'minimal'
+}
+
 export interface InstalledPluginView {
   pluginId: string
   slug: string
@@ -29,8 +113,16 @@ export interface InstalledPluginView {
     id: string
     slug: string
     version: string
+    icon?: string
+    author?: { name: string; url?: string }
     displayName: LocalizedText
     description: LocalizedText
+    presentation?: PluginStorePresentationView
+    dependencies?: { required?: string[]; recommended?: string[] }
+    settingsSchema?: {
+      type: 'object'
+      properties: Record<string, SduiFormField>
+    }
     contributes?: Record<string, unknown>
   }
 }
@@ -81,10 +173,13 @@ export interface PluginLinkSchemeView {
 }
 
 export interface PluginUiManifestSnapshot {
+  installedPluginIds?: string[]
   enabledPluginIds: string[]
   disabledPluginIds: string[]
   navItems?: Array<{
     pluginId: string
+    slug?: string
+    trustTier?: PluginTrustTier
     id: string
     label: LocalizedText
     icon: string
@@ -106,6 +201,7 @@ export interface PluginUiManifestSnapshot {
     mode: string
     sdui?: SduiViewSpec
   }>
+  quickSettings?: PluginQuickSettingView[]
   inspectorTabs: Array<{
     pluginId: string
     slug?: string
@@ -326,15 +422,35 @@ export async function fetchPlugins(client: ClientLike = hubClient): Promise<Plug
   return r
 }
 
-export async function enablePlugin(pluginId: string, client: ClientLike = hubClient): Promise<{ ok: true; plugin: InstalledPluginView }> {
-  const res = await client.post<{ ok: true; plugin: InstalledPluginView }>(`/api/v1/plugins/${encodeURIComponent(pluginId)}/enable`)
+export async function enablePlugin(
+  pluginId: string,
+  clientOrOpts: ClientLike | { enableDependencies?: boolean } = hubClient,
+  maybeClient?: ClientLike,
+): Promise<{ ok: true; plugin: InstalledPluginView }> {
+  const isClient = typeof (clientOrOpts as ClientLike)?.post === 'function'
+  const client: ClientLike = isClient ? (clientOrOpts as ClientLike) : (maybeClient ?? hubClient)
+  const enableDependencies = !isClient ? Boolean((clientOrOpts as { enableDependencies?: boolean })?.enableDependencies) : false
+  const res = await client.post<{ ok: true; plugin: InstalledPluginView }>(
+    `/api/v1/plugins/${encodeURIComponent(pluginId)}/enable`,
+    enableDependencies ? { enableDependencies: true } : undefined,
+  )
   if (res.plugin?.slug) cachedPluginSlugs.set(pluginId, res.plugin.slug)
   if (client === hubClient) notifyPluginMutated()
   return res
 }
 
-export async function disablePlugin(pluginId: string, client: ClientLike = hubClient): Promise<{ ok: true; plugin: InstalledPluginView }> {
-  const res = await client.post<{ ok: true; plugin: InstalledPluginView }>(`/api/v1/plugins/${encodeURIComponent(pluginId)}/disable`)
+export async function disablePlugin(
+  pluginId: string,
+  clientOrOpts: ClientLike | { cascade?: boolean } = hubClient,
+  maybeClient?: ClientLike,
+): Promise<{ ok: true; plugin: InstalledPluginView }> {
+  const isClient = typeof (clientOrOpts as ClientLike)?.post === 'function'
+  const client: ClientLike = isClient ? (clientOrOpts as ClientLike) : (maybeClient ?? hubClient)
+  const cascade = !isClient ? Boolean((clientOrOpts as { cascade?: boolean })?.cascade) : false
+  const res = await client.post<{ ok: true; plugin: InstalledPluginView }>(
+    `/api/v1/plugins/${encodeURIComponent(pluginId)}/disable`,
+    cascade ? { cascade: true } : undefined,
+  )
   if (res.plugin?.slug) cachedPluginSlugs.set(pluginId, res.plugin.slug)
   await clearDesktopPluginWebviewStorage(pluginId, res.plugin?.slug)
   if (client === hubClient) notifyPluginMutated()
@@ -345,14 +461,59 @@ export async function uninstallPlugin(
   pluginId: string,
   mode: 'keep_data' | 'purge' = 'keep_data',
   client: ClientLike = hubClient,
-  opts?: { slug?: string },
+  opts?: { slug?: string; cascade?: boolean },
 ): Promise<{ ok: true; pluginId: string; mode: 'keep_data' | 'purge'; dataState: 'kept' | 'purged' }> {
   const res = await client.post<{ ok: true; pluginId: string; mode: 'keep_data' | 'purge'; dataState: 'kept' | 'purged' }>(
     `/api/v1/plugins/${encodeURIComponent(pluginId)}/uninstall`,
-    { mode },
+    { mode, ...(opts?.cascade ? { cascade: true } : {}) },
   )
   await clearDesktopPluginWebviewStorage(pluginId, opts?.slug)
   if (mode === 'purge') cachedPluginSlugs.delete(pluginId)
+  if (client === hubClient) notifyPluginMutated()
+  return res
+}
+
+export async function updatePluginConfig(
+  pluginId: string,
+  config: Record<string, unknown>,
+  client: ClientLike = hubClient,
+): Promise<{ ok: true; plugin: InstalledPluginView }> {
+  const res = await client.patch<{ ok: true; plugin: InstalledPluginView }>(
+    `/api/v1/plugins/${encodeURIComponent(pluginId)}/config`,
+    config,
+  )
+  if (client === hubClient) notifyPluginMutated()
+  return res
+}
+
+export interface PluginSidecarPlacementView {
+  pluginId: string
+  placementMode: 'server-unit' | 'device-pinned' | 'device-workspace' | 'remote-http'
+  targetDeviceId: string | null
+  remoteUrl: string | null
+  localExecConfirmedAt: number | null
+  restartStrikes: number
+  lastError: string | null
+  meta: Record<string, unknown>
+}
+
+export async function fetchPluginPlacement(
+  pluginId: string,
+  client: ClientLike = hubClient,
+): Promise<{ placement: PluginSidecarPlacementView | null }> {
+  return client.get<{ placement: PluginSidecarPlacementView | null }>(
+    `/api/v1/plugins/${encodeURIComponent(pluginId)}/placement`,
+  )
+}
+
+export async function confirmPluginLocalExec(
+  pluginId: string,
+  client: ClientLike = hubClient,
+): Promise<{ ok: true; placement: PluginSidecarPlacementView }> {
+  const res = await client.post<{ ok: true; placement: PluginSidecarPlacementView }>(
+    `/api/v1/plugins/${encodeURIComponent(pluginId)}/confirm-local-exec`,
+    {},
+  )
   if (client === hubClient) notifyPluginMutated()
   return res
 }
@@ -593,6 +754,7 @@ export interface MarketplaceDiscoverItemView {
   compatibleWithHost: boolean
   revocation: PluginRevocationAlertView | null
   provenance: PluginProvenanceView | null
+  dependencies?: PluginDependenciesView
   manifest?: Record<string, unknown>
 }
 
@@ -602,7 +764,26 @@ export interface MarketplaceDiscoverResponse {
   clockSkewWarning: boolean
   sources: RegistrySourceView[]
   items: MarketplaceDiscoverItemView[]
+  bundles?: MarketplaceBundleView[]
   revocations: PluginRevocationAlertView[]
+}
+
+export interface InstallImpactDependencyView {
+  pluginId: string
+  version: string
+  displayName: LocalizedText
+  trustTier: PluginTrustTier
+  capabilityTier: PluginCapabilityTier
+  status: 'active' | 'will_enable' | 'will_install' | 'unavailable'
+  requiresRiskConfirmation: boolean
+  riskWarnings: string[]
+  permissions: {
+    outboundDomains: string[]
+    oauthProviders: string[]
+    deviceVerbs: string[]
+    storage: string[]
+    aiInjectionScopes: string[]
+  }
 }
 
 export interface InstallImpactPreviewView {
@@ -616,6 +797,7 @@ export interface InstallImpactPreviewView {
   origin: 'builtin' | 'featured' | 'registry' | 'sideload_repo' | 'sideload_archive'
   requiresRiskConfirmation: boolean
   riskWarnings: string[]
+  requiredDependencies?: InstallImpactDependencyView[]
   tools: Array<{
     name: string
     wireName: string
@@ -798,15 +980,41 @@ export async function previewMarketplaceInstall(
 }
 
 export async function installMarketplacePlugin(
-  input: { pluginId: string; sourceId?: string; version?: string; confirmRisk?: boolean },
+  input: { pluginId: string; sourceId?: string; version?: string; confirmRisk?: boolean; installDependencies?: boolean },
   client: ClientLike = hubClient,
-): Promise<{ ok: true; plugin: InstalledPluginView; preview: InstallImpactPreviewView }> {
-  const res = await client.post<{ ok: true; plugin: InstalledPluginView; preview: InstallImpactPreviewView }>(
+): Promise<{ ok: true; plugin: InstalledPluginView; preview: InstallImpactPreviewView; installedDependencies?: string[] }> {
+  const res = await client.post<{ ok: true; plugin: InstalledPluginView; preview: InstallImpactPreviewView; installedDependencies?: string[] }>(
     '/api/v1/plugins/marketplace/install',
     input,
     { timeoutMs: 120_000 },
   )
   if (res.plugin?.slug) cachedPluginSlugs.set(res.plugin.pluginId, res.plugin.slug)
+  if (client === hubClient) notifyPluginMutated()
+  return res
+}
+
+export async function applyMarketplaceBundle(
+  bundleId: string,
+  input: { pluginIds?: string[]; confirmRisk?: boolean } = {},
+  client: ClientLike = hubClient,
+): Promise<{
+  ok: true
+  bundleId: string
+  installed: string[]
+  enabled: string[]
+  disabled: string[]
+}> {
+  const res = await client.post<{
+    ok: true
+    bundleId: string
+    installed: string[]
+    enabled: string[]
+    disabled: string[]
+  }>(
+    `/api/v1/plugins/marketplace/bundles/${encodeURIComponent(bundleId)}/apply`,
+    input,
+    { timeoutMs: 120_000 },
+  )
   if (client === hubClient) notifyPluginMutated()
   return res
 }
@@ -940,4 +1148,80 @@ export async function importAnywhereProfile(
   const res = await client.post<ProfileImportResultView>('/api/v1/plugins/profile/import', input)
   if (!input.dryRun && client === hubClient) notifyPluginMutated()
   return res
+}
+
+export async function callPluginApi<T = unknown>(
+  pluginId: string,
+  subPath: string,
+  opts: {
+    method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'
+    body?: unknown
+    query?: Record<string, string | number | undefined>
+    signal?: AbortSignal
+    timeoutMs?: number
+  } = {},
+  client: ClientLike = hubClient,
+): Promise<T> {
+  const cleanSub = subPath.replace(/^\/+/, '')
+  const path = `/api/v1/plugins/${encodeURIComponent(pluginId)}/api/${cleanSub}`
+  const method = opts.method ?? 'GET'
+  if (method === 'GET') {
+    return client.get<T>(path, {
+      ...(opts.query ? { query: opts.query } : {}),
+      ...(opts.signal ? { signal: opts.signal } : {}),
+      ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
+    })
+  }
+  if (method === 'POST') {
+    return client.post<T>(path, opts.body ?? {}, {
+      ...(opts.signal ? { signal: opts.signal } : {}),
+      ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
+    })
+  }
+  if (method === 'PATCH') {
+    return client.patch<T>(path, opts.body ?? {}, {
+      ...(opts.signal ? { signal: opts.signal } : {}),
+      ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
+    })
+  }
+  if (method === 'DELETE' && client.delete) {
+    return client.delete<T>(path, {
+      ...(opts.signal ? { signal: opts.signal } : {}),
+      ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
+    })
+  }
+  throw new Error(`HTTP ${method} not supported by client`)
+}
+
+export interface PluginAiAssistResponse {
+  ok: true
+  configured: boolean
+  text: string | null
+  model?: string
+}
+
+export async function callPluginAiAssist(
+  pluginId: string,
+  input: {
+    systemPrompt: string
+    userPrompt: string
+    maxTokens?: number
+    sessionId?: string
+    signal?: AbortSignal
+  },
+  client: ClientLike = hubClient,
+): Promise<PluginAiAssistResponse> {
+  return client.post<PluginAiAssistResponse>(
+    `/api/v1/plugins/${encodeURIComponent(pluginId)}/ai/assist`,
+    {
+      systemPrompt: input.systemPrompt,
+      userPrompt: input.userPrompt,
+      ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+    },
+    {
+      timeoutMs: 60_000,
+      ...(input.signal ? { signal: input.signal } : {}),
+    },
+  )
 }

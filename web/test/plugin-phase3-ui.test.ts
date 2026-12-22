@@ -510,10 +510,31 @@ describe('Phase 3 Web UI: companion viewers, Selection<->Reveal, linkSchemes, PD
     assert.match(shellSrc, /<NeedsYouDrawer go=\{go\} \/>/)
     assert.match(shellSrc, /<NeedsYouDrawer go=\{go\} compact \/>/)
 
-    // community.literature SDUI mobileFallback & citations tab pass strict 16-primitive validation
+    // community.literature retired legacy Paper Companion viewer & citations tab in favor of left-sidebar workbench
     const litManifest = JSON.parse(readFileSync(resolve(repoRoot, 'plugins/community-literature/manifest.json'), 'utf8'))
-    assert.equal(B.validateSduiViewSpecClient(litManifest.contributes.ui.workspaceViewers[0].view.mobileFallback).ok, true)
-    assert.equal(B.validateSduiViewSpecClient(litManifest.contributes.ui.inspectorTabs[0].sdui).ok, true)
+    assert.equal(litManifest.contributes.ui.workspaceViewers?.length ?? 0, 0)
+    assert.equal(litManifest.contributes.ui.inspectorTabs?.length ?? 0, 0)
+    assert.deepEqual(litManifest.contributes.ui.linkSchemes?.[0]?.onClick, {
+      kind: 'navigate',
+      routeTemplate: '#/p/lit/library/:id',
+    })
+
+    // Navigating via paper:// forwards page query param cleanly into the Literature sidebar workbench
+    const navigated: string[] = []
+    const routed = B.dispatchPluginLinkClick(
+      'paper://chord-2025#p=2',
+      [{
+        pluginId: 'community.literature',
+        slug: 'lit',
+        trustTier: 'community_local',
+        scheme: 'paper',
+        icon: 'file-text',
+        onClick: { kind: 'navigate', routeTemplate: '#/p/lit/library/:id' },
+      }],
+      { sessionId: 'ses_1', sessionPrivacy: 'normal', onNavigate: (route) => navigated.push(route) },
+    )
+    assert.equal(routed, true)
+    assert.deepEqual(navigated, ['#/p/lit/library/chord-2025?page=2'])
   })
 
   test('Red-Team regressions: mixed-encoding path traversal, fail-closed bridge + MessageChannel port, opaque CSP, HITL wire action, cross-origin Bearer strip & workspaceContains', async () => {

@@ -26,12 +26,12 @@
   },
   "localization": {
     "zh": {
-      "name": "Orca Git & Worktree 工作流",
-      "summary": "每会话隔离 Git Worktree、沙箱 Webview Diff 检查器、六层加固 Git 动词与每项目 PR 审查 Bot。"
+      "name": "Git & Worktree 工作流",
+      "summary": "每会话隔离 Git Worktree、SVG 分支与提交图、行级批注 Diff 检查器、六层加固 Git 动词与每项目 PR 审查 Bot。"
     },
     "en": {
-      "name": "Orca Git & Worktree DevOps",
-      "summary": "Isolated per-session Git worktrees, sandboxed Webview Diff inspector, hardened Git verbs, and per-project PR Reviewer Bot."
+      "name": "Git & Worktree",
+      "summary": "Isolated per-session Git worktrees, SVG branch & commit DAG, inline-annotated Diff inspector, hardened Git verbs, and per-project PR Reviewer Bot."
     }
   },
   "latestVersion": "1.0.0",

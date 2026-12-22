@@ -106,6 +106,10 @@ export function NeedsYouDrawer({ go, compact = false }: NeedsYouDrawerProps) {
 
   const displayError = actionError || loadError
 
+  // Stay quiet in the TopBar when there are zero pending HITL requests; light up immediately once `count > 0`
+  // (or remain mounted while the user has the drawer open to finish reviewing).
+  if (count === 0 && !open) return null
+
   return (
     <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }} className="no-drag">
       <button
@@ -125,11 +129,15 @@ export function NeedsYouDrawer({ go, compact = false }: NeedsYouDrawerProps) {
           display: 'inline-flex',
           alignItems: 'center',
           gap: 5,
+          width: 'auto',
+          minWidth: 'auto',
+          whiteSpace: 'nowrap',
+          flex: 'none',
           padding: compact ? '4px 7px' : '4px 9px',
           borderRadius: 999,
           fontSize: 12,
           fontWeight: count > 0 ? 600 : 500,
-          color: count > 0 ? 'var(--warn, #d97706)' : 'var(--fg-muted)',
+          color: count > 0 ? 'var(--warn, #d97706)' : 'var(--text-2)',
           background: count > 0 ? 'rgba(217, 119, 6, 0.12)' : 'transparent',
         }}
       >

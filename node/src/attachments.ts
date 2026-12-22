@@ -2,21 +2,24 @@
  * Device-side attachment cache: downloads Hub-hosted attachment blobs using the device token into an
  * isolated `${AA_HOME}/attachments/<sessionId>/` directory and prepares `LocalAttachment[]` for adapters. Own work.
  */
-import { execFile } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { createWriteStream, existsSync } from 'node:fs'
 import { mkdir, readFile, rename, rm, stat, unlink } from 'node:fs/promises'
 import { join, resolve, sep } from 'node:path'
-import { promisify } from 'node:util'
-import { ATTACHMENT_LIMITS, ProtocolError, type InputAttachment } from '@anywhereai/protocol'
+import { randomBytes } from 'node:crypto'
+import {
+  ATTACHMENT_LIMITS,
+  ProtocolError,
+  replaceFileExtensionForMime,
+  type AttachmentMediaError,
+  type InputAttachment,
+} from '@anywhereai/protocol'
 import type { LocalAttachment } from './adapters/types.ts'
+import { isImageAttachmentLike, normalizeImageAttachment, transcodeImageFile } from './image-normalize.ts'
 
-const execFileAsync = promisify(execFile)
 const MAX_BASE64_IMAGE_BYTES = ATTACHMENT_LIMITS.maxImageBytes
 const COMPRESS_TARGET_IMAGE_BYTES = 5 * 1024 * 1024
 const DEFAULT_DOWNLOAD_TIMEOUT_MS = 300_000
-const RASTER_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 
 export interface RemoteAttachmentStager {
   stage(opts: { sessionId: string; attachmentId: string; fileName: string; data: Buffer }): Promise<string>
@@ -38,30 +41,16 @@ export async function maybeCompressRasterImage(
   if (data.length <= COMPRESS_TARGET_IMAGE_BYTES || mt === 'image/gif' || isGifBytes(data)) {
     return { data, ...(mediaType !== undefined ? { mediaType } : {}) }
   }
-  const tmpOut = `${filePath}.cmp-${randomBytes(6).toString('hex')}.jpg`
-  try {
-    if (process.platform === 'darwin' && existsSync('/usr/bin/sips')) {
-      await execFileAsync('/usr/bin/sips', ['-Z', '2048', '-s', 'format', 'jpeg', '-s', 'formatOptions', '82', filePath, '--out', tmpOut], { timeout: 5_000 })
-    } else {
-      let ok = false
-      try {
-        await execFileAsync('magick', [filePath, '-resize', '2048x2048>', '-quality', '82', tmpOut], { timeout: 5_000 })
-        ok = true
-      } catch { /* fallback to ffmpeg */ }
-      if (!ok) {
-        await execFileAsync('ffmpeg', ['-y', '-i', filePath, '-vf', "scale='min(2048,iw)':'min(2048,ih)':force_original_aspect_ratio=decrease", '-q:v', '4', tmpOut], { timeout: 5_000 })
-      }
-    }
-    if (existsSync(tmpOut)) {
-      const compressed = await readFile(tmpOut)
-      if (compressed.length > 0 && compressed.length < data.length) {
-        return { data: compressed, mediaType: 'image/jpeg' }
-      }
-    }
-  } catch {
-    // Best-effort: keep original raster bytes if local compression tools are unavailable or fail
-  } finally {
-    await unlink(tmpOut).catch(() => undefined)
+  const transcoded = await transcodeImageFile({
+    filePath,
+    data,
+    sourceMime: mt ?? 'image/png',
+    targetFormat: 'jpeg',
+    maxDimension: 2048,
+    quality: 82,
+  })
+  if (transcoded && transcoded.data.length > 0 && transcoded.data.length < data.length) {
+    return { data: transcoded.data, mediaType: transcoded.mediaType }
   }
   return { data, ...(mediaType !== undefined ? { mediaType } : {}) }
 }
@@ -100,9 +89,8 @@ export function sanitizeSegment(raw: string, maxLen: number, fallback: string): 
   return cleaned || fallback
 }
 
-function isRasterImage(att: Pick<InputAttachment, 'kind' | 'mediaType'>): boolean {
-  if (att.mediaType && RASTER_IMAGE_MIMES.has(att.mediaType.toLowerCase())) return true
-  return att.kind === 'image' && att.mediaType === undefined
+function isRasterImage(att: Pick<InputAttachment, 'kind' | 'mediaType' | 'name'>): boolean {
+  return isImageAttachmentLike(att)
 }
 
 export class AttachmentCache {
@@ -256,13 +244,26 @@ export class AttachmentCache {
       const sizeBytes = actualSize
       let effectiveData = data
       let effectiveMediaType = att.mediaType
+      let originalMediaType: string | undefined
+      let normalizedLocalPath: string | undefined
+      let imageError: AttachmentMediaError | undefined
       let base64Image: string | undefined
-      if (isRasterImage(att) && sizeBytes <= MAX_BASE64_IMAGE_BYTES) {
+      if (isRasterImage(att)) {
         effectiveData ??= await readFile(dest)
-        const compressed = await maybeCompressRasterImage(dest, effectiveData, effectiveMediaType)
-        effectiveData = compressed.data
-        effectiveMediaType = compressed.mediaType ?? effectiveMediaType
-        if (effectiveData.length <= MAX_BASE64_IMAGE_BYTES) {
+        const normalized = await normalizeImageAttachment({
+          filePath: dest,
+          data: effectiveData,
+          name: att.name,
+          kind: att.kind,
+          declaredMediaType: effectiveMediaType,
+          maxImageBytes: MAX_BASE64_IMAGE_BYTES,
+        })
+        effectiveMediaType = normalized.mediaType ?? effectiveMediaType
+        originalMediaType = normalized.originalMediaType
+        normalizedLocalPath = normalized.normalizedLocalPath
+        imageError = normalized.imageError
+        if (normalized.data && normalized.data.length <= MAX_BASE64_IMAGE_BYTES) {
+          effectiveData = normalized.data
           base64Image = effectiveData.toString('base64')
         }
       }
@@ -270,12 +271,16 @@ export class AttachmentCache {
       let localPath = dest
       if (this.remoteStager !== undefined) {
         effectiveData ??= await readFile(dest)
+        const stageName = (normalizedLocalPath && effectiveMediaType)
+          ? replaceFileExtensionForMime(att.name, effectiveMediaType)
+          : att.name
         localPath = await this.remoteStager.stage({
           sessionId,
           attachmentId: att.id,
-          fileName: att.name,
+          fileName: stageName,
           data: effectiveData,
         })
+        normalizedLocalPath = undefined
       }
 
       out.push({
@@ -286,6 +291,9 @@ export class AttachmentCache {
         size: sizeBytes,
         ref: att.ref,
         localPath,
+        ...(normalizedLocalPath !== undefined ? { normalizedLocalPath } : {}),
+        ...(originalMediaType !== undefined ? { originalMediaType } : {}),
+        ...(imageError !== undefined ? { imageError } : {}),
         ...(base64Image !== undefined ? { base64Image } : {}),
       })
     }

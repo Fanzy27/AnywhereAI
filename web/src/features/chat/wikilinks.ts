@@ -6,6 +6,11 @@
  */
 
 import { splitTextUrls } from './urlLinks.ts'
+import {
+  isRawInvalidArgumentError,
+  parseNoticeMediaError,
+} from '../../../../packages/protocol/src/media.ts'
+import type { TFn } from '../../lib/i18n'
 
 const SAFE_DOC_PATH = /^[A-Za-z0-9_\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af][A-Za-z0-9_\-./ ()@+,&\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]{0,240}$/
 const SAFE_WORKER_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{3,120}$/
@@ -398,7 +403,56 @@ export function friendlyNoticeKey(code?: string, text?: string): string | undefi
   if (code === 'E_RUNTIME_EXITED') return 'cx.notice.runtimeExited'
   if (code === 'E_SESSION_RECONCILED') return 'cx.notice.reconciled'
   if (code === 'E_DEVICE_OFFLINE') return 'cx.notice.deviceOffline'
+  if (code === 'E_MEDIA_FALLBACK_TEXT') return 'cx.notice.mediaFallbackText'
   if (typeof text === 'string' && text.startsWith('Vault 同步失败')) return 'cx.notice.vaultSync'
+  return undefined
+}
+
+/**
+ * Format structured media-rejection errors and raw upstream HTTP 400 / INVALID_ARGUMENT notices into clear,
+ * localized user-facing guidance (naming file, format, reason, and supported formats; never leaking raw 400s).
+ */
+export function formatFriendlyNotice(
+  t: TFn,
+  code?: string,
+  text?: string,
+): { text: string; isFriendly: boolean } | undefined {
+  const key = friendlyNoticeKey(code, text)
+  if (key) return { text: t(key), isFriendly: true }
+
+  const media = parseNoticeMediaError(code, text)
+  if (media) {
+    const file = media.fileName || t('live.err.attachment.unnamed')
+    const fmt = media.detectedMediaType && media.declaredMediaType && media.detectedMediaType !== media.declaredMediaType
+      ? `${media.declaredMediaType} → ${media.detectedMediaType}`
+      : (media.detectedMediaType || media.declaredMediaType || 'unknown')
+    const executor = media.executor || t('cx.notice.mediaExecutorFallback')
+    switch (media.reason) {
+      case 'mime_mismatch':
+        return { text: t('cx.notice.mediaMismatch', { name: file, format: fmt }), isFriendly: false }
+      case 'corrupt_image':
+        return { text: t('cx.notice.mediaCorrupt', { name: file, format: fmt }), isFriendly: false }
+      case 'blocked_svg':
+        return { text: t('live.err.attachment.svgUnsafe', { name: file }), isFriendly: false }
+      case 'transcode_unavailable':
+        return { text: t('cx.notice.mediaTranscodeUnavailable', { name: file, format: fmt }), isFriendly: false }
+      case 'image_too_large':
+        return { text: t('cx.notice.mediaTooLarge', { name: file, format: fmt }), isFriendly: false }
+      case 'expansion_limit':
+        return { text: t('cx.notice.mediaExpansionLimit', { name: file, format: fmt }), isFriendly: false }
+      case 'executor_no_image_support':
+        return { text: t('cx.notice.mediaExecutorNoImage', { name: file, executor }), isFriendly: false }
+      case 'unsupported_format':
+      case 'upstream_rejected':
+      default:
+        return { text: t('cx.notice.mediaUnsupported', { name: file, format: fmt, executor }), isFriendly: false }
+    }
+  }
+
+  if (isRawInvalidArgumentError(text)) {
+    return { text: t('cx.notice.invalidRequest'), isFriendly: false }
+  }
+
   return undefined
 }
 

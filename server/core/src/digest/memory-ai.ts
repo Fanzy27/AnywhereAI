@@ -550,6 +550,10 @@ export class GatewaySummaryClient {
     }
   }
 
+  async completePrompt(systemPrompt: string, userPrompt: string, maxTokens = 1200): Promise<{ text: string; model: string }> {
+    return this.completeText(systemPrompt, userPrompt, Math.max(128, Math.min(4000, Math.floor(maxTokens))))
+  }
+
   private async completeText(systemPrompt: string, userPrompt: string, maxTokens: number): Promise<{ text: string; model: string }> {
     if (!this.configured) throw new Error('summary model is not configured')
     if (this.protocol === 'anthropic') {

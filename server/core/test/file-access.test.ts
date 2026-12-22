@@ -4,7 +4,7 @@
  */
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { ADMIN, makeEnv, TestDevice, type Env } from './helpers.ts'
+import { ADMIN, makeEnv, stopShared, TestDevice, type Env } from './helpers.ts'
 
 let env: Env, dev: TestDevice, devId: string
 
@@ -12,10 +12,12 @@ let readCalls: any[] = []
 let listCalls: any[] = []
 let statCalls: any[] = []
 let chunkCalls: any[] = []
+let revealCalls: any[] = []
 let readReply: unknown = { path: '/repo/a.md', text: '# hi', bytes: 4, truncated: false }
 let readError: { code: string } | undefined
 let listReply: unknown = { path: '/repo', entries: [{ name: 'a.md', kind: 'file' }], truncated: false }
 let listError: { code: string } | undefined
+let revealError: { code: string } | undefined
 let binaryFiles = new Map<string, { buf: Buffer; mtimeMs: number; mimeType: string }>()
 let mutateOnSecondChunk = false
 
@@ -26,6 +28,11 @@ before(async () => {
   dev = new TestDevice(env, p.token, 'fa')
   dev.handlers.set('node.file.read', (params: any) => { readCalls.push(params); if (readError) throw Object.assign(new Error('read failed'), readError); return readReply })
   dev.handlers.set('node.file.list', (params: any) => { listCalls.push(params); if (listError) throw Object.assign(new Error('list failed'), listError); return listReply })
+  dev.handlers.set('node.file.reveal', (params: any) => {
+    revealCalls.push(params)
+    if (revealError) throw Object.assign(new Error('reveal failed'), revealError)
+    return { path: params.path, revealed: true, platform: 'darwin' }
+  })
   dev.handlers.set('node.file.stat', (params: any) => {
     statCalls.push(params)
     if (params.path === '/repo/dir') return { path: '/repo/dir', kind: 'dir', size: 0, mtimeMs: 1_700_000_000_000 }
@@ -51,12 +58,13 @@ before(async () => {
   })
   await dev.connect()
 })
-after(async () => { dev.close(); await env.close() })
+after(async () => { dev.close(); await env.close(); await stopShared() })
 
 const reset = (): void => {
-  readCalls = []; listCalls = []; statCalls = []; chunkCalls = []
+  readCalls = []; listCalls = []; statCalls = []; chunkCalls = []; revealCalls = []
   readReply = { path: '/repo/a.md', text: '# hi', bytes: 4, truncated: false }; readError = undefined
   listReply = { path: '/repo', entries: [{ name: 'a.md', kind: 'file' }], truncated: false }; listError = undefined
+  revealError = undefined
   binaryFiles = new Map()
   mutateOnSecondChunk = false
 }
@@ -439,4 +447,32 @@ test('GET /files/raw uses single-RPC read_chunk fast path (zero pre-stat), emits
   assert.equal(rRange.status, 206)
   assert.equal(statCalls.length, 0, 'explicit bytes=start-end Range should skip pre-stat')
   assert.equal(await rRange.text(), 'export')
+})
+
+test('POST /sessions/:id/files/reveal & /devices/:id/files/reveal forward valid paths and reject control chars/traversal', async () => {
+  reset()
+  await dev.upsertSession('fs-reveal')
+
+  const r1 = await env.http('POST', '/api/v1/sessions/fs-reveal/files/reveal', { body: { path: '/repo/index.html' } })
+  assert.equal(r1.status, 200, JSON.stringify(r1.body))
+  assert.deepEqual(r1.body, { path: '/repo/index.html', revealed: true, platform: 'darwin' })
+  assert.deepEqual(revealCalls, [{ path: '/repo/index.html' }])
+
+  const r2 = await env.http('POST', `/api/v1/devices/${encodeURIComponent(devId)}/files/reveal`, { body: { path: 'C:\\Users\\Alice\\demo\\index.html' } })
+  assert.equal(r2.status, 200, JSON.stringify(r2.body))
+  assert.equal(revealCalls.length, 2)
+  assert.deepEqual(revealCalls[1], { path: 'C:\\Users\\Alice\\demo\\index.html' })
+
+  // Control characters, empty path, and traversal are rejected before reaching the device.
+  for (const bad of ['', '/repo/../etc/passwd', '/repo/a\x00b', '/repo/a\x1bb', '/repo/a\nb']) {
+    const res = await env.http('POST', `/api/v1/devices/${encodeURIComponent(devId)}/files/reveal`, { body: { path: bad } })
+    assert.equal(res.status, 400, `expected 400 for ${JSON.stringify(bad)}, got ${res.status}`)
+  }
+  assert.equal(revealCalls.length, 2)
+
+  // Unsupported / headless device error passes through cleanly.
+  revealError = { code: 'E_UNSUPPORTED_METHOD' }
+  const unsupported = await env.http('POST', '/api/v1/sessions/fs-reveal/files/reveal', { body: { path: '/repo/index.html' } })
+  assert.ok(unsupported.status >= 400)
+  assert.equal(unsupported.body.error.code, 'E_UNSUPPORTED_METHOD')
 })

@@ -1329,6 +1329,36 @@ function importClaudeTranscriptUncached(file: string, opts: TranscriptImportOpti
     events.push(draft)
   }
   const emit = (body: Record<string, unknown>, at?: number): void => emitAt(body, at, [], false)
+  // Claude JSONL writes one `assistant` line per content block sharing the same `message.id` and `message.usage`.
+  // Buffer per `message.id` and flush once (with max `output_tokens`) so each API call is counted exactly once.
+  let pendingClaudeUsage: {
+    messageId: string
+    at: number | undefined
+    input: number
+    output: number
+    cacheRead: number
+    cacheWrite: number
+  } | undefined
+  const flushPendingClaudeUsage = (): void => {
+    if (!pendingClaudeUsage) return
+    const u = pendingClaudeUsage
+    pendingClaudeUsage = undefined
+    if (u.input > 0 || u.output > 0) {
+      emit({
+        kind: 'usage',
+        usage: {
+          ...(u.input > 0 ? { context: { tokens: u.input, contextWindow: null, percent: null } } : {}),
+          tokens: {
+            input: u.input,
+            output: u.output,
+            ...(u.cacheRead > 0 ? { cacheRead: u.cacheRead } : {}),
+            ...(u.cacheWrite > 0 ? { cacheWrite: u.cacheWrite } : {}),
+          },
+          messageId: u.messageId,
+        },
+      }, u.at)
+    }
+  }
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim()
@@ -1676,19 +1706,39 @@ function importClaudeTranscriptUncached(file: string, opts: TranscriptImportOpti
         const cacheCreate = num(rawUsage['cache_creation_input_tokens'])
         const cacheRead = num(rawUsage['cache_read_input_tokens'])
         const ctxTokens = inp + cacheCreate + cacheRead
-        if (ctxTokens > 0) {
-          emit({
-            kind: 'usage',
-            usage: {
-              context: { tokens: ctxTokens, contextWindow: null, percent: null },
-              tokens: {
-                input: ctxTokens,
-                output: out,
-                ...(cacheRead > 0 ? { cacheRead } : {}),
-                ...(cacheCreate > 0 ? { cacheWrite: cacheCreate } : {}),
+        const msgId = str(msg['id'])
+        if (ctxTokens > 0 || out > 0) {
+          if (msgId) {
+            if (pendingClaudeUsage && pendingClaudeUsage.messageId !== msgId) {
+              flushPendingClaudeUsage()
+            }
+            if (pendingClaudeUsage && pendingClaudeUsage.messageId === msgId) {
+              pendingClaudeUsage.input = Math.max(pendingClaudeUsage.input, ctxTokens)
+              pendingClaudeUsage.output = Math.max(pendingClaudeUsage.output, out)
+              pendingClaudeUsage.cacheRead = Math.max(pendingClaudeUsage.cacheRead, cacheRead)
+              pendingClaudeUsage.cacheWrite = Math.max(pendingClaudeUsage.cacheWrite, cacheCreate)
+              if (at !== undefined) pendingClaudeUsage.at = at
+            } else {
+              pendingClaudeUsage = { messageId: msgId, at, input: ctxTokens, output: out, cacheRead, cacheWrite: cacheCreate }
+            }
+            if (str(msg['stop_reason'])) {
+              flushPendingClaudeUsage()
+            }
+          } else {
+            flushPendingClaudeUsage()
+            emit({
+              kind: 'usage',
+              usage: {
+                ...(ctxTokens > 0 ? { context: { tokens: ctxTokens, contextWindow: null, percent: null } } : {}),
+                tokens: {
+                  input: ctxTokens,
+                  output: out,
+                  ...(cacheRead > 0 ? { cacheRead } : {}),
+                  ...(cacheCreate > 0 ? { cacheWrite: cacheCreate } : {}),
+                },
               },
-            },
-          }, at)
+            }, at)
+          }
         }
       }
       const cls = classifyClaudeAssistantLifecycle(msg)
@@ -1703,6 +1753,7 @@ function importClaudeTranscriptUncached(file: string, opts: TranscriptImportOpti
       }
     }
   }
+  flushPendingClaudeUsage()
 
   const now = opts.now ?? Date.now()
   const fileMtimeMs = opts.fileMtimeMs ?? safeStatMtimeMs(file)
@@ -1908,6 +1959,7 @@ function importCodexRolloutUncached(file: string, opts: TranscriptImportOptions)
   let openToolCalls = 0
   const pendingToolInputs = new Map<string, { toolName: string; diffInput: unknown }>()
   const codexSubagents = new Map<string, { callId: string; label?: string; imported: boolean; ended: boolean }>()
+  let prevCodexTotal: { input: number; output: number; cacheRead: number; reasoning: number; total: number } | undefined
   const importedCodexFiles = new Set<string>([resolve(file)])
   const subagentBudget = createSubagentBudget()
   const events: SessionEventDraft[] = []
@@ -2152,21 +2204,56 @@ function importCodexRolloutUncached(file: string, opts: TranscriptImportOptions)
         }
       } else if (pType === 'token_count') {
         const info = isObj(payload['info']) ? payload['info'] : undefined
-        const lastUsage = info && isObj(info['last_token_usage'])
-          ? info['last_token_usage']
-          : info && isObj(info['total_token_usage'])
-            ? info['total_token_usage']
-            : undefined
-        if (lastUsage) {
+        const rawTotal = info && isObj(info['total_token_usage']) ? info['total_token_usage'] : undefined
+        const rawLast = info && isObj(info['last_token_usage']) ? info['last_token_usage'] : undefined
+        if (rawLast || rawTotal) {
           const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : undefined)
-          const input = num(lastUsage['input_tokens']) ?? 0
-          const output = num(lastUsage['output_tokens']) ?? 0
-          const cacheRead = num(lastUsage['cached_input_tokens'])
-          const reasoning = num(lastUsage['reasoning_output_tokens'])
-          const total = num(lastUsage['total_tokens']) ?? (input + output > 0 ? input + output : undefined)
+          const curTotal = rawTotal
+            ? {
+                input: num(rawTotal['input_tokens']) ?? 0,
+                output: num(rawTotal['output_tokens']) ?? 0,
+                cacheRead: num(rawTotal['cached_input_tokens']) ?? 0,
+                reasoning: num(rawTotal['reasoning_output_tokens']) ?? 0,
+                total: num(rawTotal['total_tokens']) ?? ((num(rawTotal['input_tokens']) ?? 0) + (num(rawTotal['output_tokens']) ?? 0)),
+              }
+            : undefined
+          // Codex rollout files frequently emit duplicate `token_count` records with unchanged `total_token_usage`.
+          if (
+            curTotal !== undefined
+            && prevCodexTotal !== undefined
+            && curTotal.input === prevCodexTotal.input
+            && curTotal.output === prevCodexTotal.output
+            && curTotal.cacheRead === prevCodexTotal.cacheRead
+            && curTotal.reasoning === prevCodexTotal.reasoning
+            && curTotal.total === prevCodexTotal.total
+          ) {
+            continue
+          }
+          let input = 0
+          let output = 0
+          let cacheRead: number | undefined
+          let reasoning: number | undefined
+          let ctxTotal: number | undefined
+          if (rawLast) {
+            input = num(rawLast['input_tokens']) ?? 0
+            output = num(rawLast['output_tokens']) ?? 0
+            cacheRead = num(rawLast['cached_input_tokens'])
+            reasoning = num(rawLast['reasoning_output_tokens'])
+            ctxTotal = num(rawLast['total_tokens']) ?? (input + output > 0 ? input + output : undefined)
+          } else if (curTotal) {
+            const reset = prevCodexTotal !== undefined && curTotal.total < prevCodexTotal.total
+            input = reset || !prevCodexTotal ? curTotal.input : Math.max(0, curTotal.input - prevCodexTotal.input)
+            output = reset || !prevCodexTotal ? curTotal.output : Math.max(0, curTotal.output - prevCodexTotal.output)
+            const cr = reset || !prevCodexTotal ? curTotal.cacheRead : Math.max(0, curTotal.cacheRead - prevCodexTotal.cacheRead)
+            const rs = reset || !prevCodexTotal ? curTotal.reasoning : Math.max(0, curTotal.reasoning - prevCodexTotal.reasoning)
+            cacheRead = cr > 0 ? cr : undefined
+            reasoning = rs > 0 ? rs : undefined
+            ctxTotal = input + output > 0 ? input + output : undefined
+          }
+          if (curTotal) prevCodexTotal = curTotal
           const win = num(info?.['model_context_window']) ?? null
-          if (total !== undefined && total > 0) {
-            const pct = win !== null && win > 0 ? Math.round((total / win) * 1000) / 10 : null
+          if ((ctxTotal !== undefined && ctxTotal > 0) || input + output > 0) {
+            const pct = ctxTotal !== undefined && win !== null && win > 0 ? Math.round((ctxTotal / win) * 1000) / 10 : null
             emit({
               kind: 'usage',
               usage: {
@@ -2176,7 +2263,7 @@ function importCodexRolloutUncached(file: string, opts: TranscriptImportOptions)
                   ...(reasoning && reasoning > 0 ? { reasoning } : {}),
                   ...(cacheRead && cacheRead > 0 ? { cacheRead } : {}),
                 },
-                context: { tokens: total, contextWindow: win, percent: pct },
+                context: { tokens: ctxTotal ?? (input + output), contextWindow: win, percent: pct },
               },
             }, at)
           }

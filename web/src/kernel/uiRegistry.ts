@@ -14,6 +14,7 @@ import {
   type LocalizedText,
   type PluginDraftSessionOptionView,
   type PluginLinkSchemeView,
+  type PluginQuickSettingView,
   type PluginTrustTier,
   type PluginUiManifestSnapshot,
   type PluginWorkspaceViewerView,
@@ -82,20 +83,69 @@ export interface RegisteredStarterPrompt {
   route?: string
 }
 
+export interface RegisteredPluginNavItem {
+  pluginId: string
+  slug: string
+  trustTier: PluginTrustTier
+  id: string
+  label: LocalizedText
+  icon: string
+  route: string
+  officialRouteAlias?: string
+  placement: 'primary' | 'secondary' | 'mobile-more'
+  order: number
+  sdui?: NonNullable<PluginUiManifestSnapshot['navItems']>[number]['sdui']
+  view?: NonNullable<PluginUiManifestSnapshot['navItems']>[number]['view']
+}
+
 export interface UiContributionSnapshot {
   loadedFromHub: boolean
   hubUrl: string | null
+  installedPluginIds: ReadonlySet<string>
   enabledPluginIds: ReadonlySet<string>
   disabledPluginIds: ReadonlySet<string>
+  pluginNavItems: readonly RegisteredPluginNavItem[]
   inspectorTabs: readonly RegisteredInspectorTab[]
   draftSessionOptions: readonly RegisteredDraftSessionOption[]
   workspaceViewers: readonly RegisteredWorkspaceViewer[]
   linkSchemes: readonly RegisteredLinkSchemeContribution[]
   settingsSections: readonly RegisteredSettingsSection[]
+  quickSettings: readonly PluginQuickSettingView[]
   autonomySubCards: readonly RegisteredAutonomySubCard[]
   starterPrompts: readonly RegisteredStarterPrompt[]
   serverManifest: PluginUiManifestSnapshot | null
 }
+
+const DEFAULT_OFFLINE_QUICK_SETTINGS: readonly PluginQuickSettingView[] = [
+  {
+    pluginId: 'anywhere.sources',
+    slug: 'sources',
+    trustTier: 'official',
+    id: 'sources',
+    title: { zh: '信息源', en: 'Sources' },
+    subtitle: { zh: '连接与监控', en: 'Connectors' },
+    icon: 'radio',
+    accentColor: '#0284c7',
+    kind: 'tile',
+    order: 20,
+    targetSection: 'plugin:anywhere.sources',
+  },
+  {
+    pluginId: 'anywhere.reports',
+    slug: 'reports',
+    trustTier: 'official',
+    id: 'daily-digest',
+    title: { zh: '每日简报', en: 'Daily Digest' },
+    subtitle: { zh: '定时总结推送', en: 'Scheduled digest' },
+    icon: 'sparkles',
+    accentColor: '#7c3aed',
+    kind: 'toggle',
+    order: 30,
+    targetSection: 'plugin:anywhere.reports',
+    configToggleKey: 'dailyEnabled',
+    toggleValue: true,
+  },
+]
 
 const DEFAULT_ENABLED_BUILTINS = [
   'anywhere.reports',
@@ -105,6 +155,9 @@ const DEFAULT_ENABLED_BUILTINS = [
   'anywhere.docs',
 ] as const
 
+const CORE_STATIC_NAV_ALIASES = new Set(['chat', 'inbox', 'today', 'docs', 'calendar', 'sources', 'plugins', 'settings'])
+
+const pluginNavItemMap = new Map<string, RegisteredPluginNavItem>()
 const inspectorTabMap = new Map<string, RegisteredInspectorTab>()
 const draftSessionOptionMap = new Map<string, RegisteredDraftSessionOption>()
 const workspaceViewerMap = new Map<string, RegisteredWorkspaceViewer>()
@@ -112,6 +165,7 @@ const linkSchemeMap = new Map<string, RegisteredLinkSchemeContribution>()
 const settingsSectionMap = new Map<string, RegisteredSettingsSection>()
 const autonomySubCardMap = new Map<string, RegisteredAutonomySubCard>()
 const starterPromptMap = new Map<string, RegisteredStarterPrompt>()
+let installedSet = new Set<string>(DEFAULT_ENABLED_BUILTINS)
 let enabledSet = new Set<string>(DEFAULT_ENABLED_BUILTINS)
 let disabledSet = new Set<string>()
 let loadedFromHub = false
@@ -128,8 +182,71 @@ function emit(): void {
   }
 }
 
+function slugFromNavRoute(route: string, fallbackSlug: string): string {
+  const clean = route.replace(/^#?\/+/, '')
+  const m = /^p\/([^/]+)/.exec(clean)
+  return m?.[1] || fallbackSlug
+}
+
+function normalizeNavPlacement(raw: string): 'primary' | 'secondary' | 'mobile-more' {
+  if (raw === 'primary' || raw === 'secondary' || raw === 'mobile-more') return raw
+  return 'primary'
+}
+
+export function pluginNavParamOf(nav: Pick<RegisteredPluginNavItem, 'slug' | 'id' | 'route'>): string {
+  const clean = nav.route.replace(/^#?\/+/, '')
+  const expectedPrefix = `p/${nav.slug}/`
+  if (clean.startsWith(expectedPrefix) && clean.length > expectedPrefix.length) {
+    return clean.slice(2)
+  }
+  return `${nav.slug}/${nav.id}`
+}
+
+function isCoreStaticRoute(route: string): boolean {
+  const clean = route.replace(/^#?\/+/, '')
+  const firstSeg = clean.split('/')[0] ?? ''
+  return CORE_STATIC_NAV_ALIASES.has(firstSeg)
+}
+
 export function getUiContributionsSnapshot(): UiContributionSnapshot {
   if (cachedSnapshot) return cachedSnapshot
+  const mergedPluginNav = new Map<string, RegisteredPluginNavItem>()
+  for (const nav of pluginNavItemMap.values()) {
+    if (nav.officialRouteAlias && CORE_STATIC_NAV_ALIASES.has(nav.officialRouteAlias)) continue
+    if (isCoreStaticRoute(nav.route)) continue
+    if (nav.pluginId === 'kernel' || isPluginEnabled(nav.pluginId)) {
+      mergedPluginNav.set(`${nav.pluginId}:${nav.id}`, nav)
+    }
+  }
+  for (const raw of serverManifest?.navItems ?? []) {
+    if (raw.officialRouteAlias && CORE_STATIC_NAV_ALIASES.has(raw.officialRouteAlias)) continue
+    const cleanRoute = raw.route.replace(/^#?\/+/, '')
+    if (isCoreStaticRoute(cleanRoute)) continue
+    if (!isPluginEnabled(raw.pluginId)) continue
+    const slug = raw.slug ?? serverManifest?.pluginRuntimeWeb?.[raw.pluginId]?.slug ?? slugFromNavRoute(cleanRoute, raw.pluginId)
+    const trustTier: PluginTrustTier = raw.trustTier ?? serverManifest?.pluginRuntimeWeb?.[raw.pluginId]?.trustTier ?? (raw.pluginId.startsWith('anywhere.') ? 'official' : 'community_local')
+    if (trustTier !== 'official' && !cleanRoute.startsWith(`p/${slug}/`)) continue
+    const key = `${raw.pluginId}:${raw.id}`
+    if (!mergedPluginNav.has(key)) {
+      mergedPluginNav.set(key, {
+        pluginId: raw.pluginId,
+        slug,
+        trustTier,
+        id: raw.id,
+        label: raw.label,
+        icon: raw.icon,
+        route: cleanRoute || `p/${slug}/${raw.id}`,
+        ...(raw.officialRouteAlias ? { officialRouteAlias: raw.officialRouteAlias } : {}),
+        placement: normalizeNavPlacement(raw.placement),
+        order: Number.isFinite(raw.order) ? raw.order : 50,
+        ...(raw.sdui ? { sdui: raw.sdui } : {}),
+        ...(raw.view ? { view: raw.view } : {}),
+      })
+    }
+  }
+  const pluginNavItems = [...mergedPluginNav.values()].sort(
+    (a, b) => a.order - b.order || a.pluginId.localeCompare(b.pluginId) || a.id.localeCompare(b.id),
+  )
   const tabs = [...inspectorTabMap.values()]
     .filter((tab) => tab.pluginId === 'kernel' || isPluginEnabled(tab.pluginId))
     .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
@@ -195,16 +312,25 @@ export function getUiContributionsSnapshot(): UiContributionSnapshot {
   const starterPrompts = [...mergedStarters.values()].sort(
     (a, b) => (a.order ?? 50) - (b.order ?? 50) || `${a.pluginId}:${a.id}`.localeCompare(`${b.pluginId}:${b.id}`),
   )
+  const rawQuickSettings = loadedFromHub && serverManifest?.quickSettings
+    ? serverManifest.quickSettings
+    : DEFAULT_OFFLINE_QUICK_SETTINGS
+  const quickSettings = rawQuickSettings
+    .filter((q) => isPluginEnabled(q.pluginId))
+    .sort((a, b) => a.order - b.order || a.pluginId.localeCompare(b.pluginId) || a.id.localeCompare(b.id))
   cachedSnapshot = {
     loadedFromHub,
     hubUrl: loadedHubUrl,
+    installedPluginIds: new Set(installedSet),
     enabledPluginIds: new Set(enabledSet),
     disabledPluginIds: new Set(disabledSet),
+    pluginNavItems,
     inspectorTabs: tabs,
     draftSessionOptions,
     workspaceViewers,
     linkSchemes,
     settingsSections: sections,
+    quickSettings,
     autonomySubCards,
     starterPrompts,
     serverManifest,
@@ -226,11 +352,13 @@ export function isPluginEnabled(pluginId: string): boolean {
 }
 
 export function setPluginsUiState(input: {
+  installedPluginIds?: readonly string[]
   enabledPluginIds: readonly string[]
   disabledPluginIds: readonly string[]
   hubUrl?: string | null
   serverManifest?: PluginUiManifestSnapshot | null
 }): void {
+  installedSet = new Set(input.installedPluginIds ?? input.serverManifest?.installedPluginIds ?? input.enabledPluginIds)
   enabledSet = new Set(input.enabledPluginIds)
   disabledSet = new Set(input.disabledPluginIds)
   loadedFromHub = true
@@ -240,6 +368,7 @@ export function setPluginsUiState(input: {
 }
 
 export function resetUiContributionsForTest(): void {
+  pluginNavItemMap.clear()
   inspectorTabMap.clear()
   draftSessionOptionMap.clear()
   workspaceViewerMap.clear()
@@ -249,12 +378,29 @@ export function resetUiContributionsForTest(): void {
   starterPromptMap.clear()
   refreshSeq++
   inFlightRefresh = null
+  installedSet = new Set(DEFAULT_ENABLED_BUILTINS)
   enabledSet = new Set(DEFAULT_ENABLED_BUILTINS)
   disabledSet = new Set()
   loadedFromHub = false
   loadedHubUrl = null
   serverManifest = null
   emit()
+}
+
+export function registerPluginNavItem(item: RegisteredPluginNavItem): () => void {
+  const key = `${item.pluginId}:${item.id}`
+  pluginNavItemMap.set(key, item)
+  emit()
+  return () => {
+    if (pluginNavItemMap.get(key) === item) {
+      pluginNavItemMap.delete(key)
+      emit()
+    }
+  }
+}
+
+export function unregisterPluginNavItem(pluginId: string, navId: string): void {
+  if (pluginNavItemMap.delete(`${pluginId}:${navId}`)) emit()
 }
 
 export function registerInspectorTab(tab: RegisteredInspectorTab): () => void {
@@ -469,6 +615,7 @@ let inFlightRefresh: { hubKey: string; seq: number; promise: Promise<void> } | n
 let refreshSeq = 0
 
 function resetPluginStateToDefaults(): void {
+  installedSet = new Set(DEFAULT_ENABLED_BUILTINS)
   enabledSet = new Set(DEFAULT_ENABLED_BUILTINS)
   disabledSet = new Set()
   loadedFromHub = false
@@ -506,6 +653,7 @@ export async function refreshPluginsFromHub(opts?: { force?: boolean }): Promise
       const curHub = getHub()
       if (seq !== refreshSeq || !curHub || `${curHub.url}\0${curHub.token}` !== hubKey) return
       setPluginsUiState({
+        installedPluginIds: data.ui?.installedPluginIds ?? data.plugins.filter((p) => p.installed).map((p) => p.pluginId),
         enabledPluginIds: data.ui?.enabledPluginIds ?? data.plugins.filter((p) => p.enabled).map((p) => p.pluginId),
         disabledPluginIds: data.ui?.disabledPluginIds ?? data.plugins.filter((p) => !p.enabled).map((p) => p.pluginId),
         hubUrl: targetUrl,
@@ -554,19 +702,35 @@ export function useHasActiveTodayWidgets(): boolean {
   return hasActiveTodayWidgets(snap)
 }
 
+export function usePluginNavItems(placement?: 'primary' | 'secondary' | 'mobile-more'): readonly RegisteredPluginNavItem[] {
+  const snap = useUiContributions()
+  if (!placement) return snap.pluginNavItems
+  return snap.pluginNavItems.filter((n) => n.placement === placement)
+}
+
 /**
- * Pure adaptive fallback route resolver (`0.2.0` Phase 4):
- * Smoothly redirects disabled plugin surfaces (`today`, `calendar`, `docs`, `inbox`, `sources`) to `'chat'`
+ * Pure adaptive fallback route resolver (`0.2.0` Phase 4+):
+ * Smoothly redirects disabled plugin surfaces (`today`, `calendar`, `docs`, `inbox`, `sources`, `p/:slug/...`) to `'chat'`
  * so disabling/uninstalling plugins never leaves users on empty, broken, or 404 routes.
  */
 export function resolveAdaptiveFallbackRoute(
   page: string,
   snap: UiContributionSnapshot = getUiContributionsSnapshot(),
+  param?: string,
 ): 'chat' | null {
   if (page === 'today' && !hasActiveTodayWidgets(snap)) return 'chat'
   if (page === 'calendar' && !isEnabledInSnapshot('anywhere.daily', snap)) return 'chat'
   if (page === 'docs' && !isEnabledInSnapshot('anywhere.docs', snap)) return 'chat'
   if (page === 'inbox' && !isEnabledInSnapshot('anywhere.inbox', snap)) return 'chat'
   if (page === 'sources' && !isEnabledInSnapshot('anywhere.sources', snap)) return 'chat'
+  if (page === 'p') {
+    if (!param) return 'chat'
+    const slug = param.split('/')[0]?.trim()
+    if (!slug) return 'chat'
+    if (snap.loadedFromHub) {
+      const hasMatch = snap.pluginNavItems.some((n) => n.slug === slug || n.pluginId === slug)
+      if (!hasMatch) return 'chat'
+    }
+  }
   return null
 }

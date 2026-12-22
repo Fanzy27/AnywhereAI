@@ -32,16 +32,51 @@ export const ANYWHERE_REPORTS_MANIFEST: PluginManifest = {
   pluginApiVersion: '1.0',
   displayName: { zh: '周期简报与日报', en: 'Periodic Reports & Daily Digest' },
   description: {
-    zh: '内置简报Bot（早报 / 日报 / 周复盘 / 月复盘）与本周 AI 沉淀回顾，可随时启用、停用或卸载。',
-    en: 'Built-in Reporter Bot (morning brief, daily digest, weekly/monthly reviews) and weekly reflection summary. Can be disabled or uninstalled cleanly.',
+    zh: '内置定期简报助手（早报 / 日报 / 周复盘 / 月复盘）与本周 AI 沉淀回顾，可随时启用、停用或卸载。',
+    en: 'Built-in Reporter Assistant (morning brief, daily digest, weekly/monthly reviews) and weekly reflection summary. Can be disabled or uninstalled cleanly.',
   },
   author: { name: 'AnywhereAI' },
   license: 'Apache-2.0',
-  icon: 'calendar-clock',
+  icon: 'sparkles',
   distribution: {
     builtin: true,
     recommended: true,
     category: 'productivity',
+  },
+  presentation: {
+    tagline: {
+      zh: '每天定时帮你总结进展、沉淀本周 AI 回顾，一眼看清节奏',
+      en: 'Automatically summarizes your daily progress and weekly AI insights on schedule',
+    },
+    overview: {
+      zh: '内置定时简报助手，按你的作息自动汇总早报、晚间日报、周复盘与月度总结，帮你看清每天推进了哪些事项、沉淀了哪些知识，一键开关随时暂停。',
+      en: 'A built-in Reporter Bot compiles morning briefs, daily digests, and weekly reviews from your sessions, todos, and docs—with a one-tap toggle right inside Quick Settings.',
+    },
+    accentColor: '#7c3aed',
+    highlights: [
+      {
+        title: { zh: '早报 / 日报 / 周复盘', en: 'Morning, Daily & Weekly Digests' },
+        description: { zh: '自动整合会话进展、已完成待办与重要文档更新', en: 'Synthesizes completed work, key decisions, and upcoming priorities' },
+      },
+      {
+        title: { zh: '快捷设置一键启停', en: 'One-Tap Quick Toggle' },
+        description: { zh: '在左下角设置浮层里直接开关每日简报，无需翻深层菜单', en: 'Toggle daily digests right from the bottom-left Quick Settings popover' },
+      },
+      {
+        title: { zh: '尊重安静时段', en: 'Respects Quiet Hours' },
+        description: { zh: '夜间勿扰时段自动顺延，休息时间绝不打扰', en: 'Defers notifications gracefully whenever your quiet hours are active' },
+      },
+    ],
+    preview: {
+      title: { zh: '每日简报 · 自动送达', en: 'Daily Digest · Scheduled Delivery' },
+      lines: [
+        { zh: '✓ 今日完成 4 项推进，沉淀 2 篇知识文档', en: '✓ Completed 4 milestones and captured 2 notes today' },
+        { zh: '→ 明日建议优先：跟进待验收事项与核心迭代', en: '→ Next up: review pending deliveries and key milestones' },
+      ],
+    },
+  },
+  dependencies: {
+    recommended: ['anywhere.daily', 'anywhere.docs', 'anywhere.sources'],
   },
   engines: {
     anywhereai: '>=0.2.0-0',
@@ -83,6 +118,42 @@ export const ANYWHERE_REPORTS_MANIFEST: PluginManifest = {
           title: { zh: '周期简报与日报', en: 'Periodic Reports & Daily Digest' },
           icon: 'calendar-clock',
           mode: 'custom-view',
+        },
+      ],
+      settingsWorkbench: {
+        defaultPageId: 'schedule',
+        pages: [
+          {
+            id: 'schedule',
+            title: { zh: '日报排程与执行器', en: 'Daily Schedule & Bot' },
+            subtitle: { zh: '设置每日生成时间、时区与简报助手规则', en: 'Configure daily schedule, timezone, and Reporter Bot rules' },
+            icon: 'calendar-clock',
+            order: 10,
+            mode: 'builtin-view',
+            builtinViewKey: 'reports-schedule',
+          },
+          {
+            id: 'history',
+            title: { zh: '历史简报与轨迹', en: 'Report History & Traces' },
+            subtitle: { zh: '查看近期早报、日报、周复盘与交接状态', en: 'Inspect recent morning briefs, daily digests, and handoffs' },
+            icon: 'sparkles',
+            order: 20,
+            mode: 'builtin-view',
+            builtinViewKey: 'reports-history',
+          },
+        ],
+      },
+      quickSettings: [
+        {
+          id: 'daily-digest',
+          title: { zh: '每日简报', en: 'Daily Digest' },
+          subtitle: { zh: '定时总结推送', en: 'Scheduled digest' },
+          icon: 'sparkles',
+          accentColor: '#7c3aed',
+          kind: 'toggle',
+          order: 30,
+          targetSection: 'plugin:anywhere.reports',
+          configToggleKey: 'dailyEnabled',
         },
       ],
       homeWidgets: [
@@ -284,6 +355,20 @@ export function createAnywhereReportsPlugin(deps: { db: Db; hub: Hub }): Builtin
     ],
     async onEnable(q) {
       await syncReporterBotTemplateMetadata(true, q ?? db)
+    },
+    async onAfterEnable() {
+      if (!hub.dailyDigest || !hub.plugins.isInstalled(ANYWHERE_REPORTS_PLUGIN_ID)) return
+      const ds = await hub.dailyDigest.get().catch(() => null)
+      if (!ds) return
+      const cur = hub.plugins.getPlugin(ANYWHERE_REPORTS_PLUGIN_ID)?.config['dailyEnabled']
+      if (cur !== ds.enabled) {
+        await hub.plugins.updateConfig(ANYWHERE_REPORTS_PLUGIN_ID, { dailyEnabled: ds.enabled }, { skipHook: true }).catch(() => undefined)
+      }
+    },
+    async onConfigUpdated(_config, patch) {
+      if (typeof patch['dailyEnabled'] === 'boolean' && hub.dailyDigest) {
+        await hub.dailyDigest.update({ enabled: patch['dailyEnabled'] })
+      }
     },
     async onDisable(q) {
       await syncReporterBotTemplateMetadata(false, q ?? db)

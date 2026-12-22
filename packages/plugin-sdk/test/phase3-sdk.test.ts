@@ -11,18 +11,22 @@ const here = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(here, '../../..')
 
 describe('0.2.0 Phase 3 Plugin SDK & flagship community plugins', () => {
-  test('community.literature v1.0.0 manifest matches checked-in manifest.json and enforces community tier', () => {
+  test('community.literature v2.0.0 manifest matches checked-in manifest.json and routes paper:// to sidebar workbench', () => {
     const diskManifest = JSON.parse(readFileSync(resolve(repoRoot, 'plugins/community-literature/manifest.json'), 'utf8'))
     assert.deepEqual(diskManifest, literaturePlugin.manifest)
     assert.equal(literaturePlugin.trustTier, 'community_local')
     assert.equal(literaturePlugin.manifest.id, 'community.literature')
-    assert.equal(literaturePlugin.manifest.version, '1.0.0')
+    assert.equal(literaturePlugin.manifest.version, '2.0.0')
     assert.equal(literaturePlugin.manifest.distribution?.builtin, false)
     assert.equal(literaturePlugin.manifest.engines?.anywhereai, '>=0.2.0-0')
-    assert.equal(literaturePlugin.manifest.contributes.ui?.workspaceViewers?.length, 1)
-    assert.equal(literaturePlugin.manifest.contributes.ui?.workspaceViewers?.[0]?.id, 'paper-reader')
-    assert.deepEqual(literaturePlugin.manifest.contributes.ui?.workspaceViewers?.[0]?.resourceSchemes, ['paper'])
+    assert.equal(literaturePlugin.manifest.contributes.ui?.navItems?.[0]?.route, 'p/lit/library')
+    assert.equal(literaturePlugin.manifest.contributes.ui?.workspaceViewers?.length ?? 0, 0)
+    assert.equal(literaturePlugin.manifest.contributes.ui?.inspectorTabs?.length ?? 0, 0)
     assert.equal(literaturePlugin.manifest.contributes.ui?.linkSchemes?.[0]?.scheme, 'paper')
+    assert.deepEqual(literaturePlugin.manifest.contributes.ui?.linkSchemes?.[0]?.onClick, {
+      kind: 'navigate',
+      routeTemplate: '#/p/lit/library/:id',
+    })
     for (const tool of literaturePlugin.manifest.contributes.tools ?? []) {
       const wire = `mcp__aa__${literaturePlugin.manifest.slug}_${tool.name}`
       assert.ok(wire.length <= 64, `wire tool name ${wire} exceeds 64 chars`)

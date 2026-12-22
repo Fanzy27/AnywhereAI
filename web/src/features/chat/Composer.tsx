@@ -44,7 +44,7 @@ import {
   normalizeAttachmentName,
   uploadAttachment,
 } from '../../lib/api/attachments'
-import { isApiError } from '../../lib/api/client'
+import { ApiError, isApiError } from '../../lib/api/client'
 import type { AgentModeDecl, MessageMentionRef, SlashCommandDecl } from '../../lib/api/protocol'
 import type { Agent, ProjectView, Session } from '../../data/types'
 import { ATTACHMENT_LIMITS } from '../../../../packages/protocol/src/limits.ts'
@@ -76,6 +76,7 @@ import { ModeIcon, ModePicker } from './ModePicker'
 import { ComposerPlusMenu, type BotPlusMenuConfig } from './ComposerPlusMenu'
 import { modeToneOf, resolveComposerModeState, resolveModeDesc, resolveModeLabel, type ModeTone } from './modeControl'
 import { shouldEnterInsertNewline, shouldSubmitOnEnterKey } from './composerKeys'
+import { useComposerHistory } from './useComposerHistory'
 import { usePrefs } from '../../kernel/prefs'
 import { VoiceBar } from './VoiceBar'
 import {
@@ -94,6 +95,7 @@ import './chat-ext.css'
 
 const MAX_FILE = 256 * 1024
 const MAX_LIVE_IMAGE = ATTACHMENT_LIMITS.maxImageBytes
+const MAX_PRECOMPRESS_IMAGE = 50 * 1024 * 1024
 const MAX_LIVE_FILE = ATTACHMENT_LIMITS.maxBytes
 const MAX_ATTACHMENTS = ATTACHMENT_LIMITS.maxCount
 const PASTE_AS_ATTACHMENT = 2000
@@ -242,7 +244,7 @@ export function reconcileComposerDraft(input: {
   return { nextText: propText, nextPrevPropText: propText, nextPendingFlushed: [], externalSync: true }
 }
 
-export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUpload, draft, onDraft, prefs, onPrefs, busy, monitoring = false, canSteer = false, canCompact, disabled, disabledReason, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, permissionTier, permissionEngine, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand, hidePhoneOptions = false, openOptionsSeq = 0, botMinimal = false, botMinimalHint, botPlusMenu, mentionAgents, mentionSessions, mentionProjects }: {
+export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUpload, draft, onDraft, prefs, onPrefs, busy, monitoring = false, canSteer = false, canCompact, disabled, disabledReason, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, permissionTier, permissionEngine, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand, hidePhoneOptions = false, openOptionsSeq = 0, botMinimal = false, botMinimalHint, botPlusMenu, mentionAgents, mentionSessions, mentionProjects, sentHistory }: {
   name: string; agentLabel?: string; cli: boolean; engineId?: string; sessionId?: string; liveUpload?: boolean; draft: Draft; onDraft: (d: Draft) => void
   prefs: SessionPrefs; onPrefs: (p: Partial<SessionPrefs>) => void
   busy: boolean; monitoring?: boolean; canSteer?: boolean; canCompact?: boolean; disabled: boolean; disabledReason?: string; notes: string[]
@@ -291,6 +293,8 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   mentionAgents?: readonly Agent[]
   mentionSessions?: readonly Session[]
   mentionProjects?: readonly ProjectView[]
+  /** Chronological (oldest -> newest) user-sent message texts for ArrowUp / ArrowDown history browsing. */
+  sentHistory?: readonly string[]
 }) {
   const t = useT()
   const { toast, agents: storeAgents, sessions: storeSessions, lang } = useStore()
@@ -359,6 +363,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   onDraftRef.current = onDraft
   const sessionIdRef = useRef(sessionId)
   sessionIdRef.current = sessionId
+  const savedHistoryDraftRefsRef = useRef<MessageMentionRef[]>(EMPTY_MENTION_REFS)
   const sessionDraftsRef = useRef(new Map<string, { draft: Draft; onDraft: (d: Draft) => void }>())
 
   const cancelPendingDraftFlush = () => {
@@ -398,12 +403,14 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     if (mentionCaret !== undefined) setMentionCaret(undefined)
     if (expandMentionAgents) setExpandMentionAgents(false)
     if (dismissedMentionKey !== null) setDismissedMentionKey(null)
+    savedHistoryDraftRefsRef.current = EMPTY_MENTION_REFS
   } else {
     prevPropTextRef.current = reconciled.nextPrevPropText
     pendingFlushedTextsRef.current = reconciled.nextPendingFlushed
     if (reconciled.externalSync) {
       cancelPendingDraftFlush()
       dirtyTextRef.current = false
+      savedHistoryDraftRefsRef.current = EMPTY_MENTION_REFS
       if (localText !== reconciled.nextText) setLocalText(reconciled.nextText)
       if (mentionCaret !== undefined) setMentionCaret(undefined)
     }
@@ -490,6 +497,38 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     draftFlushTimerRef.current = setTimeout(flushDraftNow, 300)
   }
   const set = (p: Partial<Draft>) => commitDraft({ ...draftRef.current, ...p })
+  const history = useComposerHistory({
+    sessionKey,
+    externalHistory: sentHistory,
+    value: text,
+    textareaRef: ta,
+    imeGuard: imeRef.current,
+    onApplyText: (nextText, meta) => {
+      if (meta.enteringHistory) {
+        savedHistoryDraftRefsRef.current = draftRef.current.references ?? EMPTY_MENTION_REFS
+      }
+      if (meta.exitingToDraft) {
+        const restoredRefs = savedHistoryDraftRefsRef.current
+        savedHistoryDraftRefsRef.current = EMPTY_MENTION_REFS
+        if (restoredRefs.length > 0) {
+          setMentionCaret(meta.caret)
+          commitDraft({ ...draftRef.current, text: nextText, references: restoredRefs })
+          return
+        }
+      }
+      setTextLocal(nextText, meta.caret)
+    },
+  })
+  const markUserEdited = () => {
+    savedHistoryDraftRefsRef.current = EMPTY_MENTION_REFS
+    history.onUserEdit()
+  }
+  useEffect(() => {
+    if (reconciled.externalSync && !sessionChanged) {
+      history.resetBrowse()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reconciled.externalSync, sessionChanged, draft.text])
   useEffect(() => {
     const onPageHide = () => flushDraftNow()
     window.addEventListener('pagehide', onPageHide)
@@ -533,7 +572,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   const allowCompact = canCompact ?? !runtime
   const isAcceptanceRework = quote?.kind === 'acceptance_rework'
   const slash = useMemo<Entry[]>(() => {
-    if (isAcceptanceRework) return []
+    if (isAcceptanceRework || history.isFreshNav) return []
     const descs = buildSlashEntries({
       text,
       runtime: Boolean(runtime),
@@ -603,11 +642,11 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
         }
       },
     }))
-  }, [isAcceptanceRework, text, runtime, cli, commands, includeDocsSkills, lang, allowCompact, allowNew, showPlanControl, engine, planActive, prefs.plan, prefs.permission]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [isAcceptanceRework, history.isFreshNav, text, runtime, cli, commands, includeDocsSkills, lang, allowCompact, allowNew, showPlanControl, engine, planActive, prefs.plan, prefs.permission]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // @ menu: grouped agents & ALL non-archived sessions (filtered before slicing, independent quotas, structured sessionId refs).
   const untitledSessionLabel = t('chat.new.untitled')
-  const rawMention = useMemo(() => buildMentionMenu({
+  const rawMention = useMemo(() => (history.isFreshNav ? null : buildMentionMenu({
     text,
     caret: mentionCaret,
     agents,
@@ -616,7 +655,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     untitledLabel: untitledSessionLabel,
     currentSessionId: sessionId,
     expandAgents: expandMentionAgents,
-  }), [text, mentionCaret, agents, sessions, mentionProjects, untitledSessionLabel, sessionId, expandMentionAgents])
+  })), [history.isFreshNav, text, mentionCaret, agents, sessions, mentionProjects, untitledSessionLabel, sessionId, expandMentionAgents])
   const mentionKey = rawMention ? `${rawMention.start}:${rawMention.query}` : null
   const mention = rawMention && mentionKey !== dismissedMentionKey ? rawMention : null
   const activeMentionIdx = mention ? Math.min(mentionIdx, Math.max(0, mention.items.length - 1)) : 0
@@ -637,6 +676,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   }, [activeMentionIdx, mention?.items.length])
   const pickMention = (candidate: MentionCandidate) => {
     if (!mention) return
+    markUserEdited()
     const res = applyMentionPick(draftRef.current.text, mention, candidate, draftRef.current.references)
     setDismissedMentionKey(null)
     setExpandMentionAgents(false)
@@ -650,6 +690,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     })
   }
   const removeMentionRef = (target: MessageMentionRef) => {
+    markUserEdited()
     const res = removeMentionReference(draftRef.current.text, draftRef.current.references, target)
     setMentionCaret(undefined)
     commitDraft({ ...draftRef.current, text: res.text, references: res.references })
@@ -701,6 +742,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   const applyVoiceText = (transcript: string, span: VoiceInsertionSpan, forceInsert = false) => {
     const res = insertVoiceTranscript(draftRef.current.text, span, transcript, forceInsert)
     if (res.ok) {
+      markUserEdited()
       set({ text: res.text })
       resetVoiceUi()
       requestAnimationFrame(() => {
@@ -1008,11 +1050,19 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       let mediaType = entry.mediaType
       let uploadName = entry.name
       if (entry.kind === 'image' && entry.isFile) {
-        const compressed = await compressImageIfNeeded(entry.isFile)
+        const compressed = await compressImageIfNeeded(entry.isFile, { rasterizeSvg: true })
         if (ac.signal.aborted || sessionIdRef.current !== runSessionId) return
         blob = compressed.blob
         mediaType = compressed.mediaType
         uploadName = compressed.name
+        if (blob.size > MAX_LIVE_IMAGE) {
+          throw new ApiError('E_PAYLOAD_TOO_LARGE', 'image exceeds limit', 413, {
+            maxBytes: MAX_LIVE_IMAGE,
+            sizeBytes: blob.size,
+            fileName: uploadName,
+            reason: 'exceeds_max_bytes',
+          })
+        }
         rawBlobs.current.set(localId, { blob, kind: entry.kind, name: uploadName, mediaType })
       }
       const uploaded = await uploadAttachment(blob, {
@@ -1063,7 +1113,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       for (const f of list) {
         const mediaType = inferAttachmentMediaType(f)
         const isImg = isImageFile(f)
-        const limit = isImg ? MAX_LIVE_IMAGE : MAX_LIVE_FILE
+        const limit = isImg ? MAX_PRECOMPRESS_IMAGE : MAX_LIVE_FILE
         const kind = isImg ? 'image' : 'file'
         const name = normalizeAttachmentName(f.name, mediaType, kind)
         if (f.size > limit) { toast(t('cx.att.tooBig', { name, max: formatBytes(limit) }), { tone: 'danger' }); continue }
@@ -1309,6 +1359,9 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     }
     releaseSentAttachments(attachments)
     const sentRefs = reconcileMentionReferences(v, draftRef.current.references)
+    savedHistoryDraftRefsRef.current = EMPTY_MENTION_REFS
+    if (v) history.recordSent(v)
+    else history.resetBrowse()
     if (busy) {
       if (when === 'interrupt' && canSteer) {
         onSend(v, attachments, 'interrupt', { mode: 'interrupt', ...(sentRefs.length ? { references: sentRefs } : {}) })
@@ -1643,7 +1696,11 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
 
   const input = (
 <textarea ref={ta} className="chat-input" rows={1} value={text} enterKeyHint={newlineOnEnter ? 'enter' : 'send'} aria-label={t('chat.input.label', { name })} placeholder={isAcceptanceRework && quote ? t('wb.chatAcc.reworkQuotePlaceholder', { title: quote.text.replace(/\s+/g, ' ').trim().slice(0, 60) }) : t('chat.workspace.placeholder')}
-          onChange={(e) => setTextLocal(e.target.value, typeof e.target.selectionStart === 'number' ? e.target.selectionStart : undefined)}
+          onChange={(e) => {
+            markUserEdited()
+            setTextLocal(e.target.value, typeof e.target.selectionStart === 'number' ? e.target.selectionStart : undefined)
+          }}
+          onMouseDown={() => history.onPointerInteract()}
           onSelect={(e) => {
             const pos = e.currentTarget.selectionStart
             if (typeof pos === 'number' && pos !== mentionCaret) setMentionCaret(pos)
@@ -1661,6 +1718,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
             imeRef.current.onCompositionEnd()
             const pos = typeof e.currentTarget.selectionStart === 'number' ? e.currentTarget.selectionStart : undefined
             if (e.currentTarget.value !== draftRef.current.text) {
+              markUserEdited()
               setTextLocal(e.currentTarget.value, pos)
             } else if (pos !== undefined && pos !== mentionCaret) {
               setMentionCaret(pos)
@@ -1711,6 +1769,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
               ) { e.preventDefault(); pickMention(mention.items[activeMentionIdx] ?? mention.items[0]!); return }
               if (e.key === 'Escape') { e.preventDefault(); if (mentionKey) setDismissedMentionKey(mentionKey); return }
             }
+            if (history.onKeyDown(e, { popupOpen: slash.length > 0 || Boolean(mention) })) return
             if (e.key === 'Backspace' && quote && text === '' && e.currentTarget.selectionStart === 0 && e.currentTarget.selectionEnd === 0) { e.preventDefault(); quote.onClear(); return }
             if (e.key === 'Escape' && slash.length) { set({ text: '' }); return }
             // CHAT-08: When running and agent supports steer, Alt+Enter (or Cmd/Ctrl+Enter in single-Enter mode) steers immediately.

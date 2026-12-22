@@ -52,7 +52,7 @@ import type { Session } from '../../data/types'
 import type { PageProps } from '../../App'
 import { cx } from '../../ui'
 import { answerLabel } from '../chat/questionPresentation'
-import { docPathFromHref, extractAcceptanceIdFromText, friendlyNoticeKey, sessionIdFromHref, workerSessionFromHref } from '../chat/wikilinks'
+import { docPathFromHref, extractAcceptanceIdFromText, formatFriendlyNotice, sessionIdFromHref, workerSessionFromHref } from '../chat/wikilinks'
 import { isPluginEnabled } from '../../kernel/uiRegistry'
 import { openWorkerDrawer } from '../../lib/api/reports'
 import { openDocQuickPreview } from '../docs/docQuickPreview'
@@ -816,10 +816,11 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
           </div>
         )
       }
-      const friendly = friendlyNoticeKey(n.code, n.text)
+      const formatted = formatFriendlyNotice(t, n.code, n.text)
+      const isNonErrorFriendly = Boolean(formatted?.isFriendly)
       const label = n.tone === 'stopped' ? t('cx.notice.stopped')
         : n.tone === 'overflow' ? t('cx.notice.overflow')
-          : friendly ? t(friendly)
+          : formatted ? formatted.text
             : n.text || (n.tone === 'warn' ? t('cx.notice.warn') : n.tone === 'info' ? t('cx.notice.info') : t('cx.notice.error'))
       const noticeAccId = extractAcceptanceIdFromText(n.text ?? '')
       const isAccNotice = Boolean(
@@ -837,7 +838,7 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
             .trim()
         : label
       return (
-        <div className={cx('cx-notice', n.tone === 'error' && !friendly && 'is-error')} data-orca-key={b.key} data-orca-gidx={p.groupIndex}>
+        <div className={cx('cx-notice', n.tone === 'error' && !isNonErrorFriendly && 'is-error')} data-orca-key={b.key} data-orca-gidx={p.groupIndex}>
           <AlertCircle size={14} aria-hidden />
           <span className="cx-notice-text">{displayLabel}</span>
           {handoffDocPath && (
@@ -3160,11 +3161,25 @@ export const OrcaTranscript = memo(function OrcaTranscript({
       onPrivacyBlocked: () => {
         toast(t('plugins.privacyBlocked.title'), { tone: 'danger' })
       },
+      onUnregisteredScheme: (scheme) => {
+        if (scheme === 'paper') {
+          const msgKey = uiContrib.disabledPluginIds.has('community.literature')
+            ? 'lit.schemePluginDisabled'
+            : 'lit.schemePluginMissing'
+          toast(t(msgKey))
+          return
+        }
+        if (scheme === 'worktree' && uiContrib.disabledPluginIds.has('community.orca-git')) {
+          toast(t('plugins.linkScheme.unavailable', { scheme: 'worktree://' }))
+          return
+        }
+        toast(t('plugins.linkScheme.unavailable', { scheme: `${scheme}://` }))
+      },
     })
     if (handledPluginLink) {
       e.preventDefault()
     }
-  }, [go, uiContrib.linkSchemes, sessionId, sessionPrivacy, toast, t])
+  }, [go, uiContrib.linkSchemes, uiContrib.disabledPluginIds, sessionId, sessionPrivacy, toast, t])
 
   return (
     <MarkdownDelegateProvider openFile={handleMarkdownOpenFile} openExternalLink={handleMarkdownExternalLink}>

@@ -4,7 +4,7 @@
  * Enforces Batch 3 Rule #5: explicit circuit-open state + one-click lossless fallback to server default (`dsh-builtin`).
  */
 import { useState } from 'react'
-import { AlertTriangle, RotateCcw, SlidersHorizontal } from 'lucide-react'
+import { AlertTriangle, RefreshCw, RotateCcw, SlidersHorizontal } from 'lucide-react'
 import { Button, Pill, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
@@ -14,6 +14,7 @@ import {
   fallbackBotToDefault,
   isBotCircuitOpen,
   parseCircuitBreakerDiagnostics,
+  resetBotCircuitBreaker,
   type BotRegistryRecordView,
 } from '../../lib/api/botExecutors'
 import './bot-executors.css'
@@ -31,7 +32,7 @@ export function BotCircuitBreakerBanner({
 }) {
   const t = useT()
   const { toast } = useStore()
-  const [busy, setBusy] = useState(false)
+  const [busyAction, setBusyAction] = useState<'reset' | 'fallback' | null>(null)
 
   if (!bot || !isBotCircuitOpen(bot)) return null
 
@@ -40,15 +41,38 @@ export function BotCircuitBreakerBanner({
   const missingToolCount = diag.missingTools.length + diag.missingMemoryTools.length
   const headline = diag.cause === 'token_revoked'
     ? t('settings.botExec.breaker.tokenRevokedHeadline')
-    : diag.cause === 'mcp_error'
-      ? t('settings.botExec.breaker.mcpErrorHeadline')
-      : diag.cause === 'missing_tools'
-        ? t('settings.botExec.breaker.missingToolsHeadline', { n: missingToolCount })
-        : (diag.plainReason || t('settings.botExec.breaker.defaultReason'))
+    : diag.cause === 'auth_expired'
+      ? t('settings.botExec.breaker.authExpiredHeadline')
+      : diag.cause === 'device_offline'
+        ? t('settings.botExec.breaker.deviceOfflineHeadline')
+        : diag.cause === 'runtime_exited'
+          ? t('settings.botExec.breaker.runtimeExitedHeadline')
+          : diag.cause === 'mcp_error'
+            ? t('settings.botExec.breaker.mcpErrorHeadline')
+            : diag.cause === 'missing_tools'
+              ? t('settings.botExec.breaker.missingToolsHeadline', { n: missingToolCount })
+              : (diag.plainReason || t('settings.botExec.breaker.defaultReason'))
+
+  const handleReset = async () => {
+    if (busyAction) return
+    setBusyAction('reset')
+    try {
+      const res = await resetBotCircuitBreaker(bot.id)
+      toast(t('settings.botExec.breaker.resetDone', { name: bot.name }), { tone: 'ok' })
+      onFallbackDone?.(res.bot)
+    } catch (err) {
+      toast(
+        isApiError(err) ? errText(t, err.code, err.details, err.message) : errText(t, 'E_NETWORK'),
+        { tone: 'danger' },
+      )
+    } finally {
+      setBusyAction(null)
+    }
+  }
 
   const handleFallback = async () => {
-    if (busy) return
-    setBusy(true)
+    if (busyAction) return
+    setBusyAction('fallback')
     try {
       const res = await fallbackBotToDefault(bot.id, 'user_one_click_circuit_breaker_fallback')
       toast(t('settings.botExec.fallback.done', { name: bot.name }), { tone: 'ok' })
@@ -59,7 +83,7 @@ export function BotCircuitBreakerBanner({
         { tone: 'danger' },
       )
     } finally {
-      setBusy(false)
+      setBusyAction(null)
     }
   }
 
@@ -163,12 +187,22 @@ export function BotCircuitBreakerBanner({
         <Button
           size="sm"
           variant="primary"
+          icon={RefreshCw}
+          disabled={busyAction !== null}
+          data-testid="bot-circuit-reset-btn"
+          onClick={() => void handleReset()}
+        >
+          {busyAction === 'reset' ? t('settings.botExec.breaker.resetBusy') : t('settings.botExec.breaker.resetBtn')}
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
           icon={RotateCcw}
-          disabled={busy}
+          disabled={busyAction !== null}
           data-testid="bot-circuit-fallback-btn"
           onClick={() => void handleFallback()}
         >
-          {busy ? t('settings.botExec.fallback.busy') : t('settings.botExec.fallback.btn')}
+          {busyAction === 'fallback' ? t('settings.botExec.fallback.busy') : t('settings.botExec.fallback.btn')}
         </Button>
         {onOpenExecutors && (
           <Button size="sm" variant="ghost" icon={SlidersHorizontal} onClick={onOpenExecutors}>

@@ -53,7 +53,7 @@ import {
   satisfiesHostEngine,
   satisfiesSemverRange,
 } from './semver.ts'
-import type { SidecarHostManager } from './sidecar.ts'
+import { resolveReinstallSidecarPlacement, type SidecarHostManager } from './sidecar.ts'
 import type { PluginStorageService, PluginStorageUsage } from './storage.ts'
 import {
   AA_GATEWAY_WIRE_PREFIX,
@@ -303,6 +303,16 @@ export interface FeaturedPluginCatalogItem {
   sourceDir?: string | undefined
 }
 
+export interface MarketplaceBundleItem {
+  id: string
+  name: LocalizedText
+  tag: LocalizedText
+  tagline: LocalizedText
+  gradient: string
+  pluginIds: string[]
+  mode?: 'install' | 'minimal'
+}
+
 export interface MarketplaceDiscoverItem {
   id: string
   slug: string
@@ -329,6 +339,81 @@ export interface MarketplaceDiscoverItem {
   revocation: PluginRevocationAlert | null
   provenance: PluginProvenanceRecord | null
   manifest?: PluginManifest | undefined
+  dependencies?: {
+    required: string[]
+    recommended: string[]
+    missingRequired: string[]
+    activeDependents: string[]
+  }
+}
+
+export const BUILTIN_MARKETPLACE_BUNDLES: readonly MarketplaceBundleItem[] = [
+  {
+    id: 'anywhere-personal-suite',
+    name: { zh: '高效个人工作台', en: 'Personal Productivity Suite' },
+    tag: { zh: '官方推荐', en: 'Official Pick' },
+    tagline: {
+      zh: '笔记、待办、收件箱、信息源与每日简报一站配齐，开箱即用。',
+      en: 'Docs, daily todos & calendar, inbox, sources, and daily briefings ready out of the box.',
+    },
+    gradient: 'linear-gradient(135deg, #1d4ed8 0%, #0d9488 100%)',
+    pluginIds: ['anywhere.docs', 'anywhere.daily', 'anywhere.inbox', 'anywhere.sources', 'anywhere.reports'],
+    mode: 'install',
+  },
+  {
+    id: 'anywhere-research-suite',
+    name: { zh: '学术文献精读套件', en: 'Research & Paper Suite' },
+    tag: { zh: '科研精选', en: 'Research' },
+    tagline: {
+      zh: '轻量级 Zotero 文献工作台 + 文档库专属论文笔记 + 日常研究进度管理。',
+      en: 'Lightweight Zotero literature workbench, vault-backed paper notes, and daily research tracking.',
+    },
+    gradient: 'linear-gradient(135deg, #994124 0%, #c26a4a 100%)',
+    pluginIds: ['community.literature', 'anywhere.docs', 'anywhere.daily'],
+    mode: 'install',
+  },
+  {
+    id: 'anywhere-devops-suite',
+    name: { zh: '全栈代码协作套件', en: 'DevOps & Worktree Suite' },
+    tag: { zh: '研发协作', en: 'DevOps' },
+    tagline: {
+      zh: '每会话隔离 Git Worktree + Diff 审查 + 收件箱统一交付验收。',
+      en: 'Isolated per-session Git worktrees, sandboxed Diff viewer, and inbox review workflow.',
+    },
+    gradient: 'linear-gradient(135deg, #047857 0%, #4338ca 100%)',
+    pluginIds: ['community.orca-git', 'anywhere.inbox', 'anywhere.docs'],
+    mode: 'install',
+  },
+  {
+    id: 'anywhere-minimal-core',
+    name: { zh: '极简纯净对话模式', en: 'Minimal Pure Chat' },
+    tag: { zh: '微内核体验', en: 'Microkernel' },
+    tagline: {
+      zh: '保留数据并折叠全部可选插件，只留最纯粹的 AI 对话与核心紧急确认。',
+      en: 'Pause all optional modules (keeping data) for a pure chat & urgent confirmation experience.',
+    },
+    gradient: 'linear-gradient(135deg, #334155 0%, #0f172a 100%)',
+    pluginIds: [],
+    mode: 'minimal',
+  },
+]
+
+export interface InstallImpactDependencyItem {
+  pluginId: string
+  version: string
+  displayName: LocalizedText
+  trustTier: PluginTrustTier
+  capabilityTier: PluginCapabilityTier
+  status: 'active' | 'will_enable' | 'will_install' | 'unavailable'
+  requiresRiskConfirmation: boolean
+  riskWarnings: string[]
+  permissions: {
+    outboundDomains: string[]
+    oauthProviders: string[]
+    deviceVerbs: string[]
+    storage: string[]
+    aiInjectionScopes: string[]
+  }
 }
 
 export interface InstallImpactPreview {
@@ -342,6 +427,7 @@ export interface InstallImpactPreview {
   origin: 'builtin' | 'featured' | 'registry' | 'sideload_repo' | 'sideload_archive'
   requiresRiskConfirmation: boolean
   riskWarnings: string[]
+  requiredDependencies: InstallImpactDependencyItem[]
   tools: Array<{
     name: string
     wireName: string
@@ -2301,6 +2387,77 @@ export class PluginRegistryService {
     return rowToProvenance(row)
   }
 
+  private resolveKnownManifestForDependency(
+    pluginId: string,
+    extraCatalog?: ReadonlyMap<string, {
+      manifest?: PluginManifest | undefined
+      trustTier: PluginTrustTier
+      origin: InstallImpactPreview['origin']
+      reviewed?: boolean | undefined
+      version: string
+      displayName: LocalizedText
+      capabilityTier?: PluginCapabilityTier | undefined
+    }>,
+  ): {
+    manifest?: PluginManifest | undefined
+    trustTier: PluginTrustTier
+    origin: InstallImpactPreview['origin']
+    reviewed: boolean
+    version: string
+    displayName: LocalizedText
+    capabilityTier: PluginCapabilityTier
+  } | null {
+    const builtin = this.plugins.getBuiltinRegistration(pluginId)
+    if (builtin) {
+      return {
+        manifest: builtin.manifest,
+        trustTier: 'official',
+        origin: 'builtin',
+        reviewed: true,
+        version: builtin.manifest.version,
+        displayName: builtin.manifest.displayName,
+        capabilityTier: deriveCapabilityTier(builtin.manifest),
+      }
+    }
+    const feat = this.featuredCatalog.get(pluginId)
+    if (feat) {
+      return {
+        manifest: feat.manifest,
+        trustTier: feat.trustTier,
+        origin: 'featured',
+        reviewed: true,
+        version: feat.version,
+        displayName: feat.manifest.displayName,
+        capabilityTier: deriveCapabilityTier(feat.manifest),
+      }
+    }
+    const installed = this.plugins.getPlugin(pluginId)
+    if (installed && installed.dataState !== 'purged') {
+      return {
+        manifest: installed.manifest,
+        trustTier: installed.trustTier,
+        origin: installed.builtin ? 'builtin' : 'registry',
+        reviewed: installed.trustTier !== 'community_local',
+        version: installed.version,
+        displayName: installed.manifest.displayName,
+        capabilityTier: deriveCapabilityTier(installed.manifest),
+      }
+    }
+    const extra = extraCatalog?.get(pluginId)
+    if (extra) {
+      return {
+        manifest: extra.manifest,
+        trustTier: extra.trustTier,
+        origin: extra.origin,
+        reviewed: extra.reviewed === true,
+        version: extra.version,
+        displayName: extra.displayName,
+        capabilityTier: extra.manifest ? deriveCapabilityTier(extra.manifest) : (extra.capabilityTier ?? 'high_risk_human_gate'),
+      }
+    }
+    return null
+  }
+
   // ── 5. AI-Native Pre-Install Impact Preview ────────────────────────────────────────────────────
   computeInstallImpactPreview(
     manifest: PluginManifest,
@@ -2308,6 +2465,15 @@ export class PluginRegistryService {
       trustTier: PluginTrustTier
       origin: InstallImpactPreview['origin']
       reviewed?: boolean | undefined
+      depCatalog?: ReadonlyMap<string, {
+        manifest?: PluginManifest | undefined
+        trustTier: PluginTrustTier
+        origin: InstallImpactPreview['origin']
+        reviewed?: boolean | undefined
+        version: string
+        displayName: LocalizedText
+        capabilityTier?: PluginCapabilityTier | undefined
+      }> | undefined
     },
   ): InstallImpactPreview {
     validatePluginManifest(manifest, opts.trustTier)
@@ -2408,14 +2574,109 @@ export class PluginRegistryService {
       riskWarnings.push('Requests local device sidecar execution; explicit local-execution confirmation will be required before running locally.')
     }
 
+    // Aggregate transitive required dependencies & disclose their permissions/risks before install!
+    const requiredDependencies: InstallImpactDependencyItem[] = []
+    const depOrderedIds: string[] = []
+    const depVisited = new Set<string>([manifest.id])
+    const collectDepClosure = (reqIds: readonly string[]): void => {
+      for (const depId of reqIds) {
+        if (depVisited.has(depId)) continue
+        depVisited.add(depId)
+        const desc = this.resolveKnownManifestForDependency(depId, opts.depCatalog)
+        if (desc?.manifest?.dependencies?.required?.length) {
+          collectDepClosure(desc.manifest.dependencies.required)
+        }
+        depOrderedIds.push(depId)
+      }
+    }
+    collectDepClosure(manifest.dependencies?.required ?? [])
+
+    let anyDepRequiresRiskConfirmation = false
+    for (const depId of depOrderedIds) {
+      const existingDep = this.plugins.getPlugin(depId)
+      const desc = this.resolveKnownManifestForDependency(depId, opts.depCatalog)
+      if (!desc) {
+        requiredDependencies.push({
+          pluginId: depId,
+          version: 'unknown',
+          displayName: depId,
+          trustTier: 'community_local',
+          capabilityTier: 'high_risk_human_gate',
+          status: 'unavailable',
+          requiresRiskConfirmation: false,
+          riskWarnings: [`Required dependency "${depId}" is not available in configured sources.`],
+          permissions: { outboundDomains: [], oauthProviders: [], deviceVerbs: [], storage: [], aiInjectionScopes: [] },
+        })
+        riskWarnings.push(`Required dependency "${depId}" could not be found in built-in, featured, or synced registry sources.`)
+        continue
+      }
+      const depPerms = extractPermissionsSummary(desc.manifest?.permissions ?? [])
+      const status: InstallImpactDependencyItem['status'] = this.plugins.isEnabled(depId)
+        ? 'active'
+        : existingDep && existingDep.dataState !== 'purged'
+          ? 'will_enable'
+          : 'will_install'
+      const depRiskWarnings: string[] = []
+      const depNeedsRisk =
+        status === 'will_install'
+        && desc.trustTier !== 'official'
+        && (
+          desc.trustTier === 'community_local'
+          || desc.capabilityTier === 'high_risk_human_gate'
+          || !desc.reviewed
+        )
+      if (status === 'will_install') {
+        if (desc.capabilityTier === 'high_risk_human_gate' && desc.trustTier !== 'official') {
+          depRiskWarnings.push(`Auto-installed dependency "${depId}" (${desc.trustTier}) declares high-capability permissions.`)
+        }
+        if (depPerms.outboundDomains.length > 0) {
+          depRiskWarnings.push(`Dependency "${depId}" requests outbound domains: ${depPerms.outboundDomains.join(', ')}`)
+        }
+        if (depPerms.deviceVerbs.length > 0) {
+          depRiskWarnings.push(`Dependency "${depId}" requests device verbs: ${depPerms.deviceVerbs.join(', ')}`)
+        }
+        if (depPerms.aiInjectionScopes.includes('ai:inject:user-sessions')) {
+          depRiskWarnings.push(`Dependency "${depId}" can inject tools/prompts into regular user sessions.`)
+        }
+      }
+      if (depNeedsRisk) {
+        anyDepRequiresRiskConfirmation = true
+        if (depRiskWarnings.length > 0) {
+          riskWarnings.push(...depRiskWarnings)
+        } else {
+          riskWarnings.push(`Auto-installed required dependency "${depId}" (${desc.trustTier}) requires risk confirmation.`)
+        }
+      }
+      requiredDependencies.push({
+        pluginId: depId,
+        version: desc.version,
+        displayName: desc.displayName,
+        trustTier: desc.trustTier,
+        capabilityTier: desc.capabilityTier,
+        status,
+        requiresRiskConfirmation: depNeedsRisk,
+        riskWarnings: depRiskWarnings,
+        permissions: {
+          outboundDomains: depPerms.outboundDomains,
+          oauthProviders: depPerms.oauthProviders,
+          deviceVerbs: depPerms.deviceVerbs,
+          storage: depPerms.storage,
+          aiInjectionScopes: depPerms.aiInjectionScopes,
+        },
+      })
+    }
+
     const requiresRiskConfirmation =
-      opts.trustTier !== 'official'
-      && (
-        opts.origin === 'sideload_repo'
-        || opts.origin === 'sideload_archive'
-        || opts.trustTier === 'community_local'
-        || capabilityTier === 'high_risk_human_gate'
-        || !opts.reviewed
+      anyDepRequiresRiskConfirmation
+      || (
+        opts.trustTier !== 'official'
+        && (
+          opts.origin === 'sideload_repo'
+          || opts.origin === 'sideload_archive'
+          || opts.trustTier === 'community_local'
+          || capabilityTier === 'high_risk_human_gate'
+          || !opts.reviewed
+        )
       )
 
     const existing = this.plugins.getPlugin(manifest.id)
@@ -2448,6 +2709,7 @@ export class PluginRegistryService {
       origin: opts.origin,
       requiresRiskConfirmation,
       riskWarnings,
+      requiredDependencies,
       tools,
       toolBudget: {
         directToolCount,
@@ -2497,7 +2759,7 @@ export class PluginRegistryService {
     pluginId: string
     sourceId?: string | undefined
     version?: string | undefined
-  }): Promise<{ preview: InstallImpactPreview; archiveSha256?: string; manifestSha256?: string }> {
+  }): Promise<{ preview: InstallImpactPreview; archiveSha256?: string; manifestSha256?: string; manifest?: PluginManifest }> {
     const sourceId = input.sourceId ?? DEFAULT_REGISTRY_SOURCE_ID
     const { source, activeBaseUrl, detail } = await this.fetchVerifiedPluginDetail(sourceId, input.pluginId)
     const targetVer = input.version?.trim() || detail.latestVersion
@@ -2507,12 +2769,15 @@ export class PluginRegistryService {
     }
     const isOfficialSource = source.isDefault && source.sourceId === DEFAULT_REGISTRY_SOURCE_ID
     const trustTier: PluginTrustTier = isOfficialSource && detail.trustTier === 'verified' && ver.reviewed === true ? 'verified' : 'community_local'
+    const depCatalog = await this.buildDepCatalogMap()
     if (ver.manifest) {
       return {
+        manifest: ver.manifest,
         preview: this.computeInstallImpactPreview(ver.manifest, {
           trustTier,
           origin: 'registry',
           reviewed: isOfficialSource && ver.reviewed === true,
+          depCatalog,
         }),
       }
     }
@@ -2536,10 +2801,12 @@ export class PluginRegistryService {
     return {
       archiveSha256: inspected.archiveSha256,
       manifestSha256: inspected.manifestSha256,
+      manifest: inspected.manifest,
       preview: this.computeInstallImpactPreview(inspected.manifest, {
         trustTier,
         origin: 'registry',
         reviewed: isOfficialSource && ver.reviewed === true,
+        depCatalog,
       }),
     }
   }
@@ -2557,6 +2824,7 @@ export class PluginRegistryService {
     preview: InstallImpactPreview
   }> {
     const { parsed, inspected } = await this.fetchAndInspectGitHubRelease(input)
+    const depCatalog = await this.buildDepCatalogMap()
     return {
       repo: parsed.fullRepo,
       archiveSha256: inspected.archiveSha256,
@@ -2567,8 +2835,41 @@ export class PluginRegistryService {
         trustTier: 'community_local',
         origin: 'sideload_repo',
         reviewed: false,
+        depCatalog,
       }),
     }
+  }
+
+  /** Build a dependency lookup catalog from built-in, featured, and synced registry items for impact previews. */
+  async buildDepCatalogMap(): Promise<
+    Map<
+      string,
+      {
+        manifest?: PluginManifest | undefined
+        trustTier: PluginTrustTier
+        origin: InstallImpactPreview['origin']
+        reviewed?: boolean | undefined
+        version: string
+        displayName: LocalizedText
+        capabilityTier?: PluginCapabilityTier | undefined
+      }
+    >
+  > {
+    const catalog = await this.buildDiscoverCatalog({})
+    return new Map(
+      catalog.items.map((it) => [
+        it.id,
+        {
+          manifest: it.manifest,
+          trustTier: it.trustTier,
+          origin: it.origin === 'sideloaded' ? ('registry' as const) : it.origin,
+          reviewed: it.reviewed,
+          version: it.latestVersion,
+          displayName: it.displayName,
+          capabilityTier: it.capabilityTier,
+        },
+      ]),
+    )
   }
 
   // ── 6. Registry Install / Featured Install / Sideload (`owner/repo[@tag]` & `.aaplug`) ─────────
@@ -2595,23 +2896,17 @@ export class PluginRegistryService {
   private async configureInstalledSidecar(rec: InstalledPluginRecord, extractedDir: string): Promise<void> {
     if (!this.sidecars || rec.runtimeKind !== 'out-of-proc-sidecar') return
     await this.sidecars.stop(rec.pluginId).catch(() => undefined)
-    const coreRt = rec.manifest.runtime?.core
-    const requestedMode = coreRt?.defaultPlacement ?? 'server-unit'
     const existing = await this.sidecars.getPlacement(rec.pluginId)
-    const needsLocalConfirm =
-      rec.trustTier === 'community_local'
-      && (requestedMode === 'device-pinned' || requestedMode === 'device-workspace')
-    const effectiveMode = needsLocalConfirm && !existing?.localExecConfirmedAt ? 'server-unit' : requestedMode
+    const resolved = resolveReinstallSidecarPlacement(rec, existing)
     await this.sidecars.configurePlacement(rec.pluginId, {
-      stateScope: coreRt?.stateScope ?? 'hub_singleton',
-      placementMode: effectiveMode,
+      stateScope: resolved.stateScope,
+      placementMode: resolved.placementMode,
       meta: {
         installedDir: extractedDir,
         devDir: null,
         devMode: false,
-        ...(needsLocalConfirm && !existing?.localExecConfirmedAt
-          ? { requestedPlacementMode: requestedMode, awaitingLocalExecConfirmation: true }
-          : {}),
+        awaitingLocalExecConfirmation: resolved.awaitingLocalExecConfirmation,
+        requestedPlacementMode: resolved.requestedPlacementMode ?? null,
       },
     })
   }
@@ -3092,6 +3387,7 @@ export class PluginRegistryService {
     clockSkewWarning: boolean
     sources: RegistrySourceRecord[]
     items: MarketplaceDiscoverItem[]
+    bundles: MarketplaceBundleItem[]
     revocations: PluginRevocationAlert[]
   }> {
     if (opts.refresh) {
@@ -3318,14 +3614,464 @@ export class PluginRegistryService {
     }
     items.sort((a, b) => originWeight[a.origin] - originWeight[b.origin] || a.id.localeCompare(b.id))
 
+    // Enrich each item with resolved explicit + capability dependency metadata
+    const capProviders = new Map<string, string[]>()
+    for (const it of itemsById.values()) {
+      for (const prov of it.manifest?.capabilities?.provides ?? []) {
+        const list = capProviders.get(prov.id) ?? []
+        if (!list.includes(it.id)) list.push(it.id)
+        capProviders.set(prov.id, list)
+      }
+    }
+    const enrichDeps = (it: MarketplaceDiscoverItem): void => {
+      const reqSet = new Set<string>(it.manifest?.dependencies?.required ?? [])
+      const recSet = new Set<string>(it.manifest?.dependencies?.recommended ?? [])
+      for (const cr of it.manifest?.capabilities?.requires ?? []) {
+        const provider = cr.preferredProvider ?? capProviders.get(cr.capability)?.[0]
+        if (provider && provider !== it.id) reqSet.add(provider)
+      }
+      for (const co of it.manifest?.capabilities?.optional ?? []) {
+        const provider = co.preferredProvider ?? capProviders.get(co.capability)?.[0]
+        if (provider && provider !== it.id && !reqSet.has(provider)) recSet.add(provider)
+      }
+      const required = [...reqSet]
+      const recommended = [...recSet]
+      const missingRequired = required.filter((rid) => !this.plugins.isEnabled(rid))
+      const activeDependents = this.plugins.getActiveDependents(it.id).map((d) => d.pluginId)
+      it.dependencies = { required, recommended, missingRequired, activeDependents }
+    }
+    for (const it of items) enrichDeps(it)
+
     return {
       hostVersion: this.hostVersion,
       isPrereleaseHost: isPreHost,
       clockSkewWarning: this.lastClockSkewWarning,
       sources,
       items,
+      bundles: [...BUILTIN_MARKETPLACE_BUNDLES],
       revocations: revAlerts,
     }
+  }
+
+  /** List built-in curated scenario bundles. */
+  listBundles(): MarketplaceBundleItem[] {
+    return [...BUILTIN_MARKETPLACE_BUNDLES]
+  }
+
+  /**
+   * Compute a cycle-checked recursive topological dependency closure across built-in, featured,
+   * installed, and optional catalog items. Throws `409 E_CONFLICT` (`reason: 'dependency_cycle'`) on cycles.
+   */
+  private computeTopologicalDependencyClosure(
+    rootIds: readonly string[],
+    opts: {
+      overrideManifests?: ReadonlyMap<string, PluginManifest> | undefined
+      catalogById?: ReadonlyMap<string, MarketplaceDiscoverItem> | undefined
+    } = {},
+  ): string[] {
+    const ordered: string[] = []
+    const visiting = new Set<string>()
+    const visited = new Set<string>()
+
+    const getDeps = (id: string): string[] => {
+      const override = opts.overrideManifests?.get(id)
+      const builtin = this.plugins.getBuiltinRegistration(id)
+      const feat = this.featuredCatalog.get(id)
+      const installed = this.plugins.getPlugin(id)
+      const cat = opts.catalogById?.get(id)
+      const manifest = override ?? builtin?.manifest ?? feat?.manifest ?? (installed?.dataState !== 'purged' ? installed?.manifest : undefined) ?? cat?.manifest
+      if (manifest?.dependencies?.required) return manifest.dependencies.required
+      return cat?.dependencies?.required ?? []
+    }
+
+    const visit = (id: string): void => {
+      if (visiting.has(id)) {
+        const path = [...visiting]
+        const idx = path.indexOf(id)
+        const cycle = idx >= 0 ? [...path.slice(idx), id] : [id, id]
+        throw new ProtocolError(
+          'E_CONFLICT',
+          `dependency cycle detected: ${cycle.join(' -> ')}`,
+          { reason: 'dependency_cycle', pluginId: id, cycle },
+        )
+      }
+      if (visited.has(id)) return
+      visiting.add(id)
+      for (const dep of getDeps(id)) {
+        visit(dep)
+      }
+      visiting.delete(id)
+      visited.add(id)
+      ordered.push(id)
+    }
+
+    for (const id of rootIds) visit(id)
+    return ordered
+  }
+
+  /**
+   * Install a marketplace plugin together with its full recursive required dependency closure:
+   *  1. Computes the recursive topological closure & checks for dependency cycles (`409 E_CONFLICT`).
+   *  2. Pre-validates ALL dependencies and the target plugin (availability, revocation, compatibility,
+   *     and aggregated risk confirmation) BEFORE writing anything to DB or disk.
+   *  3. Installs/enables dependencies in strict topological order, then installs the target plugin.
+   */
+  async installWithDependencies(input: {
+    pluginId: string
+    sourceId?: string | undefined
+    version?: string | undefined
+    confirmRisk?: boolean | undefined
+    installDependencies?: boolean | undefined
+  }): Promise<{
+    plugin: InstalledPluginRecord
+    preview: InstallImpactPreview
+    provenance?: PluginProvenanceRecord | undefined
+    installedDependencies: string[]
+    enabledDependencies: string[]
+  }> {
+    const installDeps = input.installDependencies !== false
+    const catalog = await this.buildDiscoverCatalog({})
+    const catalogById = new Map(catalog.items.map((it) => [it.id, it]))
+    const depCatalog = new Map(
+      catalog.items.map((it) => [
+        it.id,
+        {
+          manifest: it.manifest,
+          trustTier: it.trustTier,
+          origin: it.origin === 'sideloaded' ? ('registry' as const) : it.origin,
+          reviewed: it.reviewed,
+          version: it.latestVersion,
+          displayName: it.displayName,
+          capabilityTier: it.capabilityTier,
+        },
+      ]),
+    )
+
+    const isBuiltinOrFeaturedTarget =
+      Boolean(this.plugins.getBuiltinRegistration(input.pluginId))
+      || input.sourceId === 'featured-local'
+      || Boolean(this.featuredCatalog.has(input.pluginId) && !input.sourceId)
+
+    // Pre-resolve target manifest & preview so we have full dependency declarations before mutating anything
+    let targetManifest: PluginManifest | undefined
+    let targetPreview: InstallImpactPreview
+    if (isBuiltinOrFeaturedTarget) {
+      const builtin = this.plugins.getBuiltinRegistration(input.pluginId)
+      if (builtin) {
+        targetManifest = builtin.manifest
+        targetPreview = this.computeInstallImpactPreview(builtin.manifest, {
+          trustTier: 'official',
+          origin: 'builtin',
+          reviewed: true,
+          depCatalog,
+        })
+      } else {
+        const feat = this.featuredCatalog.get(input.pluginId)
+        if (!feat) {
+          throw new ProtocolError('E_NOT_FOUND', `plugin "${input.pluginId}" is not a built-in or featured plugin`)
+        }
+        await this.assertNotRevoked(feat.id, feat.version, { sourceId: 'featured-local' })
+        targetManifest = feat.manifest
+        targetPreview = this.computeInstallImpactPreview(feat.manifest, {
+          trustTier: feat.trustTier,
+          origin: 'featured',
+          reviewed: true,
+          depCatalog,
+        })
+      }
+    } else {
+      const prevRes = await this.previewRegistryPlugin({
+        pluginId: input.pluginId,
+        sourceId: input.sourceId,
+        version: input.version,
+      })
+      const catTarget = catalogById.get(input.pluginId)
+      targetManifest = prevRes.manifest ?? catTarget?.manifest
+      targetPreview = prevRes.preview
+    }
+
+    const overrideManifests = new Map<string, PluginManifest>()
+    if (targetManifest) overrideManifests.set(input.pluginId, targetManifest)
+
+    // 1. Recursive topological closure with DFS cycle detection
+    const orderedClosure = this.computeTopologicalDependencyClosure([input.pluginId], {
+      overrideManifests,
+      catalogById,
+    })
+    const depIds = orderedClosure.filter((id) => id !== input.pluginId)
+
+    // 2. Global dependency-graph cycle check including all planned manifests BEFORE mutating anything
+    const plannedManifests = new Map<string, PluginManifest>(overrideManifests)
+    for (const depId of depIds) {
+      const desc = this.resolveKnownManifestForDependency(depId, depCatalog)
+      if (desc?.manifest) plannedManifests.set(depId, desc.manifest)
+    }
+    if (targetManifest) {
+      this.plugins.assertNoDependencyCycle(input.pluginId, targetManifest, plannedManifests)
+    }
+    for (const [pid, pm] of plannedManifests.entries()) {
+      this.plugins.assertNoDependencyCycle(pid, pm, plannedManifests)
+    }
+
+    // 3. Pre-validate every dependency before ANY DB/disk writes
+    const missingDeps = depIds.filter((id) => !this.plugins.isEnabled(id))
+    if (!installDeps && missingDeps.length > 0) {
+      throw new ProtocolError(
+        'E_CONFLICT',
+        `plugin "${input.pluginId}" requires enabled dependency plugin(s): ${missingDeps.join(', ')}`,
+        {
+          reason: 'missing_required_dependencies',
+          pluginId: input.pluginId,
+          missingDependencies: missingDeps,
+        },
+      )
+    }
+
+    const depPlan: Array<{ pluginId: string; action: 'enable' | 'install_builtin_featured' | 'install_registry'; sourceId?: string | undefined; version?: string | undefined; requiresRisk: boolean }> = []
+    const unavailableDeps: string[] = []
+    for (const depId of missingDeps) {
+      const existingDep = this.plugins.getPlugin(depId)
+      if (existingDep && existingDep.dataState !== 'purged') {
+        if (!existingDep.builtin) {
+          await this.assertNotRevoked(depId, existingDep.version)
+        }
+        depPlan.push({ pluginId: depId, action: 'enable', requiresRisk: false })
+        continue
+      }
+      const depBuiltin = this.plugins.getBuiltinRegistration(depId)
+      if (depBuiltin) {
+        depPlan.push({ pluginId: depId, action: 'install_builtin_featured', requiresRisk: false })
+        continue
+      }
+      const depFeat = this.featuredCatalog.get(depId)
+      if (depFeat) {
+        await this.assertNotRevoked(depFeat.id, depFeat.version, { sourceId: 'featured-local' })
+        const depPrev = this.computeInstallImpactPreview(depFeat.manifest, {
+          trustTier: depFeat.trustTier,
+          origin: 'featured',
+          reviewed: true,
+          depCatalog,
+        })
+        depPlan.push({ pluginId: depId, action: 'install_builtin_featured', requiresRisk: depPrev.requiresRiskConfirmation })
+        continue
+      }
+      const depCat = catalogById.get(depId)
+      if (depCat && depCat.origin === 'registry' && depCat.sourceId) {
+        const depPrevRes = await this.previewRegistryPlugin({
+          pluginId: depId,
+          sourceId: depCat.sourceId,
+          version: depCat.latestVersion,
+        })
+        depPlan.push({
+          pluginId: depId,
+          action: 'install_registry',
+          sourceId: depCat.sourceId,
+          version: depCat.latestVersion,
+          requiresRisk: depPrevRes.preview.requiresRiskConfirmation,
+        })
+        continue
+      }
+      unavailableDeps.push(depId)
+    }
+
+    if (unavailableDeps.length > 0) {
+      throw new ProtocolError(
+        'E_CONFLICT',
+        `required dependency plugin(s) are unavailable: ${unavailableDeps.join(', ')}`,
+        {
+          reason: 'missing_required_dependencies',
+          pluginId: input.pluginId,
+          missingDependencies: unavailableDeps,
+          uninstalledDependencies: unavailableDeps,
+        },
+      )
+    }
+
+    // Enforce unified risk gate BEFORE installing any dependency or target!
+    const riskyDepIds = depPlan.filter((d) => d.requiresRisk).map((d) => d.pluginId)
+    if ((targetPreview.requiresRiskConfirmation || riskyDepIds.length > 0) && input.confirmRisk !== true) {
+      throw new ProtocolError(
+        'E_APPROVAL_REQUIRED',
+        `explicit risk confirmation (confirmRisk: true) is required before installing "${input.pluginId}"${riskyDepIds.length > 0 ? ` and required dependency plugin(s): ${riskyDepIds.join(', ')}` : ''}`,
+        {
+          pluginId: input.pluginId,
+          capabilityTier: targetPreview.capabilityTier,
+          ...(riskyDepIds.length > 0 ? { riskyDependencyIds: riskyDepIds } : {}),
+        },
+      )
+    }
+
+    // 4. Commit dependencies in strict topological order, then install target
+    const installedDependencies: string[] = []
+    const enabledDependencies: string[] = []
+    for (const step of depPlan) {
+      if (step.action === 'enable') {
+        await this.plugins.enable(step.pluginId)
+        enabledDependencies.push(step.pluginId)
+      } else if (step.action === 'install_builtin_featured') {
+        await this.installBuiltinOrFeatured({ pluginId: step.pluginId, confirmRisk: input.confirmRisk })
+        installedDependencies.push(step.pluginId)
+        enabledDependencies.push(step.pluginId)
+      } else {
+        await this.installFromRegistry({
+          pluginId: step.pluginId,
+          sourceId: step.sourceId,
+          version: step.version,
+          confirmRisk: input.confirmRisk,
+        })
+        installedDependencies.push(step.pluginId)
+        enabledDependencies.push(step.pluginId)
+      }
+    }
+
+    if (isBuiltinOrFeaturedTarget) {
+      const res = await this.installBuiltinOrFeatured({
+        pluginId: input.pluginId,
+        confirmRisk: input.confirmRisk,
+      })
+      return {
+        plugin: res.plugin,
+        preview: targetPreview,
+        installedDependencies,
+        enabledDependencies,
+      }
+    }
+    const res = await this.installFromRegistry({
+      pluginId: input.pluginId,
+      sourceId: input.sourceId,
+      version: input.version,
+      confirmRisk: input.confirmRisk,
+    })
+    return {
+      plugin: res.plugin,
+      provenance: res.provenance,
+      preview: res.preview,
+      installedDependencies,
+      enabledDependencies,
+    }
+  }
+
+  /** Apply a curated scenario bundle (full topological closure + pre-check + risk gate before mutating). */
+  async applyBundle(input: {
+    bundleId: string
+    pluginIds?: string[] | undefined
+    confirmRisk?: boolean | undefined
+  }): Promise<{
+    ok: true
+    bundleId: string
+    installed: string[]
+    enabled: string[]
+    disabled: string[]
+  }> {
+    const bundle = BUILTIN_MARKETPLACE_BUNDLES.find((b) => b.id === input.bundleId)
+    if (!bundle) {
+      throw new ProtocolError('E_NOT_FOUND', `bundle "${input.bundleId}" not found`, { bundleId: input.bundleId })
+    }
+    const installed: string[] = []
+    const enabled: string[] = []
+    const disabled: string[] = []
+
+    if (bundle.mode === 'minimal') {
+      for (const rec of this.plugins.listPlugins({ includeUninstalled: false })) {
+        if (rec.enabled) {
+          await this.plugins.disable(rec.pluginId, { cascade: true })
+          disabled.push(rec.pluginId)
+        }
+      }
+      return { ok: true, bundleId: bundle.id, installed, enabled, disabled }
+    }
+
+    const allowedSet = new Set(bundle.pluginIds)
+    const targetIds = Array.isArray(input.pluginIds) && input.pluginIds.length > 0
+      ? input.pluginIds.filter((id) => allowedSet.has(id))
+      : [...bundle.pluginIds]
+
+    // 1. Compute full recursive topological closure with cycle detection
+    const ordered = this.computeTopologicalDependencyClosure(targetIds)
+
+    // 2. Full pre-check BEFORE mutating DB/disk
+    const plannedManifests = new Map<string, PluginManifest>()
+    const riskyPluginIds: string[] = []
+    const unavailableIds: string[] = []
+    const ops: Array<{ pluginId: string; action: 'noop' | 'enable' | 'install_builtin_featured' }> = []
+
+    for (const pluginId of ordered) {
+      const existing = this.plugins.getPlugin(pluginId)
+      if (existing?.installed) {
+        plannedManifests.set(pluginId, existing.manifest)
+        if (existing.enabled) {
+          ops.push({ pluginId, action: 'noop' })
+        } else {
+          if (!existing.builtin) {
+            await this.assertNotRevoked(pluginId, existing.version)
+          }
+          ops.push({ pluginId, action: 'enable' })
+        }
+        continue
+      }
+      if (existing && existing.dataState === 'kept') {
+        plannedManifests.set(pluginId, existing.manifest)
+        if (!existing.builtin) {
+          await this.assertNotRevoked(pluginId, existing.version)
+        }
+        ops.push({ pluginId, action: 'enable' })
+        continue
+      }
+      const builtin = this.plugins.getBuiltinRegistration(pluginId)
+      if (builtin) {
+        plannedManifests.set(pluginId, builtin.manifest)
+        ops.push({ pluginId, action: 'install_builtin_featured' })
+        continue
+      }
+      const feat = this.featuredCatalog.get(pluginId)
+      if (feat) {
+        await this.assertNotRevoked(feat.id, feat.version, { sourceId: 'featured-local' })
+        plannedManifests.set(pluginId, feat.manifest)
+        const prev = this.computeInstallImpactPreview(feat.manifest, {
+          trustTier: feat.trustTier,
+          origin: 'featured',
+          reviewed: true,
+        })
+        if (prev.requiresRiskConfirmation) riskyPluginIds.push(pluginId)
+        ops.push({ pluginId, action: 'install_builtin_featured' })
+        continue
+      }
+      unavailableIds.push(pluginId)
+    }
+
+    if (unavailableIds.length > 0) {
+      throw new ProtocolError(
+        'E_CONFLICT',
+        `bundle "${bundle.id}" references unavailable plugin(s): ${unavailableIds.join(', ')}`,
+        { reason: 'missing_required_dependencies', bundleId: bundle.id, missingDependencies: unavailableIds },
+      )
+    }
+
+    for (const [pid, pm] of plannedManifests.entries()) {
+      this.plugins.assertNoDependencyCycle(pid, pm, plannedManifests)
+    }
+
+    if (riskyPluginIds.length > 0 && input.confirmRisk !== true) {
+      throw new ProtocolError(
+        'E_APPROVAL_REQUIRED',
+        `explicit risk confirmation (confirmRisk: true) is required for community/high-risk plugin(s) in bundle "${bundle.id}": ${riskyPluginIds.join(', ')}`,
+        { bundleId: bundle.id, riskyPluginIds },
+      )
+    }
+
+    // 3. Apply in strict topological order
+    for (const op of ops) {
+      if (op.action === 'noop') continue
+      if (op.action === 'enable') {
+        await this.plugins.enable(op.pluginId)
+        enabled.push(op.pluginId)
+      } else {
+        await this.installBuiltinOrFeatured({ pluginId: op.pluginId, confirmRisk: input.confirmRisk })
+        installed.push(op.pluginId)
+        enabled.push(op.pluginId)
+      }
+    }
+    return { ok: true, bundleId: bundle.id, installed, enabled, disabled }
   }
 
   // ── 8. Archived (`keep_data`) Storage & Table Usage Statistics ─────────────────────────────────

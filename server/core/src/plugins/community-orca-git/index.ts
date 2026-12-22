@@ -173,6 +173,9 @@ export async function installOrcaGitPlugin(
         if (ctx.sessionPrivacy === 'sensitive') {
           throw new ProtocolError('E_FORBIDDEN', 'community.orca-git is blocked in sensitive sessions')
         }
+        if (String(ctx.callerActor ?? '').startsWith('bot:') && !ctx.humanDecisionId) {
+          throw new ProtocolError('E_APPROVAL_REQUIRED', 'submit_pr_verdict requires explicit human confirmation (strict_confirm)')
+        }
         const prNumber = Number(args['prNumber'])
         const verdict = typeof args['verdict'] === 'string' ? args['verdict'].trim().toUpperCase() : ''
         if (!Number.isInteger(prNumber) || prNumber < 1 || !['APPROVE', 'REQUEST_CHANGES'].includes(verdict)) {

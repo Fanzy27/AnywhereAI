@@ -15,6 +15,7 @@ import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { useLiveMode } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
+import { sameWorkspacePath } from '../../lib/api/projects'
 import { errText } from '../live/errors'
 import { patchAgentPreferences, recheckAgentAuth, type AgentPreferencePatch } from '../live/useLive'
 import { useAgentCatalog } from '../../lib/api/catalog'
@@ -37,12 +38,20 @@ import {
   buildActiveDraftPluginOptionsPayload,
   type DraftPluginOptionsMap,
 } from '../plugins/DraftSessionOptionsSlot'
+import {
+  GIT_WORKTREE_PLUGIN_ID,
+  GitWorktreeContextBar,
+  notifyAllocationsMutated,
+  releaseWorktree,
+  useGitWorktreeActive,
+  type WorkspaceAllocationView,
+} from '../git-worktree'
 import { useUiContributions } from '../../kernel/uiRegistry'
 import './chat-draft.css'
 import './chat-ext.css'
 
 /** What the user chose on the draft page; the chat page turns it into a real session in the background. */
-export interface DraftStart { cwd?: string; projectId?: string; permissionMode: 'read' | 'write' | 'full'; model?: string; effort?: string; planMode?: boolean; modeId?: string; pluginOptions?: DraftPluginOptionsMap }
+export interface DraftStart { cwd?: string; projectId?: string; allocationId?: string; permissionMode: 'read' | 'write' | 'full'; model?: string; effort?: string; planMode?: boolean; modeId?: string; pluginOptions?: DraftPluginOptionsMap }
 
 /** Unsent draft state handed across an in-place agent switch on the draft page. */
 export interface DraftAgentSwitchCarry {
@@ -176,7 +185,15 @@ export function DraftSession({
   }, [draftStorageKey])
   const [cwd, setCwd] = useState<string | undefined>(initialCwd ?? lockedProject?.rootPath)
   const [pluginOptions, setPluginOptions] = useState<DraftPluginOptionsMap>(() => initialPluginOptions ?? {})
+  const [preAllocatedWorktree, setPreAllocatedWorktree] = useState<WorkspaceAllocationView | null>(null)
+  const draftOwnedAllocRef = useRef<WorkspaceAllocationView | null>(null)
   const uiContrib = useUiContributions()
+  const gitWorktreeActive = useGitWorktreeActive('normal')
+
+  const handleSetPreAllocatedWorktree = useCallback((alloc: WorkspaceAllocationView | null, ownedByDraft = false) => {
+    setPreAllocatedWorktree(alloc)
+    draftOwnedAllocRef.current = alloc && ownedByDraft ? alloc : null
+  }, [])
 
   const deviceProjects = useMemo(
     () => (projects ?? []).filter((p) => p.status !== 'archived' && (!agent.deviceId || p.deviceId === agent.deviceId)),
@@ -194,7 +211,17 @@ export function DraftSession({
   useEffect(() => {
     if (prevPluginOptionsScopeRef.current !== pluginOptionsScopeKey) {
       prevPluginOptionsScopeRef.current = pluginOptionsScopeKey
+      const orphan = draftOwnedAllocRef.current
+      draftOwnedAllocRef.current = null
+      if (orphan && !submittedRef.current && orphan.refcount === 0) {
+        void releaseWorktree(orphan.id, {
+          force: true,
+          deleteBranch: true,
+          confirmDestructive: true,
+        }).then(() => notifyAllocationsMutated()).catch(() => undefined)
+      }
       setPluginOptions({})
+      setPreAllocatedWorktree(null)
     }
   }, [pluginOptionsScopeKey])
 
@@ -452,7 +479,7 @@ export function DraftSession({
       }
     } catch { /* ignore */ }
     const refs = opts?.references?.length ? opts.references : undefined
-    const activePluginOptions = liveOn && agent.deviceId
+    const activePluginOptions = liveOn && agent.deviceId && !preAllocatedWorktree
       ? buildActiveDraftPluginOptionsPayload(uiContrib.draftSessionOptions, pluginOptions, {
           hasProject: Boolean(matchedProject),
           cwd,
@@ -461,7 +488,7 @@ export function DraftSession({
     // No waiting here: the chat page opens the conversation immediately, so there is no intermediate "opening" screen.
     onStart(
       {
-        ...(cwd && !cwd.startsWith('~') ? { cwd } : {}),
+        ...(preAllocatedWorktree ? { cwd: preAllocatedWorktree.worktreePath, allocationId: preAllocatedWorktree.id } : (cwd && !cwd.startsWith('~') ? { cwd } : {})),
         ...(matchedProject ? { projectId: matchedProject.id } : {}),
         permissionMode: mode,
         ...(model ? { model } : {}),
@@ -523,6 +550,22 @@ export function DraftSession({
       toast(t('cx.login.copied'), { tone: 'ok' })
     }).catch(() => undefined)
   }, [agent.loginHint, loginSpec.command, t, toast])
+
+  const showGitComposerBar = Boolean(liveOn && agent.deviceId && gitWorktreeActive)
+  const draftWorkspaceDisplayName = matchedProject && (!cwd || sameWorkspacePath(cwd, matchedProject.rootPath))
+    ? matchedProject.name
+    : undefined
+  const draftWorkspaceControl = liveOn && agent.deviceId ? (
+    <WorkspaceControl
+      deviceId={agent.deviceId}
+      cwd={cwd}
+      displayName={draftWorkspaceDisplayName}
+      align={showGitComposerBar ? 'left' : 'right'}
+      disabled={false}
+      projects={deviceProjects}
+      onChange={setCwd}
+    />
+  ) : undefined
 
   const notes = [
     ...(offlineReason ? [offlineReason] : []),
@@ -696,13 +739,34 @@ export function DraftSession({
           </div>
         )}
         {liveOn && agent.deviceId && (
-          <DraftSessionOptionsSlot
-            hasProject={Boolean(matchedProject)}
-            cwd={cwd}
-            disabled={!deviceOnline}
-            value={pluginOptions}
-            onChange={setPluginOptions}
-          />
+          <>
+            <DraftSessionOptionsSlot
+              hasProject={Boolean(matchedProject)}
+              cwd={cwd}
+              disabled={!deviceOnline}
+              excludePluginIds={[GIT_WORKTREE_PLUGIN_ID]}
+              value={pluginOptions}
+              onChange={setPluginOptions}
+            />
+            {showGitComposerBar && (
+              <GitWorktreeContextBar
+                mode="draft"
+                device={device}
+                deviceId={agent.deviceId}
+                deviceOnline={deviceOnline}
+                project={matchedProject}
+                projects={deviceProjects}
+                cwd={cwd}
+                agent={agent}
+                draftPluginOptions={pluginOptions}
+                onChangeDraftPluginOptions={setPluginOptions}
+                preAllocatedWorktree={preAllocatedWorktree}
+                onPreAllocatedWorktree={handleSetPreAllocatedWorktree}
+                onSelectProjectCwd={(nextPath) => setCwd(nextPath)}
+                workspaceControl={draftWorkspaceControl}
+              />
+            )}
+          </>
         )}
         <Composer
           name={agent.name}
@@ -767,7 +831,7 @@ export function DraftSession({
             permission: cli ? permissionLabel(permissionView({ engine, tier: mode, modeId, planMode }), t) : '',
             hint: t('cx.model.current'),
           }}
-          footerControls={liveOn && agent.deviceId ? <WorkspaceControl deviceId={agent.deviceId} cwd={cwd} disabled={false} projects={deviceProjects} onChange={setCwd} /> : undefined}
+          footerControls={showGitComposerBar ? undefined : draftWorkspaceControl}
           mentionAgents={mentionAgents}
           mentionSessions={mentionSessions}
           mentionProjects={projects}

@@ -790,18 +790,35 @@ export async function buildSummary(db: Db, opts: BuildSummaryOptions = {}): Prom
   }
 
   const uArgs: unknown[] = []
-  const uWhere = rangeClause('received_at', fromAt, toAt, uArgs)
+  const uWhere = rangeClause('se.received_at', fromAt, toAt, uArgs)
   const tokRow = (await db.query<{ tin: string; tout: string; treas: string; tcr: string; tcw: string }>(
     `SELECT
-       COALESCE(SUM(COALESCE((payload->'usage'->'tokens'->>'input')::bigint, 0)), 0)::text AS tin,
-       COALESCE(SUM(COALESCE((payload->'usage'->'tokens'->>'output')::bigint, 0)), 0)::text AS tout,
-       COALESCE(SUM(COALESCE((payload->'usage'->'tokens'->>'reasoning')::bigint, 0)), 0)::text AS treas,
-       COALESCE(SUM(COALESCE((payload->'usage'->'tokens'->>'cacheRead')::bigint, 0)), 0)::text AS tcr,
-       COALESCE(SUM(COALESCE((payload->'usage'->'tokens'->>'cacheWrite')::bigint, 0)), 0)::text AS tcw
-     FROM session_events
-    WHERE kind = 'usage' AND ${uWhere}`,
+       COALESCE(SUM(ROUND(COALESCE((se.payload->'usage'->'tokens'->>'input')::numeric, 0))), 0)::bigint::text AS tin,
+       COALESCE(SUM(ROUND(COALESCE((se.payload->'usage'->'tokens'->>'output')::numeric, 0))), 0)::bigint::text AS tout,
+       COALESCE(SUM(ROUND(COALESCE((se.payload->'usage'->'tokens'->>'reasoning')::numeric, 0))), 0)::bigint::text AS treas,
+       COALESCE(SUM(ROUND(COALESCE((se.payload->'usage'->'tokens'->>'cacheRead')::numeric, 0))), 0)::bigint::text AS tcr,
+       COALESCE(SUM(ROUND(COALESCE((se.payload->'usage'->'tokens'->>'cacheWrite')::numeric, 0))), 0)::bigint::text AS tcw
+     FROM session_events se
+     JOIN sessions s ON s.id = se.session_id
+    WHERE se.kind = 'usage'
+      AND COALESCE((se.payload->'usage'->>'inheritedFromFork')::boolean, false) = false
+      AND NOT (s.parent_session_id IS NOT NULL AND se.source_stream IS NULL AND se.received_at <= s.created_at)
+      AND ${uWhere}`,
     uArgs,
   )).rows[0]
+  const delArgs: unknown[] = []
+  const delWhere = rangeClause('occurred_at', fromAt, toAt, delArgs)
+  const delTokRow = (await db.query<{ tin: string; tout: string; treas: string; tcr: string; tcw: string }>(
+    `SELECT
+       COALESCE(SUM(ROUND(COALESCE((usage_payload->'tokens'->>'input')::numeric, 0))), 0)::bigint::text AS tin,
+       COALESCE(SUM(ROUND(COALESCE((usage_payload->'tokens'->>'output')::numeric, 0))), 0)::bigint::text AS tout,
+       COALESCE(SUM(ROUND(COALESCE((usage_payload->'tokens'->>'reasoning')::numeric, 0))), 0)::bigint::text AS treas,
+       COALESCE(SUM(ROUND(COALESCE((usage_payload->'tokens'->>'cacheRead')::numeric, 0))), 0)::bigint::text AS tcr,
+       COALESCE(SUM(ROUND(COALESCE((usage_payload->'tokens'->>'cacheWrite')::numeric, 0))), 0)::bigint::text AS tcw
+     FROM deleted_session_token_usage
+    WHERE ${delWhere}`,
+    delArgs,
+  ).catch(() => ({ rows: [] as Array<{ tin: string; tout: string; treas: string; tcr: string; tcw: string }> }))).rows[0]
 
   // ── 4) Sources ────────────────────────────────────────────────────────────────────────────────────────────
   const srcRows = (await db.query<{ kind: string }>(`SELECT kind FROM information_sources`)).rows
@@ -1476,11 +1493,11 @@ export async function buildSummary(db: Db, opts: BuildSummaryOptions = {}): Prom
         byOrigin: turnsByOrigin,
         durationMs: computeLatencyStats(turnDurations),
         tokens: {
-          input: Number(tokRow?.tin ?? 0),
-          output: Number(tokRow?.tout ?? 0),
-          reasoning: Number(tokRow?.treas ?? 0),
-          cacheRead: Number(tokRow?.tcr ?? 0),
-          cacheWrite: Number(tokRow?.tcw ?? 0),
+          input: Number(tokRow?.tin ?? 0) + Number(delTokRow?.tin ?? 0),
+          output: Number(tokRow?.tout ?? 0) + Number(delTokRow?.tout ?? 0),
+          reasoning: Number(tokRow?.treas ?? 0) + Number(delTokRow?.treas ?? 0),
+          cacheRead: Number(tokRow?.tcr ?? 0) + Number(delTokRow?.tcr ?? 0),
+          cacheWrite: Number(tokRow?.tcw ?? 0) + Number(delTokRow?.tcw ?? 0),
         },
       },
       sources: { total: srcRows.length, byKind: srcByKind, totalEventsIngested: srcEvCount },

@@ -5,7 +5,7 @@
  * upgrade diffs, and mandatory risk-confirmation gate for community/unsigned plugins.
  */
 import { useEffect, useState } from 'react'
-import { AlertTriangle, Bot, Cpu, ExternalLink, Lock, ShieldAlert, ShieldCheck, Wrench } from 'lucide-react'
+import { AlertTriangle, Bot, Cpu, ExternalLink, Link2, Lock, ShieldAlert, ShieldCheck, Wrench } from 'lucide-react'
 import { Button, Overlay } from '../../ui'
 import { useLang, useT } from '../../lib/i18n'
 import { resolvePluginText, type InstallImpactPreviewView } from '../../lib/api/plugins'
@@ -49,6 +49,7 @@ export function PluginImpactPreviewModal({
   const contextProviders = Array.isArray(preview.contextProviders) ? preview.contextProviders : []
   const botTemplates = Array.isArray(preview.botTemplates) ? preview.botTemplates : []
   const riskWarnings = Array.isArray(preview.riskWarnings) ? preview.riskWarnings : []
+  const requiredDependencies = Array.isArray(preview.requiredDependencies) ? preview.requiredDependencies : []
   const perms = preview.permissions ?? {
     raw: [],
     outboundDomains: [],
@@ -124,6 +125,33 @@ export function PluginImpactPreviewModal({
                 {riskWarnings.map((w, idx) => <li key={idx}>{w}</li>)}
               </ul>
             </div>
+          )}
+
+          {requiredDependencies.length > 0 && (
+            <section className="pm-preview-sec" data-testid="preview-dependencies-section">
+              <h4><Link2 size={14} aria-hidden /> {t('plugins.market.preview.depsHeading', { count: requiredDependencies.length })}</h4>
+              <ul className="pm-compact-list">
+                {requiredDependencies.map((dep) => {
+                  const depName = resolvePluginText(dep.displayName, lang) || dep.pluginId
+                  const depPerms = dep.permissions
+                  const depNotes: string[] = []
+                  if (depPerms.outboundDomains.length > 0) depNotes.push(`domains: ${depPerms.outboundDomains.join(', ')}`)
+                  if (depPerms.deviceVerbs.length > 0) depNotes.push(`verbs: ${depPerms.deviceVerbs.join(', ')}`)
+                  if (depPerms.aiInjectionScopes.length > 0) depNotes.push(`ai: ${depPerms.aiInjectionScopes.join(', ')}`)
+                  return (
+                    <li key={dep.pluginId} data-testid={`preview-dep-${dep.pluginId}`}>
+                      <strong>{depName}</strong>
+                      <code>{dep.pluginId}@{dep.version}</code>
+                      <span className={`pm-badge pm-badge--${dep.trustTier}`}>{t(`plugins.tier.${dep.trustTier}`)}</span>
+                      <span className={`pm-pill ${dep.status === 'will_install' ? 'pm-pill--warn' : dep.status === 'active' ? 'pm-pill--info' : ''}`}>
+                        {t(`plugins.market.preview.depStatus.${dep.status}`)}
+                      </span>
+                      {depNotes.length > 0 && <span className="pm-muted">{depNotes.join(' · ')}</span>}
+                    </li>
+                  )
+                })}
+              </ul>
+            </section>
           )}
 
           {preview.upgradeDiff && (

@@ -82,7 +82,7 @@ import { ProviderOwnershipJournal } from './runtime/ownership-journal.ts'
 import { LocalSourceManager } from './sources/manager.ts'
 import { ensureSharedSkillsDir, resolveSharedSkillsDir } from './skills.ts'
 import { probeStdioMcpServer } from './mcp.ts'
-import { readLocalFileChunk, resolveDeviceFilePath, statLocalFile } from './file-access.ts'
+import { isGraphicalDesktopAvailable, readLocalFileChunk, resolveDeviceFilePath, revealLocalFile, statLocalFile } from './file-access.ts'
 import {
   WORKSPACE_DRIVES_ROOT,
   canonicalWorkspacePathKey,
@@ -1690,6 +1690,7 @@ export class DeviceNode {
           ...new Set([
             ...(this.o.capabilities ?? []),
             'terminal',
+            ...(!this.o.remoteFs && isGraphicalDesktopAvailable(process.platform, process.env) ? ['file.reveal.v1'] : []),
             ...(this.o.cliAgentHost?.enabled ? ['cli-agent-host'] : []),
           ]),
         ],
@@ -5464,30 +5465,52 @@ export class DeviceNode {
       const r = this.rec(p.sessionId)
       this.assertBotRuntimeHydrated(r)
       try {
-        const s = await this.ensureOpen(r)
+        let s = await this.ensureOpen(r)
         const rawCaps = r.agent.adapter.capabilities()
         const deliveryCaps = deliveryCapabilitiesOf(rawCaps)
 
-        // Batch 3 Rules #1, #3, #5, #6: For isolated Bot CLI executors (`claude`/`codex`), run LIVE pre-turn
-        // capability introspection + MCP endpoint freshness verification BEFORE prompting the model.
+        // Batch 3 Rules #1, #3, #5, #6: For isolated Bot CLI/ACP executors (`claude`/`codex`/`antigravity`), run LIVE
+        // pre-turn capability introspection + MCP endpoint freshness verification BEFORE prompting the model.
         // If any required Hub or Memory MCP tool/server is missing, disconnected, auth-revoked, or a personal
         // unauthorized MCP server leaked in, REFUSE to prompt and return `E_BOT_CIRCUIT_OPEN` + truthful `injectionAck`!
+        // Transient dead-process races reopen cleanly once; transient 5xx/network Hub MCP probe blips surface as
+        // retryable `E_AGENT_UNAVAILABLE` rather than falsely tripping permanent `E_BOT_CIRCUIT_OPEN`.
         let liveAck: NonNullable<import('@anywhereai/protocol').DeliverResult['injectionAck']> | undefined
         let probedNativeTools: string[] = extractNonMcpNativeTools(Array.isArray(rawCaps.probedNativeTools) ? rawCaps.probedNativeTools : [])
         if (p.contextEnvelope && r.botRuntime) {
           const rt = r.botRuntime
           const stripPrefix = (name: string, prefix: string): string => (name.startsWith(prefix) ? name.slice(prefix.length) : name)
+          const isDeadProcessSnap = (snap: import('./adapters/types.ts').LiveCapabilitySnapshot): boolean =>
+            snap.sessionDead === true
+            || s.state() === 'closed'
+            || (snap.mcpServerStatuses.length > 0 && snap.mcpServerStatuses.every((st) =>
+              /ACP executor process is not running|claude(?: sdk)? session closed|codex session closed/i.test(st.error ?? ''),
+            ))
           let mountedHub: string[] = []
           let mountedMem: string[] = []
-          const statusMap = new Map<string, { name: string; status: string; error?: string; toolCount?: number }>()
+          const statusMap = new Map<string, { name: string; status: string; error?: string; toolCount?: number; transient?: boolean }>()
           let isolated = true
           let liveVerified = false
           let liveMcpProbed = false
           const failureReasons: string[] = []
+          const hardFailureReasons: string[] = []
+          const transientFailureReasons: string[] = []
 
           if (typeof s.inspectCapabilities === 'function') {
             try {
-              const snap = await s.inspectCapabilities()
+              let snap = await s.inspectCapabilities()
+              if (isDeadProcessSnap(snap)) {
+                if (r.session === s) {
+                  r.off?.()
+                  r.off = undefined
+                  r.session = undefined
+                }
+                await s.close().catch(() => undefined)
+                s = await this.ensureOpen(r)
+                if (typeof s.inspectCapabilities === 'function') {
+                  snap = await s.inspectCapabilities()
+                }
+              }
               liveVerified = snap.liveVerified
               liveMcpProbed = snap.liveMcpProbed === true
               isolated = snap.isolated
@@ -5503,10 +5526,13 @@ export class DeviceNode {
                   status: st.status,
                   ...(st.error ? { error: st.error } : {}),
                   ...(st.toolCount !== undefined ? { toolCount: st.toolCount } : {}),
+                  ...(st.transient === true ? { transient: true } : {}),
                 })
                 if (!rt.allowedMcpServerNames.includes(st.name)) {
                   isolated = false
-                  failureReasons.push(`unauthorized MCP server mounted: ${st.name}`)
+                  const reason = `unauthorized MCP server mounted: ${st.name}`
+                  failureReasons.push(reason)
+                  hardFailureReasons.push(reason)
                 }
               }
             } catch (err) {
@@ -5514,11 +5540,15 @@ export class DeviceNode {
               const msg = err instanceof Error ? err.message : String(err)
               statusMap.set('anywhere', { name: 'anywhere', status: 'failed', error: msg })
               statusMap.set('anywhere-memory', { name: 'anywhere-memory', status: 'failed', error: msg })
-              failureReasons.push(`live capability introspection failed: ${msg}`)
+              const reason = `live capability introspection failed: ${msg}`
+              failureReasons.push(reason)
+              hardFailureReasons.push(reason)
             }
           } else {
             liveVerified = true
-            failureReasons.push('executor does not support live capability introspection')
+            const reason = 'executor does not support live capability introspection'
+            failureReasons.push(reason)
+            hardFailureReasons.push(reason)
           }
 
           // Live stateless MCP probe with THIS Bot's bearer token catches mid-session token revocation or
@@ -5532,7 +5562,13 @@ export class DeviceNode {
             ])
             if (!hubProbe.ok) {
               mountedHub = []
-              statusMap.set('anywhere', { name: 'anywhere', status: 'failed', error: hubProbe.error ?? 'unreachable', toolCount: 0 })
+              statusMap.set('anywhere', {
+                name: 'anywhere',
+                status: 'failed',
+                error: hubProbe.error ?? 'unreachable',
+                toolCount: 0,
+                ...(hubProbe.transient === true ? { transient: true } : {}),
+              })
             } else {
               const liveSet = new Set(hubProbe.tools)
               mountedHub = mountedHub.filter((t) => liveSet.has(t))
@@ -5543,7 +5579,13 @@ export class DeviceNode {
             }
             if (!memProbe.ok) {
               mountedMem = []
-              statusMap.set('anywhere-memory', { name: 'anywhere-memory', status: 'failed', error: memProbe.error ?? 'unreachable', toolCount: 0 })
+              statusMap.set('anywhere-memory', {
+                name: 'anywhere-memory',
+                status: 'failed',
+                error: memProbe.error ?? 'unreachable',
+                toolCount: 0,
+                ...(memProbe.transient === true ? { transient: true } : {}),
+              })
             } else {
               const liveMemSet = new Set(memProbe.tools)
               mountedMem = mountedMem.filter((t) => liveMemSet.has(t))
@@ -5561,24 +5603,47 @@ export class DeviceNode {
           const missingHub = expectedHub.filter((t) => !hubSet.has(t))
           const missingMem = expectedMem.filter((t) => !memSet.has(t))
 
-          const statuses = [...statusMap.values()]
+          const hubTransient = statusMap.get('anywhere')?.transient === true
+          const memTransient = statusMap.get('anywhere-memory')?.transient === true
+
+          const wireStatuses: Array<{ name: string; status: string; error?: string; toolCount?: number }> = [...statusMap.values()].map((st) => ({
+            name: st.name,
+            status: st.status,
+            ...(st.error ? { error: st.error } : {}),
+            ...(st.toolCount !== undefined ? { toolCount: st.toolCount } : {}),
+          }))
           for (const requiredServer of ['anywhere', 'anywhere-memory']) {
             const st = statusMap.get(requiredServer)
             if (!st) {
-              failureReasons.push(`required MCP server missing: ${requiredServer}`)
-              statuses.push({ name: requiredServer, status: 'missing', error: 'MCP server not mounted' })
+              const reason = `required MCP server missing: ${requiredServer}`
+              failureReasons.push(reason)
+              hardFailureReasons.push(reason)
+              wireStatuses.push({ name: requiredServer, status: 'missing', error: 'MCP server not mounted' })
             } else if (st.error || (st.status !== 'connected' && st.status !== 'ok' && st.status !== 'ready')) {
-              failureReasons.push(`MCP server ${requiredServer} unhealthy (${st.status}${st.error ? `: ${st.error}` : ''})`)
+              const reason = `MCP server ${requiredServer} unhealthy (${st.status}${st.error ? `: ${st.error}` : ''})`
+              failureReasons.push(reason)
+              if (st.transient === true) transientFailureReasons.push(reason)
+              else hardFailureReasons.push(reason)
             }
           }
           if (missingHub.length > 0) {
-            failureReasons.push(`missing Hub MCP tools: ${missingHub.slice(0, 6).join(', ')}${missingHub.length > 6 ? ` (+${missingHub.length - 6})` : ''}`)
+            const reason = `missing Hub MCP tools: ${missingHub.slice(0, 6).join(', ')}${missingHub.length > 6 ? ` (+${missingHub.length - 6})` : ''}`
+            failureReasons.push(reason)
+            if (!hubTransient) hardFailureReasons.push(reason)
           }
           if (missingMem.length > 0) {
-            failureReasons.push(`missing Memory MCP tools: ${missingMem.join(', ')}`)
+            const reason = `missing Memory MCP tools: ${missingMem.join(', ')}`
+            failureReasons.push(reason)
+            if (!memTransient) hardFailureReasons.push(reason)
           }
           if (!isolated) {
-            failureReasons.push('bot executor isolation violated')
+            const reason = 'bot executor isolation violated'
+            failureReasons.push(reason)
+            hardFailureReasons.push(reason)
+          }
+
+          if (failureReasons.length > 0 && hardFailureReasons.length === 0 && transientFailureReasons.length > 0) {
+            throw new ProtocolError('E_AGENT_UNAVAILABLE', `transient Hub MCP probe failure: ${transientFailureReasons.join('; ')}`)
           }
 
           liveAck = buildNodeInjectionAck(p.contextEnvelope, {
@@ -5586,7 +5651,7 @@ export class DeviceNode {
             mountedTools: mountedHub,
             mountedMemoryTools: mountedMem,
             ...(probedNativeTools.length > 0 ? { probedNativeTools } : {}),
-            mcpServerStatuses: statuses,
+            mcpServerStatuses: wireStatuses,
             isolated,
             liveVerified,
           })
@@ -6021,6 +6086,17 @@ export class DeviceNode {
         const out = await t.run({ path: targetPath }) as { path: string; entries: { name: string; kind: 'file' | 'dir' | 'symlink' | 'other'; size?: number; mtimeMs?: number }[]; truncated: boolean }
         return { path: out.path, entries: out.entries, truncated: out.truncated }
       } catch (e) { throw this.subagentFailure(e, 'file list failed') }
+    }) as never)
+    /** Reveal one existing file or directory in this device's native OS file manager (Finder / Explorer / File Manager). */
+    L.handle('node.file.reveal', (async (p: ParamsOf<'node.file.reveal'>) => {
+      if (this.o.remoteFs) {
+        throw new ProtocolError('E_UNSUPPORTED_METHOD', 'reveal in file manager is not supported on remote SSH hosts', {
+          reason: 'remote_ssh_host',
+        } as never)
+      }
+      try {
+        return await revealLocalFile(p.path, this.deviceHome(), this.o.locations)
+      } catch (e) { throw this.subagentFailure(e, 'file reveal failed') }
     }) as never)
     L.handle('node.subagent.list', (async (p: ParamsOf<'node.subagent.list'>) => {
       const r = this.rec(p.sessionId)

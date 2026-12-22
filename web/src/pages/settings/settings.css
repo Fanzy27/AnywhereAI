@@ -36,6 +36,91 @@
 /* inline saved tick */
 .settings-saved { display: inline-flex; align-items: center; gap: var(--s1); font-size: var(--fs-xs); font-weight: 400; color: var(--ok); min-width: 0; min-height: 18px; }
 
+/* Full-bleed Level-1 Settings & Level-2 Plugin Drill-Down Workbench (seamless 256px sidebar, zero layout jump!) */
+.page.settings.is-workbench,
+.page.settings.is-level1-shell {
+  max-width: none;
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  gap: 0;
+}
+.page.settings.is-phone-workbench {
+  padding: 0;
+}
+
+.is-level1-shell .settings-shell {
+  grid-template-columns: 256px minmax(0, 1fr);
+  gap: 0;
+  min-height: calc(100dvh - var(--strip-h, 38px));
+  align-items: stretch;
+}
+.is-level1-shell .settings-shell.is-tablet {
+  grid-template-columns: 224px minmax(0, 1fr);
+  gap: 0;
+}
+.is-level1-shell .settings-nav {
+  position: sticky;
+  top: 0;
+  max-height: calc(100dvh - var(--strip-h, 38px));
+  border-right: 1px solid var(--line);
+  background: var(--bg);
+  padding: 14px 12px 28px;
+  gap: 14px;
+}
+.is-level1-shell .settings-nav-search {
+  background: var(--surface-card);
+}
+.is-level1-shell .settings-nav-item {
+  border: 1px solid transparent;
+  border-radius: 9px;
+}
+.is-level1-shell .settings-nav-item[aria-current="page"] {
+  background: var(--surface-card);
+  border-color: var(--line);
+  box-shadow: var(--shadow-card);
+  color: var(--text);
+  font-weight: 500;
+}
+.is-level1-shell .settings-pane {
+  max-width: 860px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 26px 34px 56px;
+}
+.is-level1-shell .settings-shell.is-tablet .settings-pane {
+  padding: 20px 22px 44px;
+}
+
+/* Level-1 Settings Plugin Drill-Down Row (tinted icon badge + status dot + right drill chevron) */
+.settings-nav-item.is-plugin-drill {
+  gap: 9px;
+}
+.settings-nav-plugin-ic {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.settings-nav-plugin-trail {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  color: var(--text-3);
+}
+.settings-nav-plugin-chev {
+  opacity: 0.55;
+  transition: transform var(--t-micro), opacity var(--t-micro);
+}
+.settings-nav-item.is-plugin-drill:hover .settings-nav-plugin-chev {
+  opacity: 1;
+  transform: translateX(1.5px);
+}
+
 /* layout */
 .settings-shell { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: var(--s8); align-items: start; }
 .settings-shell.is-tablet { grid-template-columns: 200px minmax(0, 1fr); gap: var(--s5); }
@@ -86,6 +171,12 @@
   padding: 4px 0;
 }
 .settings-nav-search-input::placeholder { color: var(--text-3); }
+.settings-nav-search-input::-webkit-search-cancel-button,
+.settings-nav-search-input::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
+}
 .settings-nav-search-clear {
   flex: none;
   display: inline-flex;
@@ -4390,6 +4481,287 @@ button.settings-dev-head:hover { background: var(--surface-2); }
   .model-min-endpoint-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+/* ==========================================================================
+   Settings v2 Scheme C — Immersive Settings Space + Hybrid Hairline / Light-Card Craft
+   ========================================================================== */
+.page.settings.is-level1-shell.is-scheme-c {
+  height: 100%;
+  min-height: 0;
+  background: var(--settings-frame);
+  overflow: hidden;
+}
+.is-level1-shell.is-scheme-c .settings-shell {
+  grid-template-columns: 254px minmax(0, 1fr);
+  height: 100%;
+  min-height: 0;
+  gap: 0;
+  align-items: stretch;
+  background: var(--settings-frame);
+}
+.is-level1-shell.is-scheme-c .settings-shell.is-tablet {
+  grid-template-columns: 224px minmax(0, 1fr);
+}
+.is-level1-shell.is-scheme-c .settings-nav {
+  position: static;
+  height: 100%;
+  max-height: none;
+  border-right: 0;
+  background: transparent;
+  padding: 10px 10px 14px 12px;
+  gap: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.is-scheme-c .settings-nav-top {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding-bottom: 10px;
+}
+.settings-back-app {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 34px;
+  padding: 0 9px;
+  border-radius: 8px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text);
+  letter-spacing: -0.01em;
+  text-align: left;
+  transition: background var(--t-micro), color var(--t-micro);
+}
+.settings-back-app:hover {
+  background: var(--settings-nav-hover);
+}
+.settings-back-app svg {
+  color: var(--text-2);
+  flex: none;
+}
+.is-scheme-c .settings-nav-search {
+  min-height: 32px;
+  padding: 0 8px 0 9px;
+  border-radius: 9px;
+  border: 1px solid var(--settings-obj-border);
+  background: var(--settings-search-bg);
+}
+.is-scheme-c .settings-nav-search:focus-within {
+  background: var(--settings-canvas);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.settings-nav-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+.settings-nav-scroll:hover {
+  scrollbar-color: var(--line-strong) transparent;
+}
+.settings-nav-scroll::-webkit-scrollbar { width: 5px; }
+.settings-nav-scroll::-webkit-scrollbar-thumb { background: transparent; border-radius: 999px; }
+.settings-nav-scroll:hover::-webkit-scrollbar-thumb { background: var(--line-strong); }
+
+.is-scheme-c .settings-group-title {
+  margin: 0;
+  padding: 10px 9px 4px;
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  text-transform: none;
+  color: var(--text-3);
+}
+.is-scheme-c .settings-nav-group:first-child .settings-group-title {
+  padding-top: 2px;
+}
+.is-scheme-c .settings-nav-item {
+  min-height: 34px;
+  padding: 5px 9px;
+  gap: 9px;
+  border: 0;
+  border-radius: 8px;
+  font-size: 13.5px;
+  font-weight: 450;
+  color: var(--text);
+  box-shadow: none;
+}
+.is-scheme-c .settings-nav-item:hover {
+  background: var(--settings-nav-hover);
+}
+.is-scheme-c .settings-nav-item[aria-current="page"] {
+  background: var(--settings-nav-active);
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--text);
+  font-weight: 520;
+}
+.is-scheme-c .settings-nav-item.is-disabled {
+  color: var(--text-3);
+}
+.is-scheme-c .settings-nav-item.is-subtle {
+  color: var(--text-2);
+  font-size: 13px;
+}
+.settings-nav-ico {
+  width: 15px;
+  height: 15px;
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.is-scheme-c .settings-nav-item:hover .settings-nav-ico,
+.is-scheme-c .settings-nav-item[aria-current="page"] .settings-nav-ico {
+  color: var(--text);
+}
+.settings-plugin-off-tag {
+  font-size: 10.5px;
+  color: var(--text-3);
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--settings-nav-hover);
+}
+.is-scheme-c .settings-nav-store-link {
+  margin-top: 4px;
+  border-radius: 8px;
+  min-height: 33px;
+  padding: 5px 9px;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 13px;
+}
+.is-scheme-c .settings-nav-store-link:hover {
+  background: var(--settings-nav-hover);
+  color: var(--text);
+}
+.settings-nav-footer {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--settings-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.settings-nav-results {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Right Elevated Pure-White Rounded Canvas (8px breathing margin) */
+.settings-canvas-shell {
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  padding: 4px 8px 8px 0;
+  display: flex;
+}
+.settings-canvas {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  background: var(--settings-canvas);
+  border-radius: 15px;
+  box-shadow: var(--settings-canvas-shadow);
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+}
+.is-level1-shell.is-scheme-c .settings-pane {
+  max-width: 760px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 34px 40px 68px;
+  gap: 26px;
+}
+.is-level1-shell.is-scheme-c .settings-shell.is-tablet .settings-pane {
+  padding: 24px 24px 52px;
+}
+.is-scheme-c .settings-pane-head {
+  gap: 6px;
+}
+.is-scheme-c .settings-pane-head h2 {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.026em;
+  line-height: 1.22;
+  color: var(--text);
+}
+.is-scheme-c .settings-pane-head p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.52;
+  color: var(--text-2);
+}
+
+/* Scheme C Hybrid: Pure hairline preference rows + Restrained single-layer light-card object rows */
+.is-scheme-c .settings-row {
+  padding: 15px 0;
+  border-top-color: var(--settings-hairline);
+}
+.is-scheme-c .settings-row-label {
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: -0.008em;
+}
+.is-scheme-c .settings-card > .section-h h3 {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.is-scheme-c .settings-dev {
+  border: 1px solid var(--settings-obj-border) !important;
+  border-radius: 11px;
+  background: var(--settings-obj-bg);
+  padding: 0 16px;
+  margin-top: 0 !important;
+  transition: border-color var(--t-micro);
+}
+.is-scheme-c .settings-dev:hover {
+  border-color: var(--line-strong) !important;
+}
+.is-scheme-c .settings-dev + .settings-dev {
+  margin-top: 8px !important;
+}
+.is-scheme-c .settings-agent-manage {
+  background: var(--settings-obj-bg);
+  border: 1px solid var(--settings-obj-border);
+  border-radius: 11px;
+  padding: 13px 16px;
+  transition: border-color var(--t-micro);
+}
+.is-scheme-c .settings-agent-manage:hover {
+  border-color: var(--line-strong);
+}
+.is-scheme-c .settings-auto-list {
+  gap: 8px;
+}
+.is-scheme-c .settings-auto-list > .settings-auto-row {
+  background: var(--settings-obj-bg);
+  border: 1px solid var(--settings-obj-border);
+  border-radius: 11px;
+  padding: 13px 16px;
+  border-top: 1px solid var(--settings-obj-border);
+}
+.is-scheme-c .settings-auto-list > .settings-auto-row:hover {
+  border-color: var(--line-strong);
 }
 
 /* Batch 3: Autonomy hierarchy box, Device rename/agent chips/offline diagnostics, PairLive celebrate */

@@ -46,14 +46,14 @@ export function failureInfoOf(failure: string): FailureInfo {
 /** Classify a free-text provider error into a structured `FailureClass` so the UI can guide the user accurately. */
 export function classifyFailure(text: string): FailureClass {
   const s = text.toLowerCase()
-  if (/invalid api key|api.?key.?not.?valid|api_key_invalid|unauthorized|unauthenticated|not logged in|authentication|auth required|401|credential|login required|token.?expired|token.?revoked/.test(s)) return 'auth'
+  if (/invalid api key|api.?key.?not.?valid|api_key_invalid|unauthorized|unauthenticated|not logged in|authentication|auth required|\b401\b|\bhttp 403\b|\b403 forbidden\b|\(code 403\)|\bstatus[:= ]+403\b|permission_denied|credential|login required|token.?expired|token.?revoked/.test(s)) return 'auth'
   if (/billing|insufficient_quota|credit balance|payment required|402/.test(s)) return 'billing'
   if (/usage limit|quota exceeded|weekly limit|daily limit|reset at|resets at/.test(s)) return 'quota'
   if (/rate.?limit|too many requests|429/.test(s)) return 'rate_limited'
   if (/context.?length|prompt is too long|too many tokens|maximum context|input.?too.?large|token limit/.test(s)) return 'input_too_large'
   if (/model.?not.?found|model.?unavailable|unsupported model|does not exist/.test(s)) return 'model_unavailable'
   if (/overloaded|529|service unavailable|503|capacity/.test(s)) return 'overloaded'
-  if (/invalid.?request|400 bad request/.test(s)) return 'invalid_request'
+  if (/invalid.?request|invalid_argument|\(code 400\)|400 bad request|-32602|unable to process input image|could not process image|unsupported image|invalid image|image header format|expansion limit|image_type_mismatch|model_does_not_support_images|e_unsupported_media/.test(s)) return 'invalid_request'
   if (/requested entity was not found|not_found \(code 404\)|internal \(code 500\)|deadline_exceeded|502 bad gateway|504 gateway|transport error/.test(s)) return 'provider'
   if (/exit|crashed|terminated|eof|broken pipe|epipe|stdout closed|stdin closed|connection closed|out of memory|heap limit/.test(s)) return 'runtime_exited'
   return 'unknown'

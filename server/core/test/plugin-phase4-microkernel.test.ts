@@ -613,9 +613,13 @@ describe('0.2.0 Phase 4: anywhere.docs, bot_kv_memory, vault_only->read_only, Pu
         })
         assert.equal(uninst.status, 200, `${pluginId} purge uninstall failed`)
 
-        // Re-enable cleanly
-        const en = await env.http('POST', `/api/v1/plugins/${pluginId}/enable`, { body: {} })
-        assert.equal(en.status, 200, `${pluginId} re-enable failed`)
+        // Direct /enable after purge is rejected (409); reinstall cleanly via marketplace install
+        const blockedEn = await env.http('POST', `/api/v1/plugins/${pluginId}/enable`, { body: {} })
+        assert.equal(blockedEn.status, 409, `${pluginId} direct enable after purge must be blocked`)
+        const reInst = await env.http('POST', '/api/v1/plugins/marketplace/install', {
+          body: { pluginId },
+        })
+        assert.equal(reInst.status, 201, `${pluginId} reinstall failed`)
 
         // Dry-run first
         const dry = await env.http('POST', `/api/v1/plugins/${pluginId}/migration/import`, {

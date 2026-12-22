@@ -150,6 +150,8 @@ export interface ToolContribution {
   tier: 'none' | 'read' | 'act'
   taintPolicy?: 'strict_confirm' | 'safe_scoped_sink'
   taintScope?: SafeScopedSinkPolicy
+  /** When true, AI MCP `tools/call` ALWAYS requires an explicit verified human approval decision (even in untainted sessions). */
+  requiresHumanApproval?: boolean
   stewardControlPlane?: boolean
   idempotent?: boolean
   maxResultBytes?: number
@@ -209,6 +211,77 @@ export interface BotTemplateContribution {
   >
 }
 
+export interface PluginQuickSettingContribution {
+  id: string
+  title: LocalizedText
+  subtitle?: LocalizedText
+  icon: string
+  accentColor?: string
+  kind: 'tile' | 'row' | 'toggle'
+  order?: number
+  targetSection?: string
+  configToggleKey?: string
+}
+
+export interface PluginSettingsSubPage {
+  /** Stable sub-page identifier used in deep routes (`#/settings/plugin:<id>/<subPageId>`). */
+  id: string
+  group?: string
+  groupLabel?: LocalizedText
+  title: LocalizedText
+  subtitle?: LocalizedText
+  icon?: string
+  order?: number
+  /** `builtin-view` is restricted exclusively to `official` plugins. */
+  mode: 'schema-subset' | 'sdui' | 'builtin-view'
+  schemaKeys?: string[]
+  sdui?: SduiViewSpec
+  builtinViewKey?: string
+}
+
+export interface PluginSettingsDynamicListSource {
+  id: string
+  sectionLabel: LocalizedText
+  /** Relative plugin API sub-path (auto-prefixed with `/api/v1/plugins/:id/api/`). */
+  listEndpoint: string
+  detailSduiEndpoint: string
+  createAction?: {
+    label: LocalizedText
+    icon?: string
+    sduiEndpoint: string
+  }
+}
+
+export interface PluginSettingsWorkbenchSpec {
+  defaultPageId?: string
+  sidebarHeaderCard?: SduiViewSpec
+  pages: PluginSettingsSubPage[]
+  dynamicLists?: PluginSettingsDynamicListSource[]
+}
+
+export interface PluginStoreHighlight {
+  title: LocalizedText
+  description: LocalizedText
+}
+
+export interface PluginStorePreview {
+  title: LocalizedText
+  lines: LocalizedText[]
+}
+
+export interface PluginStorePresentation {
+  tagline?: LocalizedText
+  overview?: LocalizedText
+  accentColor?: string
+  highlights?: PluginStoreHighlight[]
+  preview?: PluginStorePreview
+}
+
+export interface PluginDependencies {
+  required?: string[]
+  recommended?: string[]
+}
+
 export interface PluginUiContributions {
   navItems?: Array<{
     id: string
@@ -249,6 +322,9 @@ export interface PluginUiContributions {
     mode: 'auto-schema' | 'custom-view'
     sdui?: SduiViewSpec
   }>
+  /** Optional Level-2 drill-down settings workbench with dedicated sub-navigation. */
+  settingsWorkbench?: PluginSettingsWorkbenchSpec
+  quickSettings?: PluginQuickSettingContribution[]
   homeWidgets?: Array<{
     id: string
     title: LocalizedText
@@ -331,6 +407,10 @@ export interface PluginManifest {
     optional?: CapabilityRequirement[]
     conflicts?: string[]
   }
+  /** Consumer-facing presentation copy & preview metadata for the Plugin Store & Detail Page. */
+  presentation?: PluginStorePresentation
+  /** Explicit plugin-level required & recommended dependencies. */
+  dependencies?: PluginDependencies
   /** Symmetric portable plugin data migration contract (`export` / `import` / `fullResyncMethod`). */
   migration?: PluginMigrationContract
   contributes: PluginContributions

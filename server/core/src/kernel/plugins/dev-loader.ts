@@ -11,7 +11,7 @@ import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { ProtocolError } from '@anywhereai/protocol'
 import type { Log } from '../../util/logger.ts'
 import type { PluginManager } from './manager.ts'
-import type { SidecarHostManager } from './sidecar.ts'
+import { resolveReinstallSidecarPlacement, type SidecarHostManager } from './sidecar.ts'
 import type { PluginManifest } from './types.ts'
 
 export interface DevPluginLoadItem {
@@ -141,24 +141,16 @@ export async function loadDevPluginsFromDirs(opts: {
         ...(resolvedWebAssetsDir ? { webAssetsDir: resolvedWebAssetsDir } : {}),
       })
       if (opts.sidecars && installed.runtimeKind === 'out-of-proc-sidecar') {
-        const coreRt = installed.manifest.runtime?.core
-        const requestedMode = coreRt?.defaultPlacement ?? 'server-unit'
-        // Never silently auto-confirm `community_local` local-device execution; default to `server-unit`
-        // unless explicit user confirmation already exists on the placement record.
         const existingPlacement = await opts.sidecars.getPlacement(installed.pluginId)
-        const needsLocalConfirm = requestedMode === 'device-pinned' || requestedMode === 'device-workspace'
-        const effectivePlacementMode = needsLocalConfirm && !existingPlacement?.localExecConfirmedAt
-          ? 'server-unit'
-          : requestedMode
+        const resolved = resolveReinstallSidecarPlacement(installed, existingPlacement)
         await opts.sidecars.configurePlacement(installed.pluginId, {
-          stateScope: coreRt?.stateScope ?? 'hub_singleton',
-          placementMode: effectivePlacementMode,
+          stateScope: resolved.stateScope,
+          placementMode: resolved.placementMode,
           meta: {
             devDir: dir,
             devMode: true,
-            ...(needsLocalConfirm && !existingPlacement?.localExecConfirmedAt
-              ? { requestedPlacementMode: requestedMode, awaitingLocalExecConfirmation: true }
-              : {}),
+            awaitingLocalExecConfirmation: resolved.awaitingLocalExecConfirmation,
+            requestedPlacementMode: resolved.requestedPlacementMode ?? null,
           },
         })
       }

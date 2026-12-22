@@ -220,9 +220,10 @@ const ClientEventsQuery = z.object({ after: z.union([Cursor, z.coerce.number().i
 export interface ServerDeps { hub: Hub; log: Log; cfg: Config; tokenize?: Tokenizer | undefined; /** clock for the document write limiter (tests) */ docNow?: (() => number) | undefined; /** clock for proactive / acceptance timers (tests) */ chiefNow?: (() => number) | undefined; /** digest + Chief surface; routes are not mounted when absent */ chief?: ChiefService | undefined;
   /** monitor worker (information-source extraction); the analysis endpoints answer E_ANALYSIS_UNAVAILABLE when absent */
   monitor?: ExtractionWorker | undefined; /** platform task store (proposals); derived from `chief` when absent */ tasks?: TaskService | undefined;
-  embedder?: EmbeddingClient | undefined; projects?: ProjectsService | undefined; speech?: HubSpeechService | undefined }
+  embedder?: EmbeddingClient | undefined; projects?: ProjectsService | undefined; speech?: HubSpeechService | undefined;
+  completeAssistantPrompt?: ((input: { systemPrompt: string; userPrompt: string; maxTokens?: number }) => Promise<{ configured: boolean; text?: string | undefined; model?: string | undefined }>) | undefined }
 
-export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, chief, monitor, tasks, embedder, projects, speech }: ServerDeps): Promise<FastifyInstance> {
+export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, chief, monitor, tasks, embedder, projects, speech, completeAssistantPrompt }: ServerDeps): Promise<FastifyInstance> {
   const nowFn = chiefNow ?? Date.now
   const app: FastifyInstance = Fastify({ loggerInstance: log as unknown as FastifyBaseLogger, ...(process.env.AA_HTTP_REQUEST_LOG !== '1' ? { logController: new LogController({ disableRequestLogging: true }) } : {}), trustProxy: cfg.AA_TRUST_PROXY, bodyLimit: 2_097_152, keepAliveTimeout: 65_000, requestTimeout: 0, forceCloseConnections: true, requestIdHeader: false, genReqId: () => newId('req').slice(0, 20) })
   await app.register(fastifyWebsocket, { options: { maxPayload: cfg.AA_MAX_FRAME_BYTES * 2 } })
@@ -533,6 +534,11 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
     onSessionEpochReloaded: async (sessionId) => {
       hub.clearSessionInjectionState(sessionId)
     },
+    ...(completeAssistantPrompt
+      ? { completeAssistantPrompt }
+      : chief
+        ? { completeAssistantPrompt: (input) => chief.digest.completeAssistantPrompt(input) }
+        : {}),
   })
 
   registerWorkspaceRoutes(app, {
@@ -1938,6 +1944,15 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const q = parse(FilePathQuery, req.query)
     return hub.listFiles(id, q.path)
   })
+  /** Reveal one existing file or directory in the session device's OS file manager (Finder / Explorer / File Manager). */
+  app.post('/api/v1/sessions/:id/files/reveal', async (req) => {
+    const p = await clientAuth(req, 'write')
+    const { id } = parse(IdParam, req.params)
+    const b = parse(FilePathQuery, req.body ?? {})
+    const r = await hub.revealFile(id, b.path)
+    await hub.auth.audit(p, 'file.reveal', 'session', id, { path: r.path, platform: r.platform })
+    return r
+  })
 
   // ── device-level read-only file access (reused by acceptance cards & multi-device sidebar preview) ───────────
   /** Read one text file directly from a paired device (read-only, existing path permissions apply). */
@@ -1981,6 +1996,15 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const { id } = parse(IdParam, req.params)
     const q = parse(FilePathQuery, req.query)
     return hub.listDeviceFiles(id, q.path)
+  })
+  /** Reveal one existing file or directory directly on a paired desktop device's OS file manager. */
+  app.post('/api/v1/devices/:id/files/reveal', async (req) => {
+    const p = await clientAuth(req, 'write')
+    const { id } = parse(IdParam, req.params)
+    const b = parse(FilePathQuery, req.body ?? {})
+    const r = await hub.revealDeviceFile(id, b.path)
+    await hub.auth.audit(p, 'file.reveal', 'device', id, { path: r.path, platform: r.platform })
+    return r
   })
   // ── subagents (right-hand inspector panel, 2026-11-22 contract §1) ───────────────────────────────────────────
   /** Read-only child-session catalog of one session; an engine that cannot list subagents is a 200 `{supported:false}`. */
