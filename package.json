@@ -17,7 +17,7 @@
     "node"
   ],
   "scripts": {
-    "build": "npm run build --workspaces --if-present",
+    "build": "npm run build -w @anywhereai/protocol -w @anywhereai/docs && npm run build -w @anywhereai/plugin-sdk && npm run build -w @anywhereai/plugin-test-kit -w @anywhereai/create-plugin && npm run build -w @anywhereai/plugin-cli -w @anywhereai/plugin-template -w @anywhereai/core -w @anywhereai/node",
     "test": "npm run test --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "check:plugin-boundaries": "node scripts/check-plugin-boundaries.mjs",
