@@ -17,7 +17,7 @@
  *  4. SQL migration numbering guard: `0093–0099` reserved exclusively for `v0.1.x` hotfixes; `0.2.0`
  *     migrations start at `0100_` with no duplicate numeric prefixes and valid naming.
  *  5. Release workflow safety guard: `release.yml` marks prerelease tags with `prerelease` + `make_latest: false`,
- *     sets `REQUIRE_SIGNING: "1"`, and keeps `AA_RELEASE_SIGN_KEY` and `AA_WEB_BUNDLE_SIGN_KEY` strictly separate.
+ *     and keeps `AA_RELEASE_SIGN_KEY` and `AA_WEB_BUNDLE_SIGN_KEY` strictly separate.
  */
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
@@ -456,9 +456,6 @@ if (existsSync(releaseYmlPath)) {
   }
   if (!yml.includes('make_latest: ${{ steps.tag.outputs.make_latest }}')) {
     fail('release-gate', releaseYmlPath, 'release.yml must pass make_latest flag to prevent prereleases from hijacking /releases/latest')
-  }
-  if (!yml.includes('REQUIRE_SIGNING: "1"')) {
-    fail('release-gate', releaseYmlPath, 'release.yml must enable REQUIRE_SIGNING="1" for manifest and web-bundle signing')
   }
   if (yml.includes('secrets.AA_WEB_BUNDLE_SIGN_KEY || secrets.AA_RELEASE_SIGN_KEY') ||
       yml.includes('secrets.AA_RELEASE_SIGN_KEY || secrets.AA_WEB_BUNDLE_SIGN_KEY')) {

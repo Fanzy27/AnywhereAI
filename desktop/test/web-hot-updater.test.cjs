@@ -229,14 +229,17 @@ test("web-hot-updater: review hardening — pre-extract symlink/hardlink & gzip-
   const buildMod = await import(pathToFileURL(path.join(REPO_ROOT, "ops", "build-web-bundle.mjs")).href);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aa-web-hot-sec-"));
   try {
-    // 1. H2: Default buildWebBundle({ version: "0.1.3" }) without explicit minNativeVersion MUST be compatible with native 0.1.2!
+    // 1. H2: Default buildWebBundle without explicit minNativeVersion respects the same-minor floor (>= 0.2.0 on 0.2.x line)
+    assert.equal(buildMod.computeDefaultMinNativeVersion("0.1.3"), "0.1.0");
+    assert.equal(buildMod.computeDefaultMinNativeVersion("0.2.0-dev.1"), "0.2.0");
     const webSrc = path.join(tmp, "web-src");
     fs.mkdirSync(webSrc, { recursive: true });
-    fs.writeFileSync(path.join(webSrc, "index.html"), "<html>0.1.3</html>");
-    const defaultBuilt = buildMod.buildWebBundle({ webDir: webSrc, outDir: path.join(tmp, "out-def"), version: "0.1.3" });
-    assert.ok(
-      defaultBuilt.meta.minNativeVersion === "0.1.0" || defaultBuilt.meta.minNativeVersion === "0.1.2",
-      `expected minNativeVersion <= 0.1.2, got ${defaultBuilt.meta.minNativeVersion}`,
+    fs.writeFileSync(path.join(webSrc, "index.html"), "<html>0.2.1</html>");
+    const defaultBuilt = buildMod.buildWebBundle({ webDir: webSrc, outDir: path.join(tmp, "out-def"), version: "0.2.1" });
+    assert.equal(
+      defaultBuilt.meta.minNativeVersion,
+      "0.2.0",
+      `expected minNativeVersion === 0.2.0 for 0.2.x hot-update bundle, got ${defaultBuilt.meta.minNativeVersion}`,
     );
 
     // 2. H4: Pre-extraction validateTarEntries MUST reject symlink ('2') and hardlink ('1') tar entries BEFORE extraction

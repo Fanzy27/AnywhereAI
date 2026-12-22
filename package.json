@@ -2,9 +2,9 @@
   "name": "anywhereai-platform",
   "private": true,
   "license": "Apache-2.0",
-  "version": "0.1.9",
+  "version": "0.2.0-dev.1",
   "anywhereai": {
-    "webCompatMinNativeVersion": "0.1.2"
+    "webCompatMinNativeVersion": "0.2.0"
   },
   "description": "AnywhereAI platform workspace root (shared packages, core server, device node). web/ and desktop/ keep their own package.json and lockfile and are not workspaces.",
   "type": "module",

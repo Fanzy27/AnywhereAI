@@ -1,6 +1,6 @@
 {
   "name": "@anywhereai/plugin-test-kit",
-  "version": "0.1.9",
+  "version": "0.2.0-dev.1",
   "description": "Zero-dependency in-memory mock host (`createMockPluginHost`) for testing AnywhereAI plugins without PostgreSQL or a running Hub.",
   "private": true,
   "license": "Apache-2.0",
@@ -30,7 +30,7 @@
   },
   "dependencies": {
     "@anywhereai/plugin-sdk": "1.0.0",
-    "@anywhereai/protocol": "0.1.9"
+    "@anywhereai/protocol": "0.2.0-dev.1"
   },
   "devDependencies": {
     "@types/node": "24.19.2",

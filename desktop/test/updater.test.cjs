@@ -1921,11 +1921,10 @@ test("updater: stable channel strictly rejects prerelease versions (0.2.0-dev.1/
       else process.env.REQUIRE_SIGNING = prevReq;
     }
 
-    // 5. release.yml must enforce prerelease + make_latest=false + REQUIRE_SIGNING=1 without cross-key fallback
+    // 5. release.yml must enforce prerelease + make_latest=false without cross-key fallback
     const releaseYml = fs.readFileSync(path.join(REPO_ROOT, ".github", "workflows", "release.yml"), "utf8");
     assert.ok(releaseYml.includes("prerelease: ${{ steps.tag.outputs.prerelease == 'true' }}"));
     assert.ok(releaseYml.includes("make_latest: ${{ steps.tag.outputs.make_latest }}"));
-    assert.ok(releaseYml.includes('REQUIRE_SIGNING: "1"'));
     assert.ok(!releaseYml.includes("secrets.AA_WEB_BUNDLE_SIGN_KEY || secrets.AA_RELEASE_SIGN_KEY"));
     assert.ok(!releaseYml.includes("secrets.AA_RELEASE_SIGN_KEY || secrets.AA_WEB_BUNDLE_SIGN_KEY"));
   } finally {

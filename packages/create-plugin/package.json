@@ -1,6 +1,6 @@
 {
   "name": "@anywhereai/create-plugin",
-  "version": "0.1.9",
+  "version": "0.2.0-dev.1",
   "description": "Scaffold a new AnywhereAI v0.2.0 AI-Native plugin project targeting @anywhereai/plugin-sdk@^1.0.0.",
   "private": true,
   "license": "Apache-2.0",
@@ -27,7 +27,7 @@
   },
   "dependencies": {
     "@anywhereai/plugin-sdk": "^1.0.0",
-    "@anywhereai/protocol": "0.1.9"
+    "@anywhereai/protocol": "0.2.0-dev.1"
   },
   "devDependencies": {
     "@types/node": "24.19.2",
