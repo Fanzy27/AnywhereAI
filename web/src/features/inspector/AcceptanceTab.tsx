@@ -103,7 +103,7 @@ export interface AcceptanceTabProps {
   onSelectAcceptance?: (id: string) => void
   go: PageProps['go']
   onOpenWorkSession?: (sessionId: string) => void
-  onOpenFile?: (req: FileOpenRequest) => void
+  onOpenFile?: (req: FileOpenRequest, opts?: { newTab?: boolean }) => void
   /** Optional link handler (e.g. Inspector built-in Browser tab). */
   onOpenUrl?: (url: string) => void
   /** Optional currently open file key in Inspector Files tab for active chip state. */
@@ -319,7 +319,7 @@ export function AcceptanceTab({
     }
   }, [live, refreshing, ext])
 
-  const handleOpenAcceptanceFile = useCallback((file: AcceptanceFileLink) => {
+  const handleOpenAcceptanceFile = useCallback((file: AcceptanceFileLink, opts?: { newTab?: boolean }) => {
     if (!onOpenFile) return
     const displayPath = file.path || file.name || file.attachmentId || 'file'
     const devName = file.deviceId ? (file.deviceName ?? deviceNameById.get(file.deviceId)) : undefined
@@ -332,7 +332,7 @@ export function AcceptanceTab({
       ...(file.sha256 ? { sha256: file.sha256 } : {}),
       ...(file.title || file.name ? { title: file.title ?? file.name } : {}),
       ...(file.description ? { description: file.description } : {}),
-    })
+    }, opts)
   }, [onOpenFile, deviceNameById])
 
   const handlePreviewImage = useCallback((image: AcceptanceImage, resolvedSrc?: string) => {

@@ -1428,6 +1428,15 @@ function startDesktopShell() {
     resolveRelayTerminal: (deviceId, cwd) => setup.resolveRelayTerminal(deviceId, cwd),
     lazyPty: true,
   })
+  // Local OS file manager reveal (`shell.showItemInFolder`), strictly gated to this computer's own deviceId + path guard.
+  require('./file-reveal.cjs').registerLocalFileRevealIpc({
+    app,
+    ipcMain,
+    shell,
+    trusted,
+    getLocalDeviceId: () => setup.localDeviceId(),
+    getLocations: async () => (await deviceIpc.manager()).storage.resolve(),
+  })
   // Device-local append-only session log (JSONL): the UI paints history from here and syncs only deltas.
   require('./session-log.cjs').registerSessionLogIpc({ app, ipcMain, trusted })
   // Device-local SenseVoice speech-to-text (audio never leaves this computer).

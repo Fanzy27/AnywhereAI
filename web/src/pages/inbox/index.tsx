@@ -1075,7 +1075,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
 
   useEffect(() => { setModalFileOpen(false) }, [inspectorSessionId, desktop])
 
-  const handleOpenAcceptanceFile = useCallback((file: AcceptanceFileLink) => {
+  const handleOpenAcceptanceFile = useCallback((file: AcceptanceFileLink, opts?: { newTab?: boolean }) => {
     const displayPath = file.path || file.name || file.attachmentId || 'file'
     inspector.openFile({
       path: displayPath,
@@ -1086,7 +1086,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
       ...(file.sha256 ? { sha256: file.sha256 } : {}),
       title: file.title ?? file.name,
       description: file.description,
-    })
+    }, opts?.newTab ? { forceNewTab: true } : undefined)
     if (!desktop) setModalFileOpen(true)
   }, [inspector, deviceNameById, desktop])
 

@@ -266,6 +266,8 @@ const useStoreBox = (): StoreBox<Store> => {
   if (!box) throw new Error('StoreProvider missing')
   return box
 }
+/** Returns the StoreBox when rendered inside StoreProvider, or null in isolated SSR/unit tests. */
+export const useOptionalStoreBox = (): StoreBox<Store> | null => useContext(Ctx)
 /** The global store. Re-renders the caller only when a key it reads changes; destructure the keys you need. */
 export const useStore = (): Store => useTrackedStore(useStoreBox())
 /** One derived value of the store (re-renders only when `equal` says it changed). */

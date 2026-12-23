@@ -7,6 +7,7 @@
  */
 import { existsSync, readdirSync, statSync, type Dirent } from 'node:fs'
 import { basename, join } from 'node:path'
+import { cleanSessionTitle, deriveSessionTitle } from '@anywhereai/protocol'
 import { clip, isObj, readJsonlWindow, str, textOfContent, toMs } from './lines.ts'
 import type { DiscoveredSession, RecentMessage, ScanOptions } from './types.ts'
 import { TranscriptReadCache } from '../runtime/transcript-cache.ts'
@@ -201,7 +202,10 @@ export function scanClaudeSessions(opts: ScanOptions): DiscoveredSession[] {
     const id = info.sessionId ?? basename(file, '.jsonl')
     const isSub = parentRef !== undefined || info.sidechain || basename(file).startsWith('agent-')
     if (!includeSubagents && isSub) continue
-    const title = clip((info.title ?? info.firstUser ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200)
+    const explicitTitle = cleanSessionTitle(info.title, { fromModel: false })
+    const derivedTitle = explicitTitle ?? (deriveSessionTitle(info.firstUser ?? '') || undefined)
+    const title = derivedTitle ?? '(untitled)'
+    const titleFromPrompt = explicitTitle === undefined && derivedTitle !== undefined
     const lastAt = info.lastAt ?? Math.round(mtime)
     const bgMatch = !isSub
       ? classifyBackgroundPluginSession({
@@ -239,6 +243,7 @@ export function scanClaudeSessions(opts: ScanOptions): DiscoveredSession[] {
     out.push({
       engine: 'claude', engineRef, cwd: info.cwd,
       title,
+      ...(titleFromPrompt ? { titleFromPrompt: true } : {}),
       lastAt, createdAt: info.startedAt, startedBy: 'device',
       externalState,
       ...(workingMode ? { workingMode } : {}),

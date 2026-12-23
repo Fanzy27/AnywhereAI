@@ -6,6 +6,7 @@
  * `src/shared/file-links/explicit-file-link-target.ts`, and
  * `src/renderer/src/components/native-chat/links/actions/native-chat-file-link.ts`.
  */
+import type { MouseEvent as ReactMouseEvent } from 'react'
 import type { MarkdownFileMentions } from '@deepseek-ai/dsh-client-ui-primitives'
 
 const KNOWN_FILE_EXTS = new Set([
@@ -30,6 +31,7 @@ const BARE_FILE_WITH_LINE = /^([^\s:/\\?#]+\.[A-Za-z0-9_+-]{1,12})(:\d+(?::\d+|-
 const SCHEME_PREFIX = /^[A-Za-z][A-Za-z0-9+.-]*:/
 const WINDOWS_ABS = /^[A-Za-z]:[\\/]/
 const WINDOWS_URI_PATH = /^\/([A-Za-z]:[\\/].*)$/
+const UNC_OR_DEVICE_PREFIX = /^[\\/]{2}/
 
 export interface ParsedFileRef {
   path: string
@@ -65,7 +67,7 @@ export function parseFileUri(href: string): ParsedFileRef | undefined {
   } catch {
     return undefined
   }
-  if (!pathname || /[\u0000-\u001f\u007f]/.test(pathname)) return undefined
+  if (!pathname || /[\u0000-\u001f\u007f]/.test(pathname) || UNC_OR_DEVICE_PREFIX.test(pathname)) return undefined
   const winMatch = WINDOWS_URI_PATH.exec(pathname)
   if (winMatch) pathname = winMatch[1]!
   let line = parseLineFragment(url.hash.slice(1))
@@ -148,7 +150,7 @@ export function normalizeMarkdownFileLinks(text: string): string {
 export function parseFileHrefFallback(href: string | null): ParsedFileRef | undefined {
   if (!href) return undefined
   const trimmed = href.trim()
-  if (!trimmed || trimmed.startsWith('#')) return undefined
+  if (!trimmed || trimmed.startsWith('#') || UNC_OR_DEVICE_PREFIX.test(trimmed)) return undefined
   if (/^file:/i.test(trimmed)) return parseFileUri(trimmed)
   if (/^(?:https?|mailto|tel|javascript|data|blob):/i.test(trimmed)) return undefined
   if (!WINDOWS_ABS.test(trimmed) && !BARE_FILE_WITH_LINE.test(trimmed) && SCHEME_PREFIX.test(trimmed)) return undefined
@@ -238,6 +240,11 @@ export function resolveChatFilePath(
     }
   }
 
+  // Preserve UNC / Windows device-namespace prefixes untouched so downstream path guards reject them fail-closed
+  // instead of collapsing `//host/share` into `/host/share` or joining `\\host\share` under `cwd`.
+  if (UNC_OR_DEVICE_PREFIX.test(path)) {
+    return { path, ...(line !== undefined ? { line } : {}) }
+  }
   // Absolute POSIX path
   if (path.startsWith('/')) {
     return { path: normalizePosix(path), ...(line !== undefined ? { line } : {}) }
@@ -297,9 +304,9 @@ export function resolveChatFilePath(
 }
 
 /** Parse an inline-code token if it clearly names a workspace/session file (never matches arbitrary code expressions). */
-function parseInlineCodeFileToken(
+export function parseInlineCodeFileToken(
   token: string,
-  knownPaths: readonly string[],
+  knownPaths: readonly string[] = [],
 ): ParsedFileRef | undefined {
   const trimmed = token.trim()
   if (!trimmed || trimmed.length > 260) return undefined
@@ -325,7 +332,7 @@ function parseInlineCodeFileToken(
       }
     }
   }
-  if (!path || path === '.' || path === '..' || path.endsWith('/')) return undefined
+  if (!path || path === '.' || path === '..' || path.endsWith('/') || UNC_OR_DEVICE_PREFIX.test(path)) return undefined
 
   // Known session file match (allows bare filenames like `project_handoff.md`, `frozen_act_er.json`, `textworld_env_cache.py`)
   const cleanRel = stripLeadingDotSlash(path).replace(/\\/g, '/')
@@ -355,25 +362,104 @@ function parseInlineCodeFileToken(
   return undefined
 }
 
-/** Build a `MarkdownText` `fileMentions` resolver so inline-code file references also open in the sidebar on click. */
+/**
+ * Extract all file references (Markdown links, `<file://...>` autolinks, and inline-code file mentions)
+ * outside fenced code blocks in an assistant message.
+ */
+export function extractMarkdownFileRefs(
+  text: string,
+  knownPaths: readonly string[] = [],
+): ParsedFileRef[] {
+  if (!text) return []
+  const out: ParsedFileRef[] = []
+  const seen = new Set<string>()
+  const push = (ref: ParsedFileRef | undefined) => {
+    if (!ref || !ref.path) return
+    const p = ref.path.trim()
+    if (!p || p.endsWith('/') || p.endsWith('\\')) return
+    // Exclude internal wikilink / doc / worker / session / plugin schemes.
+    if (/^(?:doc|worker|session|paper|worktree|mailto|tel|javascript|data|blob|https?):/i.test(p)) return
+    if (p.startsWith('#/')) return
+    if (!seen.has(p)) {
+      seen.add(p)
+      out.push(ref.line !== undefined ? { path: p, line: ref.line } : { path: p })
+    }
+  }
+
+  const fenceParts = text.split(/(```[\s\S]*?```|~~~[\s\S]*?~~~)/g)
+  for (let i = 0; i < fenceParts.length; i++) {
+    if (i % 2 === 1) continue
+    const part = fenceParts[i]!
+    const inlineParts = part.split(/(`[^`\n]+`)/g)
+    for (let j = 0; j < inlineParts.length; j++) {
+      const seg = inlineParts[j]!
+      if (j % 2 === 1) {
+        const inner = seg.slice(1, -1)
+        push(parseInlineCodeFileToken(inner, knownPaths))
+        continue
+      }
+      // Collect autolinks `<file:///...>` and Markdown links `[label](dest)` in exact appearance order.
+      const hits: Array<{ index: number; ref: ParsedFileRef }> = []
+      for (const m of seg.matchAll(/<(file:\/\/[^>\s]+)>/gi)) {
+        const parsed = parseFileUri(m[1]!)
+        if (parsed) hits.push({ index: m.index ?? 0, ref: parsed })
+      }
+      for (const m of seg.matchAll(/(!?\[(?:[^\]\\]|\\.)*\])\((<[^>\n]+>|[^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'))?\)/g)) {
+        const labelPart = m[1]!
+        if (labelPart.startsWith('!')) continue
+        const rawDest = m[2]!
+        const unwrapped = rawDest.startsWith('<') && rawDest.endsWith('>') ? rawDest.slice(1, -1) : rawDest
+        const parsed = parseFileHrefFallback(unwrapped)
+        if (parsed) {
+          const p = parsed.path
+          const base = p.split(/[\\/]/).pop() ?? p
+          const dot = base.lastIndexOf('.')
+          const ext = dot > 0 ? base.slice(dot).toLowerCase() : ''
+          const hasPathSep = p.includes('/') || p.includes('\\')
+          if (hasPathSep || KNOWN_FILE_EXTS.has(ext) || KNOWN_BARE_FILES.test(base)) {
+            hits.push({ index: m.index ?? 0, ref: parsed })
+          }
+        }
+      }
+      hits.sort((a, b) => a.index - b.index)
+      for (const h of hits) push(h.ref)
+    }
+  }
+  return out
+}
+
+/** Build a `MarkdownText` `fileMentions` resolver so inline-code file references also open in the sidebar on click and support right-click menus. */
 export function createChatFileMentions(
   opts: {
     cwd?: string
     knownPaths: readonly string[]
     onOpenFile: (req: { path: string; line?: number }) => void
+    onContextMenuFile?: (req: { path: string; line?: number }, ev: ReactMouseEvent<HTMLElement>) => void
   },
 ): MarkdownFileMentions {
-  const { cwd, knownPaths, onOpenFile } = opts
+  const { cwd, knownPaths, onOpenFile, onContextMenuFile } = opts
   return {
     resolve(value: string) {
       const parsed = parseInlineCodeFileToken(value, knownPaths)
       if (!parsed) return undefined
       const resolved = resolveChatFilePath(parsed.path, { cwd, knownPaths })
       const line = parsed.line ?? resolved.line
+      const req = { path: resolved.path, ...(line !== undefined ? { line } : {}) }
       return {
         title: line !== undefined ? `${resolved.path}:${String(line)}` : resolved.path,
         label: resolved.path,
-        open: () => onOpenFile({ path: resolved.path, ...(line !== undefined ? { line } : {}) }),
+        open: () => onOpenFile(req),
+        ...(onContextMenuFile
+          ? {
+              contextMenuProps: {
+                onContextMenu: (ev: ReactMouseEvent<HTMLElement>) => {
+                  ev.preventDefault()
+                  ev.stopPropagation()
+                  onContextMenuFile(req, ev)
+                },
+              },
+            }
+          : {}),
       }
     },
   }

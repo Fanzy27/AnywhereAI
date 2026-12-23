@@ -56,6 +56,12 @@ export interface Agent {
   commands?: boolean
   skills?: boolean
   planMode?: boolean
+  /** True/false when `node.hello` explicitly advertised MCP server mounting support (`capabilities.mcpServers`). */
+  mcpServers?: boolean
+  /** Wire transport advertised in `node.hello` (`cli`, `sdk`, `app-server`, `acp`, `rpc`, …). */
+  transport?: string
+  /** Canonical ACP dialect advertised in `node.hello` (`antigravity`, `cursor`, `codex-acp`, …). */
+  dialect?: string
   /** True when the device declared `state === 'needs_login'` (and the device is online). */
   needsLogin?: boolean
   /** Non-secret sign-in instruction reported by the device CLI (e.g. `Run cursor-agent login in terminal`). */

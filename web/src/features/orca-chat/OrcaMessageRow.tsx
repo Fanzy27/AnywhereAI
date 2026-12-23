@@ -41,6 +41,7 @@ import { useSmoothText } from '../chat/useSmoothText'
 import { useElapsedSeconds } from '../chat/OptimisticSend'
 import { Rich } from './OrcaRichText'
 import { sanitizeReceiptMarkdown } from './receiptMarkdown'
+import { TranscriptFileMenuContext } from './transcriptFileMenu'
 
 export const TurnHeader = memo(function TurnHeader({
   meta,
@@ -1049,6 +1050,7 @@ export const AssistantMsg = memo(function AssistantMsg({
 }) {
   const { devices, lang } = useStore()
   const t = useT()
+  const onFileContextMenu = useContext(TranscriptFileMenuContext)
   const device = n.executedOn ? devices.find((d) => d.id === n.executedOn!.deviceId) : undefined
   const DevIcon = device ? platformIcon[device.platform] : null
   const display = useSmoothText(n.text, n.streaming)
@@ -1088,6 +1090,20 @@ export const AssistantMsg = memo(function AssistantMsg({
     }
   }, [go, onOpenFile, onOpenWorkSession, cwd, knownPaths])
 
+  const onBodyContextMenu = useCallback((e: ReactMouseEvent<HTMLDivElement>) => {
+    if (e.defaultPrevented || !onFileContextMenu) return
+    const target = (e.target as HTMLElement | null)?.closest?.('a') as HTMLAnchorElement | null
+    const href = target?.getAttribute('href') ?? null
+    if (!href) return
+    if (workerSessionFromHref(href) !== undefined || sessionIdFromHref(href) !== undefined || docPathFromHref(href) !== undefined) return
+    const fileRef = parseFileHrefFallback(href)
+    if (fileRef !== undefined) {
+      const resolved = resolveChatFilePath(fileRef.path, { cwd, knownPaths })
+      const line = fileRef.line ?? resolved.line
+      onFileContextMenu({ path: resolved.path, ...(line !== undefined ? { line } : {}) }, e)
+    }
+  }, [onFileContextMenu, cwd, knownPaths])
+
   const showStreamCaret = Boolean(n.streaming && display)
   return (
     <div className={cx('chat-msg chat-msg-agent cx-msg', chiefSession && 'chat-msg-bot')}>
@@ -1095,6 +1111,7 @@ export const AssistantMsg = memo(function AssistantMsg({
         className={cx('chat-text cx-assistant-body', chiefSession && 'cx-bot-bubble', showStreamCaret && 'is-streaming')}
         data-streaming={showStreamCaret ? '' : undefined}
         onClick={onBodyClick}
+        onContextMenu={onBodyContextMenu}
       >
         {renderedDisplay ? <Rich text={renderedDisplay} streaming={n.streaming} fileMentions={fileMentions} /> : <span className="faint">{t('chat.thinking')}</span>}
         {n.stopped && <span className="chat-stopped"> {t('chat.stoppedMark')}</span>}

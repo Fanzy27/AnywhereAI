@@ -1595,9 +1595,13 @@ class ClaudeSession implements AdapterSession {
     await queryControlInit()
     let rawServers: Array<Record<string, unknown>> = []
     const deadline = Date.now() + 12_000
+    const isPendingMcp = (raw: unknown): boolean => {
+      const st = String(raw ?? '').trim().toLowerCase()
+      return st === 'pending' || st === 'connecting' || st === 'starting' || st === 'initializing'
+    }
     while (!this.dead && Date.now() < deadline) {
       rawServers = await queryMcpOnce()
-      const anyPending = rawServers.some((s) => String(s['status'] ?? '').toLowerCase() === 'pending')
+      const anyPending = rawServers.some((s) => isPendingMcp(s['status']))
       if (rawServers.length > 0 && !anyPending) break
       await new Promise((r) => setTimeout(r, 200))
     }
@@ -1611,7 +1615,7 @@ class ClaudeSession implements AdapterSession {
       const name = typeof srv['name'] === 'string' ? srv['name'] : ''
       if (!name) continue
       seenServers.add(name)
-      const status = typeof srv['status'] === 'string' ? srv['status'] : 'unknown'
+      const status = typeof srv['status'] === 'string' ? srv['status'].trim().toLowerCase() : 'unknown'
       const errText = typeof srv['error'] === 'string' && srv['error'] ? srv['error'] : undefined
       const rawTools = Array.isArray(srv['tools']) ? (srv['tools'] as Array<Record<string, unknown> | string>) : []
       const names = rawTools
@@ -1625,15 +1629,26 @@ class ClaudeSession implements AdapterSession {
       }
     }
 
-    // Fall back to `system/init` tools if a fixture/older CLI did not implement `mcp_status`
-    if (rawServers.length === 0 && (this.initTools.length > 0 || this.initMcpServers.length > 0)) {
-      for (const t of this.initTools) {
-        if (t.startsWith('mcp__anywhere__')) mountedTools.push(t)
-        else if (t.startsWith('mcp__anywhere-memory__')) mountedMemoryTools.push(t)
+    // Backfill from `system/init` tools if a fixture/older CLI did not implement `mcp_status`
+    // OR returned `status: 'connected'` without enumerating optional `tools[]`.
+    if (this.initTools.length > 0 || this.initMcpServers.length > 0) {
+      if (mountedTools.length === 0) {
+        for (const t of this.initTools) {
+          if (/^(?:mcp__anywhere__|mcp_anywhere_|anywhere:|anywhere\/)/i.test(t)) mountedTools.push(t)
+        }
+      }
+      if (mountedMemoryTools.length === 0) {
+        for (const t of this.initTools) {
+          if (/^(?:mcp__anywhere-memory__|mcp__anywhere_memory__|mcp_anywhere_memory_|anywhere-memory:|anywhere-memory\/)/i.test(t)) {
+            mountedMemoryTools.push(t)
+          }
+        }
       }
       for (const s of this.initMcpServers) {
-        seenServers.add(s.name)
-        mcpServerStatuses.push(s)
+        if (!seenServers.has(s.name)) {
+          seenServers.add(s.name)
+          mcpServerStatuses.push(s)
+        }
       }
     }
 
@@ -2041,7 +2056,7 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
       return new Promise((resolve) => {
         const bin = findExecutable(spec.command)
         if (bin === undefined) { resolve(undefined); return }
-        const prompt = `Give this conversation a short title (2-6 words, same language as the conversation). Reply with only the title.\n\n${snapshot.slice(0, 4_000)}`
+        const prompt = `Give this conversation a concise title (2-6 words in English, or 6-18 characters in Chinese; same language as the conversation). Reply with only the title, no quotes or trailing punctuation.\n\n${snapshot.slice(0, 4_000)}`
         let done = false
         const child = spawn(bin, [...(spec.args ?? []), '--print', prompt], { env: cleanEnv(process.env, spec.env ?? {}), stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
         let out = ''

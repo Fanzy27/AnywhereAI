@@ -4,6 +4,7 @@
  */
 import { CheckCircle2, Download, ExternalLink, FolderOpen, Loader2 } from 'lucide-react'
 import { useT } from '../../../lib/i18n'
+import { resolveRevealOsPlatform, revealLabelKeyForOs } from '../../../lib/fileReveal'
 import { FileTypeIcon } from '../fileIcons'
 import { baseName } from '../model'
 import { formatFileBytes } from './fileKind'
@@ -28,6 +29,9 @@ export function BinaryViewer({
   onDownload,
   onReveal,
   onOpenLocal,
+  onRevealInOs,
+  revealLabel,
+  revealHint,
 }: {
   filePath: string
   mimeType?: string
@@ -37,8 +41,12 @@ export function BinaryViewer({
   onDownload?: () => void
   onReveal?: () => void
   onOpenLocal?: () => void
+  onRevealInOs?: () => void
+  revealLabel?: string
+  revealHint?: string
 }) {
   const t = useT()
+  const osRevealLabel = revealLabel || t(revealLabelKeyForOs(resolveRevealOsPlatform({})))
   const name = baseName(filePath)
   const sizeText = byteSize !== undefined && byteSize > 0 ? formatFileBytes(byteSize) : ''
   const exceedsDownloadCap = byteSize !== undefined && byteSize > MAX_DOWNLOAD_BYTES
@@ -108,7 +116,13 @@ export function BinaryViewer({
           {downloadState?.savedPath && onReveal && (
             <button type="button" className="orca-viewer-btn" onClick={onReveal}>
               <FolderOpen size={13} aria-hidden />
-              <span>{t('wb.preview.revealInFinder')}</span>
+              <span>{t(revealLabelKeyForOs(resolveRevealOsPlatform({})))}</span>
+            </button>
+          )}
+          {!downloadState?.savedPath && onRevealInOs && (
+            <button type="button" className="orca-viewer-btn" title={revealHint || osRevealLabel} onClick={onRevealInOs}>
+              <FolderOpen size={13} aria-hidden />
+              <span>{osRevealLabel}</span>
             </button>
           )}
           {downloadState?.savedPath && onOpenLocal && (

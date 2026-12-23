@@ -20,6 +20,7 @@ export function PhoneFilesDrawer({
   initialTab = 'files',
   store,
   sessionId,
+  deviceId,
   cwd,
   onClose,
 }: {
@@ -27,6 +28,7 @@ export function PhoneFilesDrawer({
   initialTab?: PhoneFilesDrawerTab
   store: InspectorStore
   sessionId: string
+  deviceId?: string
   cwd?: string
   onClose: () => void
 }) {
@@ -94,6 +96,7 @@ export function PhoneFilesDrawer({
               store={store}
               cwd={cwd}
               sessionId={sessionId}
+              deviceId={deviceId}
               visible={open}
               entry={entry}
               treeOpen={treeOpen}
@@ -113,6 +116,9 @@ export function PhoneFilesDrawer({
           ) : (
             <ChangesTab
               store={store}
+              deviceId={deviceId}
+              sessionId={sessionId}
+              cwd={cwd}
               onOpenFile={(path) => {
                 store.openFile({ path })
                 setEntry({ view: 'file', fileKey: openFileKey({ path }), path })

@@ -18,7 +18,14 @@ import {
   type BotExecutorKind,
 } from '../../lib/api/botExecutorHelpers.ts'
 
-export type ExecutorUnavailableReason = 'offline' | 'needs_login' | 'unverified' | 'blocked'
+export type ExecutorUnavailableReason =
+  | 'offline'
+  | 'needs_login'
+  | 'unverified'
+  | 'blocked'
+  | 'ssh_relay'
+  | 'awaiting_model'
+  | 'no_mcp'
 
 export interface ExecutorAgentOption {
   key: string
@@ -73,7 +80,9 @@ function bareIdOf(agent: Pick<Agent, 'id' | 'deviceId'>): string {
   return idx >= 0 ? agent.id.slice(idx + 1) : agent.id
 }
 
-export function inferEngineForUiAgent(agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 'name' | 'executorKind' | 'executorEngine'>): {
+export function inferEngineForUiAgent(
+  agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 'name' | 'executorKind' | 'executorEngine'> & Partial<Pick<Agent, 'runtime' | 'transport' | 'dialect'>>,
+): {
   executorKind: BotExecutorKind
   executorEngine: BotExecutorEngine
 } {
@@ -81,22 +90,56 @@ export function inferEngineForUiAgent(agent: Pick<Agent, 'id' | 'deviceId' | 'ki
     return { executorKind: agent.executorKind, executorEngine: agent.executorEngine }
   }
   const bare = bareIdOf(agent).toLowerCase()
-  if (agent.kind === 'super' || bare === 'dsh' || bare === 'chief' || bare === 'ag_chief') {
+  const runtime = (agent.runtime ?? '').trim().toLowerCase()
+  const transport = (agent.transport ?? '').trim().toLowerCase()
+  const dialect = (agent.dialect ?? '').trim().toLowerCase()
+
+  if (agent.kind === 'super' || bare === 'dsh' || bare === 'chief' || bare === 'ag_chief' || runtime === 'dsh') {
     return { executorKind: 'dsh-builtin', executorEngine: 'dsh' }
   }
-  if (bare === 'claude' || bare.startsWith('claude-') || bare.includes('claude')) {
+
+  // Check ACP BEFORE claude-/codex- prefix heuristics so `codex-acp` / `claude-acp` are NEVER misclassified as native CLI!
+  const isAcp = transport === 'acp'
+    || runtime.startsWith('acp:')
+    || (agent.kind as string) === 'acp'
+    || bare.endsWith('-acp')
+    || bare.startsWith('acp:')
+    || bare.startsWith('acp-')
+    || bare.startsWith('acp_')
+  if (isAcp) {
+    const resolvedDialect = dialect
+      || (runtime.startsWith('acp:') ? runtime.slice('acp:'.length).trim() : '')
+      || bare.replace(/^acp[-_:]/, '')
+    if (resolvedDialect === 'antigravity' || resolvedDialect === 'agy') {
+      return { executorKind: 'acp', executorEngine: 'antigravity' }
+    }
+    return { executorKind: 'acp', executorEngine: 'other' }
+  }
+
+  if (runtime === 'claude' || runtime === 'claude-code' || (runtime.startsWith('claude-') && !runtime.includes('acp'))) {
     return { executorKind: 'local-cli', executorEngine: 'claude' }
   }
-  if (bare === 'codex' || bare.startsWith('codex-') || bare.includes('codex')) {
+  if (runtime === 'codex' || (runtime.startsWith('codex-') && !runtime.includes('acp'))) {
+    return { executorKind: 'local-cli', executorEngine: 'codex' }
+  }
+  if (runtime === 'antigravity' || runtime === 'agy') {
+    return { executorKind: 'acp', executorEngine: 'antigravity' }
+  }
+
+  if (bare === 'claude' || bare === 'claude-code' || (bare.startsWith('claude-') && !bare.includes('acp'))) {
+    return { executorKind: 'local-cli', executorEngine: 'claude' }
+  }
+  if (bare === 'codex' || (bare.startsWith('codex-') && !bare.includes('acp'))) {
     return { executorKind: 'local-cli', executorEngine: 'codex' }
   }
   if (bare === 'antigravity' || bare.includes('antigravity') || bare === 'agy') {
     return { executorKind: 'acp', executorEngine: 'antigravity' }
   }
-  if ((agent.kind as string) === 'acp' || bare.endsWith('-acp')) {
-    return { executorKind: 'acp', executorEngine: 'other' }
-  }
   return { executorKind: 'local-cli', executorEngine: 'other' }
+}
+
+function isGenuineDshSuperAgent(agent: Pick<Agent, 'kind' | 'executorKind'>): boolean {
+  return agent.kind === 'super' && (!agent.executorKind || agent.executorKind === 'dsh-builtin')
 }
 
 /**
@@ -138,9 +181,11 @@ export function buildEqualExecutorGroups(input: {
     if (!isHostableDevice(d)) continue
     const caps = capabilitiesOf(d)
     const devAgents = agents.filter((a) => a.deviceId === d.id || a.id.startsWith(`${d.id}:`))
-    const hasSuper = devAgents.some((a) => a.kind === 'super')
+    const dshSuper = devAgents.find((a) => isGenuineDshSuperAgent(a) || bareIdOf(a) === 'dsh')
+    const hasSuper = Boolean(dshSuper)
+    const isStandbyDsh = Boolean(dshSuper?.awaitingModel === true)
     const isServer = caps.has('server-bot-host') || (hasSuper && !caps.has('local-bot-host') && d.platform === 'linux')
-    if (isServer && d.online && !defaultDshDeviceId && (hasSuper || caps.has('server-bot-host'))) {
+    if (isServer && d.online && !defaultDshDeviceId && !isStandbyDsh && (hasSuper || caps.has('server-bot-host'))) {
       defaultDshDeviceId = d.id
     }
     devMap.set(d.id, {
@@ -153,9 +198,9 @@ export function buildEqualExecutorGroups(input: {
     })
   }
 
-  // Fallback defaultDshDeviceId to any online device carrying super / local-bot-host
+  // Fallback defaultDshDeviceId to any online device carrying a genuine, non-standby DSH super agent
   if (!defaultDshDeviceId) {
-    const superAgent = agents.find((a) => a.kind === 'super' && a.state !== 'offline' && a.deviceId)
+    const superAgent = agents.find((a) => isGenuineDshSuperAgent(a) && a.awaitingModel !== true && a.state !== 'offline' && a.deviceId)
     if (superAgent?.deviceId) defaultDshDeviceId = superAgent.deviceId
   }
 
@@ -182,10 +227,14 @@ export function buildEqualExecutorGroups(input: {
       const matchedUiAgent = agents.find(
         (a) => a.deviceId === c.deviceId && (bareIdOf(a) === c.agentId || (c.executorKind === 'dsh-builtin' && a.kind === 'super')),
       )
+      const rejected = c.capabilityParity.rejectedReasons ?? []
       let unavailableReason: ExecutorUnavailableReason | undefined
       if (!c.online) unavailableReason = 'offline'
+      else if (rejected.some((r) => r.startsWith('ssh_relay_unsupported'))) unavailableReason = 'ssh_relay'
+      else if (rejected.some((r) => r.startsWith('dsh_awaiting_model'))) unavailableReason = 'awaiting_model'
       else if (!c.enabledInPhase) unavailableReason = 'unverified'
       else if (!c.authReady) unavailableReason = 'needs_login'
+      else if (rejected.some((r) => r.startsWith('session_inspect:') || r.startsWith('tool_surface_enforcement:'))) unavailableReason = 'no_mcp'
       else if (!c.selectable) unavailableReason = 'blocked'
 
       const label = c.executorKind === 'dsh-builtin'
@@ -221,10 +270,17 @@ export function buildEqualExecutorGroups(input: {
       const mode: BotExecutionMode = grp.isServer ? 'server' : 'local'
       const seenKeys = new Set<string>()
 
-      // 1. Built-in DSH if this device hosts super / bot-host / dsh
-      const superOrDsh = devAgents.find((a) => a.kind === 'super' || bareIdOf(a) === 'dsh')
+      // 1. Built-in DSH if this device genuinely hosts DSH (never fabricate DSH from a Chief rebound to CLI/ACP)
+      const isSshRelay = rawDev?.meta?.transport === 'ssh-relay'
+      const superOrDsh = devAgents.find((a) => isGenuineDshSuperAgent(a) || bareIdOf(a) === 'dsh')
       if (superOrDsh || caps.has('server-bot-host') || caps.has('local-bot-host')) {
         const key = `${mode}:dsh:${grp.deviceId}:dsh`
+        const awaitingModel = Boolean(superOrDsh?.awaitingModel === true)
+        const dshUnavailable: ExecutorUnavailableReason | undefined = !grp.online
+          ? 'offline'
+          : awaitingModel
+            ? 'awaiting_model'
+            : undefined
         seenKeys.add(key)
         grp.agents.push({
           key,
@@ -237,10 +293,10 @@ export function buildEqualExecutorGroups(input: {
           executorKind: 'dsh-builtin',
           executorEngine: 'dsh',
           ...(superOrDsh?.model ? { modelHint: superOrDsh.model } : {}),
-          selectable: grp.online,
+          selectable: grp.online && !awaitingModel,
           isCurrent: false,
           online: grp.online,
-          ...(!grp.online ? { unavailableReason: 'offline' as const } : {}),
+          ...(dshUnavailable ? { unavailableReason: dshUnavailable } : {}),
         })
       }
 
@@ -257,9 +313,12 @@ export function buildEqualExecutorGroups(input: {
         const enabled = ENABLED_CREATE_ENGINES.has(executorEngine)
         const needsLogin = ag.state === 'blocked'
         const agOffline = !grp.online || ag.state === 'offline'
+        const noMcp = ag.mcpServers === false
         let unavailableReason: ExecutorUnavailableReason | undefined
         if (!grp.online || agOffline) unavailableReason = 'offline'
+        else if (isSshRelay) unavailableReason = 'ssh_relay'
         else if (!enabled) unavailableReason = 'unverified'
+        else if (noMcp) unavailableReason = 'no_mcp'
         else if (needsLogin) unavailableReason = 'needs_login'
 
         grp.agents.push({
@@ -273,7 +332,7 @@ export function buildEqualExecutorGroups(input: {
           executorKind,
           executorEngine,
           ...(ag.model ? { modelHint: ag.model } : {}),
-          selectable: grp.online && !agOffline && !needsLogin && enabled,
+          selectable: grp.online && !agOffline && !isSshRelay && !noMcp && !needsLogin && enabled,
           isCurrent: false,
           online: grp.online && !agOffline,
           ...(unavailableReason ? { unavailableReason } : {}),
