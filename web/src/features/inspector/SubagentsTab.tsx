@@ -57,9 +57,10 @@ function laneSummary(events: AgentEvent[], agentId: string): { msgCount: number;
   return { msgCount, preview: clean.length > 88 ? `${clean.slice(0, 88)}…` : clean }
 }
 
-export function SubagentsTab({ store, sessionId, cwd, events, go, onOpenFile, onOpenDiff }: {
+export function SubagentsTab({ store, sessionId, deviceId, cwd, events, go, onOpenFile, onOpenDiff }: {
   store: InspectorStore
   sessionId: string
+  deviceId?: string
   cwd?: string
   events: AgentEvent[]
   go: PageProps['go']
@@ -100,6 +101,7 @@ export function SubagentsTab({ store, sessionId, cwd, events, go, onOpenFile, on
         entries={entries}
         store={store}
         sessionId={sessionId}
+        deviceId={deviceId}
         cwd={cwd}
         events={events}
         go={go}
@@ -214,11 +216,12 @@ export function SubagentsTab({ store, sessionId, cwd, events, go, onOpenFile, on
   )
 }
 
-function SubagentDetail({ entry, entries, store, sessionId, cwd, events, go, onOpenFile, onOpenDiff }: {
+function SubagentDetail({ entry, entries, store, sessionId, deviceId, cwd, events, go, onOpenFile, onOpenDiff }: {
   entry: SubagentEntry
   entries: SubagentEntry[]
   store: InspectorStore
   sessionId: string
+  deviceId?: string
   cwd?: string
   events: AgentEvent[]
   go: PageProps['go']
@@ -364,8 +367,10 @@ function SubagentDetail({ entry, entries, store, sessionId, cwd, events, go, onO
           canResult={false}
           onResult={noop}
           go={go}
+          sessionId={sessionId}
+          deviceId={deviceId}
           cwd={fallback.cwd ?? cwd}
-          onOpenFile={onOpenFile ?? store.openFile}
+          onOpenFile={(req, opts) => (onOpenFile ?? store.openFile)(req, opts?.newTab ? { forceNewTab: true } : undefined)}
           onOpenSubagent={store.openSubagent}
           onOpenDiff={onOpenDiff ?? store.openDiff}
           onOpenTerminal={store.openTerminal}

@@ -55,6 +55,9 @@ export interface RichFilePreviewProps {
   onDownload?: () => void
   onRevealDownloaded?: () => void
   onOpenDownloaded?: () => void
+  onRevealInOs?: () => void
+  revealLabel?: string
+  revealHint?: string
   onOpenLinkedFile?: (req: { path: string; line?: number }) => void
   onOpenExternalUrl?: (url: string) => void
   reloadVersion?: number
@@ -145,6 +148,9 @@ export const RichFilePreview = memo(function RichFilePreview({
   onDownload,
   onRevealDownloaded,
   onOpenDownloaded,
+  onRevealInOs,
+  revealLabel,
+  revealHint,
   onOpenLinkedFile,
   onOpenExternalUrl,
   reloadVersion,
@@ -163,7 +169,18 @@ export const RichFilePreview = memo(function RichFilePreview({
   const effectiveKind: ViewerKind = viewerKind ?? classified.kind
   const effectiveMime = mimeType ?? classified.mimeType
   const showSource = viewMode === 'source' && hasSourceToggle(effectiveKind)
-  const binaryProps = { filePath: path, mimeType: effectiveMime, byteSize, downloadState, onDownload, onReveal: onRevealDownloaded, onOpenLocal: onOpenDownloaded }
+  const binaryProps = {
+    filePath: path,
+    mimeType: effectiveMime,
+    byteSize,
+    downloadState,
+    onDownload,
+    onReveal: onRevealDownloaded,
+    onOpenLocal: onOpenDownloaded,
+    onRevealInOs,
+    revealLabel,
+    revealHint,
+  }
 
   // Oversized file guard
   if (tooLarge) {

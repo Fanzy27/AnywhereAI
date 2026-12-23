@@ -118,7 +118,7 @@ export interface InspectorStore {
   activeAcceptanceId: string | null
   pendingUrl: { id: number; url: string } | null
   pendingDir: { id: number; path: string } | null
-  fileReq: { id: number; key: string; path: string; title?: string; inCurrentTab?: boolean } | null
+  fileReq: { id: number; key: string; path: string; title?: string; inCurrentTab?: boolean; forceNewTab?: boolean } | null
   diffReq: { id: number; path: string | null } | null
   subagentReq: { id: number; subagentId: string | null } | null
   acceptanceReq: { id: number; acceptanceId: string | null } | null
@@ -152,9 +152,9 @@ export interface InspectorStore {
   openTerminal: () => void
   openUrl: (url: string) => void
   openDirectory: (path: string) => void
-  openFile: (target: FileOpenRequest, opts?: { inCurrentTab?: boolean }) => void
+  openFile: (target: FileOpenRequest, opts?: { inCurrentTab?: boolean; forceNewTab?: boolean }) => void
   prefetchFile?: (target: { path: string; byteSize?: number; mtimeMs?: number; kind?: DirEntry['kind']; deviceId?: string }) => void
-  openPresented: (path: string, opts?: { inCurrentTab?: boolean }) => void
+  openPresented: (path: string, opts?: { inCurrentTab?: boolean; forceNewTab?: boolean }) => void
   reloadFile: (path: string) => void
   downloadFile: (path: string, opts?: { onProgress?: (p: DownloadProgress) => void }) => Promise<DownloadResult>
   setActiveFile: (path: string | null) => void
@@ -294,7 +294,7 @@ export function useInspector(options: {
   const [activeAcceptanceId, setActiveAcceptanceId] = useState<string | null>(null)
   const [pendingUrlBox, setPendingUrlBox] = useState<{ id: number; url: string; scope: string | null } | null>(null)
   const [pendingDirBox, setPendingDirBox] = useState<{ id: number; path: string; scope: string | null } | null>(null)
-  const [fileReqBox, setFileReqBox] = useState<{ id: number; key: string; path: string; title?: string; inCurrentTab?: boolean; scope: string | null } | null>(null)
+  const [fileReqBox, setFileReqBox] = useState<{ id: number; key: string; path: string; title?: string; inCurrentTab?: boolean; forceNewTab?: boolean; scope: string | null } | null>(null)
   const [diffReqBox, setDiffReqBox] = useState<{ id: number; path: string | null; scope: string | null } | null>(null)
   const [subagentReqBox, setSubagentReqBox] = useState<{ id: number; subagentId: string | null; scope: string | null } | null>(null)
   const [acceptanceReqBox, setAcceptanceReqBox] = useState<{ id: number; acceptanceId: string | null; scope: string | null } | null>(null)
@@ -450,7 +450,7 @@ export function useInspector(options: {
   // The Changes fold (full re-fold + Myers diff stats) only runs while the panel is actually shown.
   const deferredEvents = useDeferredValue(events)
   const liveEvents = enabled ? deferredEvents : NO_EVENTS
-  const panelShown = enabled && wide && !panelState.hidden
+  const panelShown = enabled && (wide ? !panelState.hidden : (drawerMode && drawerOpen))
   const eventsRef = useRef(events); eventsRef.current = events
   const derived = useMemo(() => deriveSubagents(liveEvents), [liveEvents])
   const subagents = useMemo(() => mergeSubagents(apiEntries, derived), [apiEntries, derived])
@@ -662,6 +662,7 @@ export function useInspector(options: {
     opts?: {
       background?: boolean
       inCurrentTab?: boolean
+      forceNewTab?: boolean
       deviceId?: string
       deviceName?: string
       attachmentId?: string
@@ -751,6 +752,7 @@ export function useInspector(options: {
         path,
         ...(opts?.title ? { title: opts.title } : {}),
         ...(opts?.inCurrentTab ? { inCurrentTab: true } : {}),
+        ...(opts?.forceNewTab ? { forceNewTab: true } : {}),
         scope: fileCacheKeyRef.current,
       })
       commitPanelState((cur) => ({ ...cur, tab: 'files', hidden: false, manual: false }))
@@ -1289,12 +1291,13 @@ export function useInspector(options: {
     commitPanelState((cur) => ({ ...cur, tab: 'browser', hidden: false, manual: false }))
   }, [commitPanelState])
 
-  const openFile = useCallback((target: FileOpenRequest, opts?: { inCurrentTab?: boolean }) => {
+  const openFile = useCallback((target: FileOpenRequest, opts?: { inCurrentTab?: boolean; forceNewTab?: boolean }) => {
     const effectiveDeviceId = target.deviceId ?? (!target.attachmentId && !effectiveFileSessionId ? defaultDeviceId : undefined)
     // Tool-output text for this path is looked up on demand (a click), not re-derived on every streaming delta.
     const known = effectiveDeviceId || target.attachmentId ? undefined : fileTargets(eventsRef.current).filter((candidate) => candidate.path === target.path).sort((a, b) => b.at - a.at)[0]
     showFile(target.path, 'user', target.text || known?.text, target.description, target.line, {
       ...(opts?.inCurrentTab ? { inCurrentTab: true } : {}),
+      ...(opts?.forceNewTab ? { forceNewTab: true } : {}),
       ...(effectiveDeviceId ? { deviceId: effectiveDeviceId } : {}),
       ...(target.deviceName ? { deviceName: target.deviceName } : {}),
       ...(target.attachmentId ? { attachmentId: target.attachmentId } : {}),
@@ -1318,14 +1321,18 @@ export function useInspector(options: {
     })
   }, [hub, resolveFileTarget])
 
-  const openPresented = useCallback((keyOrPath: string, opts?: { inCurrentTab?: boolean }) => {
+  const openPresented = useCallback((keyOrPath: string, opts?: { inCurrentTab?: boolean; forceNewTab?: boolean }) => {
     const item = [...presented].reverse().find((candidate) => openFileKey(candidate) === keyOrPath || candidate.path === keyOrPath)
     if (!item) {
-      showFile(keyOrPath, 'agent', undefined, undefined, undefined, opts?.inCurrentTab ? { inCurrentTab: true } : undefined)
+      showFile(keyOrPath, 'agent', undefined, undefined, undefined, {
+        ...(opts?.inCurrentTab ? { inCurrentTab: true } : {}),
+        ...(opts?.forceNewTab ? { forceNewTab: true } : {}),
+      })
       return
     }
     showFile(item.path, 'agent', undefined, item.description, undefined, {
       ...(opts?.inCurrentTab ? { inCurrentTab: true } : {}),
+      ...(opts?.forceNewTab ? { forceNewTab: true } : {}),
       ...(item.deviceId ? { deviceId: item.deviceId } : {}),
       ...(item.deviceName ? { deviceName: item.deviceName } : {}),
       ...(item.attachmentId ? { attachmentId: item.attachmentId } : {}),

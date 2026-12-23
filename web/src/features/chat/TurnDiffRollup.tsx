@@ -2,13 +2,14 @@
  * Compact turn-level file edit rollup bar (adapted from Orca's edit-card summary UX).
  * Uses WeakMap-cached diff stats (`engine/toolEngine.ts`) so unchanged ToolNodes incur zero recomputation.
  */
-import { memo, useMemo, useState } from 'react'
+import { memo, useContext, useMemo, useState } from 'react'
 import { FileDiff, FilePlus2 } from 'lucide-react'
 import { ChevronDown } from '../../ui/icons'
 import { toolDiffs, type TNode } from '../../lib/agentEvents'
 import { useT } from '../../lib/i18n'
 import { buildTurnDiffRollup } from './engine/toolEngine'
 import type { FileOpenRequest } from '../inspector/model'
+import { TranscriptFileMenuContext } from '../orca-chat/transcriptFileMenu'
 import { cx } from '../../ui'
 
 function baseName(p: string): string {
@@ -26,6 +27,7 @@ export const TurnDiffRollup = memo(function TurnDiffRollup({
   onOpenDiff?: (path?: string) => void
 }) {
   const t = useT()
+  const onFileContextMenu = useContext(TranscriptFileMenuContext)
   const [open, setOpen] = useState(false)
   const rollup = useMemo(() => buildTurnDiffRollup(nodes, toolDiffs), [nodes])
   if (rollup.files.length === 0) return null
@@ -72,6 +74,7 @@ export const TurnDiffRollup = memo(function TurnDiffRollup({
                   className="cx-path-link cx-diff-rollup-path"
                   title={f.path}
                   onClick={() => onOpenFile({ path: f.path })}
+                  onContextMenu={onFileContextMenu ? (e) => onFileContextMenu({ path: f.path }, e) : undefined}
                 >
                   {baseName(f.path)}
                   <span className="faint cx-diff-rollup-dir">{f.path !== baseName(f.path) ? ` · ${f.path}` : ''}</span>

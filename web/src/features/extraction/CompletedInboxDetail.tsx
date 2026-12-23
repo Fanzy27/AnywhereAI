@@ -9,8 +9,8 @@
  * Reuses the exact Alabaster Atelier / Obsidian frameless detail primitives from `ExtractionCards.tsx`
  * so deliverables, images, links, docs, and reply history remain inspectable without any extra chrome.
  */
-import { useMemo, useState } from 'react'
-import { BookmarkCheck, BookmarkPlus, CheckSquare, ExternalLink, FileCode2, FileText, Folder, Globe, Loader2, MessageSquare, RotateCcw } from 'lucide-react'
+import { useCallback, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { BookmarkCheck, BookmarkPlus, CheckSquare, Copy, ExternalLink, Eye, FileCode2, FileText, Folder, FolderOpen, Globe, Loader2, MessageSquare, RotateCcw } from 'lucide-react'
 import { useLang, useT, type TFn } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { openExternal } from '../../lib/native'
@@ -29,6 +29,9 @@ import {
 import { docBackend } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { FileTypeIcon } from '../inspector/fileIcons'
+import { FileContextMenu, type FileContextMenuItem, type FileContextMenuState } from '../inspector/FileContextMenu'
+import { buildArtifactMenuDescriptors } from '../inspector/fileContextMenuModel'
+import { useFileReveal } from '../../lib/fileReveal'
 import { baseName } from '../inspector/model'
 import { openFileKey } from '../inspector/useInspector'
 import { fetchSessionFileBytes } from '../inspector/viewers/fileLoader'
@@ -80,7 +83,7 @@ export interface CompletedInboxDetailProps {
   onOpenSession?: (sessionId: string) => void
   onOpenDoc?: (docPath: string) => void
   onPreviewDoc?: (doc: AcceptanceDocLink) => void
-  onOpenFile?: (file: AcceptanceFileLink) => void
+  onOpenFile?: (file: AcceptanceFileLink, opts?: { newTab?: boolean }) => void
   onOpenLink?: (url: string) => void
   onPreviewImage?: (image: AcceptanceImage, resolvedSrc?: string) => void
   activeFileKey?: string | null
@@ -104,10 +107,91 @@ export function CompletedInboxDetail({
   const [reopening, setReopening] = useState(false)
   const [syncedDocs, setSyncedDocs] = useState<Record<string, string>>(() => readSyncedDocsMap())
   const [syncingKey, setSyncingKey] = useState<string | null>(null)
+  const [fileCtxMenu, setFileCtxMenu] = useState<FileContextMenuState | null>(null)
+  const fileReveal = useFileReveal({ sessionId: item.kind === 'acceptance' ? item.acceptance.sessionId : undefined })
   const liveProjects = useLiveProjects({ status: 'active', includeStats: false })
   const liveDevices = useLiveDevices()
   const liveSessions = useLiveSessions()
   const liveAgents = useLiveAgents()
+
+  const openDeliverableFileMenu = useCallback((
+    target: {
+      path?: string
+      deviceId?: string
+      deviceName?: string
+      attachmentId?: string
+      file?: AcceptanceFileLink
+      image?: AcceptanceImage
+    },
+    ev: ReactMouseEvent<HTMLElement>,
+  ) => {
+    const rawPath = target.path?.trim() ?? ''
+    const attachmentOnly = Boolean(target.attachmentId && !target.deviceId)
+    const hasAbsolutePath = Boolean(rawPath && !attachmentOnly)
+    if (!hasAbsolutePath && !onOpenFile && !onPreviewImage) return
+    ev.preventDefault()
+    ev.stopPropagation()
+    const revealOverride = { deviceId: target.deviceId ?? null, attachmentOnly }
+    const itemReveal = fileReveal.capabilityFor(revealOverride)
+    const descriptors = buildArtifactMenuDescriptors({
+      hasAbsolutePath,
+      canOpen: Boolean(target.file ? onOpenFile : (onPreviewImage || onOpenFile)),
+      canOpenNewTab: Boolean(onOpenFile && (target.file || (target.image?.deviceId && target.image?.path))),
+      revealLabelKey: itemReveal.capability.labelKey,
+      revealHint: itemReveal.hint,
+      canRevealNative: itemReveal.canRevealNative,
+    })
+    const items: FileContextMenuItem[] = descriptors.map((d) => {
+      if (d.id === 'copy-path') {
+        return {
+          id: d.id,
+          label: t(d.labelKey),
+          icon: <Copy size={13} />,
+          onSelect: () => { void fileReveal.copyPath(rawPath) },
+        }
+      }
+      if (d.id === 'open') {
+        return {
+          id: d.id,
+          label: t(d.labelKey),
+          icon: <Eye size={13} />,
+          onSelect: () => {
+            if (target.file) onOpenFile?.(target.file, { newTab: false })
+            else if (target.image) onPreviewImage?.(target.image)
+          },
+        }
+      }
+      if (d.id === 'open-newtab') {
+        return {
+          id: d.id,
+          label: t(d.labelKey),
+          icon: <ExternalLink size={13} />,
+          onSelect: () => {
+            if (target.file) onOpenFile?.(target.file, { newTab: true })
+            else if (target.image?.path) {
+              onOpenFile?.({
+                path: target.image.path,
+                ...(target.image.deviceId ? { deviceId: target.image.deviceId } : {}),
+                ...(target.deviceName ? { deviceName: target.deviceName } : {}),
+                ...(target.image.attachmentId ? { attachmentId: target.image.attachmentId } : {}),
+                ...(target.image.title || target.image.caption ? { title: target.image.title || target.image.caption } : {}),
+              }, { newTab: true })
+            }
+          },
+        }
+      }
+      return {
+        id: d.id,
+        label: t(d.labelKey),
+        hint: d.hint,
+        disabled: d.disabled,
+        separatorBefore: d.separatorBefore,
+        icon: <FolderOpen size={13} />,
+        onSelect: () => { void fileReveal.reveal(rawPath, revealOverride) },
+      }
+    })
+    setFileCtxMenu({ x: ev.clientX, y: ev.clientY, items })
+  }, [fileReveal, onOpenFile, onPreviewImage, t])
 
   const deviceById = useMemo(() => new Map(liveDevices.data.map((d) => [d.id, d])), [liveDevices.data])
   const outcome = completedOutcomeMeta(item, t)
@@ -361,9 +445,19 @@ export function CompletedInboxDetail({
                   <span key={fileKey} className="ext-acc-file-chip-wrap">
                     <button
                       type="button"
+                      data-testid="acceptance-file-item"
+                      data-file-path={f.path || undefined}
                       aria-current={isOpen ? 'true' : undefined}
+                      title={f.path || label}
                       className={cx('ext-acc-att-chip', isOpen && 'is-active', !devOnline && 'is-offline')}
-                      onClick={() => onOpenFile?.({ ...f, ...(f.deviceId ? { deviceName: devName } : {}) })}
+                      onClick={(ev) => onOpenFile?.({ ...f, ...(f.deviceId ? { deviceName: devName } : {}) }, { newTab: Boolean(ev.metaKey || ev.ctrlKey) })}
+                      onContextMenu={(ev) => openDeliverableFileMenu({
+                        path: f.path,
+                        deviceId: f.deviceId,
+                        deviceName: f.deviceId ? devName : undefined,
+                        attachmentId: f.attachmentId,
+                        file: { ...f, ...(f.deviceId ? { deviceName: devName } : {}) },
+                      }, ev)}
                     >
                       <FileTypeIcon name={baseName(displayPath)} size={14} />
                       <span className="ext-acc-att-label">{label}</span>
@@ -463,6 +557,13 @@ export function CompletedInboxDetail({
                     deviceOnline={devOnline}
                     deviceName={devName}
                     onPreview={onPreviewImage}
+                    onContextMenu={img.path ? (im, ev) => openDeliverableFileMenu({
+                      path: im.path,
+                      deviceId: im.deviceId,
+                      deviceName: devName,
+                      attachmentId: im.attachmentId,
+                      image: im,
+                    }, ev) : undefined}
                   />
                 )
               })}
@@ -557,6 +658,7 @@ export function CompletedInboxDetail({
             </div>
           </div>
         )}
+        <FileContextMenu menu={fileCtxMenu} onClose={() => setFileCtxMenu(null)} />
       </Card>
     )
   }

@@ -5,13 +5,15 @@
  * compact 32px header toolbar, crisp single-line file rows with semantic FileTypeIcon, A/M status letters,
  * tabular +N −M counts, inline syntax-colored DiffBlock expansion, and 1-click open full file in Explorer.
  */
-import { useEffect, useMemo, useState } from 'react'
-import { ExternalLink, GitBranch, ListCollapse } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useState, type MouseEvent } from 'react'
+import { Copy, ExternalLink, FolderOpen, GitBranch, ListCollapse } from 'lucide-react'
 import { ChevronDown, ChevronRight } from '../../ui/icons'
 import { DiffBlock } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useT } from '../../lib/i18n'
+import { useFileReveal } from '../../lib/fileReveal'
 import { cx } from '../../ui'
 import { FileTypeIcon } from './fileIcons'
+import { FileContextMenu, type FileContextMenuState } from './FileContextMenu'
 import { baseName } from './model'
 import { patchSessionInspectorUi, readSessionInspectorUi } from './fileSessionStore'
 import { classifyFileKind, formatFileBytes, isBinaryViewerKind } from './viewers/fileKind'
@@ -65,6 +67,9 @@ export function ChangesTab({
   store,
   embedded = false,
   collapseAllTick = 0,
+  deviceId,
+  sessionId,
+  cwd,
   onOpenFile,
 }: {
   store: InspectorStore
@@ -72,11 +77,16 @@ export function ChangesTab({
   embedded?: boolean
   /** External signal from parent toolbar to collapse all expanded diff rows. */
   collapseAllTick?: number
+  deviceId?: string
+  sessionId?: string
+  cwd?: string
   /** Optional override for opening a full file (supports in-tab navigation or Cmd/Ctrl+click new tab). */
   onOpenFile?: (path: string, opts?: { newTab?: boolean }) => void
 }) {
   const t = useT()
   const changes = store.changes
+  const fileReveal = useFileReveal({ deviceId, sessionId, baseDir: cwd })
+  const [ctxMenu, setCtxMenu] = useState<FileContextMenuState | null>(null)
   const [expanded, setExpanded] = useState<Record<string, boolean>>(() => ({
     ...(readSessionInspectorUi(store.cacheKey).expandedDiffs ?? {}),
   }))
@@ -160,11 +170,49 @@ export function ChangesTab({
     window: (shown: number, total: number) => t('cx.tool.lines', { shown, total }),
   }), [t])
 
-  const openFullFile = (path: string, ev?: { metaKey?: boolean; ctrlKey?: boolean }) => {
+  const openFullFile = useCallback((path: string, ev?: { metaKey?: boolean; ctrlKey?: boolean }) => {
     const newTab = Boolean(ev?.metaKey || ev?.ctrlKey)
     if (onOpenFile) onOpenFile(path, { newTab })
     else store.openFile({ path })
-  }
+  }, [onOpenFile, store])
+
+  const openChangeMenu = useCallback((path: string, ev: MouseEvent) => {
+    ev.preventDefault()
+    ev.stopPropagation()
+    setCtxMenu({
+      x: ev.clientX,
+      y: ev.clientY,
+      items: [
+        {
+          id: 'copy-path',
+          label: t('wb.reveal.copyAbsolutePath'),
+          icon: <Copy size={13} />,
+          onSelect: () => { void fileReveal.copyPath(path) },
+        },
+        {
+          id: 'open',
+          label: t('wb.changes.openFile'),
+          icon: <ExternalLink size={13} />,
+          onSelect: () => openFullFile(path),
+        },
+        {
+          id: 'open-newtab',
+          label: t('wb.fe.openInNewTab'),
+          icon: <ExternalLink size={13} />,
+          onSelect: () => openFullFile(path, { metaKey: true }),
+        },
+        {
+          id: 'reveal',
+          label: fileReveal.label,
+          hint: fileReveal.hint,
+          disabled: !fileReveal.canRevealNative,
+          icon: <FolderOpen size={13} />,
+          separatorBefore: true,
+          onSelect: () => { void fileReveal.reveal(path) },
+        },
+      ],
+    })
+  }, [t, openFullFile, fileReveal])
 
   return (
     <div className={cx('orca-sc-panel', embedded && 'is-embedded')} data-testid="inspector-changes">
@@ -215,7 +263,7 @@ export function ChangesTab({
                   id={`orca-chg-${encodeURIComponent(item.path)}`}
                   className={cx('orca-sc-item', isSelected && 'is-current')}
                 >
-                  <div className={cx('orca-sc-row', isOpen && 'is-open')}>
+                  <div className={cx('orca-sc-row', isOpen && 'is-open')} onContextMenu={(e) => openChangeMenu(item.path, e)}>
                     <button
                       type="button"
                       className="orca-sc-row-main"
@@ -236,6 +284,19 @@ export function ChangesTab({
                       <span className={cx('orca-sc-status', item.isNew ? 'is-added' : 'is-modified')} aria-hidden>
                         {item.isNew ? 'A' : 'M'}
                       </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="orca-sc-open"
+                      data-testid="changes-reveal-btn"
+                      title={fileReveal.hint}
+                      aria-label={fileReveal.label}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void fileReveal.reveal(item.path)
+                      }}
+                    >
+                      <FolderOpen size={12} aria-hidden />
                     </button>
                     <button
                       type="button"
@@ -297,6 +358,7 @@ export function ChangesTab({
           </ul>
         </div>
       )}
+      <FileContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />
     </div>
   )
 }
