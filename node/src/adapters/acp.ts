@@ -24,6 +24,7 @@ import {
   canonicalizeToolStart,
   classifyFailure,
   classifyUpstreamMediaError,
+  cleanSessionTitle,
   compactDiffToHunks,
   DEFAULT_TOOL_OUTPUT_MAX_BYTES,
   deriveDiffs,
@@ -5542,7 +5543,10 @@ class AcpHost {
       }
       case 'session_info_update': {
         if (typeof u['title'] === 'string' && u['title'].trim()) {
-          s.emitter.emit({ kind: 'session_title', title: u['title'].trim().slice(0, 500), source: this.opts.dialectId ?? 'acp' })
+          const cleanTitle = cleanSessionTitle(u['title'], { fromModel: true })
+          if (cleanTitle) {
+            s.emitter.emit({ kind: 'session_title', title: cleanTitle, source: this.opts.dialectId ?? 'acp' })
+          }
         }
         const comp = this.opts.dialect?.compactionFromInfo?.(u)
         if (comp === 'started') s.emitter.emit({ kind: 'compaction_started' })
@@ -6112,7 +6116,7 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
             const id = typeof raw['sessionId'] === 'string' ? raw['sessionId'] : typeof raw['id'] === 'string' ? raw['id'] : undefined
             if (!id) continue
             const itemCwd = normalizeImportedCwd(raw['cwd'])
-            const title = typeof raw['title'] === 'string' && raw['title'].trim() ? raw['title'].trim().slice(0, 500) : '(untitled)'
+            const title = cleanSessionTitle(raw['title'], { fromModel: false }) ?? '(untitled)'
             const lastAt = parseEpochMs(raw['updatedAt'] ?? raw['lastAt'] ?? raw['updated_at'])
             const createdAt = parseEpochMs(raw['createdAt'] ?? raw['created_at'])
             out.push({

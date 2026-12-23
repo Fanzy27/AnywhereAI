@@ -11,7 +11,7 @@
 ## 1. 状态行（每次提交前更新）
 
 - **最后更新**：2026-12-23
-- **阶段**：`0.2.0-dev.1` Pre-release 发版（分支 `0.2.0`，`prerelease=true` / `make_latest=false`，不推送至 `v0.1.x` 稳定通道）— 完成 7 路 UX/可靠性/Token 统计/图片归一化并行打磨与跨模型终审收口（A+C 插件商店工作台、Settings v2 2 组导航与快速设置弹层、文献工作台 v2.0.0、Git & Worktree Scheme C、原生文件在系统管理器中显示、Chat 输入框上下历史回溯、Bot 管家断链韧性加固、`0107_deleted_session_token_usage.sql` 全 Bot 精确 Token 统计与跨适配器图片格式归一化），合并态全仓构建/类型/边界/清单/单测 100% 绿灯并升版至 `0.2.0-dev.1` 发布预发布版。
+- **阶段**：`0.2.0-dev.1` Pre-release 发版（分支 `0.2.0`，`prerelease=true` / `make_latest=false`，不推送至 `v0.1.x` 稳定通道）— 完成 7 路 UX/可靠性/Token 统计/图片归一化并行打磨与跨模型终审收口并发布预发布版；在隔离分支 `fix/020-session-title` 完成新创建 session 默认自动标题全链路精炼优化（噪声清理、中英文显示宽度/词边界截断、纯图片/附件/空消息兜底、用户手动重命名绝对保真与历史标题零改写）。
 - **一句话**：功能见 `README.md`；架构与决策见 `docs/backend/architecture.md`；开发联调与发布规范见 `docs/DEV_TESTING_WORKFLOW.md`；`0.2.0` CLI Spikes 见 `docs/plugins/cli-spikes-0.2.0.md`。
 
 ## 2. 仓库结构
@@ -35,7 +35,7 @@
 ### 3.1 后端
 | 项 | 状态 | 说明 / 验证 |
 |---|---|---|
-| 协议包 | ✅ | **271/271** 测试（Phase 0 新增 `bot-identity.ts` 统一承载 `CHIEF_BOT_ID`/`CHIEF_BOT_NAME`/`botDirSegment`/`projectConfigDocPath` 等核心 Bot/项目身份常量，含 MCP/命令/项目/ACP 表单/`@` 引用回归） |
+| 协议包 | ✅ | **295/295** 测试（含 Phase 0 `bot-identity.ts` 与 `session-title.ts` 默认会话标题智能精炼：噪声清理、CJK/EN 显示宽度与词边界截断、附件/空消息兜底、模型前缀清理与 MCP/命令/项目/ACP 表单/`@` 引用回归） |
 | 文档共享包 | ✅ | 合并新增 5 套回归测试（`qa-vault-gate`/`qa-merge3`/`qa-media-move`/`qa-pack-obsidian`/`chaos-merge3-scale`）；加固 CommonMark ```` ``` ````/`~~~` 围栏、CRLF+BOM、YAML 重复键/语法、3 级子项目防环与钳制、`docTree.ts` O(N×depth) 前缀匹配、`mdIndex.ts` 8192 真 LRU、`merge3.ts` 尾换行/CRLF/相邻块合并/有界 Myers 切片与 `d===0` 防护、`mdCore`/`mdEvents` 静态正则缓存、HTML 标题/大纲/脚本检测与 Obsidian 嵌套 `_private/` 密封及长路径防死循环 |
 | 中枢：设备/配对/令牌/scope | ✅ | 令牌哈希、单次配对码、吊销踢 socket（先 `markRevoked()` 绕过离线宽限期并立即断流活跃 SSE）、read/write/full、`0042` `agent_device_tiers` 每 Agent × 设备权限覆盖与 `session_action_confirmations` |
 | 中枢：会话与时间线 | ✅ | seq 由中枢分配、`asOfSeq` 快照、`after` 补发、慢消费者 10s 超时硬销毁、`0041_session_last_preview` 隐私屏蔽预览 + `OpenBody.privacy` 建聊直设、`0045_sse_replay` Postgres 持久化 SSE 断线重连续传（`reset`/`gap`、NUL 毒丸清洗逐行回退、50k 待写队列上限）；`DeviceLink.hello()` 异步断链防僵尸链接与心跳泄漏、预鉴权 SSE RST 防泄漏；压测 2 万事件约 5 万/秒（内嵌库，关 fsync） |
@@ -144,6 +144,8 @@
 ## 4. 最近变更（新的写在最上面；每次提交加一行）
 
 | 日期 | 提交 | 摘要 |
+|---|---|---|
+| 2026-12-23 | （fix/020-session-title） | 优化新创建 session 默认自动标题过长问题（全链路统一精炼，零破坏用户手动重命名与历史标题）：1）**共享标题精炼模块（`packages/protocol/src/session-title.ts`、`packages/protocol/src/index.ts`、`packages/protocol/test/session-title.test.ts`）**：新增零依赖 `deriveSessionTitle` / `cleanSessionTitle` / `stripTitleNoise` / `isUntitledPlaceholder` / `displayWidthOf`，自动剥离 `[Anywhere Pre-Turn Context]...[/Anywhere Pre-Turn Context]`、系统/IDE/CLI XML 标签、Markdown 标题/列表/引用/链接/围栏代码块、多行礼貌引导语，压缩超长 URL 与绝对/深层文件路径；按中英文等宽显示预算（默认 `44` 宽 ≈ 中文 16–24 字 / 英文 44 字符）优先取首句/语义分句并在英文整词边界截断、清除未闭合括号与孤立悬垂连词/标点，为空文本/纯图片/纯文件附件提供清爽兜底标题；2）**中枢与存储层（`server/core/src/store/{rows,sessions}.ts`、`server/core/test/session-title.test.ts`）**：`autoTitleOf`/`upsertSession` 统一规范非用户自动/引擎标题，禁止晚到 `auto` 覆盖 `engine`，强制保持 `titleSource='user'` 与 `PATCH /sessions/:id` 原文不截断且永不批量改写历史标题；3）**设备节点、适配器与发现导入（`node/src/{node,adapters/{types,claude,codex,acp},discovery/{claude,codex,codex-desktop-sync,transcript-import}}.ts`、`node/test/title.test.ts`）**：修复 `adoptEngineTitle()` 将磁盘抓取的 200 字原始 `firstUser` 当作 `engine` 标题劫持新会话并阻断 LLM 命名的根因；首条消息立即生成清爽临时 `auto` 标题（支持纯图片/附件兜底）并允许 `suggestTitle`/引擎标题单次升级；收紧 Claude/Codex `suggestTitle` 提示词并清洗 `session_title` 推送（`source='user'` 保持原文并锁定 `titleSource='user'`）；4）**DSH 投影与前端（`agents/runtime/projector.mjs`、`agents/test/runtime-projector.test.ts`、`web/src/{features/chat/sessionTitle,pages/chat/index}.ts*`、`web/test/session-title.test.ts`）**：DSH `session/title` 区分 `source.kind==='user'` 与自动/回退标题，Web 草稿启动同步复用 `deriveDraftSessionTitle` 且历史标题原样渲染。验证：全仓 `build`/`typecheck`/`check:plugin-boundaries`/`check:manifests` 0 错、`protocol` 295/295、`agents` `build`/`typecheck` + `runtime-projector` 22/22、`web` `tsc -b`/`vite build`/`check:i18n` + `session-title` 2/2、`server/core` 回归 16/16（`session-title` 2/2）、`node` 回归 81/81（`title` 9/9）。 |
 |---|---|---|
 | 2026-12-23 | （fix cold build） | 修复 CI 冷检出 `npm run build` 工作区构建拓扑顺序（`package.json`）：将 `build` 脚本由按字母序并行展开 `packages/*` 改为严格依赖拓扑序（`protocol`/`docs` → `plugin-sdk` → `plugin-test-kit`/`create-plugin` → `plugin-cli`/`plugin-template`/`core`/`node`），根治冷检出环境 `create-plugin`/`plugin-cli`/`plugin-sdk`/`plugin-test-kit` 报 `Cannot find module '@anywhereai/protocol'` 失败；经清空全部 `dist/` 实测冷构建与全仓类型检查 0 错。 |
 | 2026-12-23 | ff7f2b3 | 发布 `v0.2.0-dev.1` 预发布版升版提交（分支 `0.2.0`，`prerelease=true`/`make_latest=false`，保持 `/releases/latest` 为 `v0.1.9`）：同步全部 package/lockfile、Android `versionCode=200`/`versionName=0.2.0-dev.1`、iOS `MARKETING_VERSION=0.2.0`、`webCompatMinNativeVersion=0.2.0`、运行时版本回退值与 `ops/release-notes.md` 至 `0.2.0-dev.1`；按用户指令移除 `release.yml` 强制 `REQUIRE_SIGNING: "1"`（同步更新 `check-plugin-boundaries.mjs`、`desktop/test/{updater,web-hot-updater,packaging-runtime-invariants}.test.cjs`，保留预发布隔离与双密钥严格拆离）。 |

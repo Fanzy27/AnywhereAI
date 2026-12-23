@@ -155,6 +155,8 @@ export interface EngineSessionMeta {
   engineRef: string
   cwd?: string | undefined
   title: string
+  /** True when `title` was derived from the first user prompt rather than an explicit native title (`custom-title`/`ai-title`/`summary`). */
+  titleFromPrompt?: boolean | undefined
   lastAt?: number | undefined
   createdAt?: number | undefined
   startedBy: 'device'
