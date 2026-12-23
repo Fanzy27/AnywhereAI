@@ -21,6 +21,7 @@ const TIERS: readonly Tier[] = ['read', 'act', 'control', 'never']
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined)
 const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
+const posNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : undefined)
 const iso = (ms: number | undefined): string => new Date(ms ?? 0).toISOString()
 
 export interface HubDeviceMeta {
@@ -34,7 +35,7 @@ export interface HubDeviceMeta {
 }
 export interface HubAgent { id: string; deviceId: string; deviceName: string; deviceOnline: boolean; deviceMeta?: HubDeviceMeta; kind: string; name?: string; role?: string; instructions?: string | null; color?: string | null; botId?: string; botStatus?: 'active' | 'disabled' | 'deleted'; permissionMode?: 'read' | 'write' | 'full'; permissionModeId?: string | null; executionStance?: 'delegate_only' | 'hands_on' | 'readonly_mcp' | 'vault_mcp_only'; executionMode?: 'server' | 'local'; executorKind?: 'dsh-builtin' | 'local-cli' | 'acp' | 'external-mcp'; executorEngine?: 'dsh' | 'claude' | 'codex' | 'antigravity' | 'external' | 'other'; hostDeviceId?: string | null; hostAgentId?: string | null; primarySessionId?: string | null; runtimeHealth?: 'healthy' | 'degraded' | 'circuit_open'; followChiefConfig?: boolean; inheritedFromChief?: boolean; projectId?: string; state: string; loginHint?: string; loginCommand?: string; resumeCommand?: string; defaultModes?: AgentModeDecl[]; defaultPermission?: 'read' | 'write' | 'full'; preferences?: AgentPreferences; engine?: { runtime?: string; version?: string; model?: string }; capabilities?: { fork?: 'native' | 'snapshot' | 'none'; ask?: AskMode[]; compact?: boolean; steer?: boolean; queue?: { supported?: boolean; durable?: boolean }; commands?: boolean; skills?: boolean; planMode?: boolean; awaitingModel?: boolean; mcpServers?: boolean; transport?: string; dialect?: string }; delivery?: AgentDeliveryCapabilities }
 /** `presence` / `tools` / `meta` are what the device declared in `node.hello` (GET /devices passes them through). */
-export interface HubDevice { id: string; name: string; platform: string; createdAt: number; revoked: boolean; online: boolean; role?: 'device' | 'client'; clientKind?: string; appVersion?: string; lastUsedAt?: number; presence?: { state?: string; lastActivityAt?: number; focusApp?: string; battery?: number; active?: boolean } | null; tools?: { name?: string; tier?: string; description?: string }[]; agents: unknown[]; meta?: HubDeviceMeta }
+export interface HubDevice { id: string; name: string; platform: string; createdAt: number; revoked: boolean; online: boolean; role?: 'device' | 'client'; clientKind?: string; appVersion?: string; lastUsedAt?: number; lastSeenAt?: number; offlineSince?: number; presence?: { state?: string; lastActivityAt?: number; focusApp?: string; battery?: number; active?: boolean } | null; tools?: { name?: string; tier?: string; description?: string }[]; agents: unknown[]; meta?: HubDeviceMeta }
 
 /** Session fields the hub owns that are not part of the demo `Session` shape (data/types.ts belongs to the chat track). */
 export type SessionTitleSource = 'default' | 'auto' | 'user' | 'engine'
@@ -87,7 +88,7 @@ export function mapDevice(d: HubDevice): Device {
   return {
     id: d.id, name: d.name, platform, state, active: d.online && p.active === true,
     ...(num(p.battery) !== undefined ? { battery: num(p.battery)! } : {}),
-    lastSeen: iso(num(p.lastActivityAt) ?? d.createdAt),    // the hub keeps no `last seen`; presence activity, else the pairing time
+    lastSeen: iso(posNum(d.lastSeenAt) ?? posNum(d.offlineSince) ?? posNum(d.lastUsedAt) ?? posNum(p.lastActivityAt) ?? d.createdAt), // durable presence lastSeenAt from hub, else token/activity/pairing fallback
     ...(str(p.focusApp) ? { focusApp: str(p.focusApp)! } : {}),
     tools: mapTools(d.tools),                                 // declared in node.hello; [] = the device declared none
     ...(rawCaps ? { capabilities: rawCaps } : {}),

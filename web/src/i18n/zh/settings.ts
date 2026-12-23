@@ -168,6 +168,7 @@ export default {
   "settings.dev.empty.body": "没有设备时，Agent 只能在服务器上工作。配对一台就能让它们替你在设备上办事。",
   "settings.dev.activeNow": "正在使用",
   "settings.dev.lastSeen": "最近在线 {when}",
+  "settings.dev.lastActivity": "上次使用 {when}",
   "settings.dev.matrix.hint": "只看：读取内容；后台操作：不打扰你的操作；操控：接管屏幕与输入。",
   "settings.dev.matrix.label": "{name} 的权限档位",
   "settings.dev.matrix.agentLabel": "{agent} 在 {name} 上的权限",
