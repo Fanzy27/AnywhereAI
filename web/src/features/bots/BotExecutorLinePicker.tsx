@@ -39,6 +39,9 @@ function unavailableLabel(
 ): string {
   if (agent.unavailableReason === 'offline') return t('botExecPicker.state.offline')
   if (agent.unavailableReason === 'needs_login') return t('botExecPicker.state.needsLogin')
+  if (agent.unavailableReason === 'ssh_relay') return t('botExecPicker.state.sshRelay')
+  if (agent.unavailableReason === 'awaiting_model') return t('botExecPicker.state.awaitingModel')
+  if (agent.unavailableReason === 'no_mcp') return t('botExecPicker.state.noMcp')
   if (agent.unavailableReason === 'unverified') return t('botExecPicker.state.unverified')
   return t('botExecPicker.state.unavailable')
 }

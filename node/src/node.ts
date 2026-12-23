@@ -5413,8 +5413,12 @@ export class DeviceNode {
               liveVerified = snap.liveVerified
               liveMcpProbed = snap.liveMcpProbed === true
               isolated = snap.isolated
-              mountedHub = snap.mountedTools.map((t) => stripPrefix(t, 'mcp__anywhere__'))
-              mountedMem = snap.mountedMemoryTools.map((t) => stripPrefix(t, 'mcp__anywhere-memory__'))
+              mountedHub = snap.mountedTools.map((t) =>
+                t.trim().replace(/^(?:mcp__anywhere__|mcp_anywhere_|anywhere:|anywhere\/)/i, ''),
+              )
+              mountedMem = snap.mountedMemoryTools.map((t) =>
+                t.trim().replace(/^(?:mcp__anywhere-memory__|mcp__anywhere_memory__|mcp_anywhere_memory_|anywhere-memory:|anywhere-memory\/|anywhere_memory:|anywhere_memory\/)/i, ''),
+              )
               if (Array.isArray(snap.probedNativeTools) && snap.probedNativeTools.length > 0) {
                 probedNativeTools = extractNonMcpNativeTools([...probedNativeTools, ...snap.probedNativeTools])
                 this.syncAgentCapabilities(r.agent.id)
@@ -5457,8 +5461,17 @@ export class DeviceNode {
               statusMap.set('anywhere', { name: 'anywhere', status: 'failed', error: hubProbe.error ?? 'unreachable', toolCount: 0 })
             } else {
               const liveSet = new Set(hubProbe.tools)
-              mountedHub = mountedHub.filter((t) => liveSet.has(t))
               const existing = statusMap.get('anywhere')
+              const existingSt = existing?.status?.trim().toLowerCase()
+              const hubConnectedUnenumerated = Boolean(
+                existing
+                && !existing.error
+                && (existingSt === 'connected' || existingSt === 'ok' || existingSt === 'ready')
+                && mountedHub.length === 0,
+              )
+              mountedHub = hubConnectedUnenumerated
+                ? [...hubProbe.tools]
+                : mountedHub.filter((t) => liveSet.has(t))
               if (existing && !existing.error) {
                 statusMap.set('anywhere', { ...existing, toolCount: mountedHub.length })
               }
@@ -5468,8 +5481,17 @@ export class DeviceNode {
               statusMap.set('anywhere-memory', { name: 'anywhere-memory', status: 'failed', error: memProbe.error ?? 'unreachable', toolCount: 0 })
             } else {
               const liveMemSet = new Set(memProbe.tools)
-              mountedMem = mountedMem.filter((t) => liveMemSet.has(t))
               const existing = statusMap.get('anywhere-memory')
+              const existingSt = existing?.status?.trim().toLowerCase()
+              const memConnectedUnenumerated = Boolean(
+                existing
+                && !existing.error
+                && (existingSt === 'connected' || existingSt === 'ok' || existingSt === 'ready')
+                && mountedMem.length === 0,
+              )
+              mountedMem = memConnectedUnenumerated
+                ? [...memProbe.tools]
+                : mountedMem.filter((t) => liveMemSet.has(t))
               if (existing && !existing.error) {
                 statusMap.set('anywhere-memory', { ...existing, toolCount: mountedMem.length })
               }
@@ -5486,10 +5508,11 @@ export class DeviceNode {
           const statuses = [...statusMap.values()]
           for (const requiredServer of ['anywhere', 'anywhere-memory']) {
             const st = statusMap.get(requiredServer)
+            const stLower = st?.status?.trim().toLowerCase()
             if (!st) {
               failureReasons.push(`required MCP server missing: ${requiredServer}`)
               statuses.push({ name: requiredServer, status: 'missing', error: 'MCP server not mounted' })
-            } else if (st.error || (st.status !== 'connected' && st.status !== 'ok' && st.status !== 'ready')) {
+            } else if (st.error || (stLower !== 'connected' && stLower !== 'ok' && stLower !== 'ready')) {
               failureReasons.push(`MCP server ${requiredServer} unhealthy (${st.status}${st.error ? `: ${st.error}` : ''})`)
             }
           }

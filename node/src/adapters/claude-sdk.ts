@@ -1841,22 +1841,26 @@ export class ClaudeSdkSession implements AdapterSession {
     const seenServers = new Set<string>()
     const q = this.queryHandle as unknown as { mcpServerStatus?: () => Promise<Array<Record<string, unknown>>> } | undefined
     if (q && typeof q.mcpServerStatus === 'function') {
-      const deadline = Date.now() + 5_000
+      const deadline = Date.now() + 12_000
       let list: Array<Record<string, unknown>> = []
       let emptyAttempts = 0
+      const isPendingMcp = (raw: unknown): boolean => {
+        const st = String(raw ?? '').trim().toLowerCase()
+        return st === 'pending' || st === 'connecting' || st === 'starting' || st === 'initializing'
+      }
       while (!this.dead && Date.now() < deadline) {
         list = await q.mcpServerStatus().catch(() => [])
-        const anyPending = list.some((s) => String(s['status'] ?? '').toLowerCase() === 'pending')
+        const anyPending = list.some((s) => isPendingMcp(s['status']))
         if (list.length > 0 && !anyPending) break
-        // Avoid spinning the full 5s deadline when no MCP servers exist. For isolated Bot sessions, never
+        // Avoid spinning the full 12s deadline when no MCP servers exist. For isolated Bot sessions, never
         // bail early on empty `mcpServerStatus()` unless initTools/initMcpServers already confirm both
         // mandatory servers (`anywhere` and `anywhere-memory`) so cold-start registration never trips the circuit breaker.
         if (!anyPending && list.length === 0) {
           if (this.botRuntime) {
-            const hasInitAnywhere = this.initTools.some((t) => t.startsWith('mcp__anywhere__'))
-              || this.initMcpServers.some((s) => s.name === 'anywhere' && s.status !== 'pending')
-            const hasInitMemory = this.initTools.some((t) => t.startsWith('mcp__anywhere-memory__'))
-              || this.initMcpServers.some((s) => s.name === 'anywhere-memory' && s.status !== 'pending')
+            const hasInitAnywhere = this.initTools.some((t) => /^(?:mcp__anywhere__|mcp_anywhere_|anywhere:|anywhere\/)/i.test(t))
+              || this.initMcpServers.some((s) => s.name === 'anywhere' && !isPendingMcp(s.status))
+            const hasInitMemory = this.initTools.some((t) => /^(?:mcp__anywhere-memory__|mcp__anywhere_memory__|mcp_anywhere_memory_|anywhere-memory:|anywhere-memory\/)/i.test(t))
+              || this.initMcpServers.some((s) => s.name === 'anywhere-memory' && !isPendingMcp(s.status))
             if (hasInitAnywhere && hasInitMemory) break
           } else {
             emptyAttempts++
@@ -1869,7 +1873,7 @@ export class ClaudeSdkSession implements AdapterSession {
         const name = typeof srv['name'] === 'string' ? srv['name'] : ''
         if (!name) continue
         seenServers.add(name)
-        const status = typeof srv['status'] === 'string' ? srv['status'] : 'unknown'
+        const status = typeof srv['status'] === 'string' ? srv['status'].trim().toLowerCase() : 'unknown'
         const errText = typeof srv['error'] === 'string' && srv['error'] ? srv['error'] : undefined
         const rawTools = Array.isArray(srv['tools']) ? (srv['tools'] as Array<Record<string, unknown> | string>) : []
         const names = rawTools
@@ -1883,10 +1887,20 @@ export class ClaudeSdkSession implements AdapterSession {
         }
       }
     }
-    if (mountedTools.length === 0 && mountedMemoryTools.length === 0 && (this.initTools.length > 0 || this.initMcpServers.length > 0)) {
-      for (const t of this.initTools) {
-        if (t.startsWith('mcp__anywhere__')) mountedTools.push(t)
-        else if (t.startsWith('mcp__anywhere-memory__')) mountedMemoryTools.push(t)
+    // `McpServerStatus.tools` is optional in the Claude Agent SDK: independently backfill from `system/init`
+    // tools whenever `anywhere` or `anywhere-memory` connected without enumerating its tool array.
+    if (this.initTools.length > 0 || this.initMcpServers.length > 0) {
+      if (mountedTools.length === 0) {
+        for (const t of this.initTools) {
+          if (/^(?:mcp__anywhere__|mcp_anywhere_|anywhere:|anywhere\/)/i.test(t)) mountedTools.push(t)
+        }
+      }
+      if (mountedMemoryTools.length === 0) {
+        for (const t of this.initTools) {
+          if (/^(?:mcp__anywhere-memory__|mcp__anywhere_memory__|mcp_anywhere_memory_|anywhere-memory:|anywhere-memory\/)/i.test(t)) {
+            mountedMemoryTools.push(t)
+          }
+        }
       }
       for (const s of this.initMcpServers) {
         if (!seenServers.has(s.name)) {

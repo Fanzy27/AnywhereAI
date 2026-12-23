@@ -218,6 +218,38 @@ export function errText(t: TFn, code: string, details?: unknown, message?: strin
       return t('live.err.turnActive.generic')
     }
   }
+  if (code === 'E_CAPABILITY_UNSUPPORTED') {
+    const parity = d?.capabilityParity && typeof d.capabilityParity === 'object'
+      ? (d.capabilityParity as { rejectedReasons?: unknown })
+      : undefined
+    const reasons = Array.isArray(parity?.rejectedReasons)
+      ? parity!.rejectedReasons.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      : []
+    const hasPrefix = (p: string) => reasons.some((r) => r.startsWith(p))
+    if (hasPrefix('ssh_relay_unsupported')) return t('live.err.cap.sshRelay')
+    if (hasPrefix('dsh_awaiting_model')) return t('live.err.cap.dshAwaitingModel')
+    if (hasPrefix('executor_not_authenticated')) return t('live.err.cap.notAuthenticated')
+    if (hasPrefix('external_role_locked')) return t('live.err.E_EXTERNAL_ROLE_LOCKED')
+    if (hasPrefix('executor_not_enabled')) {
+      const matched = reasons.find((r) => r.startsWith('executor_not_enabled')) ?? ''
+      const engineMatch = /「([^」]+)」|\(got "([^"]+)"\)|Cursor Agent/i.exec(matched)
+      const engine = engineMatch?.[1] || engineMatch?.[2] || (/Cursor Agent/i.test(matched) ? 'Cursor Agent' : '')
+      return engine
+        ? t('live.err.cap.notEnabledWithEngine', { engine })
+        : t('live.err.cap.notEnabled')
+    }
+    if (hasPrefix('isolation_required')) return t('live.err.cap.isolationRequired')
+    if (hasPrefix('wake_delivery')) return t('live.err.cap.wakeDelivery')
+    if (
+      hasPrefix('session_inspect')
+      || hasPrefix('tool_surface_enforcement')
+      || hasPrefix('memory_read_write')
+      || hasPrefix('task_dispatch')
+      || hasPrefix('inbox_cards')
+    ) {
+      return t('live.err.cap.missingMcp')
+    }
+  }
   if (code === 'E_NO_ENGINE_REF') {
     if (reason === 'fork_no_engine_ref' || reason === 'fork_not_persisted') {
       return t('live.err.fork.notPersisted')

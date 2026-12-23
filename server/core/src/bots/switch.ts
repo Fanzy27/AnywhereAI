@@ -241,21 +241,24 @@ export async function executeBotModeSwitch(
       hostDeviceId: updatedBot.hostDeviceId ?? null,
       at: now,
     })
-    const parity = updatedBot.capabilityReport ?? evaluateCapabilityParity({
-      botKind: updatedBot.kind,
-      executionMode: updatedBot.executionMode,
-      executorKind: updatedBot.executorKind,
-      declared: resolveExecutorCapabilities({
+    const parity = updatedBot.capabilityReport ?? (() => {
+      const resolvedDecl = resolveExecutorCapabilities({
         executionMode: updatedBot.executionMode,
         executorKind: updatedBot.executorKind,
         botKind: updatedBot.kind,
         targetAgentId: updatedBot.hostAgentId ?? updatedBot.id,
-        overrides: updatedBot.declaredCapabilities,
-      }),
-      allowedTools: updatedBot.permissionProfile.allowedTools,
-      vaultWriteScope: updatedBot.permissionProfile.vaultWriteScope,
-      now,
-    })
+        persistedCapabilities: updatedBot.declaredCapabilities,
+      })
+      return evaluateCapabilityParity({
+        botKind: updatedBot.kind,
+        executionMode: updatedBot.executionMode,
+        executorKind: updatedBot.executorKind,
+        declared: resolvedDecl,
+        allowedTools: filterAdaptivePlatformTools(updatedBot.permissionProfile.allowedTools, resolvedDecl),
+        vaultWriteScope: updatedBot.permissionProfile.vaultWriteScope,
+        now,
+      })
+    })()
     return {
       bot: updatedBot,
       switchId,
@@ -315,9 +318,14 @@ export async function executeBotModeSwitch(
   }
 
   const agents = targetHello?.agents ?? []
+  const normalizedRequestedAgentId = req.targetAgentId !== undefined && req.targetAgentId !== null
+    ? (targetDeviceId && req.targetAgentId.startsWith(`${targetDeviceId}:`)
+        ? req.targetAgentId.slice(targetDeviceId.length + 1)
+        : req.targetAgentId)
+    : undefined
   let targetAgentId: string
-  if (req.targetAgentId !== undefined && req.targetAgentId !== null) {
-    targetAgentId = req.targetAgentId
+  if (normalizedRequestedAgentId !== undefined) {
+    targetAgentId = normalizedRequestedAgentId
   } else if (bot.kind === 'chief') {
     const superAgent = agents.find((a) => a.kind === 'super')
     targetAgentId = superAgent?.id ?? (req.executorKind === 'dsh-builtin' ? CHIEF_BOT_ID : bot.hostAgentId ?? CHIEF_BOT_ID)
@@ -343,7 +351,7 @@ export async function executeBotModeSwitch(
       ? bot.hostAgentId ?? bot.id : null) ?? bindings.get(targetDeviceId)
     let runtime = resolveDshAgent(bot, targetDeviceId, agents, bindings)
     const host = isBackgroundWorkerBot ? undefined : agents.find(a => a.kind === 'super')
-    const requested = req.targetAgentId
+    const requested = normalizedRequestedAgentId
     if (requested != null && requested !== bot.id && requested !== host?.id && requested !== runtime?.id && requested !== knownId) {
       throw new ProtocolError('E_NO_AGENT', 'no matching DSH Bot on target device', { deviceId: targetDeviceId, agentId: targetAgentId })
     }
@@ -409,6 +417,19 @@ export async function executeBotModeSwitch(
     targetAgentId,
   })
   const hasIsolatedBotAuth = Boolean(bot.executorAuth?.configured && bot.executorAuth.engine === targetExecutorEngine)
+  if (
+    targetDeviceId !== null
+    && targetDecl
+    && !hasIsolatedBotAuth
+    && req.declaredCapabilities?.authReady !== false
+    && (targetDecl.state === 'needs_login' || targetDecl.state === 'unavailable')
+    && hub.isOnline(targetDeviceId)
+  ) {
+    const refreshed = await hub.callDevice(targetDeviceId, 'node.agent.recheck', { agentId: targetDecl.id }, 8_000).catch(() => undefined)
+    const updated = refreshed?.agents?.find((a) => a.id === targetDecl!.id)
+      ?? ((await hub.auth.getDevice(targetDeviceId))?.node_hello as NodeHello | null | undefined)?.agents?.find((a) => a.id === targetDecl!.id)
+    if (updated) targetDecl = updated
+  }
   let externalConnectorOverrides: Partial<import('@anywhereai/protocol').ExecutorCapabilityDeclaration> = {}
   if (targetExecutorKind === 'external-mcp') {
     const explicitWakePoll = req.declaredCapabilities?.wakeTransport === 'wake_poll'
