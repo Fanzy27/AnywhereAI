@@ -621,14 +621,18 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
         meta?: Record<string, unknown>;
       } | null;
       has_device_token: boolean; has_user_client_token: boolean; has_agent_token: boolean; last_used_at: number | null;
+      presence_last_seen_at: number | null; presence_offline_since: number | null;
     }>(
       `SELECT d.id, d.name, d.platform, d.created_at, d.revoked_at, d.info, d.node_hello,
               COALESCE(BOOL_OR(t.role = 'device'), false) AS has_device_token,
               COALESCE(BOOL_OR(t.role = 'client' AND NOT COALESCE(t.agent_scope, false)), false) AS has_user_client_token,
               COALESCE(BOOL_OR(COALESCE(t.agent_scope, false)), false) AS has_agent_token,
-              MAX(t.last_used_at) AS last_used_at
+              MAX(t.last_used_at) AS last_used_at,
+              MAX(dp.last_seen_at) AS presence_last_seen_at,
+              MAX(dp.offline_since) AS presence_offline_since
          FROM devices d
          LEFT JOIN device_tokens t ON t.device_id = d.id
+         LEFT JOIN device_presence dp ON dp.device_id = d.id
         GROUP BY d.id
         ORDER BY d.created_at DESC
         LIMIT 500`),
@@ -657,12 +661,15 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
             const rec = a as Record<string, unknown>
             return !(rec['kind'] === 'server-bot' && typeof rec['id'] === 'string' && deletedBotIds.has(rec['id']))
           })
+      const online = hub.isOnlineOrReconnecting(d.id)
       return {
-        id: d.id, name: d.name, platform: d.platform, createdAt: d.created_at, revoked: d.revoked_at !== null, online: hub.isOnlineOrReconnecting(d.id),
+        id: d.id, name: d.name, platform: d.platform, createdAt: d.created_at, revoked: d.revoked_at !== null, online,
         role,
         ...(clientKind ? { clientKind } : {}),
         ...(appVersion ? { appVersion } : {}),
         ...(typeof d.last_used_at === 'number' && Number.isFinite(d.last_used_at) ? { lastUsedAt: d.last_used_at } : {}),
+        ...(typeof d.presence_last_seen_at === 'number' && Number.isFinite(d.presence_last_seen_at) && d.presence_last_seen_at > 0 ? { lastSeenAt: d.presence_last_seen_at } : {}),
+        ...(!online && typeof d.presence_offline_since === 'number' && Number.isFinite(d.presence_offline_since) && d.presence_offline_since > 0 ? { offlineSince: d.presence_offline_since } : {}),
         presence: hub.presenceOf(d.id),
         // tools = the node's own declaration (`node.hello`); tiers gate what the Chief may call (bugfix-contract §3.4).
         tools: (d.node_hello?.tools ?? []).map((t) => ({ name: t.name, tier: t.tier, ...(t.description ? { description: t.description } : {}) })),
