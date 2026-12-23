@@ -5811,7 +5811,7 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         ...(host.mcpHttpAdvertised === true || isAgy ? { mcpServers: true } : {}),
         ...(Boolean(activeDialect?.compactCommand) || host.cachedCommands.some((c) => c.name === 'compact' || c.modeAction === 'compact') ? { compact: true } : {}),
         ...(host.imageAdvertised !== undefined ? { imagePrompts: host.imageAdvertised } : {}),
-        ...(options.dialectId ? { dialect: options.dialectId } : {}),
+        ...((host.effectiveDialectId() ?? options.dialectId) ? { dialect: host.effectiveDialectId() ?? options.dialectId } : {}),
         nativeFs: specNative?.nativeFs ?? true,
         nativeExec: specNative?.nativeExec ?? true,
         nativeWeb: specNative?.nativeWeb ?? (isAgy || probedHasWeb),
