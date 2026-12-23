@@ -396,6 +396,8 @@ export const ExecutorCapabilityDeclarationSchema = looseObject({
   authReady: z.boolean().optional(),
   /** True when the target device is a virtual SSH Relay device hosted inside a remote desktop client. */
   sshRelayTransport: z.boolean().optional(),
+  /** True when the built-in DSH engine is in standby mode awaiting a Model API gateway & model. */
+  dshAwaitingModel: z.boolean().optional(),
   /** Optional explicit list of Hub MCP tool names this executor verified it can invoke. */
   verifiedTools: z.array(z.string().min(1).max(100)).max(200).optional(),
   /** Optional explicit list of per-Bot Memory & Docs MCP tool names this executor verified it can invoke. */

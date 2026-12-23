@@ -52,6 +52,8 @@ import { newId } from '../util/ids.ts'
 import {
   evaluateCapabilityParity,
   extractNativeCapabilities,
+  normalizeHubMcpToolName,
+  normalizeMemoryMcpToolName,
   resolveAcpDialectId,
   resolveBotEffectiveTools,
   resolveExecutorCapabilities,
@@ -497,6 +499,19 @@ export class BotInjectionService {
     ])
 
     const hasIsolatedBotAuth = Boolean(bot.executorAuth?.configured && bot.executorAuth.engine === bot.executorEngine)
+    if (
+      bot.hostDeviceId
+      && agentDecl
+      && !hasIsolatedBotAuth
+      && rawReq.declaredCapabilities?.authReady !== false
+      && (agentDecl.state === 'needs_login' || agentDecl.state === 'unavailable')
+      && this.hub.isOnline(bot.hostDeviceId)
+    ) {
+      const refreshed = await this.hub.callDevice(bot.hostDeviceId, 'node.agent.recheck', { agentId: agentDecl.id }, 8_000).catch(() => undefined)
+      const updated = refreshed?.agents?.find((a) => a.id === agentDecl!.id)
+        ?? ((await this.hub.auth.getDevice(bot.hostDeviceId))?.node_hello as NodeHello | null | undefined)?.agents?.find((a) => a.id === agentDecl!.id)
+      if (updated) agentDecl = updated
+    }
     const liveAuthReady = agentDecl !== undefined && !hasIsolatedBotAuth
       ? (agentDecl.state !== 'needs_login' && agentDecl.state !== 'unavailable')
       : undefined
@@ -872,14 +887,16 @@ export class BotInjectionService {
 
     const normalizedMountedHubTools = new Set<string>()
     for (const rawName of input.mountedTools) {
-      if (rawName.startsWith('mcp__aa__')) {
+      const clean = rawName.trim()
+      if (!clean || clean.startsWith('mcp__aa__')) {
         // Third-party plugin gateway tools (`aa`) are isolated from the `anywhere` hub surface check.
         continue
       }
-      if (rawName.startsWith('mcp__anywhere__')) {
-        normalizedMountedHubTools.add(rawName.slice('mcp__anywhere__'.length))
-      } else if (ALL_HUB_TOOL_SET.has(rawName)) {
-        normalizedMountedHubTools.add(rawName)
+      const normalized = normalizeHubMcpToolName(clean)
+      if (normalized !== clean) {
+        normalizedMountedHubTools.add(normalized)
+      } else if (ALL_HUB_TOOL_SET.has(clean)) {
+        normalizedMountedHubTools.add(clean)
       }
     }
 
@@ -896,10 +913,13 @@ export class BotInjectionService {
     const normalizedMountedMemoryTools = new Set<string>()
     if (Array.isArray(input.mountedMemoryTools)) {
       for (const rawName of input.mountedMemoryTools) {
-        if (rawName.startsWith('mcp__anywhere-memory__')) {
-          normalizedMountedMemoryTools.add(rawName.slice('mcp__anywhere-memory__'.length))
-        } else if (ALL_MEMORY_TOOL_SET.has(rawName)) {
-          normalizedMountedMemoryTools.add(rawName)
+        const clean = rawName.trim()
+        if (!clean) continue
+        const normalized = normalizeMemoryMcpToolName(clean)
+        if (normalized !== clean) {
+          normalizedMountedMemoryTools.add(normalized)
+        } else if (ALL_MEMORY_TOOL_SET.has(clean)) {
+          normalizedMountedMemoryTools.add(clean)
         }
       }
     }

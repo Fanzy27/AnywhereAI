@@ -602,6 +602,9 @@ export function BotExecutorPanel({
               const engineUnavailableLabel = (ag: ExecutorAgentOption): string => {
                 if (ag.unavailableReason === 'offline') return t('botExecPicker.state.offline')
                 if (ag.unavailableReason === 'needs_login') return t('botExecPicker.state.needsLogin')
+                if (ag.unavailableReason === 'ssh_relay') return t('botExecPicker.state.sshRelay')
+                if (ag.unavailableReason === 'awaiting_model') return t('botExecPicker.state.awaitingModel')
+                if (ag.unavailableReason === 'no_mcp') return t('botExecPicker.state.noMcp')
                 if (ag.unavailableReason === 'unverified') return t('botExecPicker.state.unverified')
                 return t('botExecPicker.state.unavailable')
               }

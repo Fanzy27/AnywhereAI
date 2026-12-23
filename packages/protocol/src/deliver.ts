@@ -134,6 +134,7 @@ export const DeliverParamsSchema = looseObject({
       text: z.string().max(40_000),
     })).max(16),
     expectedTools: z.array(z.string().min(1).max(120)).max(200).optional(),
+    expectedKernelTools: z.array(z.string().min(1).max(120)).max(200).optional(),
     expectedMemoryTools: z.array(z.string().min(1).max(120)).max(50).optional(),
   }).optional(),
 })
