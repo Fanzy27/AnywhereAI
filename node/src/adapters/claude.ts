@@ -2218,7 +2218,7 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
       return new Promise((resolve) => {
         const bin = findExecutable(spec.command)
         if (bin === undefined) { resolve(undefined); return }
-        const prompt = `Give this conversation a short title (2-6 words, same language as the conversation). Reply with only the title.\n\n${snapshot.slice(0, 4_000)}`
+        const prompt = `Give this conversation a concise title (2-6 words in English, or 6-18 characters in Chinese; same language as the conversation). Reply with only the title, no quotes or trailing punctuation.\n\n${snapshot.slice(0, 4_000)}`
         let done = false
         const child = spawn(bin, [...(spec.args ?? []), '--print', prompt], { env: cleanEnv(process.env, spec.env ?? {}), stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
         let out = ''

@@ -1,6 +1,6 @@
 // Own protocol projection from DSH 0.2.2 AssistantStreamFrame/session/event contracts.
 // Live deltas are append-only; durable snapshots reconcile only a matching suffix.
-import { nativeQuestionReply, canonicalizeToolStart, deriveDiffs, boundText } from '@anywhereai/protocol'
+import { nativeQuestionReply, canonicalizeToolStart, cleanSessionTitle, deriveDiffs, boundText } from '@anywhereai/protocol'
 /** session/event types this projector maps; everything else becomes a visible `notice`, never a silent drop. */
 const KNOWN_EVENT_TYPES = new Set([
   'user/message', 'turn/start', 'assistant/message', 'assistant/attempt', 'tool/ptc-dispatch-start', 'tool/ptc-dispatch',
@@ -573,7 +573,12 @@ export class DshProjector {
     // DSH's session-title service names the conversation (auto LLM title or an explicit rename in its UI): forward it as a
     // title event so the node can adopt the ENGINE's name instead of the platform inventing one.
     if (event.type === 'session/title' && typeof d.title === 'string' && d.title.trim() !== '') {
-      this.emit({ kind: 'session_title', title: d.title.trim().slice(0, 500), source: 'dsh' })
+      if (d.source?.kind === 'user') {
+        this.emit({ kind: 'session_title', title: d.title.trim().slice(0, 500), source: 'user' })
+      } else {
+        const clean = cleanSessionTitle(d.title, { fromModel: true })
+        if (clean) this.emit({ kind: 'session_title', title: clean, source: 'dsh' })
+      }
       return
     }
     if (typeof event.type === 'string' && QUIET_EVENT_TYPES.has(event.type)) return

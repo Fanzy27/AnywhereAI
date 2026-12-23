@@ -15,9 +15,11 @@ import {
   boundText,
   canonicalizeToolStart,
   classifyFailure,
+  cleanSessionTitle,
   compactDiffToHunks,
   DEFAULT_TOOL_OUTPUT_MAX_BYTES,
   deriveDiffs,
+  deriveSessionTitle,
   extractSubagentIdsFromOutput,
   LIMITS,
   sanitizePgText,
@@ -42,6 +44,14 @@ const MAX_IMPORT_DIFF_FILES = 200
 const MAX_IMPORT_PAGE_BYTES = 700_000
 const CLAUDE_SYSTEM_PREFIXES = ['<command-name>', '<local-command-', '<system-reminder>', '<task-notification', 'Caveat:', '[Request interrupted']
 const CODEX_NOISE_PREFIXES = ['<environment_context>', '<user_instructions>', '# AGENTS.md', '<permissions']
+
+function resolveDiscoveredTitle(explicitTitle?: string, promptFallback?: string): { title?: string; titleFromPrompt: boolean } {
+  const cleanExplicit = cleanSessionTitle(explicitTitle, { fromModel: false })
+  if (cleanExplicit) return { title: cleanExplicit, titleFromPrompt: false }
+  const derived = promptFallback ? deriveSessionTitle(promptFallback) : ''
+  if (derived) return { title: derived, titleFromPrompt: true }
+  return { titleFromPrompt: false }
+}
 
 /** Recency ceilings guarding against crashed/abandoned external processes without terminal markers (Orca pattern). */
 export const TRANSCRIPT_RUNNING_RECENCY_MS = 5 * 60_000
@@ -699,8 +709,7 @@ function lookupAntigravitySummaryMeta(
     const row = db.prepare(`SELECT ${sel.join(', ')} FROM conversation_summaries WHERE conversation_id = ? LIMIT 1`).get(engineRef)
     if (!row) return undefined
     const cwd = parseWorkspaceUris(row['workspace_uris'])
-    const rawTitle = str(row['title']) ?? str(row['preview'])
-    const title = rawTitle ? clip(rawTitle.replace(/\s+/g, ' ').trim(), 200) : undefined
+    const title = resolveDiscoveredTitle(str(row['title']), str(row['preview'])).title
     const lastAt = parseTimestampMs(row['last_modified_time']) ?? parseTimestampMs(row['last_user_input_time'])
     const status = typeof row['status'] === 'string' ? row['status'] : undefined
     const notFullyIdle = row['not_fully_idle']
@@ -1779,7 +1788,7 @@ function importClaudeTranscriptUncached(file: string, opts: TranscriptImportOpti
   const workingMode = inProgress && yieldedMonitoring && bgTracker.finiteLiveness() === 'monitoring'
     ? ('monitoring' as const)
     : undefined
-  const finalTitle = clip((title ?? firstUser ?? '').replace(/\s+/g, ' ').trim(), 200) || undefined
+  const finalTitle = resolveDiscoveredTitle(title, firstUser).title
   const normCwd = normalizeImportedCwd(cwd)
   const paged = paginateDrafts(finalized, opts, fileTruncated)
   return {
@@ -2307,7 +2316,7 @@ function importCodexRolloutUncached(file: string, opts: TranscriptImportOptions)
   const externalState: ExternalRunState = inProgress
     ? (opts.externalState === 'waiting_user' ? 'waiting_user' : 'running')
     : 'idle'
-  const finalTitle = clip((title ?? firstUser ?? '').replace(/\s+/g, ' ').trim(), 200) || undefined
+  const finalTitle = resolveDiscoveredTitle(title, firstUser).title
   const normCwd = normalizeImportedCwd(cwd)
   const paged = paginateDrafts(finalized, opts, fileTruncated)
   return {
@@ -2781,7 +2790,7 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
   const externalState: ExternalRunState = inProgress
     ? (resolvedState === 'waiting_user' ? 'waiting_user' : 'running')
     : 'idle'
-  const finalTitle = clip(((summaryMeta?.title && summaryMeta.title !== '(untitled)' ? summaryMeta.title : undefined) ?? firstUser ?? '').replace(/\s+/g, ' ').trim(), 200) || undefined
+  const finalTitle = resolveDiscoveredTitle(summaryMeta?.title, firstUser).title
   const normCwd = normalizeImportedCwd(cwd)
   const paged = paginateDrafts(finalized, opts, fileTruncated)
   const effectiveLastAt = Math.max(lastAt ?? 0, summaryMeta?.lastAt ?? 0) || undefined
@@ -2941,7 +2950,7 @@ function importGeminiTranscriptUncached(file: string, opts: TranscriptImportOpti
 
   if (openTurn) emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, lastAt)
   const finalized = finalizeImportedEvents(events, { sessionId: opts.sessionId, streamId, fallbackAt: lastAt })
-  const title = clip((str(raw['title']) ?? firstUser ?? '').replace(/\s+/g, ' ').trim(), 200) || undefined
+  const title = resolveDiscoveredTitle(str(raw['title']), firstUser).title
   const normCwd = normalizeImportedCwd(cwd)
   const paged = paginateDrafts(finalized, opts, false)
   return {
@@ -3188,7 +3197,7 @@ function importSimpleRoleJsonlTranscriptUncached(file: string, opts: TranscriptI
   }
   if (openTurn) emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, lastAt)
   const finalized = finalizeImportedEvents(events, { sessionId: opts.sessionId, streamId, fallbackAt: lastAt })
-  const finalTitle = clip((title ?? firstUser ?? '').replace(/\s+/g, ' ').trim(), 200) || undefined
+  const finalTitle = resolveDiscoveredTitle(title, firstUser).title
   const normCwd = normalizeImportedCwd(cwd)
   const paged = paginateDrafts(finalized, opts, fileTruncated)
   return {
@@ -3519,7 +3528,7 @@ function scanAntigravityAppDataStore(
             // Only emit sessions whose actual conversation DB or transcript lives in this app-data-dir
             // (prevents antigravity-cli synced summary index from duplicating Desktop-only sessions).
             if (!local.hasDb && !local.transcriptFile) continue
-            const rawTitle = str(r['title']) ?? str(r['preview']) ?? '(untitled)'
+            const resolvedTitle = resolveDiscoveredTitle(str(r['title']), str(r['preview']))
             const cwd = parseWorkspaceUris(r['workspace_uris'])
             const dbCreatedAt = parseTimestampMs(r['created_time']) ?? parseTimestampMs(r['created_at']) ?? parseTimestampMs(r['start_time'])
             const dbLastAt = parseTimestampMs(r['last_modified_time']) ?? parseTimestampMs(r['last_user_input_time'])
@@ -3565,7 +3574,8 @@ function scanAntigravityAppDataStore(
               engine: 'antigravity',
               engineRef: id,
               ...(cwd ? { cwd } : {}),
-              title: clip(rawTitle.replace(/\s+/g, ' ').trim(), 200),
+              title: resolvedTitle.title ?? '(untitled)',
+              ...(resolvedTitle.titleFromPrompt ? { titleFromPrompt: true } : {}),
               ...(dbCreatedAt !== undefined ? { createdAt: dbCreatedAt } : {}),
               ...(lastAt !== undefined ? { lastAt } : {}),
               ...(externalState !== undefined ? { externalState } : {}),
@@ -3649,7 +3659,8 @@ function scanAntigravityAppDataStore(
           engine: 'antigravity',
           engineRef: id,
           ...(cwd ? { cwd } : {}),
-          title: clip(firstUser.replace(/\s+/g, ' ').trim(), 200),
+          title: deriveSessionTitle(firstUser) || '(untitled)',
+          titleFromPrompt: true,
           ...(parsedCreatedAt !== undefined ? { createdAt: parsedCreatedAt } : {}),
           lastAt,
           externalState,
@@ -3708,7 +3719,7 @@ function scanOpenCodeLikeStore(opts: {
           const createdAt = parseTimestampMs(r['time_created'])
           const lastAt = parseTimestampMs(r['time_updated']) ?? createdAt
           const cwd = str(r['directory'])
-          const title = clip((str(r['title']) ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200)
+          const title = resolveDiscoveredTitle(str(r['title'])).title ?? '(untitled)'
           byId.set(id, {
             engineRef: id,
             ...(cwd ? { cwd } : {}),
@@ -3760,7 +3771,7 @@ function scanOpenCodeLikeStore(opts: {
           const time = isObj(raw['time']) ? raw['time'] : undefined
           const createdAt = toMs(time?.['created'] ?? raw['createdAt'])
           const lastAt = toMs(time?.['updated'] ?? raw['updatedAt']) ?? Math.round(mtimeMs)
-          const title = clip((str(raw['title']) ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200)
+          const title = resolveDiscoveredTitle(str(raw['title'])).title ?? '(untitled)'
           const cwd = str(raw['directory']) ?? str(raw['cwd'])
           return {
             engineRef: id,
@@ -3973,7 +3984,8 @@ function probeSimpleJsonlFile(
     engine: opts.engine,
     engineRef,
     ...(cwd ? { cwd } : {}),
-    title: clip((title ?? firstUser ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200),
+    title: resolveDiscoveredTitle(title, firstUser).title ?? '(untitled)',
+    ...(resolveDiscoveredTitle(title, firstUser).titleFromPrompt ? { titleFromPrompt: true } : {}),
     ...(createdAt !== undefined ? { createdAt } : {}),
     lastAt: lastAt ?? Math.round(mtimeMs),
     startedBy: 'device',
@@ -4183,7 +4195,8 @@ export function scanNativeAcpStores(homeDir: string, opts: { maxPerAgent?: numbe
           engine: entry.engine,
           engineRef: id,
           ...(meta.cwd ? { cwd: meta.cwd } : {}),
-          title: clip((meta.title ?? meta.firstUser ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200),
+          title: resolveDiscoveredTitle(meta.title, meta.firstUser).title ?? '(untitled)',
+          ...(resolveDiscoveredTitle(meta.title, meta.firstUser).titleFromPrompt ? { titleFromPrompt: true } : {}),
           ...(meta.createdAt !== undefined ? { createdAt: meta.createdAt } : {}),
           lastAt: meta.lastAt ?? Math.round(mtimeMs),
           startedBy: 'device',
@@ -4245,7 +4258,8 @@ export function scanNativeAcpStores(homeDir: string, opts: { maxPerAgent?: numbe
             engine: 'gemini',
             engineRef: id,
             ...(projCwd ? { cwd: projCwd } : {}),
-            title: clip((str(raw['title']) ?? firstUser ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200),
+            title: resolveDiscoveredTitle(str(raw['title']), firstUser).title ?? '(untitled)',
+            ...(resolveDiscoveredTitle(str(raw['title']), firstUser).titleFromPrompt ? { titleFromPrompt: true } : {}),
             ...(createdAt !== undefined ? { createdAt } : {}),
             lastAt,
             startedBy: 'device',
@@ -4333,7 +4347,7 @@ export function scanNativeAcpStores(homeDir: string, opts: { maxPerAgent?: numbe
         engine: 'kimi',
         engineRef: id,
         ...(cwd ? { cwd } : {}),
-        title: clip((title ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200),
+        title: resolveDiscoveredTitle(title).title ?? '(untitled)',
         ...(createdAt !== undefined ? { createdAt } : {}),
         lastAt: lastAt ?? Math.round(cand.mtimeMs),
         startedBy: 'device',
@@ -4480,10 +4494,11 @@ export function scanNativeAcpStores(homeDir: string, opts: { maxPerAgent?: numbe
           if (!isObj(raw)) return null
           const id = str(raw['session_id']) ?? str(raw['sessionId']) ?? str(raw['id']) ?? basename(full, '.json')
           const cwd = str(raw['cwd']) ?? str(raw['working_directory']) ?? str(raw['workspace']) ?? str(raw['directory'])
-          const title = clip(
-            (str(raw['title']) ?? str(raw['name']) ?? str(raw['summary']) ?? str(raw['first_prompt']) ?? '(untitled)').replace(/\s+/g, ' ').trim(),
-            200,
+          const resolved = resolveDiscoveredTitle(
+            str(raw['title']) ?? str(raw['name']) ?? str(raw['summary']),
+            str(raw['first_prompt']),
           )
+          const title = resolved.title ?? '(untitled)'
           const createdAt = parseTimestampMs(raw['created_at'] ?? raw['createdAt'] ?? raw['timestamp'])
           const lastAt = parseTimestampMs(raw['updated_at'] ?? raw['updatedAt'] ?? raw['last_modified']) ?? Math.round(mtimeMs)
           return {
@@ -4566,7 +4581,7 @@ export function scanNativeAcpStores(homeDir: string, opts: { maxPerAgent?: numbe
         const id = str(r['id'])
         if (!id) continue
         const cwd = str(r['cwd']) ?? str(r['working_dir'])
-        const title = clip((str(r['title']) ?? str(r['name']) ?? str(r['description']) ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200)
+        const title = resolveDiscoveredTitle(str(r['title']) ?? str(r['name']), str(r['description'])).title ?? '(untitled)'
         const createdAt = parseTimestampMs(r['created_at'] ?? r['started_at'])
         const lastAt = parseTimestampMs(r['last_activity_at'] ?? r['updated_at']) ?? createdAt
         out.push({
