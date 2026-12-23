@@ -10,8 +10,8 @@
 
 ## 1. 状态行（每次提交前更新）
 
-- **最后更新**：2026-12-20
-- **阶段**：发布 `v0.1.9`（在社区 PR #46 `bcc3655` 复用原 DSH 项目管家基础上，合入 Codex ACP 复合模型/推理强度拆分与错误码保真、会话彻底移出项目且保护历史 `cwd`、`@` 引用全量检索/分组配额/真实 `sessionId` 传递与隐私隔离 3 项修复，全端同步升版至 `0.1.9`）。
+- **最后更新**：2026-12-23
+- **阶段**：`v0.1.10` 修复分支（Issue #48）：修复桌面冷启动漏报已有项目管家导致从 Antigravity/ACP 切回内置 DSH 报 409 `dsh_bot_binding_unavailable`——仅在 `host.mjs` 外发 `runtime-state` 与 `ready` 快照时按注册表精确 ID + `kind='project'` + `status='active'` + 非空 `projectId` 恢复平台标记并用 `brief` 保留职责，不改落盘数据且完整保留 #46 归属校验。
 - **一句话**：功能见 `README.md`；架构与决策见 `docs/backend/architecture.md`；开发联调与发布规范见 `docs/DEV_TESTING_WORKFLOW.md`。
 
 ## 2. 仓库结构
@@ -136,6 +136,7 @@
 
 | 日期 | 提交 | 摘要 |
 |---|---|---|
+| 2026-12-23 | （Issue #48） | 修复桌面冷重启漏报已有项目管家导致切回内置 DSH 报 409（#48）：在 `agents/runtime/bot-host.mjs` 新增纯函数 `normalizeSnapshotBotsForDevice` 与 `buildReadyBotsSnapshot`，并在 `agents/runtime/host.mjs` 的 `runtime-state` 与 `ready` 两条外发快照路径接入；仅对注册表按精确 ID 确认的活跃项目管家（`kind==='project'`、`status==='active'`、非空 `projectId` 且未删除）在快照中恢复 `role='AnywhereAI Bot'` 并以 `brief` 保留职责，绝不修改 DS-Bot 落盘状态、绝不认领同名异 ID/未注册/已删除/停用/非项目 Bot，完整保留 #46 Core 归属校验；补齐 `agents/test/runtime-bot-host.test.ts` 回归测试（`agents` 全量 286/286 绿灯）并通过独立子 Agent 交叉复核。 |
 | 2026-12-20 | （本次） | 发布 `v0.1.9` 升版提交：同步全部 package/lockfile、Android `versionCode=109`/`versionName=0.1.9`、iOS `MARKETING_VERSION=0.1.9`、运行时版本回退值及 `ops/release-notes.md` 至 `0.1.9`（收录社区 PR #46 `bcc3655` by `@DobyChao` 及 BUG 1–3 修复）。 |
 | 2026-12-20 | 05a1901 | 修复 3 项核心体验与协议缺陷（45 文件）：1）**Codex ACP 复合 `model[effort]` 拆分与错误码端到端保真（BUG 1，`packages/protocol/src/errors.ts`、`node/src/{adapters/{acp,acp-dialects,types},node}.ts`、`server/core/src/{chief/errors,hub/hub}.ts`、`web/src/{features/live/errors,i18n/{zh,en}/live,lib/api/protocol}.ts`）**：拆分 Codex ACP `model[effort]` / `reasoning_effort` 配置并端到端保留结构化 `E_MODEL_UNSUPPORTED` / `E_EFFORT_UNSUPPORTED` 错误码与双语文案（新增 `node/test/acp-codex-effort.test.ts`、`server/core/test/model-effort-error-passthrough.test.ts`、`web/test/model-effort-errors.test.ts`）；2）**会话移出项目彻底清空归属且保护历史 `cwd`（BUG 2，`packages/protocol/src/project.ts`、`server/core/src/{projects/{routes,service},store/sessions}.ts`、`web/src/{features/chat/sessionLeaseModel,lib/api/projects,pages/chat/index,i18n/{zh,en}/projects}.ts*`）**：移出项目时统一落盘 `project_id = NULL`、`project_pin = 'detached'`、`no_project = true`，防止 `cwd` 自动回捕且绝不误重置已有历史会话 `cwd`（新增 `server/core/test/session-detach-project.test.ts`、`web/test/session-detach-project.test.ts`）；3）**`@` 引用会话全量非归档搜索、独立配额与结构化真实 `sessionId`（BUG 3，`packages/protocol/src/deliver.ts`、`server/core/src/{hub/{hub,mention-refs},bots/{external,switch},http/server}.ts`、`web/src/features/{chat/{Composer,DraftSession,mentionRefs,useChatRuns,chat-ext.css},live/useLive,orca-chat/projectReceipts}.ts*`、`web/src/i18n/{zh,en}/chat.ts`）**：`@` 提及先全量搜索非归档会话再截断、Agent 与 Session 独立配额互不挤占、端到端携带结构化 `references` 真实 `sessionId` 并加固隐私与项目 Bot 隔离（新增 `packages/protocol/test/mention-refs.test.ts`、`server/core/test/mention-session-refs.test.ts`、`web/test/mention-session-refs.test.ts`）。 |
 | 2026-12-20 | bcc3655 | 合并社区 PR #46（by `@DobyChao`）：从 ACP 切回内置 DSH 项目管家时从切换历史恢复设备级归属并复用原管家实例，拒绝未验证别名、行锁复核会话活跃态、优先按逻辑 `botId` 查找持久化偏好并兼容结构化 `E_CONFLICT(reason='bot_name_taken')` 映射。 |

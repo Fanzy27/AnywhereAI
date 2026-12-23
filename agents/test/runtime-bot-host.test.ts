@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 // @ts-expect-error production runtime is plain ESM
-import { ANYWHERE_MCP_TOOL, BLOCKED_DS_BOT_SKILLS, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, PROJECT_BOT_BRIEF, PROJECT_BOT_ROLE, REPORTER_BOT_NAME, applyBotContractSection, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools, ensureMonitorBot, ensureReporterBot, extractBotDuty, fetchBotOrg, fetchProjectBots, installBlockedSkillsFilter, installBotKickoffInterceptor, installBotRuntimeMessageFilter, installCompactionPromptSanitizer, isAfterUserKickoffMessage, isBotKickoffMessage, isBotProfileUpdateMessage, isLegacyChiefInstructions, isProjectBot, isSilentBotReplyMessage, isSilentNoReplyText, makeCreateBot, normalizeBotNameKey, planBotAgentSync, provisionProjectBot, provisionProjectBotToken, reconcileBotModelRef, reconcileSubordinateBotInstructions, rememberClosedBinding, removeMissingBotAgents, resolveOpenBot, resolveRuntimeModelCatalog, runBotAgentSync, sanitizeRuntimeBridgeText, selectBot, selectMonitorWorkerBot, selectReporterWorkerBot, shouldUseReporterWorker } from '../runtime/bot-host.mjs'
+import { ANYWHERE_MCP_TOOL, BLOCKED_DS_BOT_SKILLS, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, PROJECT_BOT_BRIEF, PROJECT_BOT_ROLE, REPORTER_BOT_NAME, applyBotContractSection, buildCreateBotPayload, buildReadyBotsSnapshot, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools, ensureMonitorBot, ensureReporterBot, extractBotDuty, fetchBotOrg, fetchProjectBots, installBlockedSkillsFilter, installBotKickoffInterceptor, installBotRuntimeMessageFilter, installCompactionPromptSanitizer, isAfterUserKickoffMessage, isBotKickoffMessage, isBotProfileUpdateMessage, isLegacyChiefInstructions, isProjectBot, isSilentBotReplyMessage, isSilentNoReplyText, makeCreateBot, normalizeBotNameKey, normalizeSnapshotBotsForDevice, planBotAgentSync, provisionProjectBot, provisionProjectBotToken, reconcileBotFromRegistry, reconcileBotModelRef, reconcileSubordinateBotInstructions, rememberClosedBinding, removeMissingBotAgents, resolveOpenBot, resolveRuntimeModelCatalog, runBotAgentSync, sanitizeRuntimeBridgeText, selectBot, selectMonitorWorkerBot, selectReporterWorkerBot, shouldUseReporterWorker } from '../runtime/bot-host.mjs'
 // @ts-expect-error production runtime is plain ESM
 import { MONITOR_MCP_TOOL } from '../runtime/monitor-policy.mjs'
 // @ts-expect-error production runtime is plain ESM
@@ -1283,6 +1283,128 @@ test('extractBotDuty, resolveRuntimeModelCatalog, Chief restore in resolveOpenBo
   assert.equal(runSync([{ id: 'bot-a', name: 'A', role: DEFAULT_BOT_ROLE, brief: '实验分析', model: 'deepseek-official/deepseek-v4-pro' }]), true)
   assert.equal(agents[1].role, '实验分析')
   assert.equal(agents[1].model, 'deepseek-v4-pro')
+})
+
+test('issue #48: normalizeSnapshotBotsForDevice and buildReadyBotsSnapshot restore platform marker on confirmed active project keepers without mutating disk state or claiming foreign bots', () => {
+  const regEntry = {
+    id: 'session-keeper',
+    kind: 'project',
+    projectId: 'prj_alpha',
+    status: 'active',
+    name: 'Keeper',
+    role: '项目管家',
+  }
+  const created = {
+    id: regEntry.id,
+    sessionId: 'sess-native-keeper',
+    effort: 'high',
+    ...buildCreateBotPayload({ name: regEntry.name, role: regEntry.role, provider: 'deepseek-official', model: 'deepseek-flash' }),
+  }
+  const { patch } = reconcileBotFromRegistry({ bot: created, regEntry, provider: 'deepseek-official' })
+  const persisted = { ...created, ...patch }
+  assert.equal(created.role, DEFAULT_BOT_ROLE)
+  assert.equal(persisted.role, '项目管家', 'reconcileBotFromRegistry overwrites DS-Bot persisted role with human duty')
+  assert.equal(planBotAgentSync({ agents: [], bots: [persisted] }).add.length, 0, 'raw persisted bot without snapshot normalization is dropped')
+
+  // 1. Both Object-map and Array runtime-state shapes restore DEFAULT_BOT_ROLE + preserve brief without mutating persisted bot
+  const mapSnapshot = normalizeSnapshotBotsForDevice({
+    bots: { [persisted.id]: persisted },
+    registryBots: [regEntry],
+  }) as Record<string, any>
+  assert.equal(persisted.role, '项目管家', 'source DS-Bot object must never be mutated')
+  assert.equal(mapSnapshot[persisted.id].role, DEFAULT_BOT_ROLE)
+  assert.equal(mapSnapshot[persisted.id].brief, '项目管家')
+
+  const arraySnapshot = normalizeSnapshotBotsForDevice({
+    bots: [persisted],
+    registryBots: [regEntry],
+  }) as Array<any>
+  assert.equal(arraySnapshot[0].role, DEFAULT_BOT_ROLE)
+  assert.equal(arraySnapshot[0].brief, '项目管家')
+
+  // 2. Ready snapshot matches desktop cold-start filter (`b.role === DEFAULT_BOT_ROLE`) and strips provider prefix
+  const readyBots = buildReadyBotsSnapshot({
+    bots: { [persisted.id]: persisted },
+    registryBots: [regEntry],
+    provider: 'deepseek-official',
+  })
+  assert.equal(readyBots.length, 1)
+  assert.equal(readyBots[0].id, 'session-keeper')
+  assert.equal(readyBots[0].role, DEFAULT_BOT_ROLE)
+  assert.equal(readyBots[0].brief, '项目管家')
+  assert.equal(readyBots[0].model, 'deepseek-flash')
+  assert.equal(readyBots[0].sessionId, 'sess-native-keeper')
+
+  // 3. Cold-start declaration followed by repeated runtime-state syncs never duplicate or flap
+  const agents: any[] = [{ id: 'dsh', name: 'Anywhere', kind: 'super' }]
+  for (const b of readyBots) {
+    if (!b?.id || b.name === 'Chief' || b.role !== DEFAULT_BOT_ROLE) continue
+    agents.push({ id: b.id, name: b.name, kind: 'server-bot', role: b.brief, model: b.model })
+  }
+  assert.equal(agents.filter(a => a.id === 'session-keeper').length, 1)
+  const normalizeModel = (m?: string) => (m?.startsWith('deepseek-official/') ? m.slice('deepseek-official/'.length) : m)
+  const changedAfterBoot = runBotAgentSync({
+    agents,
+    bots: mapSnapshot,
+    normalizeModel,
+    addAgent: (spec: any) => ({ id: spec.id, name: spec.name, kind: 'server-bot', role: spec.role, model: normalizeModel(spec.model) }),
+    updateAgent: (agent: any, change: any) => {
+      agent.name = change.name
+      if (change.role !== undefined) agent.role = change.role
+      if (change.model !== undefined) agent.model = change.model
+    },
+  })
+  assert.equal(changedAfterBoot, false, 'repeated runtime-state sync after ready cold start must be idempotent')
+  assert.equal(agents.filter(a => a.id === 'session-keeper').length, 1)
+
+  // 4. Fail-closed boundaries: same-name/different-ID, unregistered, deleted, disabled, empty projectId, non-project kinds, and Chief must NOT be claimed
+  const negativeBots = [
+    { id: 'orphan-same-name', name: 'Keeper', role: '项目管家' },
+    { id: 'unregistered-ui-bot', name: 'DS UI Bot', role: 'Device Agent' },
+    { id: 'proj-deleted-reg', name: 'Deleted Keeper', role: '项目管家' },
+    { id: 'proj-deleted-local', name: 'Local Deleted Keeper', role: '项目管家' },
+    { id: 'proj-disabled', name: 'Disabled Keeper', role: '项目管家' },
+    { id: 'proj-no-project-id', name: 'Blank ProjectId Keeper', role: '项目管家' },
+    { id: 'custom-bot-1', name: 'Custom Bot', role: '文献综述' },
+    { id: 'monitor-bot-1', name: 'Monitor Bot', role: '信息源整理' },
+    { id: 'reporter-bot-1', name: 'Reporter Bot', role: '定期简报' },
+    { id: 'external-bot-1', name: 'External Bot', role: '外部代理' },
+    { id: 'chief-shadow', name: 'Chief', role: '总管' },
+  ]
+  const negativeRegistry = [
+    regEntry,
+    { id: 'proj-deleted-reg', kind: 'project', projectId: 'prj_del', status: 'deleted', name: 'Deleted Keeper', role: '项目管家' },
+    { id: 'proj-deleted-local', kind: 'project', projectId: 'prj_ldel', status: 'active', name: 'Local Deleted Keeper', role: '项目管家' },
+    { id: 'proj-disabled', kind: 'project', projectId: 'prj_dis', status: 'disabled', name: 'Disabled Keeper', role: '项目管家' },
+    { id: 'proj-no-project-id', kind: 'project', projectId: '   ', status: 'active', name: 'Blank ProjectId Keeper', role: '项目管家' },
+    { id: 'custom-bot-1', kind: 'custom', projectId: 'prj_fake', status: 'active', name: 'Custom Bot', role: '文献综述' },
+    { id: 'monitor-bot-1', kind: 'monitor', projectId: 'prj_fake', status: 'active', name: 'Monitor Bot', role: '信息源整理' },
+    { id: 'reporter-bot-1', kind: 'reporter', projectId: 'prj_fake', status: 'active', name: 'Reporter Bot', role: '定期简报' },
+    { id: 'external-bot-1', kind: 'external', projectId: 'prj_fake', status: 'active', name: 'External Bot', role: '外部代理' },
+    { id: 'chief-shadow', kind: 'project', projectId: 'prj_chief', status: 'active', name: 'Chief', role: '总管' },
+  ]
+  const negOut = normalizeSnapshotBotsForDevice({
+    bots: negativeBots,
+    registryBots: negativeRegistry,
+    deletedBotIds: new Set(['proj-deleted-local']),
+  }) as Array<any>
+  assert.equal(planBotAgentSync({ agents: [], bots: negOut }).add.length, 0, 'none of the negative/foreign bots may be claimed as platform agents')
+  for (let i = 0; i < negativeBots.length; i++) {
+    assert.notEqual(negOut[i].role, DEFAULT_BOT_ROLE, `bot ${negativeBots[i]!.id} must not receive DEFAULT_BOT_ROLE`)
+  }
+
+  // 5. Sentinel brief does not leak when project-bot has no custom duty
+  const sentinelCleaned = normalizeSnapshotBotsForDevice({
+    bots: [{ id: 'proj-sentinel', name: 'SentinelKeeper', role: PROJECT_BOT_ROLE, brief: DEFAULT_BOT_ROLE }],
+    registryBots: [{ id: 'proj-sentinel', kind: 'project', projectId: 'prj_s', status: 'active', name: 'SentinelKeeper', role: null }],
+  }) as Array<any>
+  assert.equal(sentinelCleaned[0].role, DEFAULT_BOT_ROLE)
+  assert.equal(sentinelCleaned[0].brief, undefined)
+
+  // 6. host.mjs wires both runtime-state and ready snapshot paths through the shared helpers
+  const hostSrc = readFileSync(new URL('../runtime/host.mjs', import.meta.url), 'utf8')
+  assert.ok(hostSrc.includes('normalizeSnapshotBotsForDevice({bots:state.bots,registryBots:regBots,deletedBotIds})'), 'host.mjs must normalize runtime-state bots')
+  assert.ok(hostSrc.includes('buildReadyBotsSnapshot({bots:initialState?.bots,registryBots:botRegistrySnapshot?.bots,deletedBotIds,provider})'), 'host.mjs must normalize ready bots')
 })
 
 

@@ -736,6 +736,74 @@ export function makeCreateBot({
 }
 
 /**
+ * Restore the platform marker (`role: DEFAULT_BOT_ROLE`, preserving duty in `brief`) strictly on outbound
+ * device snapshots (`runtime-state` / `ready`) for DS-Bot entries whose exact `id` is confirmed in Core's
+ * Bot Registry as an active project keeper (`kind === 'project'`, `status === 'active'`, non-empty `projectId`).
+ *
+ * Why: `reconcileBotFromRegistry` writes the human-readable duty into DS-Bot's `role` field (DS-Bot persists
+ * `role`, not `brief`), which would otherwise cause cold-start filtering (`bot.role !== DEFAULT_BOT_ROLE`) to
+ * omit existing project keepers from `node_hello.agents` after restart. Never mutates persisted DS-Bot data
+ * and never claims unregistered, same-name/different-id, deleted, disabled, or non-project bots.
+ */
+export function normalizeSnapshotBotsForDevice({ bots, registryBots, deletedBotIds, chiefName = CHIEF_BOT_NAME } = {}) {
+  if (!bots || typeof bots !== 'object') return bots
+  const deletedSet = deletedBotIds instanceof Set
+    ? deletedBotIds
+    : new Set(Array.isArray(deletedBotIds) ? deletedBotIds : [])
+  const confirmedProjectById = new Map()
+  if (Array.isArray(registryBots)) {
+    for (const entry of registryBots) {
+      if (!entry || typeof entry !== 'object') continue
+      const id = typeof entry.id === 'string' ? entry.id : ''
+      if (id === '' || deletedSet.has(id)) continue
+      if (entry.kind !== 'project' || entry.status !== 'active') continue
+      if (typeof entry.projectId !== 'string' || entry.projectId.trim() === '') continue
+      confirmedProjectById.set(id, entry)
+    }
+  }
+  const normalizeOne = (bot) => {
+    if (!bot || typeof bot !== 'object') return bot
+    const id = typeof bot.id === 'string' ? bot.id : ''
+    if (id === '' || bot.name === chiefName || deletedSet.has(id)) return bot
+    if (bot.role === DEFAULT_BOT_ROLE) return bot
+    const regEntry = confirmedProjectById.get(id)
+    if (!regEntry) return bot
+    const regRole = typeof regEntry.role === 'string' ? regEntry.role.trim() : ''
+    const fallbackDuty = regRole !== '' && regRole !== DEFAULT_BOT_ROLE && regRole !== PROJECT_BOT_ROLE ? regRole : undefined
+    const duty = extractBotDuty(bot) ?? fallbackDuty
+    if (duty !== undefined) return { ...bot, role: DEFAULT_BOT_ROLE, brief: duty }
+    const trimmedBrief = typeof bot.brief === 'string' ? bot.brief.trim() : ''
+    if (typeof bot.brief === 'string' && (trimmedBrief === '' || trimmedBrief === DEFAULT_BOT_ROLE || trimmedBrief === PROJECT_BOT_ROLE)) {
+      const { brief: _sentinel, ...rest } = bot
+      return { ...rest, role: DEFAULT_BOT_ROLE }
+    }
+    return { ...bot, role: DEFAULT_BOT_ROLE }
+  }
+  if (Array.isArray(bots)) return bots.map(normalizeOne)
+  return Object.fromEntries(Object.entries(bots).map(([k, v]) => [k, normalizeOne(v)]))
+}
+
+/**
+ * Project DS-Bot state into the `ready` handshake's `bots` array, sharing the exact same confirmed
+ * project-keeper marker restoration as `runtime-state` so desktop/device cold starts see every active keeper.
+ */
+export function buildReadyBotsSnapshot({ bots, registryBots, deletedBotIds, provider, chiefName = CHIEF_BOT_NAME } = {}) {
+  const normalized = normalizeSnapshotBotsForDevice({ bots, registryBots, deletedBotIds, chiefName })
+  return botList(normalized).map((b) => {
+    const duty = extractBotDuty(b)
+    return {
+      id: b.id,
+      name: b.name,
+      role: b.role,
+      ...(duty !== undefined ? { brief: duty } : {}),
+      model: bareModel(provider, b.model),
+      effort: b.effort,
+      sessionId: b.sessionId,
+    }
+  })
+}
+
+/**
  * Which `server-bot` agents the DS-Bot Bot list is missing, and which known ones were renamed or had their
  * duty/model updated. The Chief is already declared by the host, so it is never duplicated here.
  */
