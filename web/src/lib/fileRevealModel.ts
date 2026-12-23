@@ -27,6 +27,16 @@ export interface RevealCapability {
 }
 
 export const ASCII_CONTROL_RE = /[\u0000-\u001f\u007f]/
+export const UNC_OR_DEVICE_PREFIX_RE = /^[\\/]{2}/
+
+/** True when a path is empty, contains control characters, UNC/device prefixes, or `..` traversal segments. */
+export function isUnsafeRevealPath(rawPath: string): boolean {
+  const trimmed = rawPath.trim()
+  if (!trimmed || trimmed.length > 4096 || ASCII_CONTROL_RE.test(trimmed)) return true
+  if (UNC_OR_DEVICE_PREFIX_RE.test(trimmed)) return true
+  if (trimmed.split(/[\\/]+/).includes('..')) return true
+  return false
+}
 
 /** Normalize any platform string (`macos`, `darwin`, `windows`, `win32`, `linux`) to a desktop OS token. */
 export function normalizeDesktopRevealOs(raw: string | undefined | null): DesktopRevealOs | null {
@@ -78,10 +88,10 @@ export function isLoopbackLocation(rawUrl?: string | null): boolean {
   }
 }
 
-/** Resolve a possibly relative path (e.g. from Git diff) against a base directory without introducing `..` traversal. */
+/** Resolve a possibly relative path (e.g. from Git diff) against a base directory without introducing `..` traversal or UNC prefixes. */
 export function resolveRevealTargetPath(rawPath: string, baseDir?: string | null): string {
   const trimmed = rawPath.trim()
-  if (!trimmed || ASCII_CONTROL_RE.test(trimmed)) return ''
+  if (!trimmed || isUnsafeRevealPath(trimmed)) return ''
   const isAbs =
     trimmed.startsWith('/')
     || trimmed === '~'
@@ -91,6 +101,7 @@ export function resolveRevealTargetPath(rawPath: string, baseDir?: string | null
   if (isAbs) return trimmed
   const cleanBase = (baseDir ?? '').trim()
   if (!cleanBase || cleanBase === '.') return trimmed
+  if (isUnsafeRevealPath(cleanBase)) return ''
   const useWinSep = /^[A-Za-z]:[\\/]/.test(cleanBase) || (cleanBase.includes('\\') && !cleanBase.includes('/'))
   const sep = useWinSep ? '\\' : '/'
   const baseTrimmed = cleanBase.replace(/[\\/]+$/, '')

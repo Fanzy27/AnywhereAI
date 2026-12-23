@@ -28,6 +28,7 @@ import {
   ListCollapse,
   ListFilter,
   Loader2,
+  MoreHorizontal,
   PackageCheck,
   PanelRight,
   Search,
@@ -543,9 +544,61 @@ export function OrcaFilePreviewPane({
     sessionId,
     attachmentOnly: Boolean(file.attachmentId && !effectiveDeviceId),
   })
+  const [pillMenu, setPillMenu] = useState<FileContextMenuState | null>(null)
   const handleRevealCurrent = useCallback(() => {
     void fileReveal.reveal(file.path)
   }, [fileReveal, file.path])
+
+  const openPillMenu = useCallback((item: OpenFile, x: number, y: number) => {
+    const itemKey = openFileKey(item)
+    const itemDevId = item.deviceId ?? sessionDeviceId
+    const attachmentOnly = Boolean(item.attachmentId && !itemDevId)
+    const itemReveal = fileReveal.capabilityFor({ deviceId: itemDevId, attachmentOnly })
+    setPillMenu({
+      x,
+      y,
+      items: [
+        ...(!attachmentOnly
+          ? [
+              {
+                id: 'copy-path',
+                label: t('wb.reveal.copyAbsolutePath'),
+                icon: <Copy size={13} />,
+                onSelect: () => { void fileReveal.copyPath(item.path) },
+              },
+              {
+                id: 'reveal',
+                label: itemReveal.label,
+                hint: itemReveal.hint,
+                disabled: !itemReveal.canRevealNative,
+                icon: <FolderOpen size={13} />,
+                onSelect: () => { void fileReveal.reveal(item.path, { deviceId: itemDevId, attachmentOnly }) },
+              },
+            ]
+          : []),
+        {
+          id: 'close-tab',
+          label: t('wb.ws.tabMenu.close'),
+          icon: <X size={13} />,
+          separatorBefore: !attachmentOnly,
+          onSelect: () => store.closeFile(itemKey),
+        },
+        {
+          id: 'close-others',
+          label: t('wb.ws.tabMenu.closeOthers'),
+          disabled: store.files.length <= 1,
+          icon: <X size={13} />,
+          onSelect: () => {
+            for (const other of store.files) {
+              const ok = openFileKey(other)
+              if (ok !== itemKey) store.closeFile(ok)
+            }
+            store.setActiveFile(itemKey)
+          },
+        },
+      ],
+    })
+  }, [fileReveal, sessionDeviceId, store, t])
 
   return (
     <div className="cx-file-view orca-fe-preview" data-path={file.path} data-device={file.deviceId || undefined} data-source={file.source}>
@@ -570,7 +623,15 @@ export function OrcaFilePreviewPane({
             const name = item.title?.trim() || baseName(item.path)
             const tip = item.deviceName ? `${item.deviceName} · ${item.path}` : item.path
             return (
-              <span key={itemKey} className={cx('orca-fe-pill', active && 'is-active')}>
+              <span
+                key={itemKey}
+                className={cx('orca-fe-pill', active && 'is-active')}
+                onContextMenu={(ev) => {
+                  ev.preventDefault()
+                  ev.stopPropagation()
+                  openPillMenu(item, ev.clientX, ev.clientY)
+                }}
+              >
                 <button
                   type="button"
                   role="tab"
@@ -638,6 +699,19 @@ export function OrcaFilePreviewPane({
             onClick={() => { void ctrl.handleDownload() }}
           >
             {ctrl.downloadState.busy ? <Loader2 size={13} className="cx-spin" aria-hidden /> : <Download size={13} aria-hidden />}
+          </button>
+          <button
+            type="button"
+            className="orca-icon-btn"
+            data-testid="files-preview-more-btn"
+            aria-label={t('wb.ws.tabMenu.moreActions')}
+            title={t('wb.ws.tabMenu.moreActions')}
+            onClick={(ev) => {
+              const rect = ev.currentTarget.getBoundingClientRect()
+              openPillMenu(file, rect.right - 200, rect.bottom + 4)
+            }}
+          >
+            <MoreHorizontal size={13} aria-hidden />
           </button>
         </div>
       </div>
@@ -711,6 +785,7 @@ export function OrcaFilePreviewPane({
             />
           )}
       </div>
+      <FileContextMenu menu={pillMenu} onClose={() => setPillMenu(null)} />
     </div>
   )
 }
@@ -734,6 +809,7 @@ export interface FilesTabProps {
   onToggleTree?: (open?: boolean) => void
   onOpenFile?: (req: FileOpenRequest, opts?: { newTab?: boolean }) => void
   onOpenPresented?: (keyOrPath: string, opts?: { newTab?: boolean }) => void
+  onOpenTabActions?: (anchorRect: DOMRect) => void
 }
 
 export function FilesTab({
@@ -754,6 +830,7 @@ export function FilesTab({
   onToggleTree,
   onOpenFile,
   onOpenPresented,
+  onOpenTabActions,
 }: FilesTabProps) {
   const t = useT()
   const initialExplorer = useMemo(() => readSessionInspectorUi(store.cacheKey).explorer, [store.cacheKey])
@@ -1139,6 +1216,12 @@ export function FilesTab({
       items: isDir
         ? [
             {
+              id: 'copy-path',
+              label: t('wb.reveal.copyAbsolutePath'),
+              icon: <Copy size={13} />,
+              onSelect: () => { void fileRevealRef.current.copyPath(row.path) },
+            },
+            {
               id: 'toggle-dir',
               label: t('wb.reveal.openDir'),
               icon: <FolderOpen size={13} />,
@@ -1159,14 +1242,14 @@ export function FilesTab({
               separatorBefore: true,
               onSelect: () => { void fileRevealRef.current.reveal(row.path) },
             },
+          ]
+        : [
             {
               id: 'copy-path',
-              label: t('wb.reveal.fallbackCopy'),
+              label: t('wb.reveal.copyAbsolutePath'),
               icon: <Copy size={13} />,
               onSelect: () => { void fileRevealRef.current.copyPath(row.path) },
             },
-          ]
-        : [
             {
               id: 'open',
               label: t('wb.reveal.openFile'),
@@ -1188,12 +1271,6 @@ export function FilesTab({
               separatorBefore: true,
               onSelect: () => { void fileRevealRef.current.reveal(row.path) },
             },
-            {
-              id: 'copy-path',
-              label: t('wb.reveal.fallbackCopy'),
-              icon: <Copy size={13} />,
-              onSelect: () => { void fileRevealRef.current.copyPath(row.path) },
-            },
           ],
     })
   }, [t, handleToggleDir, jumpToRoot])
@@ -1214,6 +1291,12 @@ export function FilesTab({
       items: isDir
         ? [
             {
+              id: 'copy-path',
+              label: t('wb.reveal.copyAbsolutePath'),
+              icon: <Copy size={13} />,
+              onSelect: () => { void fileRevealRef.current.copyPath(item.path) },
+            },
+            {
               id: 'set-root',
               label: t('wb.reveal.setAsRoot'),
               icon: <FolderSearch size={13} />,
@@ -1228,14 +1311,16 @@ export function FilesTab({
               separatorBefore: true,
               onSelect: () => { void fileRevealRef.current.reveal(item.path, override) },
             },
-            {
-              id: 'copy-path',
-              label: t('wb.reveal.fallbackCopy'),
-              icon: <Copy size={13} />,
-              onSelect: () => { void fileRevealRef.current.copyPath(item.path) },
-            },
           ]
         : [
+            ...(!(item.attachmentId && !item.deviceId)
+              ? [{
+                  id: 'copy-path',
+                  label: t('wb.reveal.copyAbsolutePath'),
+                  icon: <Copy size={13} />,
+                  onSelect: () => { void fileRevealRef.current.copyPath(item.path) },
+                }]
+              : []),
             {
               id: 'open',
               label: t('wb.reveal.openFile'),
@@ -1272,12 +1357,6 @@ export function FilesTab({
               icon: <FolderOpen size={13} />,
               separatorBefore: true,
               onSelect: () => { void fileRevealRef.current.reveal(item.path, override) },
-            },
-            {
-              id: 'copy-path',
-              label: t('wb.reveal.fallbackCopy'),
-              icon: <Copy size={13} />,
-              onSelect: () => { void fileRevealRef.current.copyPath(item.path) },
             },
           ],
     })
@@ -1799,6 +1878,18 @@ export function FilesTab({
               >
                 {ctrl.downloadState.busy ? <Loader2 size={13} className="cx-spin" aria-hidden /> : <Download size={13} aria-hidden />}
               </button>
+              {onOpenTabActions && (
+                <button
+                  type="button"
+                  className="orca-icon-btn"
+                  data-testid="files-preview-more-btn"
+                  aria-label={t('wb.ws.tabMenu.moreActions')}
+                  title={t('wb.ws.tabMenu.moreActions')}
+                  onClick={(ev) => onOpenTabActions(ev.currentTarget.getBoundingClientRect())}
+                >
+                  <MoreHorizontal size={13} aria-hidden />
+                </button>
+              )}
             </>
           )}
 

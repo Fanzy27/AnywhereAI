@@ -6,6 +6,7 @@
  * `src/shared/file-links/explicit-file-link-target.ts`, and
  * `src/renderer/src/components/native-chat/links/actions/native-chat-file-link.ts`.
  */
+import type { MouseEvent as ReactMouseEvent } from 'react'
 import type { MarkdownFileMentions } from '@deepseek-ai/dsh-client-ui-primitives'
 
 const KNOWN_FILE_EXTS = new Set([
@@ -297,9 +298,9 @@ export function resolveChatFilePath(
 }
 
 /** Parse an inline-code token if it clearly names a workspace/session file (never matches arbitrary code expressions). */
-function parseInlineCodeFileToken(
+export function parseInlineCodeFileToken(
   token: string,
-  knownPaths: readonly string[],
+  knownPaths: readonly string[] = [],
 ): ParsedFileRef | undefined {
   const trimmed = token.trim()
   if (!trimmed || trimmed.length > 260) return undefined
@@ -355,25 +356,104 @@ function parseInlineCodeFileToken(
   return undefined
 }
 
-/** Build a `MarkdownText` `fileMentions` resolver so inline-code file references also open in the sidebar on click. */
+/**
+ * Extract all file references (Markdown links, `<file://...>` autolinks, and inline-code file mentions)
+ * outside fenced code blocks in an assistant message.
+ */
+export function extractMarkdownFileRefs(
+  text: string,
+  knownPaths: readonly string[] = [],
+): ParsedFileRef[] {
+  if (!text) return []
+  const out: ParsedFileRef[] = []
+  const seen = new Set<string>()
+  const push = (ref: ParsedFileRef | undefined) => {
+    if (!ref || !ref.path) return
+    const p = ref.path.trim()
+    if (!p || p.endsWith('/') || p.endsWith('\\')) return
+    // Exclude internal wikilink / doc / worker / session / plugin schemes.
+    if (/^(?:doc|worker|session|paper|worktree|mailto|tel|javascript|data|blob|https?):/i.test(p)) return
+    if (p.startsWith('#/')) return
+    if (!seen.has(p)) {
+      seen.add(p)
+      out.push(ref.line !== undefined ? { path: p, line: ref.line } : { path: p })
+    }
+  }
+
+  const fenceParts = text.split(/(```[\s\S]*?```|~~~[\s\S]*?~~~)/g)
+  for (let i = 0; i < fenceParts.length; i++) {
+    if (i % 2 === 1) continue
+    const part = fenceParts[i]!
+    const inlineParts = part.split(/(`[^`\n]+`)/g)
+    for (let j = 0; j < inlineParts.length; j++) {
+      const seg = inlineParts[j]!
+      if (j % 2 === 1) {
+        const inner = seg.slice(1, -1)
+        push(parseInlineCodeFileToken(inner, knownPaths))
+        continue
+      }
+      // Collect autolinks `<file:///...>` and Markdown links `[label](dest)` in exact appearance order.
+      const hits: Array<{ index: number; ref: ParsedFileRef }> = []
+      for (const m of seg.matchAll(/<(file:\/\/[^>\s]+)>/gi)) {
+        const parsed = parseFileUri(m[1]!)
+        if (parsed) hits.push({ index: m.index ?? 0, ref: parsed })
+      }
+      for (const m of seg.matchAll(/(!?\[(?:[^\]\\]|\\.)*\])\((<[^>\n]+>|[^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'))?\)/g)) {
+        const labelPart = m[1]!
+        if (labelPart.startsWith('!')) continue
+        const rawDest = m[2]!
+        const unwrapped = rawDest.startsWith('<') && rawDest.endsWith('>') ? rawDest.slice(1, -1) : rawDest
+        const parsed = parseFileHrefFallback(unwrapped)
+        if (parsed) {
+          const p = parsed.path
+          const base = p.split(/[\\/]/).pop() ?? p
+          const dot = base.lastIndexOf('.')
+          const ext = dot > 0 ? base.slice(dot).toLowerCase() : ''
+          const hasPathSep = p.includes('/') || p.includes('\\')
+          if (hasPathSep || KNOWN_FILE_EXTS.has(ext) || KNOWN_BARE_FILES.test(base)) {
+            hits.push({ index: m.index ?? 0, ref: parsed })
+          }
+        }
+      }
+      hits.sort((a, b) => a.index - b.index)
+      for (const h of hits) push(h.ref)
+    }
+  }
+  return out
+}
+
+/** Build a `MarkdownText` `fileMentions` resolver so inline-code file references also open in the sidebar on click and support right-click menus. */
 export function createChatFileMentions(
   opts: {
     cwd?: string
     knownPaths: readonly string[]
     onOpenFile: (req: { path: string; line?: number }) => void
+    onContextMenuFile?: (req: { path: string; line?: number }, ev: ReactMouseEvent<HTMLElement>) => void
   },
 ): MarkdownFileMentions {
-  const { cwd, knownPaths, onOpenFile } = opts
+  const { cwd, knownPaths, onOpenFile, onContextMenuFile } = opts
   return {
     resolve(value: string) {
       const parsed = parseInlineCodeFileToken(value, knownPaths)
       if (!parsed) return undefined
       const resolved = resolveChatFilePath(parsed.path, { cwd, knownPaths })
       const line = parsed.line ?? resolved.line
+      const req = { path: resolved.path, ...(line !== undefined ? { line } : {}) }
       return {
         title: line !== undefined ? `${resolved.path}:${String(line)}` : resolved.path,
         label: resolved.path,
-        open: () => onOpenFile({ path: resolved.path, ...(line !== undefined ? { line } : {}) }),
+        open: () => onOpenFile(req),
+        ...(onContextMenuFile
+          ? {
+              contextMenuProps: {
+                onContextMenu: (ev: ReactMouseEvent<HTMLElement>) => {
+                  ev.preventDefault()
+                  ev.stopPropagation()
+                  onContextMenuFile(req, ev)
+                },
+              },
+            }
+          : {}),
       }
     },
   }

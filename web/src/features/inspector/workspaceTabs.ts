@@ -376,6 +376,14 @@ export function closeWorkspaceTab(state: WorkspaceTabsState, id: string): Worksp
   return { ...state, tabs: remaining, activeId }
 }
 
+/** Close every workspace tab except `keepId`, activating `keepId`. No-op if not found or already the sole tab. */
+export function closeOtherWorkspaceTabs(state: WorkspaceTabsState, keepId: string): WorkspaceTabsState {
+  if (state.tabs.length <= 1) return state
+  const kept = state.tabs.find((t) => t.id === keepId)
+  if (!kept) return state
+  return { ...state, tabs: [kept], activeId: kept.id }
+}
+
 /** Convert an existing tab (typically a `launcher` tab) into a concrete tool view in place. */
 export function convertTabTo(
   state: WorkspaceTabsState,
@@ -532,7 +540,7 @@ export function setFileTabTreeOpen(state: WorkspaceTabsState, tabId: string, ope
 export function openFileWorkspaceTab(
   state: WorkspaceTabsState,
   entry: { fileKey: string; path: string; title?: string },
-  opts: { inCurrentTab?: boolean; reuseExisting?: boolean } = {},
+  opts: { inCurrentTab?: boolean; reuseExisting?: boolean; forceNewTab?: boolean } = {},
 ): WorkspaceTabMutation {
   const fileEntry: FileHistoryEntry = {
     view: 'file',
@@ -541,33 +549,35 @@ export function openFileWorkspaceTab(
     ...(entry.title ? { title: entry.title } : {}),
   }
 
-  // 1. In-tab navigation (e.g. clicking a file inside the Files Hub or Directory Tree).
-  if (opts.inCurrentTab) {
-    const active = state.tabs.find((t) => t.id === state.activeId)
-    if (active?.kind === 'files') {
-      return { state: pushFileTabEntry(state, active.id, fileEntry), createdId: active.id }
+  const active = state.tabs.find((t) => t.id === state.activeId)
+
+  if (!opts.forceNewTab) {
+    // 1. In-tab navigation (e.g. clicking a file inside the Files Hub or Directory Tree).
+    if (opts.inCurrentTab) {
+      if (active?.kind === 'files') {
+        return { state: pushFileTabEntry(state, active.id, fileEntry), createdId: active.id }
+      }
+      if (active?.kind === 'launcher') {
+        return convertTabTo(state, active.id, '', { kind: 'files', entry: fileEntry })
+      }
     }
+
+    // 2. Reuse an already-open tab currently displaying this exact file.
+    if (opts.reuseExisting !== false) {
+      const existing = state.tabs.find((t) => {
+        if (t.kind !== 'files') return false
+        const cur = currentFileEntry(t)
+        return cur.view === 'file' && cur.fileKey === entry.fileKey
+      })
+      if (existing) {
+        return { state: selectWorkspaceTab(state, existing.id), createdId: existing.id }
+      }
+    }
+
+    // 3. Reuse active empty `launcher` tab cleanly.
     if (active?.kind === 'launcher') {
       return convertTabTo(state, active.id, '', { kind: 'files', entry: fileEntry })
     }
-  }
-
-  // 2. Reuse an already-open tab currently displaying this exact file.
-  if (opts.reuseExisting !== false) {
-    const existing = state.tabs.find((t) => {
-      if (t.kind !== 'files') return false
-      const cur = currentFileEntry(t)
-      return cur.view === 'file' && cur.fileKey === entry.fileKey
-    })
-    if (existing) {
-      return { state: selectWorkspaceTab(state, existing.id), createdId: existing.id }
-    }
-  }
-
-  // 3. Reuse active empty `launcher` tab cleanly.
-  const active = state.tabs.find((t) => t.id === state.activeId)
-  if (active?.kind === 'launcher') {
-    return convertTabTo(state, active.id, '', { kind: 'files', entry: fileEntry })
   }
 
   // 4. Open a fresh top-level `files` tab positioned on the requested file (with Hub behind it for `←`).

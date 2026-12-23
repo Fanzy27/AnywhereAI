@@ -7,12 +7,14 @@ import { isApiError } from './api/client'
 import { copyText } from './clipboard'
 import { useT } from './i18n'
 import { kind as runtimeKind } from './native'
-import { useOptionalStoreBox } from './store'
+import * as storeModule from './store'
 import { errText } from '../features/live/errors'
 import {
   ASCII_CONTROL_RE,
+  UNC_OR_DEVICE_PREFIX_RE,
   evaluateRevealCapability,
   isLoopbackLocation,
+  isUnsafeRevealPath,
   normalizeDesktopRevealOs,
   resolveRevealOsPlatform,
   resolveRevealTargetPath,
@@ -25,8 +27,10 @@ import {
 } from './fileRevealModel'
 
 export {
+  UNC_OR_DEVICE_PREFIX_RE,
   evaluateRevealCapability,
   isLoopbackLocation,
+  isUnsafeRevealPath,
   normalizeDesktopRevealOs,
   resolveRevealOsPlatform,
   resolveRevealTargetPath,
@@ -119,6 +123,10 @@ export async function executeFileReveal(opts: {
     return { ok: true, mode: 'copied', path: resolved, reason: opts.capability.reason ?? 'unsupported' }
   }
 
+  if (isUnsafeRevealPath(resolved)) {
+    return { ok: false, code: 'E_VALIDATION', message: 'Unsafe file path' }
+  }
+
   if (opts.capability.mode === 'electron-local') {
     const bridge = typeof window !== 'undefined' ? window.aaFileReveal : undefined
     if (!bridge?.reveal) {
@@ -190,7 +198,8 @@ export function useFileReveal(opts: {
   attachmentOnly?: boolean
 } = {}) {
   const t = useT()
-  const storeBox = useOptionalStoreBox()
+  const useOptionalBox = (storeModule as { useOptionalStoreBox?: typeof storeModule.useOptionalStoreBox }).useOptionalStoreBox
+  const storeBox = useOptionalBox ? useOptionalBox() : null
   const [hub, setHubState] = useState<HubConfig | null>(() => getHub())
   const [devices, setDevices] = useState(() => (storeBox ? storeBox.get().devices : []))
   const [localDeviceId, setLocalDeviceId] = useState<string | null>(null)
@@ -304,11 +313,12 @@ export function useFileReveal(opts: {
     return res
   }, [opts.deviceId, opts.sessionId, opts.baseDir, computeCapability, capability, notifyToast, t])
 
-  const copyPath = useCallback(async (targetPath: string, baseDir?: string | null) => {
+  const copyPath = useCallback(async (targetPath: string, baseDir?: string | null): Promise<boolean> => {
     const resolved = resolveRevealTargetPath(targetPath, baseDir !== undefined ? baseDir : opts.baseDir)
-    if (!resolved) return
-    await copyText(resolved)
-    notifyToast(t('wb.reveal.copied'))
+    if (!resolved) return false
+    const ok = await copyText(resolved)
+    notifyToast(t(ok ? 'wb.reveal.copied' : 'sources.copyFailed'), ok ? undefined : { tone: 'danger' })
+    return ok
   }, [opts.baseDir, notifyToast, t])
 
   return {

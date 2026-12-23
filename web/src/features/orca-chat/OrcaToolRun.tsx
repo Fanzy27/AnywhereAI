@@ -37,6 +37,7 @@ import { TurnDiffRollup } from '../chat/TurnDiffRollup'
 import { extractAcceptanceRef, extractDispatchedSessionRef } from '../chat/wikilinks'
 import { Rich } from './OrcaRichText'
 import { ProjectReceiptRow, ProjectTranscriptContext, parseProjectToolReceipt } from './projectReceipts'
+import { TranscriptFileMenuContext } from './transcriptFileMenu'
 
 /** threadId -> display name of that sub-agent (derived from the folded agent groups), so a `collab.wait` row can name them. */
 export const SubagentNames = createContext<ReadonlyMap<string, string>>(new Map())
@@ -243,6 +244,7 @@ export function ToolDetails({ n, onOpenFile, onOpenSubagent }: { n: ToolNode } &
   const labels = useToolLabels()
   const subNames = useContext(SubagentNames)
   const subToolLinks = useContext(SubagentToolLinks)
+  const onFileContextMenu = useContext(TranscriptFileMenuContext)
   const filePaths = useMemo(() => toolFilePaths(n.input, n.locations), [n.input, n.locations])
 
   if (isQuestionTool(n.name)) {
@@ -387,6 +389,7 @@ export function ToolDetails({ n, onOpenFile, onOpenSubagent }: { n: ToolNode } &
               className="cx-path-link"
               title={path}
               onClick={() => onOpenFile({ path, text: n.output, eof: n.status !== 'running' })}
+              onContextMenu={onFileContextMenu ? (e) => onFileContextMenu({ path, text: n.output, eof: n.status !== 'running' }, e) : undefined}
             >
               {path}
             </button>
@@ -483,6 +486,7 @@ export const ToolRow = memo(function ToolRow({
   const args = toolArgsOf(n)
   const subNames = useContext(SubagentNames)
   const subToolLinks = useContext(SubagentToolLinks)
+  const onFileContextMenu = useContext(TranscriptFileMenuContext)
   const sub = subagentCallForTool(n)
   const subStatuses = useMemo(() => (sub?.action === 'wait' ? parseAgentStates(n.output) : []), [sub?.action, n.output])
   const outputSubIds = useMemo(() => (sub !== undefined ? extractSubagentIdsFromOutput(n.output) : []), [sub, n.output])
@@ -508,6 +512,9 @@ export const ToolRow = memo(function ToolRow({
         : undefined
   const openFile = clickablePath && onOpenFile
     ? (e: ReactMouseEvent<HTMLButtonElement>) => { e.stopPropagation(); onOpenFile({ path: clickablePath, text: n.output, eof: n.status !== 'running' }) }
+    : undefined
+  const onPathContextMenu = clickablePath && onFileContextMenu
+    ? (e: ReactMouseEvent<HTMLButtonElement>) => onFileContextMenu({ path: clickablePath, text: n.output, eof: n.status !== 'running' }, e)
     : undefined
 
   const tone = toolTone(sub !== undefined ? 'subagent' : sem.category, kind, n.status === 'running', failed)
@@ -561,10 +568,10 @@ export const ToolRow = memo(function ToolRow({
               {webUrl}
             </a>
           )) : path && (openFile
-            ? <button type="button" className="cx-step-title orca-code-pill clamp-1 cx-mono cx-path-link" title={path} onClick={openFile}>{path}</button>
+            ? <button type="button" className="cx-step-title orca-code-pill clamp-1 cx-mono cx-path-link" title={path} onClick={openFile} onContextMenu={onPathContextMenu}>{path}</button>
             : <span className="cx-step-title orca-code-pill clamp-1 cx-mono">{path}</span>)}
           {!path && clickablePath && openFile && (
-            <button type="button" className="cx-step-title orca-code-pill clamp-1 cx-mono cx-path-link" title={clickablePath} onClick={openFile}>{clickablePath}</button>
+            <button type="button" className="cx-step-title orca-code-pill clamp-1 cx-mono cx-path-link" title={clickablePath} onClick={openFile} onContextMenu={onPathContextMenu}>{clickablePath}</button>
           )}
           {n.status === 'stopped' && <span className="orca-status-pill is-stopped">{t('cx.tool.stopped')}</span>}
           {totals && (onOpenDiff ? (

@@ -7947,8 +7947,8 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   useEffect(() => {
     onPhoneFilesChange?.(sid, inspector.files.length)
   }, [onPhoneFilesChange, sid, inspector.files.length])
-  const handleOpenChatFile = useCallback((req: FileOpenRequest) => {
-    inspector.openFile(req)
+  const handleOpenChatFile = useCallback((req: FileOpenRequest, opts?: { newTab?: boolean }) => {
+    inspector.openFile(req, opts?.newTab ? { forceNewTab: true } : undefined)
     if (phone) {
       setPhoneFilesTab('files')
       setPhoneFilesOpen(true)
@@ -8562,6 +8562,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       <PageActiveProvider value={activePage && !inspector.expanded}>
       <Transcript nodes={viewNodes} turns={displayTurns} sessions={sessions} running={running} pendingSend={pendingForTranscript} pendingTurn={matchedTurn} chiefSession={isBotAgent} canResult={todos.length > 0} onResult={onResult} onForkMessage={onForkMessage} onReplyMessage={setReplyTo} go={go}
         sessionId={sid}
+        deviceId={botProject ? (botProject.deviceId || agent.deviceId || undefined) : (agent.deviceId ?? undefined)}
         sessionPrivacy={sessionPrivacy}
         scrollMemoryKey={makeChatScrollMemoryKey(liveOn && hub ? stableHubKey(hub) : 'demo', sid)}
         scrollTarget={scrollTarget}
@@ -8778,10 +8779,11 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
             <SubagentsTab
               store={inspector}
               sessionId={sid}
+              deviceId={botProject ? (botProject.deviceId || agent.deviceId || undefined) : (agent.deviceId ?? undefined)}
               cwd={effectiveCwd}
               events={events ?? []}
               go={go}
-              onOpenFile={(req) => { setModalSubagentOpen(false); handleOpenChatFile(req) }}
+              onOpenFile={(req, opts) => { if (opts?.forceNewTab) { setModalSubagentOpen(false); handleOpenChatFile(req, { newTab: true }) } else { setModalSubagentOpen(false); handleOpenChatFile(req) } }}
               onOpenDiff={(path) => { setModalSubagentOpen(false); handleOpenChatDiff(path) }}
             />
           </div>

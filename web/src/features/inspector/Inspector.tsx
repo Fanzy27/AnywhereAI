@@ -12,7 +12,11 @@
 import {
   AlertCircle,
   BookOpen,
+  Copy,
+  ExternalLink,
+  Eye,
   Files,
+  FolderOpen,
   FolderSearch,
   GitBranch,
   Loader2,
@@ -26,11 +30,17 @@ import {
   TerminalSquare,
 } from 'lucide-react'
 import { Bot, Globe, X } from '../../ui/icons'
-import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import { useWindowBarPanel, WindowBarContent } from '../../shell/WindowBar'
 import { useActivePage } from '../../lib/active'
 import { useLang, useT } from '../../lib/i18n'
+import { copyText } from '../../lib/clipboard'
+import { useFileReveal } from '../../lib/fileReveal'
+import { resolveRevealTargetPath } from '../../lib/fileRevealModel'
+import { relTime } from '../../lib/format'
+import { openExternal } from '../../lib/native'
 import { formatShortcut } from '../../lib/platform'
+import { useStore } from '../../lib/store'
 import { IconButton, cx } from '../../ui'
 import { PaneErrorBoundary } from '../../ui/PaneErrorBoundary'
 import { resolvePluginText } from '../../lib/api/plugins'
@@ -56,6 +66,10 @@ import {
 } from '../git-worktree'
 import { baseName, entryStatus, type FileOpenRequest } from './model'
 import { FileTypeIcon } from './fileIcons'
+import { FileContextMenu, type FileContextMenuItem, type FileContextMenuState } from './FileContextMenu'
+import { buildArtifactMenuDescriptors, buildWorkspaceTabMenuDescriptors } from './fileContextMenuModel'
+import { deriveSessionArtifacts, formatArtifactKindLabel } from './sessionArtifacts'
+import { formatFileBytes } from './viewers/fileKind'
 import { FilesTab } from './FilesTab'
 import { SubagentsTab } from './SubagentsTab'
 import { AcceptanceTab } from './AcceptanceTab'
@@ -77,6 +91,7 @@ import {
   addLauncherTab,
   canFileGoBack,
   canFileGoForward,
+  closeOtherWorkspaceTabs,
   closeWorkspaceTab,
   convertTabTo,
   currentFileEntry,
@@ -145,8 +160,18 @@ function hydrateSessionWorkspace(
   return base
 }
 
+interface LauncherMenuTarget {
+  path: string
+  presentedKey?: string
+  deviceId?: string
+  deviceName?: string
+  attachmentId?: string
+  title?: string
+}
+
 interface WorkspaceLauncherProps {
   store: InspectorStore
+  events: AgentEvent[]
   cwd?: string
   allowFiles: boolean
   allowChanges: boolean
@@ -158,19 +183,31 @@ interface WorkspaceLauncherProps {
   pendingAcceptancesCount: number
   runningSubagents: number
   focusTick: number
+  fileReveal: ReturnType<typeof useFileReveal>
   onPickFiles: (opts?: { treeOpen?: boolean }) => void
   onPickTerminal: () => void
   onPickBrowser: (url?: string) => void
   onPickSubagents: () => void
   onPickAcceptance: () => void
   onPickPluginTab: (pluginTabId: string) => void
-  onPickFile: (req: FileOpenRequest) => void
-  onPickPresented: (keyOrPath: string) => void
+  onPickFile: (req: FileOpenRequest, opts?: { newTab?: boolean }) => void
+  onPickPresented: (keyOrPath: string, opts?: { newTab?: boolean }) => void
   onJumpPath: (path: string) => void
+  onOpenArtifactMenu: (item: LauncherMenuTarget, ev: ReactMouseEvent) => void
+}
+
+function formatArtifactTimestamp(ts: number | undefined, lang: 'zh' | 'en'): string {
+  if (!ts || !Number.isFinite(ts) || ts <= 0) return ''
+  try {
+    return relTime(new Date(ts).toISOString(), lang)
+  } catch {
+    return ''
+  }
 }
 
 function WorkspaceLauncher({
   store,
+  events,
   cwd,
   allowFiles,
   allowChanges,
@@ -182,6 +219,7 @@ function WorkspaceLauncher({
   pendingAcceptancesCount,
   runningSubagents,
   focusTick,
+  fileReveal,
   onPickFiles,
   onPickTerminal,
   onPickBrowser,
@@ -191,6 +229,7 @@ function WorkspaceLauncher({
   onPickFile,
   onPickPresented,
   onJumpPath,
+  onOpenArtifactMenu,
 }: WorkspaceLauncherProps) {
   const t = useT()
   const lang = useLang()
@@ -208,20 +247,80 @@ function WorkspaceLauncher({
   const urlCandidate = allowBrowser ? looksLikeUrl(trimmed) : null
   const isPath = allowFiles && looksLikePath(trimmed)
 
-  const latestPresented = useMemo(() => {
-    const byKey = new Map<string, (typeof store.presented)[number]>()
-    for (const item of store.presented) {
-      const k = openFileKey(item)
-      const prev = byKey.get(k)
-      if (!prev || item.at >= prev.at) byKey.set(k, item)
+  const dirCache = readSessionInspectorUi(store.cacheKey).explorer?.dirCache
+
+  const sessionArtifacts = useMemo(
+    () => (allowFiles
+      ? deriveSessionArtifacts({
+          events,
+          presented: store.presented,
+          changes: store.changes,
+          openFiles: store.files,
+          dirCache,
+          cwd,
+        })
+      : []),
+    [allowFiles, events, store.presented, store.changes, store.files, dirCache, cwd],
+  )
+
+  const recentOpenFiles = useMemo(() => {
+    if (!allowFiles) return []
+    const cleanRoot = cwd && cwd !== '.' && cwd !== '/' ? cwd.replace(/[\\/]+$/, '') : ''
+    const relOf = (p: string) => {
+      if (!cleanRoot) return p
+      return p.startsWith(`${cleanRoot}/`) || p.startsWith(`${cleanRoot}\\`) ? p.slice(cleanRoot.length + 1) : p
     }
-    return [...byKey.values()]
-  }, [store.presented])
+    const seen = new Set<string>()
+    const out: Array<{
+      key: string
+      path: string
+      absolutePath: string
+      name: string
+      hint: string
+      byteSize?: number
+      at: number
+      deviceId?: string
+      deviceName?: string
+      attachmentId?: string
+      title?: string
+    }> = []
+    for (const f of [...store.files].sort((a, b) => b.at - a.at)) {
+      const fk = openFileKey(f)
+      if (seen.has(fk)) continue
+      seen.add(fk)
+      const abs = (f.attachmentId && !f.deviceId) ? f.path : (resolveRevealTargetPath(f.path, cwd) || f.path)
+      out.push({
+        key: fk,
+        path: f.path,
+        absolutePath: abs,
+        name: f.title?.trim() || baseName(f.path),
+        hint: f.deviceName ? `${f.deviceName} · ${abs}` : relOf(abs),
+        ...(f.byteSize !== undefined && f.byteSize > 0 ? { byteSize: f.byteSize } : {}),
+        at: f.at,
+        deviceId: f.deviceId,
+        deviceName: f.deviceName,
+        attachmentId: f.attachmentId,
+        title: f.title,
+      })
+    }
+    return out
+  }, [allowFiles, cwd, store.files])
 
   const omniboxFiles = useMemo(() => {
     if (!trimmed || !allowFiles) return []
     const q = trimmed.toLowerCase()
-    const out: Array<{ key: string; path: string; name: string; hint: string; presentedKey?: string; status?: 'A' | 'M' }> = []
+    const out: Array<{
+      key: string
+      path: string
+      name: string
+      hint: string
+      presentedKey?: string
+      status?: 'A' | 'M'
+      deviceId?: string
+      deviceName?: string
+      attachmentId?: string
+      title?: string
+    }> = []
     const seen = new Set<string>()
     const add = (item: (typeof out)[number]) => {
       if (seen.has(item.key)) return
@@ -232,25 +331,41 @@ function WorkspaceLauncher({
       const cleanRoot = cwd && cwd !== '.' ? cwd.replace(/\/+$/, '') : ''
       return cleanRoot && p.startsWith(`${cleanRoot}/`) ? p.slice(cleanRoot.length + 1) : p
     }
-    for (const p of latestPresented) {
-      const name = p.title?.trim() || baseName(p.path)
-      if (name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q)) {
-        add({ key: `pres:${openFileKey(p)}`, path: p.path, name, hint: relOf(p.path), presentedKey: openFileKey(p) })
+    for (const art of sessionArtifacts) {
+      if (
+        art.name.toLowerCase().includes(q)
+        || art.absolutePath.toLowerCase().includes(q)
+        || art.relativePath.toLowerCase().includes(q)
+        || (art.description?.toLowerCase().includes(q) ?? false)
+      ) {
+        add({
+          key: `art:${art.key}`,
+          path: art.path,
+          name: art.name,
+          hint: art.relativePath,
+          presentedKey: art.presentedKey,
+          status: art.sourceKind === 'created' ? 'A' : art.sourceKind === 'modified' ? 'M' : undefined,
+          deviceId: art.deviceId,
+          deviceName: art.deviceName,
+          attachmentId: art.attachmentId,
+          title: art.name,
+        })
       }
     }
-    for (const f of store.files) {
-      const name = f.title?.trim() || baseName(f.path)
-      if (name.toLowerCase().includes(q) || f.path.toLowerCase().includes(q)) {
-        add({ key: `file:${f.path}`, path: f.path, name, hint: relOf(f.path) })
+    for (const f of recentOpenFiles) {
+      if (f.name.toLowerCase().includes(q) || f.absolutePath.toLowerCase().includes(q)) {
+        add({
+          key: `file:${f.absolutePath}`,
+          path: f.path,
+          name: f.name,
+          hint: f.hint,
+          deviceId: f.deviceId,
+          deviceName: f.deviceName,
+          attachmentId: f.attachmentId,
+          title: f.title,
+        })
       }
     }
-    for (const c of store.changes) {
-      const name = baseName(c.path)
-      if (name.toLowerCase().includes(q) || c.path.toLowerCase().includes(q)) {
-        add({ key: `file:${c.path}`, path: c.path, name, hint: relOf(c.path), status: c.isNew ? 'A' : 'M' })
-      }
-    }
-    const dirCache = readSessionInspectorUi(store.cacheKey).explorer?.dirCache
     if (dirCache) {
       for (const [dir, entry] of Object.entries(dirCache)) {
         for (const item of entry.entries) {
@@ -259,41 +374,13 @@ function WorkspaceLauncher({
           if (item.name.toLowerCase().includes(q) || full.toLowerCase().includes(q)) {
             add({ key: `file:${full}`, path: full, name: item.name, hint: relOf(full) })
           }
-          if (out.length >= 8) break
+          if (out.length >= 12) break
         }
-        if (out.length >= 8) break
+        if (out.length >= 12) break
       }
     }
-    return out.slice(0, 8)
-  }, [trimmed, allowFiles, cwd, latestPresented, store.files, store.changes, store.cacheKey])
-
-  const quickJumpItems = useMemo(() => {
-    if (!allowFiles) return []
-    const out: Array<{ key: string; path: string; name: string; hint: string; isDelivered?: boolean; presentedKey?: string; status?: 'A' | 'M' }> = []
-    const seen = new Set<string>()
-    const relOf = (p: string) => {
-      const cleanRoot = cwd && cwd !== '.' ? cwd.replace(/\/+$/, '') : ''
-      return cleanRoot && p.startsWith(`${cleanRoot}/`) ? p.slice(cleanRoot.length + 1) : p
-    }
-    for (const p of latestPresented.slice(0, 3)) {
-      const k = openFileKey(p)
-      if (seen.has(p.path)) continue
-      seen.add(p.path)
-      out.push({ key: `pres:${k}`, path: p.path, name: p.title?.trim() || baseName(p.path), hint: relOf(p.path), isDelivered: true, presentedKey: k })
-    }
-    for (const f of [...store.files].sort((a, b) => b.at - a.at)) {
-      if (seen.has(f.path)) continue
-      seen.add(f.path)
-      out.push({ key: `file:${openFileKey(f)}`, path: f.path, name: f.title?.trim() || baseName(f.path), hint: relOf(f.path) })
-      if (out.length >= 5) break
-    }
-    for (const c of store.changes) {
-      if (seen.has(c.path) || out.length >= 5) continue
-      seen.add(c.path)
-      out.push({ key: `chg:${c.path}`, path: c.path, name: baseName(c.path), hint: relOf(c.path), status: c.isNew ? 'A' : 'M' })
-    }
-    return out
-  }, [allowFiles, cwd, latestPresented, store.files, store.changes])
+    return out.slice(0, 12)
+  }, [trimmed, allowFiles, cwd, sessionArtifacts, recentOpenFiles, dirCache])
 
   const handleSubmit = (ev: React.FormEvent) => {
     ev.preventDefault()
@@ -309,7 +396,13 @@ function WorkspaceLauncher({
     const first = omniboxFiles[0]
     if (first) {
       if (first.presentedKey) onPickPresented(first.presentedKey)
-      else onPickFile({ path: first.path })
+      else onPickFile({
+        path: first.path,
+        ...(first.deviceId ? { deviceId: first.deviceId } : {}),
+        ...(first.deviceName ? { deviceName: first.deviceName } : {}),
+        ...(first.attachmentId ? { attachmentId: first.attachmentId } : {}),
+        ...(first.title ? { title: first.title } : {}),
+      })
       return
     }
     if (allowBrowser) {
@@ -321,12 +414,6 @@ function WorkspaceLauncher({
     }
     if (allowFiles) onPickFiles({ treeOpen: true })
   }
-
-  const subagentSubtitle = runningSubagents > 0
-    ? t('wb.ws.card.subagentsLive', { running: runningSubagents, total: store.subagents.length })
-    : store.subagents.length > 0
-      ? t('wb.ws.card.subagentsCount', { total: store.subagents.length })
-      : t('wb.ws.card.subagentsDesc')
 
   return (
     <div className="aa-launcher" data-testid="workspace-launcher">
@@ -384,10 +471,25 @@ function WorkspaceLauncher({
                 type="button"
                 className="aa-hub-file-row"
                 title={item.path}
-                onClick={() => {
-                  if (item.presentedKey) onPickPresented(item.presentedKey)
-                  else onPickFile({ path: item.path })
+                onClick={(ev) => {
+                  const newTab = Boolean(ev.metaKey || ev.ctrlKey)
+                  if (item.presentedKey) onPickPresented(item.presentedKey, { newTab })
+                  else onPickFile({
+                    path: item.path,
+                    ...(item.deviceId ? { deviceId: item.deviceId } : {}),
+                    ...(item.deviceName ? { deviceName: item.deviceName } : {}),
+                    ...(item.attachmentId ? { attachmentId: item.attachmentId } : {}),
+                    ...(item.title ? { title: item.title } : {}),
+                  }, { newTab })
                 }}
+                onContextMenu={(ev) => onOpenArtifactMenu({
+                  path: item.path,
+                  presentedKey: item.presentedKey,
+                  deviceId: item.deviceId,
+                  deviceName: item.deviceName,
+                  attachmentId: item.attachmentId,
+                  title: item.title,
+                }, ev)}
               >
                 <FileTypeIcon name={baseName(item.path)} size={14} />
                 <span className="aa-hub-file-name">{item.name}</span>
@@ -405,104 +507,79 @@ function WorkspaceLauncher({
           </div>
         )}
 
-        {/* 2x2 Bento Quick-Launch Grid (Files includes Changes; no separate pinned Changes tab) */}
-        <div className="aa-launcher-grid">
+        {/* Compact Quick-Launch Tool Bar so Session Artifacts stays front-and-center above the fold */}
+        <div className="aa-launcher-tools" role="group" aria-label={t('wb.ws.tablist')}>
           {allowFiles && (
             <button
               type="button"
-              className="aa-launcher-card"
+              className="aa-launcher-tool-chip"
               data-testid="launcher-open-files"
+              title={t(allowChanges ? 'wb.ws.card.filesDesc' : 'wb.ws.card.filesDescNoChanges')}
               onClick={() => onPickFiles()}
             >
-              <div className="aa-launcher-card-top">
-                <span className="aa-launcher-card-ic"><Files size={15} strokeWidth={1.75} aria-hidden /></span>
-                {allowChanges && store.changes.length > 0 ? (
-                  <span className="orca-pane-count">{store.changes.length}</span>
-                ) : latestPresented.length > 0 ? (
-                  <span className="orca-pane-count">{latestPresented.length}</span>
-                ) : null}
-              </div>
-              <div className="aa-launcher-card-title">{t('insp.tab.files')}</div>
-              <div className="aa-launcher-card-desc">
-                {t(allowChanges ? 'wb.ws.card.filesDesc' : 'wb.ws.card.filesDescNoChanges')}
-              </div>
+              <Files size={13} strokeWidth={1.75} aria-hidden />
+              <span>{t('insp.tab.files')}</span>
+              {allowChanges && store.changes.length > 0 && (
+                <span className="orca-pane-count">{store.changes.length}</span>
+              )}
             </button>
           )}
-
           {allowTerminal && (
             <button
               type="button"
-              className="aa-launcher-card"
+              className="aa-launcher-tool-chip"
               data-testid="launcher-open-terminal"
+              title={`${t('wb.ws.card.terminalDesc')} (${formatShortcut('Ctrl+`')})`}
               onClick={onPickTerminal}
             >
-              <div className="aa-launcher-card-top">
-                <span className="aa-launcher-card-ic"><TerminalSquare size={15} strokeWidth={1.75} aria-hidden /></span>
-                <span className="aa-launcher-kbd">{formatShortcut('Ctrl+`')}</span>
-              </div>
-              <div className="aa-launcher-card-title">{t('wb.tabs.terminal')}</div>
-              <div className="aa-launcher-card-desc">{t('wb.ws.card.terminalDesc')}</div>
+              <TerminalSquare size={13} strokeWidth={1.75} aria-hidden />
+              <span>{t('wb.tabs.terminal')}</span>
             </button>
           )}
-
           {allowBrowser && (
             <button
               type="button"
-              className="aa-launcher-card"
+              className="aa-launcher-tool-chip"
               data-testid="launcher-open-browser"
+              title={`${t('wb.ws.card.browserDesc')} (${formatShortcut('Alt+T')})`}
               onClick={() => onPickBrowser()}
             >
-              <div className="aa-launcher-card-top">
-                <span className="aa-launcher-card-ic"><Globe size={15} strokeWidth={1.75} aria-hidden /></span>
-                <span className="aa-launcher-kbd">{formatShortcut('Alt+T')}</span>
-              </div>
-              <div className="aa-launcher-card-title">{t('wb.tabs.browser')}</div>
-              <div className="aa-launcher-card-desc">{t('wb.ws.card.browserDesc')}</div>
+              <Globe size={13} strokeWidth={1.75} aria-hidden />
+              <span>{t('wb.tabs.browser')}</span>
             </button>
           )}
-
           {allowSubagents && (
             <button
               type="button"
-              className="aa-launcher-card"
+              className="aa-launcher-tool-chip"
               data-testid="launcher-open-subagents"
+              title={t('wb.ws.card.subagentsDesc')}
               onClick={onPickSubagents}
             >
-              <div className="aa-launcher-card-top">
-                <span className="aa-launcher-card-ic"><Bot size={15} strokeWidth={1.75} aria-hidden /></span>
-                {runningSubagents > 0 ? (
-                  <span className="orca-agent-dot is-running" aria-hidden />
-                ) : store.subagents.length > 0 ? (
-                  <span className="orca-pane-count">{store.subagents.length}</span>
-                ) : null}
-              </div>
-              <div className="aa-launcher-card-title">{t('insp.tab.subagents')}</div>
-              <div className="aa-launcher-card-desc">{subagentSubtitle}</div>
+              <Bot size={13} strokeWidth={1.75} aria-hidden />
+              <span>{t('insp.tab.subagents')}</span>
+              {runningSubagents > 0 ? (
+                <span className="orca-agent-dot is-running" aria-hidden />
+              ) : store.subagents.length > 0 ? (
+                <span className="orca-pane-count">{store.subagents.length}</span>
+              ) : null}
             </button>
           )}
-
           {allowAcceptance && (
             <button
               type="button"
-              className="aa-launcher-card"
+              className="aa-launcher-tool-chip"
               data-testid="launcher-open-acceptance"
+              title={t('wb.ws.card.acceptanceDesc')}
               onClick={onPickAcceptance}
             >
-              <div className="aa-launcher-card-top">
-                <span className="aa-launcher-card-ic"><PackageCheck size={15} strokeWidth={1.75} aria-hidden /></span>
-                {pendingAcceptancesCount > 0 ? (
-                  <span className="orca-pane-count is-terra">{pendingAcceptancesCount}</span>
-                ) : null}
-              </div>
-              <div className="aa-launcher-card-title">{t('wb.tabs.acceptance')}</div>
-              <div className="aa-launcher-card-desc">
-                {pendingAcceptancesCount > 0
-                  ? t('wb.ws.card.acceptancePending', { n: pendingAcceptancesCount })
-                  : t('wb.ws.card.acceptanceDesc')}
-              </div>
+              <PackageCheck size={13} strokeWidth={1.75} aria-hidden />
+              <span>{t('wb.tabs.acceptance')}</span>
+              {pendingAcceptancesCount > 0 && (
+                <span className="orca-pane-count is-terra">{pendingAcceptancesCount}</span>
+              )}
             </button>
           )}
-
           {pluginTabs.map((pt) => {
             const title = resolvePluginText(pt.title, lang) || pt.id
             const isGitTab = isGitWorktreeInspectorTabId(pt.id)
@@ -510,54 +587,227 @@ function WorkspaceLauncher({
               <button
                 key={pt.id}
                 type="button"
-                className="aa-launcher-card"
+                className="aa-launcher-tool-chip"
                 data-testid={`launcher-open-plugin-${pt.id}`}
+                title={isGitTab ? t('gitWt.env.newWorktreeSub') : pt.pluginId}
                 onClick={() => onPickPluginTab(pt.id)}
               >
-                <div className="aa-launcher-card-top">
-                  <span className="aa-launcher-card-ic">
-                    {isGitTab
-                      ? <GitBranch size={15} strokeWidth={1.75} aria-hidden />
-                      : <Puzzle size={15} strokeWidth={1.75} aria-hidden />}
-                  </span>
-                </div>
-                <div className="aa-launcher-card-title">{title}</div>
-                <div className="aa-launcher-card-desc">
-                  {isGitTab ? t('gitWt.env.newWorktreeSub') : pt.pluginId}
-                </div>
+                {isGitTab
+                  ? <GitBranch size={13} strokeWidth={1.75} aria-hidden />
+                  : <Puzzle size={13} strokeWidth={1.75} aria-hidden />}
+                <span>{title}</span>
               </button>
             )
           })}
         </div>
 
-        {/* Quick Jump section for deliverables / recent / changed files */}
-        {quickJumpItems.length > 0 && (
-          <section className="aa-hub-section">
-            <div className="aa-hub-sec-title">{t('wb.ws.quickJump')}</div>
+        {/* Primary Section: All output artifacts of the current session with full metadata */}
+        {allowFiles && (
+          <section className="aa-launcher-section" data-testid="launcher-session-artifacts">
+            <div className="aa-launcher-sec-head">
+              <span className="aa-launcher-sec-title">{t('wb.ws.artifacts.title')}</span>
+              {sessionArtifacts.length > 0 && (
+                <span className="orca-pane-count" data-testid="launcher-artifacts-count">
+                  {sessionArtifacts.length}
+                </span>
+              )}
+            </div>
+
+            {sessionArtifacts.length === 0 ? (
+              <div className="aa-launcher-empty" data-testid="launcher-artifacts-empty">
+                <PackageCheck size={18} strokeWidth={1.6} aria-hidden />
+                <div className="aa-launcher-empty-title">{t('wb.ws.artifacts.emptyTitle')}</div>
+                <p className="aa-launcher-empty-hint">{t('wb.ws.artifacts.emptyHint')}</p>
+              </div>
+            ) : (
+              <div className="aa-artifact-list" role="list">
+                {sessionArtifacts.map((art) => {
+                  const kindLabel = formatArtifactKindLabel(art.viewerKind, art.ext)
+                  const sizeLabel = art.byteSize !== undefined && art.byteSize > 0 ? formatFileBytes(art.byteSize) : ''
+                  const timeLabel = formatArtifactTimestamp(art.mtimeMs ?? art.at, lang)
+                  const turnLabel = art.turn !== undefined ? t('wb.ws.artifacts.turn', { n: art.turn }) : ''
+                  const sourceLabel = t(`wb.ws.artifacts.source.${art.sourceKind}`)
+                  const revealOverride = art.deviceId || art.attachmentId
+                    ? { deviceId: art.deviceId, attachmentOnly: Boolean(art.attachmentId && !art.deviceId) }
+                    : undefined
+                  const itemReveal = fileReveal.capabilityFor(revealOverride)
+                  const openReq: FileOpenRequest = {
+                    path: art.path,
+                    ...(art.deviceId ? { deviceId: art.deviceId } : {}),
+                    ...(art.deviceName ? { deviceName: art.deviceName } : {}),
+                    ...(art.attachmentId ? { attachmentId: art.attachmentId } : {}),
+                    ...(art.byteSize !== undefined ? { byteSize: art.byteSize } : {}),
+                    ...(art.mtimeMs !== undefined ? { mtimeMs: art.mtimeMs } : {}),
+                    ...(art.mimeType ? { mimeType: art.mimeType } : {}),
+                    ...(art.name ? { title: art.name } : {}),
+                    ...(art.description ? { description: art.description } : {}),
+                  }
+                  return (
+                    <div
+                      key={art.key}
+                      role="listitem"
+                      className="aa-artifact-row-wrap"
+                      data-testid="launcher-artifact-row"
+                      data-artifact-path={art.absolutePath}
+                      data-artifact-source={art.sourceKind}
+                      onContextMenu={(ev) => onOpenArtifactMenu({
+                        path: art.absolutePath,
+                        presentedKey: art.presentedKey,
+                        deviceId: art.deviceId,
+                        deviceName: art.deviceName,
+                        attachmentId: art.attachmentId,
+                        title: art.name,
+                      }, ev)}
+                    >
+                      <button
+                        type="button"
+                        className="aa-artifact-row"
+                        title={art.absolutePath}
+                        onClick={(ev) => {
+                          const newTab = Boolean(ev.metaKey || ev.ctrlKey)
+                          if (art.presentedKey) onPickPresented(art.presentedKey, { newTab })
+                          else onPickFile(openReq, { newTab })
+                        }}
+                      >
+                        <span className={cx('aa-artifact-ic', art.sourceKind === 'delivered' && 'is-delivered')}>
+                          <FileTypeIcon name={baseName(art.path)} size={15} />
+                        </span>
+                        <span className="aa-artifact-main">
+                          <span className="aa-artifact-top">
+                            <span className="aa-artifact-name">{art.name}</span>
+                            <span className={cx('aa-artifact-src-pill', `is-${art.sourceKind}`)}>
+                              {sourceLabel}
+                            </span>
+                            {(art.added !== undefined || art.removed !== undefined) && ((art.added ?? 0) > 0 || (art.removed ?? 0) > 0) && (
+                              <span className="aa-artifact-diff">
+                                {(art.added ?? 0) > 0 && <span className="orca-sc-add">+{art.added}</span>}
+                                {(art.removed ?? 0) > 0 && <span className="orca-sc-del">−{art.removed}</span>}
+                              </span>
+                            )}
+                          </span>
+                          <span className="aa-artifact-path" title={art.absolutePath}>
+                            {art.relativePath}
+                          </span>
+                          {art.description && (
+                            <span className="aa-artifact-desc">{art.description}</span>
+                          )}
+                          <span className="aa-artifact-meta">
+                            <span className="aa-artifact-meta-tag">{kindLabel}</span>
+                            {sizeLabel && <span>{sizeLabel}</span>}
+                            {turnLabel && <span>{turnLabel}</span>}
+                            {timeLabel && <span>{timeLabel}</span>}
+                            {art.deviceName && <span>{art.deviceName}</span>}
+                          </span>
+                        </span>
+                      </button>
+                      <div className="aa-artifact-actions">
+                        <button
+                          type="button"
+                          className="aa-hub-row-ext"
+                          data-testid="artifact-copy-path-btn"
+                          title={t('wb.reveal.copyAbsolutePath')}
+                          aria-label={t('wb.reveal.copyAbsolutePath')}
+                          onClick={() => { void fileReveal.copyPath(art.absolutePath) }}
+                        >
+                          <Copy size={12} aria-hidden />
+                        </button>
+                        <button
+                          type="button"
+                          className="aa-hub-row-ext"
+                          data-testid="artifact-reveal-btn"
+                          title={itemReveal.hint}
+                          aria-label={itemReveal.label}
+                          onClick={() => { void fileReveal.reveal(art.absolutePath, revealOverride) }}
+                        >
+                          <FolderOpen size={12} aria-hidden />
+                        </button>
+                        <button
+                          type="button"
+                          className="aa-hub-row-ext"
+                          data-testid="artifact-newtab-btn"
+                          title={t('wb.fe.openInNewTab')}
+                          aria-label={t('wb.fe.openInNewTab')}
+                          onClick={() => {
+                            if (art.presentedKey) onPickPresented(art.presentedKey, { newTab: true })
+                            else onPickFile(openReq, { newTab: true })
+                          }}
+                        >
+                          <ExternalLink size={12} aria-hidden />
+                        </button>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Secondary Section: Recently Opened Files */}
+        {allowFiles && recentOpenFiles.length > 0 && (
+          <section className="aa-hub-section aa-launcher-recent" data-testid="launcher-recent-files">
+            <div className="aa-launcher-sec-head">
+              <span className="aa-launcher-sec-title">{t('wb.ws.artifacts.recentTitle')}</span>
+              <span className="orca-pane-count">{recentOpenFiles.length}</span>
+            </div>
             <div className="aa-hub-list">
-              {quickJumpItems.map((item) => (
-                <button
-                  key={item.key}
-                  type="button"
-                  className="aa-hub-file-row"
-                  title={item.path}
-                  onClick={() => {
-                    if (item.presentedKey) onPickPresented(item.presentedKey)
-                    else onPickFile({ path: item.path })
-                  }}
-                >
-                  {item.isDelivered
-                    ? <PackageCheck size={14} className="aa-hub-ic-delivered" aria-hidden />
-                    : <FileTypeIcon name={baseName(item.path)} size={14} />}
-                  <span className="aa-hub-file-name">{item.name}</span>
-                  {item.hint !== item.name && <span className="aa-hub-file-hint">{item.hint}</span>}
-                  {item.status && (
-                    <span className={cx('orca-sc-status', item.status === 'A' ? 'is-added' : 'is-modified')} aria-hidden>
-                      {item.status}
-                    </span>
-                  )}
-                </button>
-              ))}
+              {recentOpenFiles.map((item) => {
+                const revealOverride = item.deviceId || item.attachmentId
+                  ? { deviceId: item.deviceId, attachmentOnly: Boolean(item.attachmentId && !item.deviceId) }
+                  : undefined
+                const itemReveal = fileReveal.capabilityFor(revealOverride)
+                const sizeText = item.byteSize ? formatFileBytes(item.byteSize) : ''
+                return (
+                  <div
+                    key={item.key}
+                    className="aa-hub-file-wrap"
+                    data-testid="launcher-recent-row"
+                    onContextMenu={(ev) => onOpenArtifactMenu({
+                      path: item.absolutePath,
+                      deviceId: item.deviceId,
+                      deviceName: item.deviceName,
+                      attachmentId: item.attachmentId,
+                      title: item.title,
+                    }, ev)}
+                  >
+                    <button
+                      type="button"
+                      className="aa-hub-file-row"
+                      title={item.absolutePath}
+                      onClick={(ev) => onPickFile({
+                        path: item.path,
+                        ...(item.deviceId ? { deviceId: item.deviceId } : {}),
+                        ...(item.deviceName ? { deviceName: item.deviceName } : {}),
+                        ...(item.attachmentId ? { attachmentId: item.attachmentId } : {}),
+                        ...(item.title ? { title: item.title } : {}),
+                      }, { newTab: Boolean(ev.metaKey || ev.ctrlKey) })}
+                    >
+                      <FileTypeIcon name={baseName(item.path)} size={14} />
+                      <span className="aa-hub-file-name">{item.name}</span>
+                      {item.hint !== item.name && <span className="aa-hub-file-hint">{item.hint}</span>}
+                      {sizeText && <span className="aa-launcher-recent-size">{sizeText}</span>}
+                    </button>
+                    <button
+                      type="button"
+                      className="aa-hub-row-ext"
+                      title={t('wb.reveal.copyAbsolutePath')}
+                      aria-label={t('wb.reveal.copyAbsolutePath')}
+                      onClick={() => { void fileReveal.copyPath(item.absolutePath) }}
+                    >
+                      <Copy size={12} aria-hidden />
+                    </button>
+                    <button
+                      type="button"
+                      className="aa-hub-row-ext"
+                      title={itemReveal.hint}
+                      aria-label={itemReveal.label}
+                      onClick={() => { void fileReveal.reveal(item.absolutePath, revealOverride) }}
+                    >
+                      <FolderOpen size={12} aria-hidden />
+                    </button>
+                  </div>
+                )
+              })}
             </div>
           </section>
         )}
@@ -631,6 +881,7 @@ export const Inspector = memo(function Inspector({
 }) {
   const t = useT()
   const lang = useLang()
+  const { toast } = useStore()
   const uiContrib = useUiContributions()
   const inboxEnabled = usePluginEnabled('anywhere.inbox')
   const inspectorSurface: 'chat' | 'inbox' = fullscreenOverlay ? 'inbox' : 'chat'
@@ -838,7 +1089,11 @@ export const Inspector = memo(function Inspector({
   const [filesSearchTick, setFilesSearchTick] = useState(0)
   const [browserFocusTick, setBrowserFocusTick] = useState(0)
   const [dirJumpReq, setDirJumpReq] = useState<{ id: number; path: string } | null>(null)
+  const [wsCtxMenu, setWsCtxMenu] = useState<FileContextMenuState | null>(null)
   const dirJumpSeqRef = useRef(0)
+  const fileReveal = useFileReveal({ deviceId: effectiveDeviceId, sessionId, baseDir: effectiveRepoPath })
+  const fileRevealRef = useRef(fileReveal)
+  fileRevealRef.current = fileReveal
 
   const boundScopeRef = useRef<string>(`${sessionId}\u0000${store.cacheKey ?? ''}`)
   const boundCacheKeyRef = useRef<string | null>(store.cacheKey)
@@ -946,11 +1201,16 @@ export const Inspector = memo(function Inspector({
       const res = openFileWorkspaceTab(
         prev,
         { fileKey: req.key, path: req.path, ...(req.title ? { title: req.title } : {}) },
-        { inCurrentTab: req.inCurrentTab === true, reuseExisting: true },
+        {
+          inCurrentTab: req.inCurrentTab === true,
+          reuseExisting: req.forceNewTab !== true,
+          forceNewTab: req.forceNewTab === true,
+        },
       )
+      if (res.limitReached) setLimitNotice(t('wb.ws.tabLimit', { n: MAX_WORKSPACE_TABS }))
       return res.state
     })
-  }, [store.fileReq, allowFiles])
+  }, [store.fileReq, allowFiles, t])
 
   // Consume deep-link: openDiff from chat TurnDiffRollup.
   // When an enabled plugin declares `replacesCoreTab: "changes"` (e.g. `community.orca-git` v1.0),
@@ -1103,11 +1363,192 @@ export const Inspector = memo(function Inspector({
     setWsState((prev) => closeWorkspaceTab(prev, id))
   }, [])
 
+  const handleCloseOtherTabs = useCallback((keepId: string) => {
+    setLimitNotice(null)
+    setWsState((prev) => closeOtherWorkspaceTabs(prev, keepId))
+  }, [])
+
+  const openArtifactMenu = useCallback((item: LauncherMenuTarget, ev: ReactMouseEvent) => {
+    ev.preventDefault()
+    ev.stopPropagation()
+    const revealOverride = item.deviceId || item.attachmentId
+      ? { deviceId: item.deviceId, attachmentOnly: Boolean(item.attachmentId && !item.deviceId) }
+      : undefined
+    const itemReveal = fileRevealRef.current.capabilityFor(revealOverride)
+    const hasAbsolutePath = Boolean(item.path.trim() && !(item.attachmentId && !item.deviceId))
+    const openReq: FileOpenRequest = {
+      path: item.path,
+      ...(item.deviceId ? { deviceId: item.deviceId } : {}),
+      ...(item.deviceName ? { deviceName: item.deviceName } : {}),
+      ...(item.attachmentId ? { attachmentId: item.attachmentId } : {}),
+      ...(item.title ? { title: item.title } : {}),
+    }
+    const descriptors = buildArtifactMenuDescriptors({
+      hasAbsolutePath,
+      canOpen: true,
+      canOpenNewTab: true,
+      revealLabelKey: itemReveal.capability.labelKey,
+      revealHint: itemReveal.hint,
+      canRevealNative: itemReveal.canRevealNative,
+    })
+    const items: FileContextMenuItem[] = descriptors.map((d) => {
+      if (d.id === 'copy-path') {
+        return {
+          id: d.id,
+          label: t(d.labelKey),
+          icon: <Copy size={13} />,
+          onSelect: () => { void fileRevealRef.current.copyPath(item.path) },
+        }
+      }
+      if (d.id === 'open') {
+        return {
+          id: d.id,
+          label: t(d.labelKey),
+          icon: <Eye size={13} />,
+          onSelect: () => {
+            if (item.presentedKey) store.openPresented(item.presentedKey, { inCurrentTab: true })
+            else store.openFile(openReq, { inCurrentTab: true })
+          },
+        }
+      }
+      if (d.id === 'open-newtab') {
+        return {
+          id: d.id,
+          label: t(d.labelKey),
+          icon: <ExternalLink size={13} />,
+          onSelect: () => {
+            if (item.presentedKey) store.openPresented(item.presentedKey, { forceNewTab: true })
+            else store.openFile(openReq, { forceNewTab: true })
+          },
+        }
+      }
+      return {
+        id: d.id,
+        label: t(d.labelKey),
+        hint: d.hint,
+        disabled: d.disabled,
+        separatorBefore: d.separatorBefore,
+        icon: <FolderOpen size={13} />,
+        onSelect: () => { void fileRevealRef.current.reveal(item.path, revealOverride) },
+      }
+    })
+    setWsCtxMenu({ x: ev.clientX, y: ev.clientY, items })
+  }, [store, t])
+
+  const openWorkspaceTabMenuAt = useCallback((tab: WorkspaceTab, x: number, y: number) => {
+    const entry = tab.kind === 'files' ? currentFileEntry(tab) : undefined
+    const openItem = entry?.view === 'file'
+      ? store.files.find((f) => openFileKey(f) === entry.fileKey || f.path === entry.path)
+      : undefined
+    const targetPath = entry?.view === 'file'
+      ? entry.path
+      : (effectiveRepoPath && effectiveRepoPath !== '.' ? effectiveRepoPath : '')
+    const attachmentOnly = Boolean(openItem?.attachmentId && !openItem?.deviceId)
+    const revealOverride = openItem?.deviceId || openItem?.attachmentId
+      ? { deviceId: openItem.deviceId, attachmentOnly }
+      : undefined
+    const itemReveal = fileRevealRef.current.capabilityFor(revealOverride)
+    const hasConcreteWorkspaceCwd = Boolean(effectiveRepoPath && effectiveRepoPath !== '.')
+    const descriptors = buildWorkspaceTabMenuDescriptors({
+      tab,
+      totalTabs: wsState.tabs.length,
+      hasConcreteWorkspaceCwd,
+      canCopyPath: Boolean(targetPath && !attachmentOnly),
+      revealLabelKey: itemReveal.capability.labelKey,
+      revealHint: itemReveal.hint,
+      canRevealNative: itemReveal.canRevealNative,
+    })
+    const items: FileContextMenuItem[] = descriptors.map((d) => {
+      if (d.id === 'copy-path') {
+        return {
+          id: d.id,
+          label: t(d.labelKey),
+          icon: <Copy size={13} />,
+          onSelect: () => { void fileRevealRef.current.copyPath(targetPath) },
+        }
+      }
+      if (d.id === 'reveal') {
+        return {
+          id: d.id,
+          label: t(d.labelKey),
+          hint: d.hint,
+          disabled: d.disabled,
+          icon: <FolderOpen size={13} />,
+          onSelect: () => { void fileRevealRef.current.reveal(targetPath, revealOverride) },
+        }
+      }
+      if (d.id === 'open-newtab' && entry?.view === 'file') {
+        return {
+          id: d.id,
+          label: t(d.labelKey),
+          icon: <ExternalLink size={13} />,
+          onSelect: () => {
+            setWsState((prev) => {
+              const res = openFileWorkspaceTab(
+                prev,
+                { fileKey: entry.fileKey, path: entry.path, ...(entry.title ? { title: entry.title } : {}) },
+                { inCurrentTab: false, reuseExisting: false, forceNewTab: true },
+              )
+              if (res.limitReached) setLimitNotice(t('wb.ws.tabLimit', { n: MAX_WORKSPACE_TABS }))
+              return res.state
+            })
+          },
+        }
+      }
+      if (d.id === 'copy-url') {
+        const url = (tab.url || tab.initialUrl || '').trim()
+        return {
+          id: d.id,
+          label: t(d.labelKey),
+          icon: <Copy size={13} />,
+          onSelect: () => {
+            if (!url) return
+            void copyText(url).then((ok) => {
+              toast(t(ok ? 'cx.copied' : 'sources.copyFailed'), ok ? undefined : { tone: 'danger' })
+            })
+          },
+        }
+      }
+      if (d.id === 'open-external') {
+        const url = (tab.url || tab.initialUrl || '').trim()
+        return {
+          id: d.id,
+          label: t(d.labelKey),
+          icon: <ExternalLink size={13} />,
+          onSelect: () => { if (url) openExternal(url) },
+        }
+      }
+      if (d.id === 'close-others') {
+        return {
+          id: d.id,
+          label: t(d.labelKey),
+          disabled: d.disabled,
+          icon: <X size={13} />,
+          onSelect: () => handleCloseOtherTabs(tab.id),
+        }
+      }
+      return {
+        id: d.id,
+        label: t(d.labelKey),
+        separatorBefore: d.separatorBefore,
+        icon: <X size={13} />,
+        onSelect: () => handleCloseTab(tab.id),
+      }
+    })
+    setWsCtxMenu({ x, y, items })
+  }, [store.files, effectiveRepoPath, wsState.tabs.length, t, toast, handleCloseOtherTabs, handleCloseTab])
+
+  const openWorkspaceTabMenu = useCallback((tab: WorkspaceTab, ev: ReactMouseEvent) => {
+    ev.preventDefault()
+    ev.stopPropagation()
+    openWorkspaceTabMenuAt(tab, ev.clientX, ev.clientY)
+  }, [openWorkspaceTabMenuAt])
+
   // Global sidebar shortcuts when visible: Cmd/Ctrl+P -> Files Hub search, Alt+T -> New Tab (never hijacks browser Cmd+T), Ctrl+` -> Terminal.
   useEffect(() => {
     if (!activePage || !store.visible) return
     const onKey = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null
+      const target = event.target instanceof Element ? event.target : null
       if (event.key === 'Escape' && isDrawerOverlay) {
         if (document.querySelector('[role=dialog]')) return
         if (target?.closest('.cx-terminal-search, input, textarea')) return
@@ -1309,6 +1750,7 @@ export const Inspector = memo(function Inspector({
               className={cx('aa-ws-tab', active && 'is-active')}
               data-workspace-tab-id={tab.id}
               data-tab-kind={tab.kind}
+              onContextMenu={(ev) => openWorkspaceTabMenu(tab, ev)}
             >
               <button
                 type="button"
@@ -1444,7 +1886,8 @@ export const Inspector = memo(function Inspector({
           <div className="orca-sidebar-pane" role="tabpanel">
             <WorkspaceLauncher
               store={store}
-              cwd={cwd}
+              events={events}
+              cwd={effectiveRepoPath}
               allowFiles={allowFiles}
               allowChanges={allowChanges}
               allowTerminal={allowTerminal}
@@ -1455,6 +1898,7 @@ export const Inspector = memo(function Inspector({
               pendingAcceptancesCount={pendingAcceptancesCount}
               runningSubagents={runningSubagents}
               focusTick={launcherFocusTick}
+              fileReveal={fileReveal}
               onPickFiles={(opts) => handleConvertActive({ kind: 'files', entry: { view: 'hub' }, treeOpen: opts?.treeOpen })}
               onPickTerminal={() => handleConvertActive({ kind: 'terminal' })}
               onPickBrowser={(url) => handleConvertActive({ kind: 'browser', ...(url ? { url } : {}) })}
@@ -1468,12 +1912,13 @@ export const Inspector = memo(function Inspector({
                   ...(reg?.replacesCoreTab ? { replacesCoreTab: reg.replacesCoreTab } : {}),
                 })
               }}
-              onPickFile={(req) => store.openFile(req, { inCurrentTab: true })}
-              onPickPresented={(key) => store.openPresented(key, { inCurrentTab: true })}
+              onPickFile={(req, opts) => store.openFile(req, opts?.newTab ? { forceNewTab: true } : { inCurrentTab: true })}
+              onPickPresented={(key, opts) => store.openPresented(key, opts?.newTab ? { forceNewTab: true } : { inCurrentTab: true })}
               onJumpPath={(path) => {
                 setDirJumpReq({ id: ++dirJumpSeqRef.current, path })
                 handleConvertActive({ kind: 'files', entry: { view: 'hub' }, treeOpen: true })
               }}
+              onOpenArtifactMenu={openArtifactMenu}
             />
           </div>
         )}
@@ -1519,8 +1964,11 @@ export const Inspector = memo(function Inspector({
               onToggleTree={(open) => {
                 if (activeWsTab.kind === 'files') setWsState((prev) => setFileTabTreeOpen(prev, activeWsTab.id, open ?? !activeWsTab.treeOpen))
               }}
-              onOpenFile={(req, opts) => store.openFile(req, { inCurrentTab: !opts?.newTab })}
-              onOpenPresented={(keyOrPath, opts) => store.openPresented(keyOrPath, { inCurrentTab: !opts?.newTab })}
+              onOpenFile={(req, opts) => store.openFile(req, opts?.newTab ? { forceNewTab: true } : { inCurrentTab: true })}
+              onOpenPresented={(keyOrPath, opts) => store.openPresented(keyOrPath, opts?.newTab ? { forceNewTab: true } : { inCurrentTab: true })}
+              onOpenTabActions={activeWsTab.kind === 'files'
+                ? (rect) => openWorkspaceTabMenuAt(activeWsTab, rect.right - 200, rect.bottom + 4)
+                : undefined}
             />
           </div>
         )}
@@ -1528,7 +1976,7 @@ export const Inspector = memo(function Inspector({
         {/* Subagents pane */}
         {allowSubagents && activeWsTab.kind === 'subagents' && (
           <div className="orca-sidebar-pane" role="tabpanel">
-            <SubagentsTab store={store} sessionId={sessionId} cwd={cwd} events={events} go={go} />
+            <SubagentsTab store={store} sessionId={sessionId} deviceId={effectiveDeviceId} cwd={cwd} events={events} go={go} />
           </div>
         )}
 
@@ -1543,7 +1991,7 @@ export const Inspector = memo(function Inspector({
               onSelectAcceptance={(id) => store.selectAcceptance?.(id)}
               go={go}
               onOpenWorkSession={acceptanceCtx?.onOpenWorkSession}
-              onOpenFile={allowFiles ? (req) => store.openFile(req) : undefined}
+              onOpenFile={allowFiles ? (req, opts) => store.openFile(req, opts?.newTab ? { forceNewTab: true } : undefined) : undefined}
               onOpenUrl={allowBrowser ? (url) => store.openUrl(url) : undefined}
               activeFileKey={store.activePath}
             />
@@ -1649,6 +2097,7 @@ export const Inspector = memo(function Inspector({
           )
         })}
       </div>
+      <FileContextMenu menu={wsCtxMenu} onClose={() => setWsCtxMenu(null)} />
     </aside>
   )
 })

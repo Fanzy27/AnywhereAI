@@ -9,7 +9,7 @@
  *  - Live bidirectional sync with the real Inbox (`useExtractionInbox` + `useCompletedInbox` + `useResolvedAcceptance`):
  *    approving/reworking/reopening in Chat immediately updates Inbox, and vice versa.
  */
-import { useEffect, useMemo, useState } from 'react'
+import { useContext, useEffect, useMemo, useState } from 'react'
 import {
   AlertTriangle,
   Check,
@@ -32,6 +32,7 @@ import {
   retryAcceptance,
   useResolvedAcceptance,
   type Acceptance,
+  type AcceptanceFileLink,
 } from '../../lib/api/extraction'
 import {
   classifyAcceptanceLiveness,
@@ -43,6 +44,7 @@ import { extractAcceptanceCall, type AcceptanceRefDoc } from '../chat/wikilinks'
 import { isToolCallFailed } from '../chat/engine/toolEngine'
 import { baseName } from '../inspector/model'
 import { errText } from '../live/errors'
+import { TranscriptFileMenuContext } from './transcriptFileMenu'
 
 export interface TurnAcceptanceAttachment {
   acceptanceId: string
@@ -246,6 +248,7 @@ export function ChatInlineAcceptancePill({
   const t = useT()
   const lang = useLang()
   const { toast } = useStore()
+  const onFileContextMenu = useContext(TranscriptFileMenuContext)
   const [expanded, setExpanded] = useState(false)
   const [busy, setBusy] = useState<'accept' | 'retry' | null>(null)
   const [nowTick, setNowTick] = useState(() => Date.now())
@@ -301,7 +304,7 @@ export function ChatInlineAcceptancePill({
 
   const files = acceptance?.files ?? []
   const deliverableChips = useMemo(() => {
-    const out: Array<{ key: string; icon: 'md' | 'html' | 'file'; label: string; docPath?: string }> = []
+    const out: Array<{ key: string; icon: 'md' | 'html' | 'file'; label: string; docPath?: string; file?: AcceptanceFileLink }> = []
     for (const d of deliverableMarkdownDocs.slice(0, 3)) {
       out.push({ key: `md:${d.path}`, icon: 'md', label: d.title?.trim() || baseName(d.path), docPath: d.path })
     }
@@ -310,7 +313,7 @@ export function ChatInlineAcceptancePill({
     }
     for (const f of files.slice(0, 3)) {
       const p = f.path || f.name || f.attachmentId || 'file'
-      out.push({ key: `file:${p}`, icon: 'file', label: f.title?.trim() || f.name?.trim() || baseName(p) })
+      out.push({ key: `file:${p}`, icon: 'file', label: f.title?.trim() || f.name?.trim() || baseName(p), file: f })
     }
     return out
   }, [deliverableMarkdownDocs, htmlDocs, files])
@@ -665,7 +668,19 @@ export function ChatInlineAcceptancePill({
                   key={chip.key}
                   type="button"
                   className="aa-inline-acc-chip"
+                  title={chip.file?.path || chip.docPath || chip.label}
                   onClick={() => (chip.docPath && onOpenDoc ? onOpenDoc(chip.docPath) : onExpandDetail?.(acceptance.id))}
+                  onContextMenu={chip.file && onFileContextMenu ? (ev) => {
+                    const displayPath = chip.file!.path || chip.file!.name || chip.file!.attachmentId || ''
+                    if (!displayPath) return
+                    onFileContextMenu({
+                      path: displayPath,
+                      ...(chip.file!.deviceId ? { deviceId: chip.file!.deviceId } : {}),
+                      ...(chip.file!.deviceName ? { deviceName: chip.file!.deviceName } : {}),
+                      ...(chip.file!.attachmentId ? { attachmentId: chip.file!.attachmentId } : {}),
+                      ...(chip.file!.title || chip.file!.name ? { title: chip.file!.title ?? chip.file!.name } : {}),
+                    }, ev)
+                  } : undefined}
                 >
                   {chip.icon === 'html' ? <FileCode2 size={11} aria-hidden /> : chip.icon === 'md' ? <FileText size={11} aria-hidden /> : <Paperclip size={11} aria-hidden />}
                   <span className="clamp-1">{chip.label}</span>

@@ -184,10 +184,22 @@ export function ChangesTab({
       y: ev.clientY,
       items: [
         {
+          id: 'copy-path',
+          label: t('wb.reveal.copyAbsolutePath'),
+          icon: <Copy size={13} />,
+          onSelect: () => { void fileReveal.copyPath(path) },
+        },
+        {
           id: 'open',
           label: t('wb.changes.openFile'),
           icon: <ExternalLink size={13} />,
           onSelect: () => openFullFile(path),
+        },
+        {
+          id: 'open-newtab',
+          label: t('wb.fe.openInNewTab'),
+          icon: <ExternalLink size={13} />,
+          onSelect: () => openFullFile(path, { metaKey: true }),
         },
         {
           id: 'reveal',
@@ -197,12 +209,6 @@ export function ChangesTab({
           icon: <FolderOpen size={13} />,
           separatorBefore: true,
           onSelect: () => { void fileReveal.reveal(path) },
-        },
-        {
-          id: 'copy-path',
-          label: t('wb.reveal.fallbackCopy'),
-          icon: <Copy size={13} />,
-          onSelect: () => { void fileReveal.copyPath(path) },
         },
       ],
     })

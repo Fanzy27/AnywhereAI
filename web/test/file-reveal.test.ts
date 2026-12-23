@@ -8,6 +8,7 @@ import enWorkbench from '../src/i18n/en/workbench.ts'
 import {
   evaluateRevealCapability,
   isLoopbackLocation,
+  isUnsafeRevealPath,
   resolveRevealOsPlatform,
   resolveRevealTargetPath,
   revealLabelKeyForOs,
@@ -202,6 +203,16 @@ test('fileReveal: path resolution & loopback URL checks', () => {
   assert.equal(resolveRevealTargetPath('./src/app.tsx', 'C:\\Users\\Alice\\repo'), 'C:\\Users\\Alice\\repo\\src\\app.tsx')
   assert.equal(resolveRevealTargetPath('bad\x00path.txt', '/base'), '')
   assert.equal(resolveRevealTargetPath('bad\npath.txt', '/base'), '')
+  // UNC & Windows device namespace paths must always fail closed
+  assert.equal(resolveRevealTargetPath('\\\\evil-server\\share\\file.txt', '/base'), '')
+  assert.equal(resolveRevealTargetPath('//evil-server/share/file.txt', '/base'), '')
+  assert.equal(resolveRevealTargetPath('\\\\?\\C:\\Windows\\System32', 'C:\\Users\\Alice'), '')
+  assert.equal(isUnsafeRevealPath('\\\\evil-server\\share\\file.txt'), true)
+  assert.equal(isUnsafeRevealPath('//evil-server/share/file.txt'), true)
+  assert.equal(isUnsafeRevealPath('\\\\.\\pipe\\docker'), true)
+  assert.equal(isUnsafeRevealPath('/Users/alice/../etc/passwd'), true)
+  assert.equal(isUnsafeRevealPath('/Users/alice/repo/report.pdf'), false)
+  assert.equal(isUnsafeRevealPath('C:\\Users\\Alice\\repo\\report.pdf'), false)
 
   assert.equal(isLoopbackLocation('http://127.0.0.1:18820/#/chat'), true)
   assert.equal(isLoopbackLocation('http://localhost:5180/#/chat'), true)

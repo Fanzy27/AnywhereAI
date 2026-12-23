@@ -27,13 +27,17 @@ import {
   type WheelEvent as ReactWheelEvent,
 } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { AlertCircle, ChevronDown, ChevronUp, CircleHelp, Loader2, ShieldQuestion } from 'lucide-react'
+import { AlertCircle, ChevronDown, ChevronUp, CircleHelp, Copy, ExternalLink, Eye, FolderOpen, Loader2, ShieldQuestion } from 'lucide-react'
 import { Check, Search, X } from '../../ui/icons'
-import { MarkdownDelegateProvider, StateDot, type MarkdownFileMentions } from '@deepseek-ai/dsh-client-ui-primitives'
+import { MarkdownDelegateProvider, StateDot, type MarkdownFileMentions, type MarkdownMenuTarget } from '@deepseek-ai/dsh-client-ui-primitives'
 import { OrcaDisclosureRow } from './OrcaDisclosureRow'
 import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
 import { useActivePage } from '../../lib/active'
+import { useFileReveal } from '../../lib/fileReveal'
+import { FileContextMenu, type FileContextMenuItem, type FileContextMenuState } from '../inspector/FileContextMenu'
+import { buildArtifactMenuDescriptors } from '../inspector/fileContextMenuModel'
+import { TranscriptFileMenuContext } from './transcriptFileMenu'
 import { createImeGuard } from '../../ui/ime'
 import { findChatMatches, stepSearchIndex, type SearchableBlockLike } from './chatSearch'
 import {
@@ -923,9 +927,11 @@ export interface OrcaTranscriptProps {
   empty: ReactNode
   loading: ReactNode
   /** Click-path hook: a file path inside a tool row or chat citation opens the inspector's Files tab. */
-  onOpenFile?: (target: FileOpenRequest) => void
+  onOpenFile?: (target: FileOpenRequest, opts?: { newTab?: boolean }) => void
   /** Session working directory used to resolve relative file citations in chat messages. */
   cwd?: string
+  /** Bound device ID of this session (used for fail-closed cross-device Reveal checks in artifact menus). */
+  deviceId?: string
   /** Deep-link from a subagent card/tool row into that subagent's lane in the right Orca workbench. */
   onOpenSubagent?: (id: string) => void
   /** Deep-link from a diff badge or rollup into the right Orca workbench Changes tab. */
@@ -979,6 +985,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   onLoadOlder,
   onOpenFile,
   cwd,
+  deviceId,
   onOpenSubagent,
   onOpenDiff,
   onOpenTerminal,
@@ -1009,8 +1016,11 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   const [findOpen, setFindOpen] = useState(false)
   const [findQuery, setFindQuery] = useState('')
   const [findIdx, setFindIdx] = useState(0)
+  const [fileCtxMenu, setFileCtxMenu] = useState<FileContextMenuState | null>(null)
   const findInputRef = useRef<HTMLInputElement | null>(null)
   const findImeRef = useRef(createImeGuard())
+  const fileReveal = useFileReveal({ deviceId, sessionId, baseDir: cwd })
+  const fileRevealRef = useRef(fileReveal); fileRevealRef.current = fileReveal
 
   const [collapsedTurns, setCollapsedTurns] = useState<Set<string>>(() => new Set())
   const [expandedTurns, setExpandedTurns] = useState<Set<string>>(() => new Set())
@@ -2737,6 +2747,70 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   const cwdRef = useRef(cwd); cwdRef.current = cwd
   const knownPathsRef = useRef(knownPaths); knownPathsRef.current = knownPaths
 
+  const openTranscriptFileMenu = useCallback((target: FileOpenRequest, ev: ReactMouseEvent<HTMLElement>) => {
+    ev.preventDefault()
+    ev.stopPropagation()
+    const isExternalDeviceOrAtt = Boolean(target.deviceId || target.attachmentId)
+    const resolved = isExternalDeviceOrAtt
+      ? { path: target.path, line: target.line }
+      : resolveChatFilePath(target.path, { cwd: cwdRef.current, knownPaths: knownPathsRef.current })
+    const line = target.line ?? resolved.line
+    const resolvedReq: FileOpenRequest = {
+      ...target,
+      path: resolved.path,
+      ...(line !== undefined ? { line } : {}),
+    }
+    const attachmentOnly = Boolean(target.attachmentId && !target.deviceId)
+    const revealOverride = isExternalDeviceOrAtt
+      ? { deviceId: target.deviceId ?? null, attachmentOnly }
+      : undefined
+    const itemReveal = fileRevealRef.current.capabilityFor(revealOverride)
+    const descriptors = buildArtifactMenuDescriptors({
+      hasAbsolutePath: Boolean(resolvedReq.path.trim() && !attachmentOnly),
+      canOpen: Boolean(openFileRef.current),
+      canOpenNewTab: Boolean(openFileRef.current),
+      revealLabelKey: itemReveal.capability.labelKey,
+      revealHint: itemReveal.hint,
+      canRevealNative: itemReveal.canRevealNative,
+    })
+    const items: FileContextMenuItem[] = descriptors.map((d) => {
+      if (d.id === 'copy-path') {
+        return {
+          id: d.id,
+          label: t(d.labelKey),
+          icon: <Copy size={13} />,
+          onSelect: () => { void fileRevealRef.current.copyPath(resolvedReq.path) },
+        }
+      }
+      if (d.id === 'open') {
+        return {
+          id: d.id,
+          label: t(d.labelKey),
+          icon: <Eye size={13} />,
+          onSelect: () => openFileRef.current?.(resolvedReq, { newTab: false }),
+        }
+      }
+      if (d.id === 'open-newtab') {
+        return {
+          id: d.id,
+          label: t(d.labelKey),
+          icon: <ExternalLink size={13} />,
+          onSelect: () => openFileRef.current?.(resolvedReq, { newTab: true }),
+        }
+      }
+      return {
+        id: d.id,
+        label: t(d.labelKey),
+        hint: d.hint,
+        disabled: d.disabled,
+        separatorBefore: d.separatorBefore,
+        icon: <FolderOpen size={13} />,
+        onSelect: () => { void fileRevealRef.current.reveal(resolvedReq.path, revealOverride) },
+      }
+    })
+    setFileCtxMenu({ x: ev.clientX, y: ev.clientY, items })
+  }, [t])
+
   const handleMarkdownOpenFile = useMemo(() => {
     if (!onOpenFile) return undefined
     return (rawPath: string, options?: { line?: number }) => {
@@ -2745,6 +2819,15 @@ export const OrcaTranscript = memo(function OrcaTranscript({
       openFileRef.current?.({ path: resolved.path, ...(line !== undefined ? { line } : {}) })
     }
   }, [Boolean(onOpenFile)]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleMarkdownTriggerProps = useCallback((target: MarkdownMenuTarget) => {
+    if (target.kind !== 'file') return {}
+    return {
+      onContextMenu: (ev: ReactMouseEvent<HTMLElement>) => {
+        openTranscriptFileMenu({ path: target.path, ...(target.line !== undefined ? { line: target.line } : {}) }, ev)
+      },
+    }
+  }, [openTranscriptFileMenu])
 
   const handleMarkdownExternalLink = useMemo(() => {
     if (!onOpenUrl) return undefined
@@ -2759,8 +2842,9 @@ export const OrcaTranscript = memo(function OrcaTranscript({
       cwd,
       knownPaths,
       onOpenFile: (req) => openFileRef.current?.(req),
+      onContextMenuFile: (req, ev) => openTranscriptFileMenu(req, ev),
     })
-  }, [Boolean(onOpenFile), cwd, knownPaths.length]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [Boolean(onOpenFile), cwd, knownPaths.length, openTranscriptFileMenu]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const renderSingleBlock = (
     b: Block,
@@ -3182,7 +3266,8 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   }, [go, uiContrib.linkSchemes, uiContrib.disabledPluginIds, sessionId, sessionPrivacy, toast, t])
 
   return (
-    <MarkdownDelegateProvider openFile={handleMarkdownOpenFile} openExternalLink={handleMarkdownExternalLink}>
+    <MarkdownDelegateProvider openFile={handleMarkdownOpenFile} openExternalLink={handleMarkdownExternalLink} getTriggerProps={handleMarkdownTriggerProps}>
+      <TranscriptFileMenuContext.Provider value={openTranscriptFileMenu}>
       <ProjectTranscriptContext.Provider value={projectEnv ?? null}>
         <SubagentNames.Provider value={subagentNames}>
           <SubagentToolLinks.Provider value={subagentToolLinks}>
@@ -3259,10 +3344,12 @@ export const OrcaTranscript = memo(function OrcaTranscript({
             </div>
             <OrcaMessageRail items={railItems} activeId={activeRailId} awake={railAwake} onSelect={onSelectRail} />
             <OrcaJumpToLatest visible={away} unreadCount={fresh} onJump={() => toBottom(true)} />
+            <FileContextMenu menu={fileCtxMenu} onClose={() => setFileCtxMenu(null)} />
             </div>
           </SubagentToolLinks.Provider>
         </SubagentNames.Provider>
       </ProjectTranscriptContext.Provider>
+      </TranscriptFileMenuContext.Provider>
     </MarkdownDelegateProvider>
   )
 })

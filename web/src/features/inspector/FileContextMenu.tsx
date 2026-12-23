@@ -84,7 +84,7 @@ export function FileContextMenu({
     }
   }, [menu, onClose])
 
-  if (!menu || typeof document === 'undefined') return null
+  if (!menu || menu.items.length === 0 || typeof document === 'undefined') return null
 
   return createPortal(
     <div

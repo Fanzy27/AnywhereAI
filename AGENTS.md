@@ -11,7 +11,7 @@
 ## 1. 状态行（每次提交前更新）
 
 - **最后更新**：2026-12-23
-- **阶段**：`0.2.0-dev.1` Pre-release 发版（分支 `0.2.0`，`prerelease=true` / `make_latest=false`，不推送至 `v0.1.x` 稳定通道）— 完成 7 路 UX/可靠性/Token 统计/图片归一化并行打磨与跨模型终审收口（A+C 插件商店工作台、Settings v2 2 组导航与快速设置弹层、文献工作台 v2.0.0、Git & Worktree Scheme C、原生文件在系统管理器中显示、Chat 输入框上下历史回溯、Bot 管家断链韧性加固、`0107_deleted_session_token_usage.sql` 全 Bot 精确 Token 统计与跨适配器图片格式归一化），合并态全仓构建/类型/边界/清单/单测 100% 绿灯并升版至 `0.2.0-dev.1` 发布预发布版。
+- **阶段**：`0.2.0` 发版前体验优化（分支 `fix/020-artifacts-launcher`，基于 `0.2.0`）— 补齐会话文件产物全入口左键预览/右键菜单（复制绝对路径优先、新标签打开、跨设备/UNC fail-closed 原生文件管理器查看）、右侧工作区标签页右键菜单与预览栏 `⋯` 快捷操作，以及右侧 `+` 新标签页默认展示本会话全部输出产物详情列表（次级保留最近打开文件）。
 - **一句话**：功能见 `README.md`；架构与决策见 `docs/backend/architecture.md`；开发联调与发布规范见 `docs/DEV_TESTING_WORKFLOW.md`；`0.2.0` CLI Spikes 见 `docs/plugins/cli-spikes-0.2.0.md`。
 
 ## 2. 仓库结构
@@ -78,7 +78,7 @@
 | 后台 Web Push 推送（浏览器 / PWA） | ✅ | `web/public/sw.js` + `webPush.ts` + `Settings > Notifications` 订阅/类别过滤/测试推送 + `aa:navigate` 点击直达（桌面 Electron 与 Capacitor 原生壳自动屏蔽，iOS Safari 单次安装引导）；2026-12-04 加固 SW 安全哈希导航与 `pushsubscriptionchange`、`Shell.tsx` `aa:navigate` 严格正则与订阅同步、`Notifications.tsx`/`VoiceInput.tsx` 权限回滚与 IME 保护（新增 `sw-push`、`push-notifications-ui`、`voice-input-regressions` 回归测试） |
 | 手机端 iOS 改版（2026-11-25） | 🟡 | 底部标签：首页/收件箱/对话/文档/更多；大标题、磨砂栏、分组列表；会话页全屏推入（无标签栏）、左边缘右滑返回；输入框 16px + 设置面板；提问/审批为浮动提示 + 底部面板；`visualViewport` 键盘适配；Iteration 1 恢复胶囊底栏与 ≥44px 热区；Iteration 2 补齐 `lastPreview` 会话摘要（四层+前端双层隐私屏蔽）、暗黑模式对比度与 `StatusBar`/`theme-color` 同步、`ScanCode` 守卫/粘贴/`anywhereai://` 深链与 `npx cap sync`，`mobile-ux-qa` 41/41、`bugfix-browser-qa` 28/28、4 画像 E2E 23/23；2026-12-04 加固 iOS/Android 小组件（深链编码/JSON 容错/禁重定向防 Token 泄漏/跨午夜过期/断开清凭据/语音回调线程安全）、`Widgets`/`MobileOnboarding`/`quietHours`/`phone.ts` 键盘钳制与 `phone.css` 全屏 ≥44×44px 触控热区（新增 `mobile-qa-regressions.test.ts` 并扩充 Android/iOS 小组件测试）；未测真机与 Xcode/Gradle 原生二进制编译 |
 | 品牌与图标（2026-11-26） | 🟡 | 新 logo（丝带 A + i 点）已替换 Web/桌面/iOS/Android 图标，`scripts/make-brand-icons.py` 由母版生成；40 个自有线条图标（`ui/icons.tsx`），星星图标已全部去掉；Iteration 5 修复 Android 自适应图标透明前景安全区（`mdpi`–`xxxhdpi` `out66=0` + `<monochrome>` XML + 移除 Bugdroid）并校验 macOS `.icns` (`iconutil`) + arm64 `.dmg` (`hdiutil verify`)；未测 Android Gradle / iOS Xcode 原生编译 |
-| 右侧检查器（Orca 右侧工作台） | ✅ | 纯 Orca 右侧边栏；顶部单一活动栏（文件/改动/子智能体/终端/浏览器）；新增 `MarkdownViewer`/`markdownLocalImages`/`markdownImageCache` 经 `/files/raw` 鉴权通道渲染本地与 SSH 远端 Markdown 相对/绝对/中文图片（含加载态、错误重试、缩放灯箱与刷新失效缓存）；QA 与无头 Chromium 复核全通 |
+| 右侧检查器（Orca 右侧工作台） | ✅ | 纯 Orca 右侧边栏；顶部单一活动栏（文件/改动/子智能体/终端/浏览器）+ 标签页右键菜单（复制绝对路径/在系统管理器中查看/在新标签页打开/关闭/关闭其他标签页）与预览栏 `⋯` 快捷入口；`+` 新标签页（Launcher）默认置顶展示本会话全部输出产物详情（含类型/来源/Diff/大小/回合/时间/左键预览/右键菜单与空态）并保留下方最近打开文件；会话回复/工具行/改动汇总/验收卡文件产物全入口支持左键打开与右键菜单（复制绝对路径优先 + UNC/跨设备 fail-closed 原生 Reveal）；无头 Chromium 浅/深色及 820px 窄屏 0 溢出、`console.error = 0` 验证通过 |
 | 素纸极简（Alabaster Atelier）全端 UI 与轻量化排版（2026-11-28） | ✅ | 暖素纸/纯白/暖炭黑双主题 Token、桌面 `56px` 侧轨 + 手机悬浮磨砂胶囊底栏、会话列表 `224px` 左对齐 + `12.5px` 轻墨分层、全站 UI 控件统一 `font-weight: 400` 去加粗；桌面+移动 Retina 实拍核验与构建脚本全通；2026-12-04 专项修复浅/深色 5 套色板 WCAG 2.1 AA 对比度、`<meta name="theme-color">` 与 Android 状态栏动态同步、zh/en 键对称与缺失键补齐、统一 `ui/ime.ts` 中文输入法防误触及弹窗焦点陷阱/短屏滚动（新增 `i18n-symmetry`、`ux-theme-ime-overlay`、`phase2-web-ui` 回归测试） |
 
 ### 3.2b 2026-11-22 缺陷修复轮 + 工作区轮（已入库）
@@ -144,6 +144,8 @@
 ## 4. 最近变更（新的写在最上面；每次提交加一行）
 
 | 日期 | 提交 | 摘要 |
+|---|---|---|
+| 2026-12-23 | （本次） | 优化会话文件产物交互与右侧 `+` 新标签页全产物详情列表（`fix/020-artifacts-launcher`）：1）**会话产物全入口右键菜单与跨设备安全加固**：覆盖回复气泡 Markdown 链接、行内代码文件引用、兜底 `file://` 锚点、工具行/工具详情路径芯片、`TurnDiffRollup`、内联验收抽屉、`AcceptanceCard`、`CompletedInboxDetail`、`FilesTab`、`ChangesTab` 与 `WorkspaceLauncher`，左键直接打开、右键弹出统一菜单（首位「复制文件绝对路径」、打开、在新标签页打开、OS 自适应「在访达/资源管理器/文件管理器中查看」），并在 `fileRevealModel.ts`/`fileReveal.ts` 加固 UNC/设备命名空间与 `..` 路径穿越 fail-closed 拦截及 `useOptionalStoreBox` 测试桩兼容；2）**右侧标签页右键菜单与预览栏 `⋯` 快捷操作**：`.aa-ws-tab` 标签与文件预览栏 `⋯` 均提供复制绝对路径、跨设备安全查看、在新标签页打开（新增 `forceNewTab`）、关闭及关闭其他标签页（新增 `closeOtherWorkspaceTabs`），并修复 `Inspector` 键盘事件 `event.target instanceof Element` 防护与窄屏抽屉 `changes` 派生；3）**右侧 `+` 新标签页默认展示当前会话所有输出产物详情**：新增纯函数聚合器 `sessionArtifacts.ts`（汇总 `present` 交付、创建/修改 Diff、写工具与回复引用产物，过滤纯 `Read` 噪声，展示文件名、路径、语义图标、来源徽标、Diff、类型/大小/回合/时间及友好空态，将「最近打开文件」保留为下方次级分区）。验证：`check:plugin-boundaries` PASS、`check:i18n` 20/20、`tsc -b && vite build` 0 错、`web` 关联 7 套件 **42/42 PASS**、`desktop` `file-reveal.test.cjs` **2/2 PASS**、无头 Chromium 浅/深色 + 820px 窄屏 + 空态全流程验证通过（0 溢出、`console.error = 0`）。 |
 |---|---|---|
 | 2026-12-23 | （fix cold build） | 修复 CI 冷检出 `npm run build` 工作区构建拓扑顺序（`package.json`）：将 `build` 脚本由按字母序并行展开 `packages/*` 改为严格依赖拓扑序（`protocol`/`docs` → `plugin-sdk` → `plugin-test-kit`/`create-plugin` → `plugin-cli`/`plugin-template`/`core`/`node`），根治冷检出环境 `create-plugin`/`plugin-cli`/`plugin-sdk`/`plugin-test-kit` 报 `Cannot find module '@anywhereai/protocol'` 失败；经清空全部 `dist/` 实测冷构建与全仓类型检查 0 错。 |
 | 2026-12-23 | ff7f2b3 | 发布 `v0.2.0-dev.1` 预发布版升版提交（分支 `0.2.0`，`prerelease=true`/`make_latest=false`，保持 `/releases/latest` 为 `v0.1.9`）：同步全部 package/lockfile、Android `versionCode=200`/`versionName=0.2.0-dev.1`、iOS `MARKETING_VERSION=0.2.0`、`webCompatMinNativeVersion=0.2.0`、运行时版本回退值与 `ops/release-notes.md` 至 `0.2.0-dev.1`；按用户指令移除 `release.yml` 强制 `REQUIRE_SIGNING: "1"`（同步更新 `check-plugin-boundaries.mjs`、`desktop/test/{updater,web-hot-updater,packaging-runtime-invariants}.test.cjs`，保留预发布隔离与双密钥严格拆离）。 |
