@@ -1,15 +1,23 @@
-## AnywhereAI v0.1.9
+## AnywhereAI v0.1.10
 
 Personal, self-hosted AI chief of staff for work and life — across macOS, Windows, Linux, Android, iOS, and 24/7 Linux servers.
 
 ---
 
-### What's New in v0.1.9 / 更新内容
+### What's New in v0.1.10 / 更新内容
 
-- **Codex ACP Model & Reasoning Effort Split (`E_MODEL_UNSUPPORTED` / `E_EFFORT_UNSUPPORTED`)**: Properly splits Codex ACP composite `model[effort]` / `reasoning_effort` configurations and preserves structured `E_MODEL_UNSUPPORTED` and `E_EFFORT_UNSUPPORTED` error codes end-to-end with localized messages in Desktop & Web.
-- **Clean Session Detach from Projects**: Removing a session from a project now clears ownership completely (`project_id = NULL`, `project_pin = 'detached'`, `no_project = true`) so it is never re-captured by `cwd`, while keeping existing historical session working directories untouched.
-- **Upgraded `@` Session Mention Picker & Structured `sessionId` References**: Searches all non-archived sessions before truncating, gives Agents and Sessions independent result quotas so neither crowds out the other, passes structured real `sessionId` references end-to-end through Hub/queue/delivery, and hardens privacy and project-bot isolation.
-- **Reuse Original DSH Project Keeper When Switching Back from ACP (#46, thanks `@DobyChao`)**: Recovers device-scoped DSH keeper ownership from switch history for pre-migration installations, rejects unverified aliases, rechecks session activity under row locks before rebinding, prefers logical `botId` preferences on `/api/v1/agents`, and maps structured `E_CONFLICT(reason='bot_name_taken')` cleanly.
+- **Session File Artifacts Interaction, Right-Click Context Menus & `+` New Tab Artifacts List**:
+  - Left-clicking any file artifact across Assistant replies (Markdown links, `<file://...>`, inline-code file mentions), tool rows/details, turn diff rollups, inline & inbox acceptance cards, `Files`, `Changes`, and the workspace launcher opens the preview directly; right-clicking opens a unified context menu with **Copy absolute path** first, Open, Open in new tab, and OS-adaptive **Reveal in Finder / Show in File Explorer / Show in File Manager** (strictly fail-closed across remote devices, SSH relays, UNC/device-namespace paths, and sensitive paths).
+  - Right-sidebar workspace tabs and the file preview header (`⋯`) now support context menus (Copy absolute/workspace path, Reveal in OS file manager, Open in new tab, Close, Close other tabs).
+  - Opening a `+` New Tab in the right sidebar now displays a complete **Session Output Artifacts** list by default (aggregating delivered, created, modified, and cited files with type, source badge, diff stats, size, turn, and timestamp while filtering plain `Read` noise), keeping Recent Open Files below.
+- **Crisp Default Session Titles Without Touching Manual Renames**:
+  - Distills overly long default session titles end-to-end across `@anywhereai/protocol`, Core, DeviceNode, DSH projector, and Web: strips `[Anywhere Pre-Turn Context]` envelopes, system/IDE XML tags, Markdown syntax, and fenced code blocks; compacts long URLs and deep file paths; truncates cleanly by CJK-aware display width and English word boundaries; provides clean fallbacks for image-only/attachment-only prompts; prevents raw `firstUser` disk scrapes from blocking LLM title refinement; and preserves user manual renames (`titleSource = 'user'`) and historical titles verbatim.
+- **Eliminated False "Capability Unsupported" Errors When Creating or Running Bots**:
+  - Resolved six root causes across Desktop, DeviceNode, Core, and Web: fixed `codex-acp` / `claude-acp` and custom profile engine classification and canonical ACP `dialect` declarations; accurately labeled SSH relays, rebound-Chief pseudo-DSH, standby `awaitingModel` DSH, and `mcpServers: false` entries in the Bot creation picker; stripped `<deviceId>:` prefixes, tolerated omitted `mcpServers` on audited isolated engines, added on-demand `node.agent.recheck` for stale `needs_login`, and used `persistedCapabilities` on `GET /capabilities`; hardened Desktop `claude auth status --json` & local credential fast-paths without 60s timeout cache poisoning; added Codex cold-start MCP polling, Claude SDK 12s deadline & unenumerated `tools[]` probe population, and MCP prefix alias normalization; and surfaced specific bilingual remediation messages per `rejectedReasons`.
+- **Accurate Device `lastSeenAt` & Online Device Card Display (#45)**:
+  - Exposed durable `device_presence.last_seen_at` and offline `offline_since` from `GET /api/v1/devices`, prioritized `lastSeenAt` in `mapDevice`, hid contradictory "Last seen: N days ago" labels on online Console device cards, and relabeled online activity timestamps in Settings to "Last active" / "上次使用".
+- **Restored Active Project Keeper Discovery After Desktop Cold Restart (#48)**:
+  - Restored `role: 'AnywhereAI Bot'` (preserving human-readable duty in `brief`) strictly on outbound `runtime-state` and `ready` snapshots for exact-ID registry-confirmed active project keepers (`kind === 'project'`, `status === 'active'`, non-empty `projectId`), eliminating false `409 dsh_bot_binding_unavailable` errors when switching project keepers back from ACP/Antigravity to built-in DSH after a cold restart while keeping persisted DS-Bot files and #46 ownership checks intact.
 
 ---
 

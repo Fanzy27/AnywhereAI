@@ -12,7 +12,14 @@ import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 import zhWorkbench from '../src/i18n/zh/workbench.ts'
 import enWorkbench from '../src/i18n/en/workbench.ts'
-import { extractMarkdownFileRefs, createChatFileMentions } from '../src/features/chat/fileLinks.ts'
+import {
+  extractMarkdownFileRefs,
+  createChatFileMentions,
+  parseFileHrefFallback,
+  parseFileUri,
+  parseInlineCodeFileToken,
+  resolveChatFilePath,
+} from '../src/features/chat/fileLinks.ts'
 import {
   buildArtifactMenuDescriptors,
   buildWorkspaceTabMenuDescriptors,
@@ -226,6 +233,19 @@ describe('Markdown file refs extraction & inline-code right-click contextMenuPro
     assert.equal(prevented, true)
     assert.equal(stopped, true)
     assert.deepEqual(captured, [{ path: '/Users/alice/repo/src/app.ts', line: 42 }])
+
+    // Protocol-relative web URLs and UNC/device-namespace paths must NEVER be misclassified as local file artifacts or collapsed into `/host/share`
+    assert.equal(parseFileHrefFallback('//cdn.example.com/bundle.js'), undefined)
+    assert.equal(parseFileHrefFallback('\\\\evil-host\\share\\leak.txt'), undefined)
+    assert.equal(parseFileUri('file:////evil-host/share/leak.txt'), undefined)
+    assert.equal(parseInlineCodeFileToken('//cdn.example.com/bundle.js'), undefined)
+    assert.equal(parseInlineCodeFileToken('\\\\evil-host\\share\\leak.txt'), undefined)
+    assert.equal(resolveChatFilePath('//evil-host/share/leak.txt', { cwd: '/Users/alice/repo' }).path, '//evil-host/share/leak.txt')
+    assert.equal(resolveChatFilePath('\\\\evil-host\\share\\leak.txt', { cwd: '/Users/alice/repo' }).path, '\\\\evil-host\\share\\leak.txt')
+    assert.deepEqual(
+      extractMarkdownFileRefs('忽略 [cdn](//cdn.example.com/app.js)、`\\\\evil-host\\share\\leak.txt` 与 <file:////evil-host/share/leak.txt>。'),
+      [],
+    )
   })
 })
 

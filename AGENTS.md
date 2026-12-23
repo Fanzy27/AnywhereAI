@@ -11,7 +11,7 @@
 ## 1. 状态行（每次提交前更新）
 
 - **最后更新**：2026-12-23
-- **阶段**：准备 `v0.1.10`（分支 `release/v0.1.10`，基于 `origin/main` `v0.1.9`，严格零混入 `0.2.0` 插件架构）— 整合会话文件产物全入口交互与 `+` 新标签页全产物详情列表、新创建 session 默认标题全链路精炼、Bot 创建能力检查 6 类误报根治及 Issue #45/#48 修复。
+- **阶段**：`v0.1.10` 正式版发布（分支 `release/v0.1.10` → `main`，严格零混入 `0.2.0` 插件架构）— 整合会话文件产物全入口交互与 `+` 新标签页全产物详情列表、新创建 session 默认标题全链路精炼、Bot 创建能力检查 6 类误报根治、Issue #45/#48 修复与跨模型安全边界加固，全端升版至 `0.1.10`。
 - **一句话**：功能见 `README.md`；架构与决策见 `docs/backend/architecture.md`；开发联调与发布规范见 `docs/DEV_TESTING_WORKFLOW.md`。
 
 ## 2. 仓库结构
@@ -35,7 +35,7 @@
 ### 3.1 后端
 | 项 | 状态 | 说明 / 验证 |
 |---|---|---|
-| 协议包 | ✅ | **279/279** 测试（新增 `session-title.ts` 默认会话标题智能精炼，含 MCP 契约 `mcp.test.ts`、斜杠命令与模式 `commands.test.ts`、项目机制 `project.test.ts`、`followChiefConfig`/`inheritedFromChief` 注册表字段及 ACP `elicitation/create` `oneOf`/`items.anyOf`+伴生 `_other` 表单解析） |
+| 协议包 | ✅ | **280/280** 测试（新增 `session-title.ts` 默认会话标题智能精炼与超长文本有界扫描防护，含 MCP 契约 `mcp.test.ts`、斜杠命令与模式 `commands.test.ts`、项目机制 `project.test.ts`、`followChiefConfig`/`inheritedFromChief` 注册表字段及 ACP `elicitation/create` `oneOf`/`items.anyOf`+伴生 `_other` 表单解析） |
 | 文档共享包 | ✅ | 合并新增 5 套回归测试（`qa-vault-gate`/`qa-merge3`/`qa-media-move`/`qa-pack-obsidian`/`chaos-merge3-scale`）；加固 CommonMark ```` ``` ````/`~~~` 围栏、CRLF+BOM、YAML 重复键/语法、3 级子项目防环与钳制、`docTree.ts` O(N×depth) 前缀匹配、`mdIndex.ts` 8192 真 LRU、`merge3.ts` 尾换行/CRLF/相邻块合并/有界 Myers 切片与 `d===0` 防护、`mdCore`/`mdEvents` 静态正则缓存、HTML 标题/大纲/脚本检测与 Obsidian 嵌套 `_private/` 密封及长路径防死循环 |
 | 中枢：设备/配对/令牌/scope | ✅ | 令牌哈希、单次配对码、吊销踢 socket（先 `markRevoked()` 绕过离线宽限期并立即断流活跃 SSE）、read/write/full、`0042` `agent_device_tiers` 每 Agent × 设备权限覆盖与 `session_action_confirmations` |
 | 中枢：会话与时间线 | ✅ | seq 由中枢分配、`asOfSeq` 快照、`after` 补发、慢消费者 10s 超时硬销毁、`0041_session_last_preview` 隐私屏蔽预览 + `OpenBody.privacy` 建聊直设、`0045_sse_replay` Postgres 持久化 SSE 断线重连续传（`reset`/`gap`、NUL 毒丸清洗逐行回退、50k 待写队列上限）；`DeviceLink.hello()` 异步断链防僵尸链接与心跳泄漏、预鉴权 SSE RST 防泄漏；压测 2 万事件约 5 万/秒（内嵌库，关 fsync） |
@@ -137,6 +137,7 @@
 
 | 日期 | 提交 | 摘要 |
 |---|---|---|
+| 2026-12-23 | （v0.1.10） | 发布 `v0.1.10` 正式版并落地跨模型合并态安全/边界加固：1）**跨模型复核加固**：`web/src/features/chat/fileLinks.ts` 拦截 `//` 协议相对 URL 与 UNC/设备命名空间路径避免误识别为本地文件或经 `normalizePosix` 折叠（补齐 `artifacts-menu-and-launcher.test.ts`）；`desktop/src/{file-reveal,preload}.cjs` 与 `web/src/lib/fileReveal.ts` 对未配对本机节点的实时远端 Hub 连接（`liveConnected: true`）在主进程侧 fail-closed 拦截 `E_REMOTE_DEVICE`（补齐 `file-reveal.test.cjs`）；`packages/protocol/src/session-title.ts` 为 `stripTitleNoise` 增设 128 KiB / 64 行有界扫描窗口防数 MB 日志粘贴阻塞主线程（补齐 `session-title.test.ts`）；2）**全端升版 `0.1.10`**：同步全部 package/lockfile、Android `versionCode=110`/`versionName=0.1.10`、iOS `MARKETING_VERSION=0.1.10`、运行时版本回退值及 `ops/release-notes.md`（收录会话文件产物菜单与 `+` 新标签页全产物详情、默认会话标题精炼、Bot 创建能力检查防误报、#45、#48）。 |
 | 2026-12-23 | 3d46daf | 修复桌面冷重启漏报已有项目管家导致切回内置 DSH 报 409（#48）：在 `agents/runtime/bot-host.mjs` 新增纯函数 `normalizeSnapshotBotsForDevice` 与 `buildReadyBotsSnapshot`，并在 `agents/runtime/host.mjs` 的 `runtime-state` 与 `ready` 两条外发快照路径接入；仅对注册表按精确 ID 确认的活跃项目管家（`kind==='project'`、`status==='active'`、非空 `projectId` 且未删除）在快照中恢复 `role='AnywhereAI Bot'` 并以 `brief` 保留职责，绝不修改 DS-Bot 落盘状态、绝不认领同名异 ID/未注册/已删除/停用/非项目 Bot，完整保留 #46 Core 归属校验；补齐 `agents/test/runtime-bot-host.test.ts` 回归测试（`agents` 全量 286/286 绿灯）并通过独立子 Agent 交叉复核。 |
 | 2026-12-23 | 0d797cd | 修复在线设备卡片同时显示「最近在线：N 天前」（#45）：`server/core/src/http/server.ts` `GET /api/v1/devices` 关联 `device_presence` 透出持久化 `lastSeenAt` 与离线态 `offlineSince`；`web/src/lib/api/mappers.ts` `mapDevice` 优先消费 `lastSeenAt`/`offlineSince`/`lastUsedAt` 再回退 `lastActivityAt`/`createdAt`；`web/src/pages/console/index.tsx` `DeviceRow` 在设备 `online` 时隐藏「最近在线」；`web/src/pages/settings/DevicesLive.tsx` `DeviceLiveDetail` 将在线 `lastActivityAt` 改为双语文案 `settings.dev.lastActivity`（「上次使用」/「Last active」）；新增 Core/Web 回归单测 `device-last-seen.test.ts` 并通过独立子 Agent 交叉复核。 |
 | 2026-12-23 | cff6761 | 彻查并根治创建 Bot 频繁误报「能力不达标」与首轮冷启动误熔断（分支 `fix/0110-bot-capability-check`，面向 `v0.1.10`）：1）修复 `botExecutorPickerModel` 将 `codex-acp`/`claude-acp` 误判为 `local-cli` 及自定义 profile 误标 `other`，`acp.ts` 改为宣告 `effectiveDialectId()`；2）创建态执行器选择器正确拦标 SSH 中继（`ssh_relay`）、改绑总管伪 DSH、待命 DSH（`awaiting_model`）与显式 `mcpServers:false`（`no_mcp`），同步 `mappers.ts`/`types.ts`/`BotExecutorLinePicker`/`BotExecutorModal`；3）服务端 `routes.ts`/`switch.ts`/`injection.ts`/`capabilities.ts` 去除 `<deviceId>:` 前缀、对已审计隔离引擎省略 `mcpServers` 兼容、在线 `needs_login` 按需执行一次 `node.agent.recheck`、`GET /capabilities` 改用 `persistedCapabilities`、缺失代理返回精准 `E_NO_AGENT`、待命 DSH 明确返回 `dsh_awaiting_model`；4）桌面 `setup.cjs` 修复 `claude auth status --json`、本地凭据快路径、超时不污染 60s 缓存与动态 `detect`；5）设备节点 `codex.ts`/`claude-sdk.ts`/`claude.ts`/`node.ts` 补齐 Codex 冷启动轮询与数组/对象解析、Claude SDK 12s 截止与未枚举 `tools[]` 活检补齐及全链路 MCP 别名归一；6）`errors.ts` + 中英 `live.ts`/`settings.ts` 按 `capabilityParity.rejectedReasons` 输出具体原因与修复引导。验证：全仓 `build`/`typecheck`/`check:i18n`/`vite build` 0 错，新增 `server/core` 4/4（关联 32/32）、`node` 3/3（关联 25/25）、`web` 4/4（关联 14/14）及 `protocol` 全绿。 |

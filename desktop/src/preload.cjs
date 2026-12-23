@@ -371,5 +371,6 @@ contextBridge.exposeInMainWorld('aaFileReveal', {
   reveal: (input) => call('aa:fs:reveal', input && typeof input === 'object' ? {
     path: typeof input.path === 'string' ? input.path.slice(0, 4096) : '',
     ...(typeof input.deviceId === 'string' && input.deviceId.trim() ? { deviceId: input.deviceId.trim().slice(0, 160) } : {}),
+    ...(input.liveConnected === true ? { liveConnected: true } : {}),
   } : { path: '' }),
 })
