@@ -20,7 +20,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import * as mcpClient from '@deepseek-ai/dsh-mcp-client'
 import { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 import { pendingFromState, questionAnswer } from './requests.mjs'
-import { ANYWHERE_MCP_TOOL, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, REPORTER_BOT_NAME, bareModel as bareModelOf, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools as mountBotTools, ensureMonitorBot, ensureReporterBot, extractBotDuty, fetchBotOrg, fetchBotRegistry, fetchProjectBots, installBlockedSkillsFilter, installBotKickoffInterceptor, installBotRuntimeMessageFilter, installCompactionPromptSanitizer, isLegacyChiefInstructions, isMonitorBotBrief, isMonitorBotName, isProjectBot, isReporterBotBrief, isReporterBotName, makeCreateBot, normalizeBotNameKey, provisionCustomBotToken, provisionMonitorBotToken, provisionProjectBotToken, provisionReporterBotToken, reconcileBotFromRegistry, reconcileBotModelRef, reconcileSubordinateBotInstructions, rememberClosedBinding, resolveBotMetaFromRegistry, resolveOpenBot, resolveRuntimeModelCatalog, selectBot, selectMonitorWorkerBot, selectReporterWorkerBot, shouldUseReporterWorker } from './bot-host.mjs'
+import { ANYWHERE_MCP_TOOL, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, REPORTER_BOT_NAME, bareModel as bareModelOf, buildReadyBotsSnapshot, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools as mountBotTools, ensureMonitorBot, ensureReporterBot, extractBotDuty, fetchBotOrg, fetchBotRegistry, fetchProjectBots, installBlockedSkillsFilter, installBotKickoffInterceptor, installBotRuntimeMessageFilter, installCompactionPromptSanitizer, isLegacyChiefInstructions, isMonitorBotBrief, isMonitorBotName, isProjectBot, isReporterBotBrief, isReporterBotName, makeCreateBot, normalizeBotNameKey, normalizeSnapshotBotsForDevice, provisionCustomBotToken, provisionMonitorBotToken, provisionProjectBotToken, provisionReporterBotToken, reconcileBotFromRegistry, reconcileBotModelRef, reconcileSubordinateBotInstructions, rememberClosedBinding, resolveBotMetaFromRegistry, resolveOpenBot, resolveRuntimeModelCatalog, selectBot, selectMonitorWorkerBot, selectReporterWorkerBot, shouldUseReporterWorker } from './bot-host.mjs'
 import { MONITOR_MCP_TOOL, enforceMonitorReadOnly } from './monitor-policy.mjs'
 import { REPORTER_MCP_TOOL, enforceReporterPolicy } from './reporter-policy.mjs'
 import { enforceProjectBotPolicy } from './project-bot-policy.mjs'
@@ -1017,7 +1017,8 @@ if (role === 'agent') {
     state.bots=filterDeletedBots(state.bots)
     void mcpSync.reconcileStateBots(state.bots).catch(()=>undefined)
     syncLiveState(state)
-    emit({type:'runtime-state',state:{bots:state.bots,work:state.work,partsRunning:state.partsRunning}})
+    const snapshotBots=normalizeSnapshotBotsForDevice({bots:state.bots,registryBots:regBots,deletedBotIds})
+    emit({type:'runtime-state',state:{bots:snapshotBots,work:state.work,partsRunning:state.partsRunning}})
     return state
   }
   // Single-flight + dirty-bit refresh coalescing so SSE bursts and multi-session opens collapse into at most one follow-up pass.
@@ -1666,7 +1667,7 @@ if (role === 'agent') {
   process.once('disconnect',shutdown);process.once('SIGTERM',shutdown)
   // Bots beyond the Chief are advertised here as well as in every `runtime-state`, so a restarted device
   // node can declare them from the boot handshake (DS-Bot keeps them in its own state).
-  emit({type:'ready',chiefId,model,provider,role,bots:Object.values(initialState?.bots??{}).map(b=>{const duty=extractBotDuty(b);return {id:b.id,name:b.name,role:b.role,...(duty!==undefined?{brief:duty}:{}),model:bareModel(b.model),effort:b.effort,sessionId:b.sessionId}}),mcpTools:toolNames().filter(n=>n.startsWith('mcp__anywhere__'))})
+  emit({type:'ready',chiefId,model,provider,role,bots:buildReadyBotsSnapshot({bots:initialState?.bots,registryBots:botRegistrySnapshot?.bots,deletedBotIds,provider}),mcpTools:toolNames().filter(n=>n.startsWith('mcp__anywhere__'))})
 }catch(error){
   emit({type:'fatal',code:'E_CHIEF_BOOT',stage:bootStage})
   console.error(JSON.stringify({level:'error',code:'E_CHIEF_BOOT_DETAIL',stage:bootStage,message:error instanceof Error?error.message:String(error)}))
