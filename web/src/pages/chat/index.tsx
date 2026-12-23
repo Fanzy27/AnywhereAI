@@ -46,7 +46,7 @@ import { matchesProjectDefaultAgent } from '../../features/chat/agentConfig'
 import type { PendingSend } from '../../features/chat/OptimisticSend'
 import { WorkspaceControl } from '../../features/chat/WorkspaceControl'
 import { deepLinkProjectIdOf, draftAgentOf, draftParamOf, draftProjectOf, projectIdOfParam, projectParamOf, resolveImplicitDraftAgent } from '../../features/chat/workspaces'
-import { isUntitled, sessionTitle } from '../../features/chat/sessionTitle'
+import { deriveDraftSessionTitle, isUntitled, sessionTitle } from '../../features/chat/sessionTitle'
 import { resolveSessionAgent } from '../../features/chat/sessionAgent'
 import { computeLivePreviews, isNonNormalPrivacy, stripPreviewText } from '../../features/chat/sessionPreview'
 import { computeLegacyInitialSeenAt, computeLiveUnreadMap, pendingServerReadWatermark, sessionUnreadAtMs } from '../../features/chat/sessionUnread'
@@ -1206,7 +1206,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
       const previous = Math.max(NOW.getTime(), ...sessions.map((session) => new Date(session.lastAt).getTime()).filter(Number.isFinite))
       const prior = sessions.filter((s) => s.agentId === a.id).sort((x, y) => y.lastAt.localeCompare(x.lastAt))[0]
       const sessionId = `se_new_${Date.now()}`
-      const title = firstMessage.trim().slice(0, 40) || t('chat.new.untitled')
+      const title = deriveDraftSessionTitle(firstMessage, { attachments, locale: lang, fallback: t('chat.new.untitled') })
       const s: Session = {
         id: sessionId,
         agentId: a.id,
@@ -1246,8 +1246,9 @@ function ChatPageInner({ param, query, go }: PageProps) {
     // idempotent open, so a session that was actually created is not duplicated behind the user's back.
     const reuseRetry = draftRetry?.agentId === a.id && (draftRetry.projectId ?? undefined) === (start.projectId ?? undefined)
     const sessionId = reuseRetry ? draftRetry.sessionId : `ses_${crypto.randomUUID().replace(/-/g, '')}`
+    const optimisticTitle = deriveDraftSessionTitle(firstMessage, { attachments, locale: lang, fallback: '' })
     const optimistic: Session = {
-      id: sessionId, agentId: a.id, title: '', ...(start.cwd ? { cwd: start.cwd } : {}), ...(start.projectId ? { projectId: start.projectId, projectPin: 'auto' } : {}), state: 'idle', startedBy: 'you',
+      id: sessionId, agentId: a.id, title: optimisticTitle, ...(start.cwd ? { cwd: start.cwd } : {}), ...(start.projectId ? { projectId: start.projectId, projectPin: 'auto' } : {}), state: 'idle', startedBy: 'you',
       writes: start.permissionMode !== 'read', permissionMode: start.permissionMode, lastAt: localIso(new Date(sentAt)),
       ...(start.model ? { model: start.model } : {}), ...(start.effort ? { effort: start.effort } : {}),
       ...(start.planMode !== undefined ? { planMode: start.planMode } : {}), ...(start.modeId ? { modeId: start.modeId } : {}),

@@ -16,7 +16,7 @@ import type { Db, Tx } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import { KeyedQueue } from '../util/sync.ts'
 import { newId } from '../util/ids.ts'
-import { rowToEvent, rowToMeta, sourceKey, splitDraft, isEngineTitle, type EventRow, type SessionRow, type TitleSource } from './rows.ts'
+import { rowToEvent, rowToMeta, sourceKey, splitDraft, normalizeEngineTitle, type EventRow, type SessionRow, type TitleSource } from './rows.ts'
 import { applyEvent, deriveState, extractTurnReason, type DerivedState } from './derive.ts'
 import { pickDeepestProject } from '../projects/paths.ts'
 
@@ -400,8 +400,8 @@ export class SessionStore {
     const m = sanitizePgValue(rawMeta)
     const configure = rawConfigure ? sanitizePgValue(rawConfigure) : undefined
     const t = this.now()
-    const engineTitle = isEngineTitle(m.title) ? m.title : undefined
     const incomingSource: TitleSource | undefined = m.titleSource
+    const engineTitle = incomingSource === 'user' ? undefined : normalizeEngineTitle(m.title)
     const out = await this.lanes.run(m.id, () => this.db.tx(async (c) => {
       // Maintain strict `projects -> sessions` lock order to prevent AB-BA deadlocks with project archival.
       let lockedProjects: Array<{ id: string; root_path: string; legacy_root_paths?: unknown }> | undefined
@@ -431,8 +431,12 @@ export class SessionStore {
       if (cur && cur.device_id !== deviceId) throw new ProtocolError('E_SESSION_BOUND_ELSEWHERE', 'session belongs to another device')
       const wantWrites = m.writes && m.cwd !== undefined
       if (!cur) {
-        const src: TitleSource = incomingSource ?? (engineTitle !== undefined ? 'engine' : 'default')
-        const title = incomingSource === 'user' ? m.title : engineTitle ?? m.title ?? ''
+        const src: TitleSource = incomingSource === 'user'
+          ? 'user'
+          : engineTitle !== undefined
+            ? (incomingSource === 'auto' ? 'auto' : 'engine')
+            : 'default'
+        const title = incomingSource === 'user' ? m.title : (engineTitle ?? '')
         const createdAt = m.createdAt ?? t
         await c.query(
           `INSERT INTO sessions(id, agent_id, device_id, title, title_source, cwd, git_common_dir, engine_ref, state, started_by, writes, task_id, privacy, kind, parent_session_id, model, effort, created_at, last_at, last_read_at, worker, plan_mode, mode_id, available_modes, commands)
@@ -447,9 +451,11 @@ export class SessionStore {
         const archived = cur.state === 'archived' || m.state === 'archived'
         const curSource: TitleSource = cur.title_source ?? 'default'
         // Engine names may be REFINED (DSH first-prompt fallback → LLM title, Codex rename): an engine title may replace
-        // default/auto/engine, but never a user rename.
-        const adopt = engineTitle !== undefined && curSource !== 'user' && (incomingSource === 'engine' || incomingSource === 'auto' || curSource === 'default' || curSource === 'auto')
-        const title = incomingSource === 'user' ? m.title : adopt ? (engineTitle as string) : cur.title
+        // default/auto/engine, an auto title may replace default/auto, and neither may ever overwrite a user rename.
+        const adopt = engineTitle !== undefined
+          && curSource !== 'user'
+          && (incomingSource === 'engine' || curSource === 'default' || curSource === 'auto')
+        const title = incomingSource === 'user' ? m.title : adopt ? engineTitle : cur.title
         const titleSource: TitleSource = incomingSource === 'user' ? 'user' : adopt ? (incomingSource === 'auto' ? 'auto' : 'engine') : curSource
         const nextPrivacy = m.privacy ?? cur.privacy
         await c.query(

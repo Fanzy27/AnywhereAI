@@ -11,6 +11,7 @@
 import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, statSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { cleanSessionTitle, deriveSessionTitle } from '@anywhereai/protocol'
 import { scanCodexSessions, parseCodexRollout } from './codex.ts'
 import { findCodexRolloutFile } from './transcript-import.ts'
 import type { DiscoveredSession } from './types.ts'
@@ -313,7 +314,12 @@ async function mirrorCodexThreadUncached(opts: MirrorCodexThreadOptions): Promis
       return { mirrored: true, targetRolloutPath, indexedInSqlite: false }
     }
 
-    const title = (opts.title?.trim() || (typeof sourceRow?.['title'] === 'string' ? sourceRow['title'] : '') || parsed.firstUser || '(untitled)').slice(0, 500)
+    const title = (
+      opts.title?.trim()
+      || (typeof sourceRow?.['title'] === 'string' ? cleanSessionTitle(sourceRow['title'], { fromModel: false }) : undefined)
+      || deriveSessionTitle(parsed.firstUser ?? '')
+      || '(untitled)'
+    ).slice(0, 500)
     const firstUser = (typeof sourceRow?.['first_user_message'] === 'string' && sourceRow['first_user_message']) || parsed.firstUser || title
     const cwd = opts.cwd || (typeof sourceRow?.['cwd'] === 'string' && sourceRow['cwd']) || parsed.cwd || opts.targetHome
     const candidateValues: Record<string, unknown> = {

@@ -10,7 +10,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
-import { boundText, canonicalizeToolStart, classifyFailure, DEFAULT_TOOL_OUTPUT_MAX_BYTES, deriveDiffs, tierForNativeMode, type AgentCapabilities, type AgentModeDecl, type CommandScope, type InputOrigin, type SessionEventDraft, type SlashCommandDecl } from '@anywhereai/protocol'
+import { boundText, canonicalizeToolStart, classifyFailure, cleanSessionTitle, DEFAULT_TOOL_OUTPUT_MAX_BYTES, deriveDiffs, tierForNativeMode, type AgentCapabilities, type AgentModeDecl, type CommandScope, type InputOrigin, type SessionEventDraft, type SlashCommandDecl } from '@anywhereai/protocol'
 import { findExecutable, probeVersion } from './env.ts'
 import { DraftEmitter } from './emitter.ts'
 import { clampChars } from '../link/sanitize.ts'
@@ -629,7 +629,7 @@ class CodexSession implements AdapterSession {
       if (!this.threadId) return { ok: false, handled: true, error: 'Codex thread is not active yet' }
       try {
         await this.host.peer().request('thread/name/set', { threadId: this.threadId, name: title }, { timeout: 10_000 })
-        this.emit({ kind: 'session_title', title, source: 'codex' })
+        this.emit({ kind: 'session_title', title, source: 'user' })
         return { ok: true, handled: true, output: `Session renamed to "${title}"` }
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e)
@@ -1886,7 +1886,8 @@ class CodexHost {
       case 'thread/name/updated': {
         // Codex names the thread on its own (threadName; older builds may use name). Reuse it as the conversation title.
         const name = typeof p.threadName === 'string' ? p.threadName : typeof p.name === 'string' ? p.name : undefined
-        if (name !== undefined && name.trim() !== '') t.emit({ kind: 'session_title', title: name.trim().slice(0, 500), source: 'codex' })
+        const cleanTitle = cleanSessionTitle(name, { fromModel: true })
+        if (cleanTitle) t.emit({ kind: 'session_title', title: cleanTitle, source: 'codex' })
         break
       }
       case 'thread/settings/updated': {
@@ -2371,7 +2372,7 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
           out.push({
             engineRef: String(t.id), cwd: typeof t.cwd === 'string' ? t.cwd : undefined,
             // Engine NAME only: `preview` is the first user message, and the platform must not turn owner text into a title.
-            title: (typeof t.name === 'string' ? t.name : '').replace(/\s+/g, ' ').trim().slice(0, 200),
+            title: cleanSessionTitle(t.name, { fromModel: false }) ?? '',
             lastAt: typeof t.updatedAt === 'number' ? t.updatedAt * (t.updatedAt < 1e12 ? 1000 : 1) : undefined,
             createdAt: typeof t.createdAt === 'number' ? t.createdAt * (t.createdAt < 1e12 ? 1000 : 1) : undefined,
             startedBy: 'device' as const, engine: 'codex',
@@ -2388,7 +2389,7 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
     async suggestTitle(snapshot: string): Promise<string | undefined> {
       const r = await host.askSide({
         mode: 'snapshot', cwd: lastSessionCwd ?? tmpdir(), snapshot,
-        question: 'Give this conversation a short title (2-6 words, same language as the conversation). Reply with only the title.',
+        question: 'Give this conversation a concise title (2-6 words in English, or 6-18 characters in Chinese; same language as the conversation). Reply with only the title, no quotes or trailing punctuation.',
         timeoutMs: 30_000, maxReplyChars: 80,
       })
       return r.text

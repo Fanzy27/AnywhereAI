@@ -8,7 +8,7 @@ import { join, isAbsolute, basename, dirname, resolve, sep } from 'node:path'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, watch, type Dirent, type FSWatcher } from 'node:fs'
 import { z } from 'zod'
 import {
-  ProtocolError, classifyFailure, nativeQuestionReply, tierForNativeMode, utf8ByteLength, deliveryCapabilitiesOf, isUserQueueOrigin, type NodeHello, type SessionEventDraft, type SessionMeta, type ToolDecl, type AgentDecl, type DeviceInfo,
+  ProtocolError, classifyFailure, cleanSessionTitle, deriveSessionTitle, isUntitledPlaceholder, nativeQuestionReply, tierForNativeMode, utf8ByteLength, deliveryCapabilitiesOf, isUserQueueOrigin, type NodeHello, type SessionEventDraft, type SessionMeta, type SessionTitleAttachment, type ToolDecl, type AgentDecl, type DeviceInfo,
   type ParamsOf, type ResultOf, type AgentCatalog, type Presence, type SessionQueueState, QUEUE_LIMIT, LIMITS, isKnownErrorCode,
   type SlashCommandDecl, type AgentModeDecl,
   type LiveSessionReport, type SessionStatusReport,
@@ -323,6 +323,8 @@ interface Rec {
   title?: string
   /** How many engine-model title requests this session already spent (max 2; never loops). */
   titleAsked?: number
+  /** True when the current `auto` title is a provisional first-prompt distillation that `suggestTitle` may upgrade once. */
+  titleProvisional?: boolean
   /** Non-zero exit recorded on the last adapter crash; cleared on the next explicit open/turn. */
   lastCrashExit?: { code: number | null; reason?: string; at: number }
   /** Epoch ms of the most recent root adapter/gated event emitted for this session. */
@@ -341,18 +343,15 @@ interface Rec {
   liveTakenOver?: boolean
 }
 
-/** Trim a model-proposed title: no quotes/markdown, one line, reasonable length. Undefined = unusable. */
-function cleanSessionTitle(raw: unknown): string | undefined {
-  if (typeof raw !== 'string') return undefined
-  let text = raw.trim().split('\n').map((line) => line.trim()).filter(Boolean)[0] ?? ''
-  text = text.replace(/^[#>*\-\s]+/, '').replace(/[`"'“”‘’]/g, '').replace(/\s+/g, ' ').trim()
-  text = text.replace(/[.。!！?？:：;；,，]+$/, '').trim()
-  if (text === '' || text.length > 120) return undefined
-  return text.slice(0, 60)
-}
-
 /** Accumulates one turn for the digest ledger: the query, the FINAL reply (text after the last top-level tool call), timings. */
-interface TurnCapture { query: string; origin: string | undefined; startedAt: number; reply: string; afterTool: boolean }
+interface TurnCapture {
+  query: string
+  origin: string | undefined
+  startedAt: number
+  reply: string
+  afterTool: boolean
+  attachments?: readonly SessionTitleAttachment[] | undefined
+}
 
 function cleanModeId(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined
@@ -1741,6 +1740,9 @@ export class DeviceNode {
         normalizedItem.isBackgroundPlugin = true
         normalizedItem.backgroundPlugin = bgMatch.plugin
       }
+      if (!isUntitledPlaceholder(normalizedItem.title)) {
+        normalizedItem.title = cleanSessionTitle(normalizedItem.title, { fromModel: false }) ?? '(untitled)'
+      }
       if (!includeBackgroundPlugins && (normalizedItem.isBackgroundPlugin || hiddenBackgroundByKey.has(key))) {
         byKey.delete(key)
         const prevHidden = hiddenBackgroundByKey.get(key)
@@ -2042,10 +2044,10 @@ export class DeviceNode {
       const bestCwd = (!rawBatchCwd || isRootLikeCwd(rawBatchCwd) || (rawBatchCwd === defaultCwd && authCwd && authCwd !== defaultCwd))
         ? (authCwd ?? rawBatchCwd)
         : rawBatchCwd
-      const rawTitle = batch.title?.trim()
-      const bestTitle = (!rawTitle || rawTitle === '(untitled)')
-        ? (agyMeta?.title ?? (cached?.title && cached.title !== '(untitled)' ? cached.title : undefined))
-        : rawTitle
+      const rawTitle = cleanSessionTitle(batch.title, { fromModel: false })
+      const bestTitle = rawTitle
+        ?? cleanSessionTitle(agyMeta?.title, { fromModel: false })
+        ?? cleanSessionTitle(cached?.title, { fromModel: false })
       // Record the session's real `lastAt` ONLY once this session is ALREADY owned in `this.recs` (never on a
       // speculative page-1 read before `node.session.open` succeeds) and ONLY after reaching EOF while idle.
       const ownedRec = this.recs.get(p.sessionId)
@@ -3773,12 +3775,12 @@ export class DeviceNode {
         try { safeCwd = this.sessionCwd(rawCwd) } catch { safeCwd = this.o.locations.workspace.path }
       }
     }
-    const rawTitle = (cached?.title ?? diskHit?.title ?? '').trim()
+    const rawTitle = cleanSessionTitle(cached?.title ?? diskHit?.title, { fromModel: false }) ?? ''
     const meta: SessionMeta = {
       id,
       agentId,
       deviceId: this.localId,
-      title: rawTitle.slice(0, 500),
+      title: rawTitle,
       titleSource: rawTitle ? 'engine' : 'default',
       cwd: safeCwd,
       engineRef,
@@ -4145,59 +4147,134 @@ export class DeviceNode {
   }
 
   /**
+   * Immediately distill a crisp provisional title from the first user message (or attachment fallback) while the
+   * first turn is still running, so new sessions never sit untitled or inherit raw 200-char prompts from disk.
+   * Never overwrites explicit user/engine titles and stays upgradeable by `suggestTitle` / `session_title`.
+   */
+  private maybeProvisionalTitle(r: Rec, d: SessionEventDraft): void {
+    if (d.kind !== 'user_message' || d.agentPath.length !== 0) return
+    if (r.meta.titleSource !== 'default' || !isUntitledPlaceholder(r.meta.title)) return
+    const input = typeof d.input === 'string' ? d.input : ''
+    const attachments = Array.isArray(d.attachments) ? d.attachments : undefined
+    const title = deriveSessionTitle(input, { attachments })
+    if (title === '') return
+    r.meta.title = title
+    r.meta.titleSource = 'auto'
+    r.titleProvisional = true
+    this.persist()
+    this.syncSessionMeta(r)
+  }
+
+  /**
    * Engines with their own naming (DSH title service, Codex thread names) report through `session_title`. Engines without
-   * one (Codex app-server usually, Claude Code) get a title from their OWN model after the first completed turn — never
-   * from the user's first message. Runs in the background; failures leave the session untitled instead of blocking a turn.
+   * one (Codex app-server usually, Claude Code) get a concise title from their OWN model after the first completed turn,
+   * falling back cleanly to the distilled first-message title when `suggestTitle` is unavailable or fails.
    */
   private maybeGenerateTitle(r: Rec): void {
-    const adapter = r.agent.adapter
-    if (typeof adapter.suggestTitle !== 'function') return
-    if (r.meta.titleSource !== 'default') return
-    if ((r.titleAsked ?? 0) >= 2) return
+    const canUpgrade = (): boolean => r.meta.titleSource === 'default' || r.titleProvisional === true
+    if (!canUpgrade()) return
     const capture = r.capture
     if (capture === undefined) return
-    const query = capture.query.trim()
+    const cleanQuery = stripContextEnvelopePrefix(capture.query).trim()
     const reply = capture.reply.trim()
-    if (query === '' && reply === '') return
-    r.titleAsked = (r.titleAsked ?? 0) + 1
-    const snapshot = [query !== '' ? 'User: ' + query.slice(0, 2_000) : '', reply !== '' ? 'Assistant: ' + reply.slice(0, 2_000) : ''].filter(Boolean).join('\n\n')
-    void adapter.suggestTitle(snapshot).then((raw) => {
-      const title = cleanSessionTitle(raw)
-      if (title === undefined || r.meta.titleSource !== 'default') return
+    const fallbackTitle = deriveSessionTitle(cleanQuery, { attachments: capture.attachments })
+    const commitAutoTitle = (title: string): void => {
+      if (!title || !canUpgrade()) return
       r.meta.title = title
       r.meta.titleSource = 'auto'
+      r.titleProvisional = false
       this.persist()
       this.syncNativeSession(r, { titleChanged: true })
       this.syncSessionMeta(r)
-    }).catch(() => { /* untitled is honest; the next turn may ask once more */ })
+    }
+
+    const adapter = r.agent.adapter
+    if (typeof adapter.suggestTitle !== 'function') {
+      if (r.meta.titleSource === 'default' && fallbackTitle !== '') {
+        commitAutoTitle(fallbackTitle)
+      } else if (r.titleProvisional) {
+        r.titleProvisional = false
+        this.syncNativeSession(r, { titleChanged: true })
+      }
+      return
+    }
+    if ((r.titleAsked ?? 0) >= 2) return
+    if (cleanQuery === '' && reply === '') {
+      if (r.meta.titleSource === 'default' && fallbackTitle !== '') {
+        commitAutoTitle(fallbackTitle)
+      } else if (r.titleProvisional) {
+        r.titleProvisional = false
+        this.syncNativeSession(r, { titleChanged: true })
+      }
+      return
+    }
+    r.titleAsked = (r.titleAsked ?? 0) + 1
+    const snapshot = [cleanQuery !== '' ? 'User: ' + cleanQuery.slice(0, 2_000) : '', reply !== '' ? 'Assistant: ' + reply.slice(0, 2_000) : ''].filter(Boolean).join('\n\n')
+    void adapter.suggestTitle(snapshot).then((raw) => {
+      const title = cleanSessionTitle(raw, { fromModel: true })
+      if (title !== undefined) {
+        commitAutoTitle(title)
+      } else if (r.meta.titleSource === 'default' && fallbackTitle !== '') {
+        commitAutoTitle(fallbackTitle)
+      } else if (r.titleProvisional) {
+        r.titleProvisional = false
+        this.syncNativeSession(r, { titleChanged: true })
+      }
+    }).catch(() => {
+      if (r.meta.titleSource === 'default' && fallbackTitle !== '') {
+        commitAutoTitle(fallbackTitle)
+      } else if (r.titleProvisional) {
+        r.titleProvisional = false
+      }
+    })
   }
 
   /**
    * Adopt the CLI's own name for a session the hub opened without one. Only `default`/`auto` titles are replaced (a user
-   * title is never overwritten) and the result goes through `core.session.upsert`, so the hub owns whether it keeps it.
+   * title is never overwritten), and disk-scraped first-user prompts (`titleFromPrompt`) never hijack platform-created
+   * sessions or overwrite generated `auto` titles.
    */
   private adoptEngineTitle(r: Rec): void {
     if (r.meta.titleSource !== 'default' && r.meta.titleSource !== 'auto') return
     const ref = r.meta.engineRef
     if (ref === undefined) return
-    const found = this.discoverRef(ref, this.discoveryEngineOf(r.agent.id, r.agent), (x) => x.title.trim() !== '' && !/^new session$/i.test(x.title.trim()))
+    const found = this.discoverRef(ref, this.discoveryEngineOf(r.agent.id, r.agent), (x) => !isUntitledPlaceholder(x.title))
     if (found === undefined) return
-    r.meta.title = found.title.slice(0, 500)
-    r.meta.titleSource = 'engine'
+    if (found.titleFromPrompt === true) {
+      if (r.meta.titleSource === 'auto' || r.meta.startedBy !== 'device') return
+    }
+    const clean = cleanSessionTitle(found.title, { fromModel: false })
+    if (clean === undefined) return
+    r.meta.title = clean
+    r.meta.titleSource = found.titleFromPrompt ? 'auto' : 'engine'
+    r.titleProvisional = false
     this.persist()
     this.syncSessionMeta(r)
   }
 
   private onAdapterEvent(r: Rec, rawDraft: SessionEventDraft): void {
-    // The ENGINE's own conversation name: adopt it for untitled sessions and keep it OUT of the timeline/digest. The hub
-    // owns the final decision (`core.session.upsert` only adopts while the title is default/auto).
+    // The ENGINE's own conversation name: adopt it for untitled/auto sessions and keep it OUT of the timeline/digest.
+    // Explicit user renames (e.g. Codex `/rename`) carry `source === 'user'` and are preserved verbatim.
     if (rawDraft.kind === 'session_title') {
-      const title = typeof (rawDraft as { title?: unknown }).title === 'string' ? (rawDraft as { title: string }).title.trim() : ''
-      if (rawDraft.agentPath.length === 0 && title !== '' && r.meta.titleSource !== 'user') {
-        r.meta.title = title.slice(0, 500)
-        r.meta.titleSource = 'engine'
-        this.persist()
-        this.syncSessionMeta(r)
+      const rawTitle = typeof (rawDraft as { title?: unknown }).title === 'string' ? (rawDraft as { title: string }).title.trim() : ''
+      const source = typeof (rawDraft as { source?: unknown }).source === 'string' ? (rawDraft as { source: string }).source : ''
+      if (rawDraft.agentPath.length === 0 && rawTitle !== '') {
+        if (source === 'user') {
+          r.meta.title = rawTitle.slice(0, 500)
+          r.meta.titleSource = 'user'
+          r.titleProvisional = false
+          this.persist()
+          this.syncSessionMeta(r)
+        } else if (r.meta.titleSource !== 'user') {
+          const clean = cleanSessionTitle(rawTitle, { fromModel: true })
+          if (clean !== undefined) {
+            r.meta.title = clean
+            r.meta.titleSource = 'engine'
+            r.titleProvisional = false
+            this.persist()
+            this.syncSessionMeta(r)
+          }
+        }
       }
       return
     }
@@ -4325,6 +4402,7 @@ export class DeviceNode {
     }
     this.emitToLink(d)
     if (d.kind === 'user_message' && nativeQuestionReply(d.input)) return
+    if (d.kind === 'user_message') this.maybeProvisionalTitle(r, d)
     // Read the just-finished turn BEFORE the digest capture clears it (engine-model title fallback).
     if (d.kind === 'turn_ended') this.maybeGenerateTitle(r)
     this.captureDigest(r, d)
@@ -4433,12 +4511,19 @@ export class DeviceNode {
 
   /** Digest capture runs on the DEVICE for every turn (also while the hub is away); entries land in the on-disk ledger. */
   private captureDigest(r: Rec, d: SessionEventDraft): void {
-    const e = d as unknown as { kind: string; input?: unknown; text?: unknown; agentPath?: unknown[]; outcome?: { kind?: string }; origin?: { kind?: string; source?: string } }
+    const e = d as unknown as { kind: string; input?: unknown; text?: unknown; attachments?: readonly SessionTitleAttachment[]; agentPath?: unknown[]; outcome?: { kind?: string }; origin?: { kind?: string; source?: string } }
     const top = !Array.isArray(e.agentPath) || e.agentPath.length === 0
     if (!top) return
     switch (e.kind) {
       case 'user_message':
-        r.capture ??= { query: typeof e.input === 'string' ? e.input : '', origin: e.origin?.kind === 'user' ? 'you' : e.origin?.source ?? e.origin?.kind, startedAt: Date.now(), reply: '', afterTool: false }
+        r.capture ??= {
+          query: typeof e.input === 'string' ? e.input : '',
+          origin: e.origin?.kind === 'user' ? 'you' : e.origin?.source ?? e.origin?.kind,
+          startedAt: Date.now(),
+          reply: '',
+          afterTool: false,
+          ...(Array.isArray(e.attachments) && e.attachments.length > 0 ? { attachments: e.attachments } : {}),
+        }
         break
       case 'tool_call_started': if (top && r.capture) r.capture.afterTool = true; break
       case 'text_delta':
@@ -4801,6 +4886,7 @@ export class DeviceNode {
       if (p.title !== undefined && p.title.trim() !== '') {
         r.meta.title = p.title.trim().slice(0, 500)
         r.meta.titleSource = 'user'
+        r.titleProvisional = false
         this.persist()
         this.syncNativeSession(r, { titleChanged: true })
       }
@@ -5287,8 +5373,8 @@ export class DeviceNode {
       // Resuming/attaching a CLI session the device discovered: reuse the engine's real name instead of a placeholder.
       if (existing === undefined && p.engineRef !== undefined && (meta.titleSource === 'default' || meta.titleSource === 'auto')) {
         const cachedTitle = this.discoveredMetaCache.get(`dev:${p.agentId}:${p.engineRef}`)?.title?.trim()
-        const knownTitle = cachedTitle || this.discoverRef(p.engineRef, this.discoveryEngineOf(p.agentId, agent))?.title?.trim()
-        if (knownTitle) { meta.title = knownTitle.slice(0, 500); meta.titleSource = 'engine' }
+        const knownTitle = cleanSessionTitle(cachedTitle ?? this.discoverRef(p.engineRef, this.discoveryEngineOf(p.agentId, agent))?.title, { fromModel: false })
+        if (knownTitle) { meta.title = knownTitle; meta.titleSource = 'engine' }
       }
       const r = existing ?? this.newRec(meta, agent)
       if (agentChanged) {
@@ -6007,6 +6093,7 @@ export class DeviceNode {
       if (!r || r.meta.state === 'archived') return
       r.meta.title = title.slice(0, 500)
       r.meta.titleSource = 'user'
+      r.titleProvisional = false
       this.persist()
       this.syncNativeSession(r, { titleChanged: true })
     })
