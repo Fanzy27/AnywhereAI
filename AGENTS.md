@@ -10,8 +10,8 @@
 
 ## 1. 状态行（每次提交前更新）
 
-- **最后更新**：2026-12-20
-- **阶段**：发布 `v0.1.9`（在社区 PR #46 `bcc3655` 复用原 DSH 项目管家基础上，合入 Codex ACP 复合模型/推理强度拆分与错误码保真、会话彻底移出项目且保护历史 `cwd`、`@` 引用全量检索/分组配额/真实 `sessionId` 传递与隐私隔离 3 项修复，全端同步升版至 `0.1.9`）。
+- **最后更新**：2026-12-23
+- **阶段**：准备 `v0.1.10`（基于 `v0.1.9`）— 在隔离分支 `fix/0110-session-title` 完成新创建 session 默认自动标题全链路精炼优化（噪声清理、中英文显示宽度/词边界截断、纯图片/附件/空消息兜底、用户手动重命名绝对保真与历史标题零改写）。
 - **一句话**：功能见 `README.md`；架构与决策见 `docs/backend/architecture.md`；开发联调与发布规范见 `docs/DEV_TESTING_WORKFLOW.md`。
 
 ## 2. 仓库结构
@@ -35,7 +35,7 @@
 ### 3.1 后端
 | 项 | 状态 | 说明 / 验证 |
 |---|---|---|
-| 协议包 | ✅ | **266/266** 测试（含 MCP 契约 `mcp.test.ts`、斜杠命令与模式 `commands.test.ts`、项目机制 `project.test.ts`、`followChiefConfig`/`inheritedFromChief` 注册表字段及 ACP `elicitation/create` `oneOf`/`items.anyOf`+伴生 `_other` 表单解析） |
+| 协议包 | ✅ | **279/279** 测试（新增 `session-title.ts` 默认会话标题智能精炼，含 MCP 契约 `mcp.test.ts`、斜杠命令与模式 `commands.test.ts`、项目机制 `project.test.ts`、`followChiefConfig`/`inheritedFromChief` 注册表字段及 ACP `elicitation/create` `oneOf`/`items.anyOf`+伴生 `_other` 表单解析） |
 | 文档共享包 | ✅ | 合并新增 5 套回归测试（`qa-vault-gate`/`qa-merge3`/`qa-media-move`/`qa-pack-obsidian`/`chaos-merge3-scale`）；加固 CommonMark ```` ``` ````/`~~~` 围栏、CRLF+BOM、YAML 重复键/语法、3 级子项目防环与钳制、`docTree.ts` O(N×depth) 前缀匹配、`mdIndex.ts` 8192 真 LRU、`merge3.ts` 尾换行/CRLF/相邻块合并/有界 Myers 切片与 `d===0` 防护、`mdCore`/`mdEvents` 静态正则缓存、HTML 标题/大纲/脚本检测与 Obsidian 嵌套 `_private/` 密封及长路径防死循环 |
 | 中枢：设备/配对/令牌/scope | ✅ | 令牌哈希、单次配对码、吊销踢 socket（先 `markRevoked()` 绕过离线宽限期并立即断流活跃 SSE）、read/write/full、`0042` `agent_device_tiers` 每 Agent × 设备权限覆盖与 `session_action_confirmations` |
 | 中枢：会话与时间线 | ✅ | seq 由中枢分配、`asOfSeq` 快照、`after` 补发、慢消费者 10s 超时硬销毁、`0041_session_last_preview` 隐私屏蔽预览 + `OpenBody.privacy` 建聊直设、`0045_sse_replay` Postgres 持久化 SSE 断线重连续传（`reset`/`gap`、NUL 毒丸清洗逐行回退、50k 待写队列上限）；`DeviceLink.hello()` 异步断链防僵尸链接与心跳泄漏、预鉴权 SSE RST 防泄漏；压测 2 万事件约 5 万/秒（内嵌库，关 fsync） |
@@ -80,7 +80,7 @@
 | 工具参数不再是空 `{}` | ✅ | `parseToolInput` + 生产端真实参数；e2e #35、browser-QA #2 |
 | 非对话事件渲染 | ✅ | session.state/goal/input.state + unknown 兜底 + 子 agent notice/retry；live-api 纯函数 + browser-QA #2 |
 | 提问/审批进收件箱 | ✅ | `GET /inbox`（事件重放）+ inbox 页 live 答案；e2e #34、browser-QA #5 |
-| 会话标题 | ✅ | 首条消息自动命名/引擎标题采纳/手工重命名；e2e #33、browser-QA #4 |
+| 会话标题 | ✅ | 全链路智能精炼（剥离 Pre-Turn Context/系统标签/Markdown/代码块与压缩 URL/路径、中文 16–24 字/英文词边界截断、纯图片/附件/空消息兜底、修复 `adoptEngineTitle` 误抢新会话、用户手动重命名绝对保真且历史标题零改写）；`protocol` `session-title`、`core` `session-title`、`node` `title` 9/9、`agents` `runtime-projector` 22/22、`web` `session-title` 全通 |
 | 总管可对话（全新/丢会话） | ✅ | ensure + `node.session.list` 核实 + 发送时重开重试；core bugfix 测试、browser-QA #6 |
 | 设备离线不再进总管对话 | ✅ | presence 落表 + Chief 事件删除；e2e #36 |
 | 总管访问本地电脑 | ✅ | 设备工具（read/act/control）+ MCP `device_*` + tier 门禁；e2e #37 |
@@ -135,6 +135,8 @@
 ## 4. 最近变更（新的写在最上面；每次提交加一行）
 
 | 日期 | 提交 | 摘要 |
+|---|---|---|
+| 2026-12-23 | （fix/0110-session-title） | 优化新创建 session 默认自动标题过长问题（全链路统一精炼，零破坏用户手动重命名与历史标题，面向 `v0.1.10`）：1）**共享标题精炼模块（`packages/protocol/src/session-title.ts`、`packages/protocol/src/index.ts`、`packages/protocol/test/session-title.test.ts`）**：新增零依赖 `deriveSessionTitle` / `cleanSessionTitle` / `stripTitleNoise` / `isUntitledPlaceholder` / `displayWidthOf`，自动剥离 `[Anywhere Pre-Turn Context]...[/Anywhere Pre-Turn Context]`、系统/IDE/CLI XML 标签、Markdown 标题/列表/引用/链接/围栏代码块、多行礼貌引导语，压缩超长 URL 与绝对/深层文件路径；按中英文等宽显示预算（默认 `44` 宽 ≈ 中文 16–24 字 / 英文 44 字符）优先取首句/语义分句并在英文整词边界截断、清除未闭合括号与孤立悬垂连词/标点，为空文本/纯图片/纯文件附件提供清爽兜底标题；2）**中枢与存储层（`server/core/src/store/{rows,sessions}.ts`、`server/core/test/session-title.test.ts`）**：`autoTitleOf`/`upsertSession` 统一规范非用户自动/引擎标题，禁止晚到 `auto` 覆盖 `engine`，强制保持 `titleSource='user'` 与 `PATCH /sessions/:id` 原文不截断且永不批量改写历史标题；3）**设备节点、适配器与发现导入（`node/src/{node,adapters/{types,claude,codex,acp},discovery/{claude,codex,codex-desktop-sync,transcript-import}}.ts`、`node/test/title.test.ts`）**：修复 `adoptEngineTitle()` 将磁盘抓取的 200 字原始 `firstUser` 当作 `engine` 标题劫持新会话并阻断 LLM 命名的根因；首条消息立即生成清爽临时 `auto` 标题（支持纯图片/附件兜底）并允许 `suggestTitle`/引擎标题单次升级；收紧 Claude/Codex `suggestTitle` 提示词并清洗 `session_title` 推送（`source='user'` 保持原文并锁定 `titleSource='user'`）；4）**DSH 投影与前端（`agents/runtime/projector.mjs`、`agents/test/runtime-projector.test.ts`、`web/src/{features/chat/sessionTitle,pages/chat/index}.ts*`、`web/test/session-title.test.ts`）**：DSH `session/title` 区分 `source.kind==='user'` 与自动/回退标题，Web 草稿启动同步复用 `deriveDraftSessionTitle` 且历史标题原样渲染。验证：全仓 `build`/`typecheck` 0 错、`protocol` 279/279、`agents` `build`/`typecheck` + `runtime-projector` 22/22、`web` `tsc -b`/`vite build`/`check:i18n` + `session-title` 2/2、`server/core` 回归 16/16（`session-title` 2/2）、`node` 回归 81/81（`title` 9/9）。 |
 |---|---|---|
 | 2026-12-20 | （本次） | 发布 `v0.1.9` 升版提交：同步全部 package/lockfile、Android `versionCode=109`/`versionName=0.1.9`、iOS `MARKETING_VERSION=0.1.9`、运行时版本回退值及 `ops/release-notes.md` 至 `0.1.9`（收录社区 PR #46 `bcc3655` by `@DobyChao` 及 BUG 1–3 修复）。 |
 | 2026-12-20 | 05a1901 | 修复 3 项核心体验与协议缺陷（45 文件）：1）**Codex ACP 复合 `model[effort]` 拆分与错误码端到端保真（BUG 1，`packages/protocol/src/errors.ts`、`node/src/{adapters/{acp,acp-dialects,types},node}.ts`、`server/core/src/{chief/errors,hub/hub}.ts`、`web/src/{features/live/errors,i18n/{zh,en}/live,lib/api/protocol}.ts`）**：拆分 Codex ACP `model[effort]` / `reasoning_effort` 配置并端到端保留结构化 `E_MODEL_UNSUPPORTED` / `E_EFFORT_UNSUPPORTED` 错误码与双语文案（新增 `node/test/acp-codex-effort.test.ts`、`server/core/test/model-effort-error-passthrough.test.ts`、`web/test/model-effort-errors.test.ts`）；2）**会话移出项目彻底清空归属且保护历史 `cwd`（BUG 2，`packages/protocol/src/project.ts`、`server/core/src/{projects/{routes,service},store/sessions}.ts`、`web/src/{features/chat/sessionLeaseModel,lib/api/projects,pages/chat/index,i18n/{zh,en}/projects}.ts*`）**：移出项目时统一落盘 `project_id = NULL`、`project_pin = 'detached'`、`no_project = true`，防止 `cwd` 自动回捕且绝不误重置已有历史会话 `cwd`（新增 `server/core/test/session-detach-project.test.ts`、`web/test/session-detach-project.test.ts`）；3）**`@` 引用会话全量非归档搜索、独立配额与结构化真实 `sessionId`（BUG 3，`packages/protocol/src/deliver.ts`、`server/core/src/{hub/{hub,mention-refs},bots/{external,switch},http/server}.ts`、`web/src/features/{chat/{Composer,DraftSession,mentionRefs,useChatRuns,chat-ext.css},live/useLive,orca-chat/projectReceipts}.ts*`、`web/src/i18n/{zh,en}/chat.ts`）**：`@` 提及先全量搜索非归档会话再截断、Agent 与 Session 独立配额互不挤占、端到端携带结构化 `references` 真实 `sessionId` 并加固隐私与项目 Bot 隔离（新增 `packages/protocol/test/mention-refs.test.ts`、`server/core/test/mention-session-refs.test.ts`、`web/test/mention-session-refs.test.ts`）。 |

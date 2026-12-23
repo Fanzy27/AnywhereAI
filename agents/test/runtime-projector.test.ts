@@ -146,6 +146,25 @@ test('DSH session-title service names the conversation: session/title becomes a 
   const p2 = new DshProjector((e: Record<string, unknown>) => quiet.push(e))
   p2.event({ type: 'session/title', data: {} })
   assert.deepEqual(quiet, [], 'a title event without a title stays quiet')
+
+  // Verbose first-prompt fallback with Pre-Turn Context & long path is distilled cleanly
+  const noisy: Array<Record<string, unknown>> = []
+  const p3 = new DshProjector((e: Record<string, unknown>) => noisy.push(e))
+  p3.event({
+    type: 'session/title',
+    data: {
+      title: '[Anywhere Pre-Turn Context]\nctx\n[/Anywhere Pre-Turn Context]\n\n帮我修改 /Users/alice/repo/server/core/src/hub/hub.ts 里的默认会话标题生成逻辑，并且补齐测试。',
+      source: { kind: 'fallback' },
+    },
+  })
+  assert.deepEqual(noisy, [{ kind: 'session_title', title: '帮我修改 hub.ts 里的默认会话标题生成逻辑', source: 'dsh' }])
+
+  // Explicit user rename in DSH UI is preserved verbatim with source='user'
+  const userEvs: Array<Record<string, unknown>> = []
+  const p4 = new DshProjector((e: Record<string, unknown>) => userEvs.push(e))
+  const custom = '用户手动重命名的超长完整标题（保持原样）'
+  p4.event({ type: 'session/title', data: { title: custom, source: { kind: 'user' } } })
+  assert.deepEqual(userEvs, [{ kind: 'session_title', title: custom, source: 'user' }])
 })
 
 test('reasoning summaries persisted with other separators, or trailing whitespace, are not stream errors', () => {

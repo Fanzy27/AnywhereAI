@@ -7,6 +7,7 @@
  */
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { deriveSessionTitle } from '@anywhereai/protocol'
 import { clip, isObj, readJsonlWindow, str, textOfContent, toMs } from './lines.ts'
 import type { DiscoveredSession, RecentMessage, ScanOptions } from './types.ts'
 import { TranscriptReadCache } from '../runtime/transcript-cache.ts'
@@ -175,8 +176,9 @@ export function scanCodexSessions(opts: ScanOptions): DiscoveredSession[] {
       && isFreshExternalActivity(Date.now(), maxAgeMs, mtime, p.lastAt)
       ? 'running' as const
       : 'idle' as const
+    const derivedTitle = deriveSessionTitle(p.firstUser ?? '')
     out.push({
-      engine: 'codex', engineRef: id, cwd: p.cwd, title: clip((p.firstUser ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200),
+      engine: 'codex', engineRef: id, cwd: p.cwd, title: derivedTitle || '(untitled)', ...(derivedTitle ? { titleFromPrompt: true } : {}),
       lastAt: p.lastAt ?? Math.round(mtime), createdAt: p.createdAt, startedBy: 'device',
       externalState,
       ...(p.isSubagent ? { isSubagent: true } : {}),

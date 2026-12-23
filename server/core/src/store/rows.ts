@@ -1,5 +1,20 @@
 /** Row <-> protocol object mapping for sessions and events. Own work. */
-import { type SessionEvent, type SessionEventDraft, type SessionMeta, type SessionState, type EventSource, type AgentModeDecl, type SlashCommandDecl, type WorkingMode, type BackgroundTaskSummary } from '@anywhereai/protocol'
+import {
+  cleanSessionTitle,
+  DEFAULT_SESSION_TITLE_MAX_WIDTH,
+  deriveSessionTitle,
+  isUntitledPlaceholder,
+  type DeriveSessionTitleOptions,
+  type SessionEvent,
+  type SessionEventDraft,
+  type SessionMeta,
+  type SessionState,
+  type EventSource,
+  type AgentModeDecl,
+  type SlashCommandDecl,
+  type WorkingMode,
+  type BackgroundTaskSummary,
+} from '@anywhereai/protocol'
 
 export type TitleSource = 'default' | 'auto' | 'user' | 'engine'
 
@@ -78,13 +93,21 @@ export function rowToMeta(r: SessionRow): SessionMeta {
 
 /** Title any device/engine may claim; a session title is only taken when it is not the user's (bugfix-contract §3.7). */
 export function isEngineTitle(title: string | undefined): title is string {
-  return typeof title === 'string' && title.trim() !== '' && title.trim() !== 'New session'
+  return typeof title === 'string' && !isUntitledPlaceholder(title)
 }
 
-/** Collapse whitespace and cut to `max` chars: the automatic title of a session taken from its first user message. */
-export function autoTitleOf(text: string, max = 40): string {
-  const flat = text.replace(/\s+/g, ' ').trim()
-  return flat.length <= max ? flat : flat.slice(0, max).trimEnd()
+/** Distill a concise single-line session title from raw user prompt text (cleaning context envelopes, Markdown, code, URLs, and long paths). */
+export function autoTitleOf(text: string, maxOrOpts?: number | DeriveSessionTitleOptions): string {
+  if (typeof maxOrOpts === 'number') {
+    return deriveSessionTitle(text, { maxWidth: maxOrOpts })
+  }
+  return deriveSessionTitle(text, { maxWidth: DEFAULT_SESSION_TITLE_MAX_WIDTH, ...maxOrOpts })
+}
+
+/** Normalize an engine/auto-proposed title without touching user-renamed titles. */
+export function normalizeEngineTitle(title: string | undefined): string | undefined {
+  if (!isEngineTitle(title)) return undefined
+  return cleanSessionTitle(title, { fromModel: true })
 }
 
 export interface EventRow { seq: number; agent_path: string[]; payload: Record<string, unknown>; source: EventSource | null; received_at: number }
