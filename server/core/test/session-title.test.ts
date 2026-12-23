@@ -56,7 +56,7 @@ test('SessionStore.upsertSession distills noisy engine/auto titles while keeping
   assert.equal((await meta('core-title-1')).titleSource, 'engine')
 
   // 3. Explicit user title on open or PATCH is stored 100% verbatim (never truncated) and blocks later engine/auto upserts
-  const explicitUserTitle = '用户手动指定的超长完整会话标题（包含括号、路径 /Users/zyfan/a/b/c.ts 与自定义标点：保持原样不截断！）'
+  const explicitUserTitle = '用户手动指定的超长完整会话标题（包含括号、路径 /Users/alice/a/b/c.ts 与自定义标点：保持原样不截断！）'
   await dev.upsertSession('core-title-2', { title: explicitUserTitle, titleSource: 'user' })
   const m2 = await meta('core-title-2')
   assert.equal(m2.title, explicitUserTitle)

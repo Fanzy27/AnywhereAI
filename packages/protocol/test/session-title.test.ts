@@ -123,16 +123,16 @@ describe('session-title distillation', () => {
     const urlOnly = 'https://github.com/anthropics/claude-code/issues/4521?tab=comments#issuecomment-999'
     assert.equal(deriveSessionTitle(urlOnly), 'github.com/issues/4521')
 
-    const unixPath = '帮我修改 /Users/zyfan/data/AnywhereAI/platform-public-ready/server/core/src/store/sessions.ts 里的标题逻辑'
+    const unixPath = '帮我修改 /Users/alice/workspace/anywhereai/server/core/src/store/sessions.ts 里的标题逻辑'
     assert.equal(deriveSessionTitle(unixPath), '帮我修改 sessions.ts 里的标题逻辑')
 
-    const genericIndexPath = '检查 /Users/zyfan/data/AnywhereAI/platform-public-ready/web/src/pages/chat/index.tsx 的重命名逻辑'
+    const genericIndexPath = '检查 /Users/alice/workspace/anywhereai/web/src/pages/chat/index.tsx 的重命名逻辑'
     assert.equal(deriveSessionTitle(genericIndexPath), '检查 chat/index.tsx 的重命名逻辑')
 
     const winPath = 'Debug C:\\Users\\alice\\Documents\\workspace\\app\\src\\auth\\TokenService.ts timeout'
     assert.equal(deriveSessionTitle(winPath), 'Debug TokenService.ts timeout')
 
-    const withLine = '排查 /Users/zyfan/work/repo/server/core/src/hub/hub.ts:2843 的竞态问题'
+    const withLine = '排查 /Users/alice/work/repo/server/core/src/hub/hub.ts:2843 的竞态问题'
     assert.equal(deriveSessionTitle(withLine), '排查 hub.ts:2843 的竞态问题')
 
     // Non-path slashes like CI/CD or version dots like v0.2.0 must remain intact.
@@ -225,5 +225,15 @@ describe('session-title distillation', () => {
     assert.equal(cleanSessionTitle('Engine Named It'), 'Engine Named It')
     assert.equal(cleanSessionTitle('Quarterly report plan'), 'Quarterly report plan')
     assert.equal(stripTitleNoise('`hello`'), 'hello')
+  })
+
+  test('bounds multi-megabyte log pastes without stalling event loop or UI thread', () => {
+    const bigCtx = `[Anywhere Pre-Turn Context]\n${'context-line '.repeat(20_000)}\n[/Anywhere Pre-Turn Context]\n`
+    const bigBody = `排查线上 OOM 崩溃日志并定位根因\n${'2026-12-23T11:00:00Z INFO worker heartbeat ok /var/log/app/worker.log\n'.repeat(15_000)}`
+    const t0 = performance.now()
+    const title = deriveSessionTitle(bigCtx + bigBody)
+    const elapsedMs = performance.now() - t0
+    assert.equal(title, '排查线上 OOM 崩溃日志并定位根因')
+    assert.ok(elapsedMs < 150, `expected fast bounded scan (<150ms), took ${elapsedMs.toFixed(1)}ms`)
   })
 })

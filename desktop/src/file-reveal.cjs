@@ -325,12 +325,12 @@ function registerLocalFileRevealIpc({
             },
           }
         }
-      } else if (requestedDeviceId) {
+      } else if (requestedDeviceId || input?.liveConnected === true) {
         return {
           ok: false,
           error: {
             code: 'E_REMOTE_DEVICE',
-            message: 'Target file belongs to a remote device and cannot be opened in this computer’s file manager.',
+            message: 'Target file belongs to a remote or unverified device and cannot be opened in this computer’s file manager.',
           },
         }
       }

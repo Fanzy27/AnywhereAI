@@ -31,6 +31,7 @@ const BARE_FILE_WITH_LINE = /^([^\s:/\\?#]+\.[A-Za-z0-9_+-]{1,12})(:\d+(?::\d+|-
 const SCHEME_PREFIX = /^[A-Za-z][A-Za-z0-9+.-]*:/
 const WINDOWS_ABS = /^[A-Za-z]:[\\/]/
 const WINDOWS_URI_PATH = /^\/([A-Za-z]:[\\/].*)$/
+const UNC_OR_DEVICE_PREFIX = /^[\\/]{2}/
 
 export interface ParsedFileRef {
   path: string
@@ -66,7 +67,7 @@ export function parseFileUri(href: string): ParsedFileRef | undefined {
   } catch {
     return undefined
   }
-  if (!pathname || /[\u0000-\u001f\u007f]/.test(pathname)) return undefined
+  if (!pathname || /[\u0000-\u001f\u007f]/.test(pathname) || UNC_OR_DEVICE_PREFIX.test(pathname)) return undefined
   const winMatch = WINDOWS_URI_PATH.exec(pathname)
   if (winMatch) pathname = winMatch[1]!
   let line = parseLineFragment(url.hash.slice(1))
@@ -149,7 +150,7 @@ export function normalizeMarkdownFileLinks(text: string): string {
 export function parseFileHrefFallback(href: string | null): ParsedFileRef | undefined {
   if (!href) return undefined
   const trimmed = href.trim()
-  if (!trimmed || trimmed.startsWith('#')) return undefined
+  if (!trimmed || trimmed.startsWith('#') || UNC_OR_DEVICE_PREFIX.test(trimmed)) return undefined
   if (/^file:/i.test(trimmed)) return parseFileUri(trimmed)
   if (/^(?:https?|mailto|tel|javascript|data|blob):/i.test(trimmed)) return undefined
   if (!WINDOWS_ABS.test(trimmed) && !BARE_FILE_WITH_LINE.test(trimmed) && SCHEME_PREFIX.test(trimmed)) return undefined
@@ -239,6 +240,11 @@ export function resolveChatFilePath(
     }
   }
 
+  // Preserve UNC / Windows device-namespace prefixes untouched so downstream path guards reject them fail-closed
+  // instead of collapsing `//host/share` into `/host/share` or joining `\\host\share` under `cwd`.
+  if (UNC_OR_DEVICE_PREFIX.test(path)) {
+    return { path, ...(line !== undefined ? { line } : {}) }
+  }
   // Absolute POSIX path
   if (path.startsWith('/')) {
     return { path: normalizePosix(path), ...(line !== undefined ? { line } : {}) }
@@ -326,7 +332,7 @@ export function parseInlineCodeFileToken(
       }
     }
   }
-  if (!path || path === '.' || path === '..' || path.endsWith('/')) return undefined
+  if (!path || path === '.' || path === '..' || path.endsWith('/') || UNC_OR_DEVICE_PREFIX.test(path)) return undefined
 
   // Known session file match (allows bare filenames like `project_handoff.md`, `frozen_act_er.json`, `textworld_env_cache.py`)
   const cleanRel = stripLeadingDotSlash(path).replace(/\\/g, '/')

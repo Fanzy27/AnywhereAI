@@ -2,7 +2,7 @@
   "name": "anywhereai-platform",
   "private": true,
   "license": "Apache-2.0",
-  "version": "0.2.0-dev.1",
+  "version": "0.2.0-dev.2",
   "anywhereai": {
     "webCompatMinNativeVersion": "0.2.0"
   },

@@ -343,19 +343,35 @@ function firstMeaningfulCodeLine(blocks: readonly { lang: string; body: string }
   return ''
 }
 
+const PRE_TURN_OPEN_TAG = '[Anywhere Pre-Turn Context]'
+const PRE_TURN_CLOSE_TAG = '[/Anywhere Pre-Turn Context]'
+const MAX_TITLE_RAW_SCAN_CHARS = 131_072
+const MAX_TITLE_SCAN_LINES = 64
+
 /**
  * Strip context envelopes, system tags, fenced code blocks, Markdown noise, and
  * compact long URLs/paths into clean candidate lines.
  */
 export function stripTitleNoise(raw: string, opts?: { readonly fromModel?: boolean | undefined }): string {
   if (typeof raw !== 'string') return ''
-  let text = raw
+  let boundedRaw = raw
+  if (boundedRaw.length > MAX_TITLE_RAW_SCAN_CHARS) {
+    const lastClose = boundedRaw.lastIndexOf(PRE_TURN_CLOSE_TAG)
+    if (lastClose >= 0) {
+      boundedRaw = boundedRaw.slice(lastClose + PRE_TURN_CLOSE_TAG.length, lastClose + PRE_TURN_CLOSE_TAG.length + MAX_TITLE_RAW_SCAN_CHARS)
+    } else {
+      boundedRaw = boundedRaw.slice(0, MAX_TITLE_RAW_SCAN_CHARS)
+    }
+  }
+  let text = boundedRaw
     .replace(/\r\n?/g, '\n')
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\uFEFF]/g, '')
 
   // 1. Strip `[Anywhere Pre-Turn Context]...[/Anywhere Pre-Turn Context]` envelopes (closed or truncated).
-  text = text.replace(PRE_TURN_BLOCK_RE, '\n')
-  text = text.replace(PRE_TURN_UNCLOSED_RE, '')
+  if (text.includes(PRE_TURN_OPEN_TAG)) {
+    text = text.replace(PRE_TURN_BLOCK_RE, '\n')
+    text = text.replace(PRE_TURN_UNCLOSED_RE, '')
+  }
 
   // 2. Strip known system / IDE / CLI XML tags and boilerplate lines.
   text = text.replace(SYSTEM_TAG_PAIRED_RE, '\n')
@@ -371,11 +387,15 @@ export function stripTitleNoise(raw: string, opts?: { readonly fromModel?: boole
     return lead
   })
 
-  // 4. Clean each line of Markdown syntax.
-  let lines = text
-    .split('\n')
-    .map(cleanMarkdownLine)
-    .filter((l) => l !== '' && HAS_MEANINGFUL_CHAR_RE.test(l))
+  // 4. Clean each line of Markdown syntax (bounded to MAX_TITLE_SCAN_LINES meaningful lines so multi-MB log pastes never stall).
+  let lines: string[] = []
+  for (const rawLine of text.split('\n')) {
+    const cleanedLine = cleanMarkdownLine(rawLine)
+    if (cleanedLine !== '' && HAS_MEANINGFUL_CHAR_RE.test(cleanedLine)) {
+      lines.push(cleanedLine)
+      if (lines.length >= MAX_TITLE_SCAN_LINES) break
+    }
+  }
 
   if (lines.length === 0 && codeBlocks.length > 0) {
     const fallbackCode = cleanMarkdownLine(firstMeaningfulCodeLine(codeBlocks))

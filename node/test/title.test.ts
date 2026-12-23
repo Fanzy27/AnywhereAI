@@ -126,13 +126,13 @@ test('verbose engine session_title and Pre-Turn Context noise are distilled to c
       'internal context',
       '[/Anywhere Pre-Turn Context]',
       '',
-      '帮我排查 /Users/zyfan/data/AnywhereAI/platform-public-ready/server/core/src/hub/hub.ts 里新创建 session 名称过长的问题，并且补齐边界单测。',
+      '帮我排查 /Users/alice/workspace/anywhereai/server/core/src/hub/hub.ts 里新创建 session 名称过长的问题，并且补齐边界单测。',
     ].join('\n')
     emitters.get('T5')!.emit({ kind: 'session_title', title: rawNoisy, source: 'acp' } as SessionEventDraft)
     await waitFor(() => Boolean(node.sessionMeta('T5')?.title), 4000, 'cleaned engine title applied')
     const meta = node.sessionMeta('T5')
     assert.ok(meta?.title && !meta.title.includes('Anywhere Pre-Turn Context'), `leaked context: ${meta?.title}`)
-    assert.ok(!meta.title.includes('/Users/zyfan/'), `raw absolute path not compacted: ${meta?.title}`)
+    assert.ok(!meta.title.includes('/Users/alice/'), `raw absolute path not compacted: ${meta?.title}`)
     assert.ok(displayWidthOf(meta.title) <= DEFAULT_SESSION_TITLE_MAX_WIDTH, `title too wide: ${meta.title}`)
     assert.equal(meta.titleSource, 'engine')
   } finally { await node.stop(); await hub.close() }

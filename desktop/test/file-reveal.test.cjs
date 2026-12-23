@@ -174,6 +174,23 @@ test('registerLocalFileRevealIpc: reveals local device files via shell.showItemI
     // Untrusted caller rejected
     trustOk = false
     await assert.rejects(() => reveal({}, { path: file, deviceId: 'dev_local_123' }), /forbidden/)
+
+    // Unpaired desktop (`localDeviceId === null`) connected to a live Hub MUST also fail-closed with E_REMOTE_DEVICE
+    const unpairedHandlers = new Map()
+    const unpairedRevealed = []
+    registerLocalFileRevealIpc({
+      app: { getPath: (k) => (k === 'userData' ? userDataDir : homeDir) },
+      ipcMain: { handle: (ch, fn) => unpairedHandlers.set(ch, fn) },
+      shell: { showItemInFolder: (p) => unpairedRevealed.push(p) },
+      trusted: () => {},
+      getLocalDeviceId: () => null,
+      platform: 'darwin',
+    })
+    const unpairedReveal = unpairedHandlers.get('aa:fs:reveal')
+    const unpairedLiveRes = await unpairedReveal({}, { path: file, liveConnected: true })
+    assert.equal(unpairedLiveRes.ok, false)
+    assert.equal(unpairedLiveRes.error.code, 'E_REMOTE_DEVICE')
+    assert.equal(unpairedRevealed.length, 0)
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }

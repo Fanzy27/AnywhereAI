@@ -13,9 +13,9 @@ const rootDir = fileURLToPath(new URL('.', import.meta.url))
 const appVersion = (() => {
   try {
     const pkg = JSON.parse(readFileSync(join(rootDir, 'package.json'), 'utf8')) as { version?: string }
-    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.2.0-dev.1'
+    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.2.0-dev.2'
   } catch {
-    return '0.2.0-dev.1'
+    return '0.2.0-dev.2'
   }
 })()
 const pdfjsRoot = resolve(rootDir, 'node_modules/pdfjs-dist')

@@ -47,7 +47,7 @@ interface ElectronFileRevealBridge {
     | { ok: true; value: { deviceId: string | null; platform: string } }
     | { ok: false; error?: { code?: string; message?: string } }
   >
-  reveal(input: { path: string; deviceId?: string }): Promise<
+  reveal(input: { path: string; deviceId?: string; liveConnected?: boolean }): Promise<
     | { ok: true; value: { revealed: boolean; path: string; platform: string } }
     | { ok: false; error?: { code?: string; message?: string } }
   >
@@ -137,6 +137,7 @@ export async function executeFileReveal(opts: {
       const res = await bridge.reveal({
         path: resolved,
         ...(opts.deviceId ? { deviceId: opts.deviceId } : {}),
+        ...(getHub() ? { liveConnected: true } : {}),
       })
       if (res?.ok) {
         return { ok: true, mode: 'revealed', path: res.value.path || resolved }
