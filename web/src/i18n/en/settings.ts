@@ -142,6 +142,7 @@ export default {
   "settings.dev.empty.body": "Without a device, agents can only work on the server. Pair one to let them act on your behalf.",
   "settings.dev.activeNow": "In use now",
   "settings.dev.lastSeen": "Last seen {when}",
+  "settings.dev.lastActivity": "Last active {when}",
   "settings.dev.matrix.hint": "Read-only: look only. Background: act without disturbing you. Control: take over screen and input.",
   "settings.dev.matrix.label": "Permission levels on {name}",
   "settings.dev.matrix.agentLabel": "{agent}'s permission on {name}",

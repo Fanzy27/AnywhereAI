@@ -10,8 +10,8 @@
 
 ## 1. 状态行（每次提交前更新）
 
-- **最后更新**：2026-12-20
-- **阶段**：发布 `v0.1.9`（在社区 PR #46 `bcc3655` 复用原 DSH 项目管家基础上，合入 Codex ACP 复合模型/推理强度拆分与错误码保真、会话彻底移出项目且保护历史 `cwd`、`@` 引用全量检索/分组配额/真实 `sessionId` 传递与隐私隔离 3 项修复，全端同步升版至 `0.1.9`）。
+- **最后更新**：2026-12-23
+- **阶段**：`v0.1.10` 修复分支（Issue #45）：修复在线设备卡片同时显示「在线」与「最近在线：N 天前」的矛盾——`GET /api/v1/devices` 透出持久化 `device_presence.last_seen_at` / `offline_since`、`mapDevice` 优先采用 `lastSeenAt` 而非 `presence.lastActivityAt`、Console 在线设备隐藏「最近在线」、Settings 在线详情改为语义一致的「上次使用」。
 - **一句话**：功能见 `README.md`；架构与决策见 `docs/backend/architecture.md`；开发联调与发布规范见 `docs/DEV_TESTING_WORKFLOW.md`。
 
 ## 2. 仓库结构
@@ -136,6 +136,7 @@
 
 | 日期 | 提交 | 摘要 |
 |---|---|---|
+| 2026-12-23 | （Issue #45） | 修复在线设备卡片同时显示「最近在线：N 天前」（#45）：`server/core/src/http/server.ts` `GET /api/v1/devices` 关联 `device_presence` 透出持久化 `lastSeenAt` 与离线态 `offlineSince`；`web/src/lib/api/mappers.ts` `mapDevice` 优先消费 `lastSeenAt`/`offlineSince`/`lastUsedAt` 再回退 `lastActivityAt`/`createdAt`；`web/src/pages/console/index.tsx` `DeviceRow` 在设备 `online` 时隐藏「最近在线」；`web/src/pages/settings/DevicesLive.tsx` `DeviceLiveDetail` 将在线 `lastActivityAt` 改为双语文案 `settings.dev.lastActivity`（「上次使用」/「Last active」）；新增 Core/Web 回归单测 `device-last-seen.test.ts` 并通过独立子 Agent 交叉复核。 |
 | 2026-12-20 | （本次） | 发布 `v0.1.9` 升版提交：同步全部 package/lockfile、Android `versionCode=109`/`versionName=0.1.9`、iOS `MARKETING_VERSION=0.1.9`、运行时版本回退值及 `ops/release-notes.md` 至 `0.1.9`（收录社区 PR #46 `bcc3655` by `@DobyChao` 及 BUG 1–3 修复）。 |
 | 2026-12-20 | 05a1901 | 修复 3 项核心体验与协议缺陷（45 文件）：1）**Codex ACP 复合 `model[effort]` 拆分与错误码端到端保真（BUG 1，`packages/protocol/src/errors.ts`、`node/src/{adapters/{acp,acp-dialects,types},node}.ts`、`server/core/src/{chief/errors,hub/hub}.ts`、`web/src/{features/live/errors,i18n/{zh,en}/live,lib/api/protocol}.ts`）**：拆分 Codex ACP `model[effort]` / `reasoning_effort` 配置并端到端保留结构化 `E_MODEL_UNSUPPORTED` / `E_EFFORT_UNSUPPORTED` 错误码与双语文案（新增 `node/test/acp-codex-effort.test.ts`、`server/core/test/model-effort-error-passthrough.test.ts`、`web/test/model-effort-errors.test.ts`）；2）**会话移出项目彻底清空归属且保护历史 `cwd`（BUG 2，`packages/protocol/src/project.ts`、`server/core/src/{projects/{routes,service},store/sessions}.ts`、`web/src/{features/chat/sessionLeaseModel,lib/api/projects,pages/chat/index,i18n/{zh,en}/projects}.ts*`）**：移出项目时统一落盘 `project_id = NULL`、`project_pin = 'detached'`、`no_project = true`，防止 `cwd` 自动回捕且绝不误重置已有历史会话 `cwd`（新增 `server/core/test/session-detach-project.test.ts`、`web/test/session-detach-project.test.ts`）；3）**`@` 引用会话全量非归档搜索、独立配额与结构化真实 `sessionId`（BUG 3，`packages/protocol/src/deliver.ts`、`server/core/src/{hub/{hub,mention-refs},bots/{external,switch},http/server}.ts`、`web/src/features/{chat/{Composer,DraftSession,mentionRefs,useChatRuns,chat-ext.css},live/useLive,orca-chat/projectReceipts}.ts*`、`web/src/i18n/{zh,en}/chat.ts`）**：`@` 提及先全量搜索非归档会话再截断、Agent 与 Session 独立配额互不挤占、端到端携带结构化 `references` 真实 `sessionId` 并加固隐私与项目 Bot 隔离（新增 `packages/protocol/test/mention-refs.test.ts`、`server/core/test/mention-session-refs.test.ts`、`web/test/mention-session-refs.test.ts`）。 |
 | 2026-12-20 | bcc3655 | 合并社区 PR #46（by `@DobyChao`）：从 ACP 切回内置 DSH 项目管家时从切换历史恢复设备级归属并复用原管家实例，拒绝未验证别名、行锁复核会话活跃态、优先按逻辑 `botId` 查找持久化偏好并兼容结构化 `E_CONFLICT(reason='bot_name_taken')` 映射。 |

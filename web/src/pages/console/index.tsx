@@ -387,7 +387,7 @@ export function AgentDetail({ agent: a, project, onClose, go, onPause, panel }: 
 }
 
 /* ---------------- devices ---------------- */
-function DeviceRow({ device: d, go }: { device: Device; go: PageProps['go'] }) {
+export function DeviceRow({ device: d, go }: { device: Device; go: PageProps['go'] }) {
   const t = useT(); const lang = useLang()
   const [open, setOpen] = useState(false)
   const hint = d.state === 'intermittent' ? t(d.platform === 'ios' ? 'console.dev.hint.ios' : 'console.dev.hint.inter') : d.state === 'offline' ? t('console.dev.hint.offline') : null
@@ -401,7 +401,7 @@ function DeviceRow({ device: d, go }: { device: Device; go: PageProps['go'] }) {
             <span>{t(`console.platform.${d.platform}`)}</span>
             {d.active && <span className="console-inuse"><Check size={13} strokeWidth={2.5} aria-hidden />{t('console.dev.inUse')}</span>}
             {d.battery !== undefined && <span className="row gap-1"><Battery size={14} aria-hidden />{t('console.dev.battery', { n: Math.round(d.battery * 100) })}</span>}
-            <span>{t('console.dev.lastSeen', { time: relTime(d.lastSeen, lang) })}</span>
+            {d.state !== 'online' && d.lastSeen && <span>{t('console.dev.lastSeen', { time: relTime(d.lastSeen, lang) })}</span>}
           </span>
           {hint && <span className="console-hint"><Info size={14} aria-hidden /><span>{hint}</span></span>}
         </span>
