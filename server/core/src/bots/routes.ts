@@ -38,7 +38,7 @@ import { getDoc, listDocs, searchDocs } from '../docs/query.ts'
 import { isSealedPath } from '../docs/paths.ts'
 import { DocPath, Lang, MAX_BODY_CHARS, type CommitFail } from '../docs/types.ts'
 import { timelineSink } from '../docs/timeline.ts'
-import { evaluateCapabilityParity, resolveAcpDialectId, resolveExecutorCapabilities, resolveExecutorEngine } from './capabilities.ts'
+import { evaluateCapabilityParity, filterAdaptivePlatformTools, resolveAcpDialectId, resolveExecutorCapabilities, resolveExecutorEngine } from './capabilities.ts'
 import { BotMemoryMcpServer } from './memory-mcp.ts'
 import { SHARED_KV_MEMORY_BOT_ID, type BotKvPrivacy } from '../kernel/bot-kv-memory.ts'
 import type { BotRegistryService } from './registry.ts'
@@ -346,11 +346,36 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
     let createAgentDecl: import('@anywhereai/protocol').AgentDecl | undefined
     let createDeviceCaps: readonly string[] | undefined
     let createDeviceTransport: string | undefined
-    const targetAgentId = b.hostAgentId ?? botId
+    const rawTargetAgentId = (b.hostAgentId ?? botId).trim()
+    const targetAgentId = b.hostDeviceId && rawTargetAgentId.startsWith(`${b.hostDeviceId}:`)
+      ? rawTargetAgentId.slice(b.hostDeviceId.length + 1)
+      : rawTargetAgentId
     if (b.hostDeviceId) {
       const dev = await hub.auth.getDevice(b.hostDeviceId)
       const hello = dev?.node_hello as import('@anywhereai/protocol').NodeHello | null | undefined
-      createAgentDecl = hello?.agents?.find((a) => a.id === targetAgentId)
+      const helloAgents = hello?.agents ?? []
+      createAgentDecl = helloAgents.find((a) => a.id === targetAgentId)
+        ?? (executorKind === 'dsh-builtin' && (targetAgentId === 'dsh' || targetAgentId === 'chief' || targetAgentId === botId)
+          ? helloAgents.find((a) => a.kind === 'super')
+          : undefined)
+      if ((executorKind === 'local-cli' || executorKind === 'acp') && helloAgents.length > 0 && !createAgentDecl) {
+        throw new ProtocolError('E_NO_AGENT', 'target agent is not declared on target device', {
+          reason: 'agent_not_on_device',
+          deviceId: b.hostDeviceId,
+          agentId: targetAgentId,
+        })
+      }
+      if (
+        createAgentDecl
+        && (createAgentDecl.state === 'needs_login' || createAgentDecl.state === 'unavailable')
+        && b.declaredCapabilities?.authReady !== false
+        && hub.isOnline(b.hostDeviceId)
+      ) {
+        const refreshed = await hub.callDevice(b.hostDeviceId, 'node.agent.recheck', { agentId: createAgentDecl.id }, 8_000).catch(() => undefined)
+        const updated = refreshed?.agents?.find((a) => a.id === createAgentDecl!.id)
+          ?? ((await hub.auth.getDevice(b.hostDeviceId))?.node_hello as import('@anywhereai/protocol').NodeHello | null | undefined)?.agents?.find((a) => a.id === createAgentDecl!.id)
+        if (updated) createAgentDecl = updated
+      }
       const metaObj = hello?.meta as Record<string, unknown> | undefined
       const rawCaps = metaObj?.['capabilities']
       createDeviceCaps = Array.isArray(rawCaps) ? rawCaps.filter((x): x is string => typeof x === 'string') : undefined
@@ -364,6 +389,7 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
     const declared = resolveExecutorCapabilities({
       executionMode,
       executorKind,
+      botKind: b.kind,
       agentDecl: createAgentDecl,
       targetAgentId,
       deviceCapabilities: createDeviceCaps,
@@ -383,13 +409,17 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
         ...(b.declaredCapabilities ?? {}),
       },
     })
+    const activeAllowedTools = filterAdaptivePlatformTools(
+      perm.allowedTools.filter((t) => !hub.plugins.isOfficialToolDisabled(t)),
+      declared,
+    )
     const parity = evaluateCapabilityParity({
       botKind: b.kind,
       executionMode,
       executorKind,
       declared,
       ...(executorKind === 'acp' ? { dialectId: resolveAcpDialectId(createAgentDecl, targetAgentId) } : {}),
-      allowedTools: perm.allowedTools,
+      allowedTools: activeAllowedTools,
       vaultWriteScope: perm.vaultWriteScope,
       inboxEnabled: hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
       docsEnabled: hub.plugins.isActiveOrUnbootstrapped('anywhere.docs'),
@@ -530,28 +560,37 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
     const executionMode = q.executionMode ?? bot.executionMode
     const executorKind = q.executorKind ?? bot.executorKind
     const targetDeviceId = q.deviceId ?? bot.hostDeviceId ?? undefined
-    const targetAgentId = q.agentId ?? bot.hostAgentId ?? bot.id
+    const rawTargetAgentId = (q.agentId ?? bot.hostAgentId ?? bot.id).trim()
+    const targetAgentId = targetDeviceId && rawTargetAgentId.startsWith(`${targetDeviceId}:`)
+      ? rawTargetAgentId.slice(targetDeviceId.length + 1)
+      : rawTargetAgentId
     let agentDecl
     let deviceCaps: readonly string[] | undefined
     let deviceTransport: string | undefined
     if (targetDeviceId) {
       const dev = await hub.auth.getDevice(targetDeviceId)
       const hello = dev?.node_hello as import('@anywhereai/protocol').NodeHello | null | undefined
-      agentDecl = hello?.agents?.find((a) => a.id === targetAgentId)
+      const helloAgents = hello?.agents ?? []
+      agentDecl = helloAgents.find((a) => a.id === targetAgentId)
+        ?? (executorKind === 'dsh-builtin' && (targetAgentId === 'dsh' || targetAgentId === 'chief' || targetAgentId === bot.id)
+          ? helloAgents.find((a) => a.kind === 'super')
+          : undefined)
       const metaObj = hello?.meta as Record<string, unknown> | undefined
       const rawCaps = metaObj?.['capabilities']
       deviceCaps = Array.isArray(rawCaps) ? rawCaps.filter((x): x is string => typeof x === 'string') : undefined
       if (typeof metaObj?.['transport'] === 'string') deviceTransport = metaObj['transport']
     }
+    const isDryRun = Boolean(q.executionMode || q.executorKind || q.deviceId || q.agentId)
     const declared = resolveExecutorCapabilities({
       executionMode,
       executorKind,
+      botKind: bot.kind,
       agentDecl,
       targetAgentId,
       deviceCapabilities: deviceCaps,
       deviceTransport,
       hasLocalVaultMirror: executionMode === 'server' && executorKind === 'dsh-builtin' ? Boolean(hub.cfg.AA_VAULT) : undefined,
-      overrides: q.executionMode || q.executorKind || q.deviceId ? undefined : bot.declaredCapabilities,
+      persistedCapabilities: isDryRun ? undefined : bot.declaredCapabilities,
     })
     const parity = evaluateCapabilityParity({
       botKind: bot.kind,
@@ -559,7 +598,10 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
       executorKind,
       declared,
       ...(executorKind === 'acp' ? { dialectId: resolveAcpDialectId(agentDecl, targetAgentId) } : {}),
-      allowedTools: bot.permissionProfile.allowedTools,
+      allowedTools: filterAdaptivePlatformTools(
+        bot.permissionProfile.allowedTools.filter((t) => !hub.plugins.isOfficialToolDisabled(t)),
+        declared,
+      ),
       vaultWriteScope: bot.permissionProfile.vaultWriteScope,
       inboxEnabled: hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
       docsEnabled: hub.plugins.isActiveOrUnbootstrapped('anywhere.docs'),

@@ -452,12 +452,25 @@ export function extractNativeCapabilities(
   }
 }
 
+const HUB_MCP_TOOL_PREFIX_RE = /^(?:mcp__anywhere__|mcp_anywhere_|anywhere:|anywhere\/)/i
+const MEMORY_MCP_TOOL_PREFIX_RE = /^(?:mcp__anywhere-memory__|mcp__anywhere_memory__|mcp_anywhere_memory_|anywhere-memory:|anywhere-memory\/|anywhere_memory:|anywhere_memory\/)/i
+
+/** Strip any recognized Hub MCP tool prefix (`mcp__anywhere__`, `mcp_anywhere_`, `anywhere:`, `anywhere/`). */
+export function normalizeHubMcpToolName(rawName: string): string {
+  const clean = rawName.trim()
+  return clean.replace(HUB_MCP_TOOL_PREFIX_RE, '')
+}
+
+/** Strip any recognized Memory MCP tool prefix (`mcp__anywhere-memory__`, `mcp__anywhere_memory__`, `anywhere-memory:`, etc.). */
+export function normalizeMemoryMcpToolName(rawName: string): string {
+  const clean = rawName.trim()
+  return clean.replace(MEMORY_MCP_TOOL_PREFIX_RE, '')
+}
+
 function normalizePlatformToolName(rawName: string): string {
   const clean = rawName.trim()
-  if (clean.startsWith('mcp__anywhere__')) return clean.slice('mcp__anywhere__'.length)
-  if (clean.startsWith('mcp_anywhere_')) return clean.slice('mcp_anywhere_'.length)
-  if (clean.startsWith('mcp__anywhere-memory__')) return clean.slice('mcp__anywhere-memory__'.length)
-  if (clean.startsWith('mcp_anywhere_memory_')) return clean.slice('mcp_anywhere_memory_'.length)
+  if (MEMORY_MCP_TOOL_PREFIX_RE.test(clean)) return clean.replace(MEMORY_MCP_TOOL_PREFIX_RE, '')
+  if (HUB_MCP_TOOL_PREFIX_RE.test(clean)) return clean.replace(HUB_MCP_TOOL_PREFIX_RE, '')
   return clean
 }
 
@@ -566,6 +579,9 @@ export function resolveExecutorCapabilities(input: InferCapabilitiesInput): Exec
   const caps = (agentDecl?.capabilities ?? {}) as Record<string, unknown>
   const devCaps = new Set(deviceCapabilities ?? [])
   const isSshRelay = explicitOverrides?.sshRelayTransport ?? (deviceTransport === 'ssh-relay')
+  const dshAwaitingModel = executorKind === 'dsh-builtin'
+    ? (explicitOverrides?.dshAwaitingModel ?? (caps['awaitingModel'] === true))
+    : false
   const resolvedEngine = resolveExecutorEngine({ executorKind, agentDecl, targetAgentId })
   const executorEngine = explicitOverrides?.executorEngine
     ?? (resolvedEngine !== 'other' ? resolvedEngine : (persistedCapabilities?.executorEngine ?? resolvedEngine))
@@ -591,17 +607,24 @@ export function resolveExecutorCapabilities(input: InferCapabilitiesInput): Exec
         memoryMcpClient: false,
         isolatedRuntime: true,
         authReady: agentAuthReady,
+        ...(dshAwaitingModel ? { dshAwaitingModel: true } : {}),
       }
       break
     case 'local-cli':
     case 'acp': {
-      // Truthful probe: only claim MCP support when the agent actually declares `mcpServers` (or caller explicitly wired it).
-      const hasMcp = Boolean(caps['mcpServers'])
       const queueSupported = (caps['queue'] as { supported?: boolean } | undefined)?.supported !== false
       const hasNativeAsk = Array.isArray(caps['ask']) && (caps['ask'] as unknown[]).length > 0
       const isEnabledCli = executorKind === 'local-cli' && ENABLED_CLI_ENGINE_SET.has(executorEngine)
       const isEnabledAcp = executorKind === 'acp' && isEnabledAcpBotExecutor(executorEngine)
       const isEnabledIsolated = isEnabledCli || isEnabledAcp
+      // Truthful probe:
+      // - Explicit `mcpServers: false`, missing `agentDecl`, or unaudited engines NEVER claim MCP support.
+      // - For audited built-in isolated MCP engines (`claude`, `codex`, `antigravity`) declared on the target device,
+      //   treat an omitted (`undefined`) `mcpServers` flag from older/pre-enrichment `node_hello` payloads as `true`;
+      //   live pre-turn MCP probing still enforces actual tool presence at runtime.
+      const hasMcp = caps['mcpServers'] === false
+        ? false
+        : Boolean(caps['mcpServers']) || (agentDecl !== undefined && isEnabledIsolated && caps['mcpServers'] === undefined)
       base = {
         mcpClient: hasMcp,
         serverDocsApi: hasMcp || Boolean(caps['serverDocsApi']),
@@ -702,6 +725,7 @@ export function resolveExecutorCapabilities(input: InferCapabilitiesInput): Exec
     isolatedRuntime: explicitOverrides?.isolatedRuntime ?? base.isolatedRuntime,
     authReady: explicitOverrides?.authReady ?? base.authReady,
     ...(isSshRelay ? { sshRelayTransport: true } : {}),
+    ...(dshAwaitingModel ? { dshAwaitingModel: true } : {}),
     ...(verifiedTools ? { verifiedTools: [...verifiedTools] } : {}),
     ...(verifiedMemoryTools ? { verifiedMemoryTools: [...verifiedMemoryTools] } : {}),
     nativeFs: nativeCaps.nativeFs,
@@ -796,6 +820,11 @@ export function evaluateCapabilityParity(input: EvaluateParityInput): Capability
       )
     }
   }
+  if (executorKind === 'dsh-builtin' && declared.dshAwaitingModel === true) {
+    rejectedReasons.push(
+      'dsh_awaiting_model: 内置引擎 (DSH) 尚未配置模型 API，当前处于待命模式，无法创建或运行 Bot；请先在「设置 › 模型」配置模型 API，或改选本机已登录的 Claude Code / Codex / Antigravity',
+    )
+  }
   if (declared.authReady === false) {
     rejectedReasons.push(
       executorKind === 'external-mcp'
@@ -813,10 +842,10 @@ export function evaluateCapabilityParity(input: EvaluateParityInput): Capability
   }
 
   const verifiedSet = declared.verifiedTools
-    ? new Set(declared.verifiedTools.map((t) => t.replace(/^mcp__anywhere__/, '')))
+    ? new Set(declared.verifiedTools.map((t) => normalizeHubMcpToolName(t)))
     : undefined
   const verifiedMemorySet = declared.verifiedMemoryTools
-    ? new Set(declared.verifiedMemoryTools.map((t) => t.replace(/^mcp__anywhere-memory__/, '')))
+    ? new Set(declared.verifiedMemoryTools.map((t) => normalizeMemoryMcpToolName(t)))
     : undefined
 
   const hasTool = (name: string): boolean => {

@@ -1946,6 +1946,7 @@ export class Hub {
           contractHash: bundle.contract.hash,
           sections: envelopeSections,
           expectedTools: bundle.toolSurface.allowedTools,
+          ...(Array.isArray(bundle.toolSurface.kernelTools) ? { expectedKernelTools: bundle.toolSurface.kernelTools } : {}),
           ...(bundle.toolSurface.expectedMemoryTools ? { expectedMemoryTools: bundle.toolSurface.expectedMemoryTools } : {}),
         }
       }

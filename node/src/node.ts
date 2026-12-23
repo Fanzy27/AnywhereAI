@@ -5514,8 +5514,12 @@ export class DeviceNode {
               liveVerified = snap.liveVerified
               liveMcpProbed = snap.liveMcpProbed === true
               isolated = snap.isolated
-              mountedHub = snap.mountedTools.map((t) => stripPrefix(t, 'mcp__anywhere__'))
-              mountedMem = snap.mountedMemoryTools.map((t) => stripPrefix(t, 'mcp__anywhere-memory__'))
+              mountedHub = snap.mountedTools.map((t) =>
+                t.trim().replace(/^(?:mcp__anywhere__|mcp_anywhere_|anywhere:|anywhere\/)/i, ''),
+              )
+              mountedMem = snap.mountedMemoryTools.map((t) =>
+                t.trim().replace(/^(?:mcp__anywhere-memory__|mcp__anywhere_memory__|mcp_anywhere_memory_|anywhere-memory:|anywhere-memory\/|anywhere_memory:|anywhere_memory\/)/i, ''),
+              )
               if (Array.isArray(snap.probedNativeTools) && snap.probedNativeTools.length > 0) {
                 probedNativeTools = extractNonMcpNativeTools([...probedNativeTools, ...snap.probedNativeTools])
                 this.syncAgentCapabilities(r.agent.id)
@@ -5571,8 +5575,17 @@ export class DeviceNode {
               })
             } else {
               const liveSet = new Set(hubProbe.tools)
-              mountedHub = mountedHub.filter((t) => liveSet.has(t))
               const existing = statusMap.get('anywhere')
+              const existingSt = existing?.status?.trim().toLowerCase()
+              const hubConnectedUnenumerated = Boolean(
+                existing
+                && !existing.error
+                && (existingSt === 'connected' || existingSt === 'ok' || existingSt === 'ready')
+                && mountedHub.length === 0,
+              )
+              mountedHub = hubConnectedUnenumerated
+                ? [...hubProbe.tools]
+                : mountedHub.filter((t) => liveSet.has(t))
               if (existing && !existing.error) {
                 statusMap.set('anywhere', { ...existing, toolCount: mountedHub.length })
               }
@@ -5588,8 +5601,17 @@ export class DeviceNode {
               })
             } else {
               const liveMemSet = new Set(memProbe.tools)
-              mountedMem = mountedMem.filter((t) => liveMemSet.has(t))
               const existing = statusMap.get('anywhere-memory')
+              const existingSt = existing?.status?.trim().toLowerCase()
+              const memConnectedUnenumerated = Boolean(
+                existing
+                && !existing.error
+                && (existingSt === 'connected' || existingSt === 'ok' || existingSt === 'ready')
+                && mountedMem.length === 0,
+              )
+              mountedMem = memConnectedUnenumerated
+                ? [...memProbe.tools]
+                : mountedMem.filter((t) => liveMemSet.has(t))
               if (existing && !existing.error) {
                 statusMap.set('anywhere-memory', { ...existing, toolCount: mountedMem.length })
               }
@@ -5597,10 +5619,14 @@ export class DeviceNode {
           }
 
           const expectedHub = p.contextEnvelope.expectedTools ?? rt.expectedTools
+          // Circuit Breaker Isolation (0.2.0): plugin enable/disable churn must never trip E_BOT_CIRCUIT_OPEN
+          // when the CLI's cached tool list hasn't picked up a newly-enabled plugin tool yet; gate the hard
+          // breaker check on `expectedKernelTools` when supplied, while still reporting full `mountedHub`.
+          const expectedHubForBreaker = p.contextEnvelope.expectedKernelTools ?? expectedHub
           const expectedMem = p.contextEnvelope.expectedMemoryTools ?? rt.expectedMemoryTools
           const hubSet = new Set(mountedHub)
           const memSet = new Set(mountedMem)
-          const missingHub = expectedHub.filter((t) => !hubSet.has(t))
+          const missingHub = expectedHubForBreaker.filter((t) => !hubSet.has(t))
           const missingMem = expectedMem.filter((t) => !memSet.has(t))
 
           const hubTransient = statusMap.get('anywhere')?.transient === true
@@ -5614,12 +5640,13 @@ export class DeviceNode {
           }))
           for (const requiredServer of ['anywhere', 'anywhere-memory']) {
             const st = statusMap.get(requiredServer)
+            const stLower = st?.status?.trim().toLowerCase()
             if (!st) {
               const reason = `required MCP server missing: ${requiredServer}`
               failureReasons.push(reason)
               hardFailureReasons.push(reason)
               wireStatuses.push({ name: requiredServer, status: 'missing', error: 'MCP server not mounted' })
-            } else if (st.error || (st.status !== 'connected' && st.status !== 'ok' && st.status !== 'ready')) {
+            } else if (st.error || (stLower !== 'connected' && stLower !== 'ok' && stLower !== 'ready')) {
               const reason = `MCP server ${requiredServer} unhealthy (${st.status}${st.error ? `: ${st.error}` : ''})`
               failureReasons.push(reason)
               if (st.transient === true) transientFailureReasons.push(reason)

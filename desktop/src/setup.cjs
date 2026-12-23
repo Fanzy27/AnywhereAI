@@ -3055,9 +3055,25 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
   }
   /** Is the user's real Claude Code CLI signed in? Cached briefly: scanAgents refreshes on TTL or explicit force. */
   let claudeAuthCache = { bin: "", at: 0, ok: false };
+  function hasClaudeLocalCredentials(homeDir) {
+    if (process.env.ANTHROPIC_API_KEY?.trim() || process.env.ANTHROPIC_AUTH_TOKEN?.trim() || process.env.CLAUDE_CODE_OAUTH_TOKEN?.trim()) {
+      return true;
+    }
+    const cfgDir = process.env.CLAUDE_CONFIG_DIR?.trim() || path.join(homeDir, ".claude");
+    for (const cand of [path.join(cfgDir, ".credentials.json"), path.join(cfgDir, "credentials.json")]) {
+      try {
+        if (fs.existsSync(cand) && fs.readFileSync(cand, "utf8").trim().length > 2) return true;
+      } catch { /* ignore */ }
+    }
+    return false;
+  }
   function claudeLoggedIn(bin, mod, { force = false, signal } = {}) {
     if (!bin || signal?.aborted || disposed) return Promise.resolve(false);
     if (!force && bin === claudeAuthCache.bin && Date.now() - claudeAuthCache.at < 60_000) return Promise.resolve(claudeAuthCache.ok);
+    if (hasClaudeLocalCredentials(app.getPath("home"))) {
+      claudeAuthCache = { bin, at: Date.now(), ok: true };
+      return Promise.resolve(true);
+    }
     const dirs = mod ? localSearchDirs(mod, [path.dirname(bin)]) : [path.dirname(bin), ...(process.env.PATH ?? "").split(path.delimiter).filter(Boolean)];
     const authEnv = { ...process.env, PATH: [...new Set(dirs)].join(path.delimiter) };
     delete authEnv.ELECTRON_RUN_AS_NODE;
@@ -3078,12 +3094,27 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       signal?.addEventListener?.("abort", onAbort, { once: true });
       try {
         const launch = mod && typeof mod.resolveSpawnLaunch === "function"
-          ? mod.resolveSpawnLaunch(bin, ["auth", "status"])
-          : { file: bin, args: ["auth", "status"] };
-        child = require("node:child_process").execFile(launch.file, launch.args, { encoding: "utf8", timeout: 8_000, env: authEnv, windowsHide: true, ...(launch.options ?? {}) }, (_error, stdout) => {
+          ? mod.resolveSpawnLaunch(bin, ["auth", "status", "--json"])
+          : { file: bin, args: ["auth", "status", "--json"] };
+        child = require("node:child_process").execFile(launch.file, launch.args, { encoding: "utf8", timeout: 8_000, env: authEnv, windowsHide: true, ...(launch.options ?? {}) }, (error, stdout, stderr) => {
+          const text = `${String(stdout ?? "")}\n${String(stderr ?? "")}`.trim();
+          const timedOut = Boolean(error && (error.killed || error.signal === "SIGTERM" || error.code === "ETIMEDOUT"));
           let ok = false;
-          try { ok = JSON.parse(stdout)?.loggedIn === true } catch { ok = false }
-          if (!signal?.aborted && !disposed) claudeAuthCache = { bin, at: Date.now(), ok };
+          let definitive = false;
+          try {
+            const parsed = JSON.parse(String(stdout ?? ""));
+            if (parsed && typeof parsed === "object") {
+              if (parsed.loggedIn === true || parsed.authenticated === true) { ok = true; definitive = true; }
+              else if (parsed.loggedIn === false || parsed.authenticated === false) { ok = false; definitive = true; }
+            }
+          } catch {
+            if (!error && /"loggedIn"\s*:\s*true|\blogged\s+in\b/i.test(text)) { ok = true; definitive = true; }
+            else if (/\bnot\s+logged\s+in\b|"loggedIn"\s*:\s*false/i.test(text)) { ok = false; definitive = true; }
+          }
+          // Only cache definitive auth probe outcomes; never poison cache for 60s on cold-start timeouts.
+          if (!signal?.aborted && !disposed && !timedOut && (ok || definitive)) {
+            claudeAuthCache = { bin, at: Date.now(), ok };
+          }
           finish(ok);
         });
       } catch { finish(false) }
@@ -3545,7 +3576,22 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       }
       const adapter = id === 'claude' ? mod.createClaudeAdapter(spec) : mod.createCodexAdapter(spec);
       const detect = adapter.detect.bind(adapter);
-      adapter.detect = async () => { const result = await detect(); return { ...result, signedIn: native?.ready || configured ? 'yes' : 'no' }; };
+      adapter.detect = async () => {
+        const result = await detect();
+        if (native?.ready || configured) return { ...result, signedIn: 'yes' };
+        // Re-check live host credentials on subsequent `recheck` calls instead of freezing startup `'no'` forever.
+        const liveHome = app.getPath("home");
+        if (id === 'claude') {
+          const liveBin = spec.command;
+          const liveNative = nativeAgentConfig(liveHome, 'claude');
+          if (liveNative.ready || await claudeLoggedIn(liveBin, mod, { force: true })) {
+            return { ...result, signedIn: 'yes' };
+          }
+          return { ...result, signedIn: 'no' };
+        }
+        const liveCodex = nativeAgentConfig(liveHome, 'codex', { codexHome: codexRealHome(spec.command) });
+        return { ...result, signedIn: liveCodex.ready ? 'yes' : 'no' };
+      };
       result.push({
         id,
         name: id === "claude" ? "Claude Code" : "Codex",

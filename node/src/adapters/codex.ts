@@ -1002,31 +1002,87 @@ class CodexSession implements AdapterSession {
     }
     try {
       const rpc = this.host.peer(this)
-      const res = (await rpc.request('mcpServerStatus/list', {}, { timeout: 15_000 })) as {
-        data?: Array<{
-          name?: unknown
-          runtimeStatus?: unknown
-          tools?: Record<string, unknown> | null
-          toolsError?: unknown
-        }>
-      } | undefined
-      const rows = Array.isArray(res?.data) ? res.data : []
+      const extractToolNames = (tools: unknown): string[] => {
+        if (Array.isArray(tools)) {
+          return tools
+            .map((t) => (typeof t === 'string'
+              ? t.trim()
+              : (t && typeof t === 'object' && typeof (t as Record<string, unknown>)['name'] === 'string'
+                ? String((t as Record<string, unknown>)['name']).trim()
+                : '')))
+            .filter(Boolean)
+        }
+        if (tools && typeof tools === 'object') {
+          return Object.keys(tools as Record<string, unknown>).map((k) => k.trim()).filter(Boolean)
+        }
+        return []
+      }
+      const extractRuntimeStatus = (rt: unknown): string | undefined => {
+        if (typeof rt === 'string' && rt.trim()) return rt.trim().toLowerCase()
+        if (rt && typeof rt === 'object') {
+          const obj = rt as Record<string, unknown>
+          for (const key of ['status', 'type', 'state']) {
+            if (typeof obj[key] === 'string' && String(obj[key]).trim()) {
+              return String(obj[key]).trim().toLowerCase()
+            }
+          }
+        }
+        return undefined
+      }
+      const isPendingStatus = (st: string | undefined): boolean =>
+        st === 'pending' || st === 'starting' || st === 'connecting' || st === 'initializing' || st === 'loading'
+      const isTerminalErrorStatus = (st: string | undefined): boolean =>
+        st === 'failed' || st === 'error' || st === 'unauthorized' || st === 'auth_required'
+
+      type RawServerRow = {
+        name?: unknown
+        runtimeStatus?: unknown
+        tools?: unknown
+        toolsError?: unknown
+      }
+      let rows: RawServerRow[] = []
+      const deadline = Date.now() + 12_000
+      let emptyOrMissingAttempts = 0
+      while (!this.dead && Date.now() < deadline) {
+        const res = (await rpc.request('mcpServerStatus/list', {}, { timeout: 15_000 })) as { data?: RawServerRow[] } | undefined
+        rows = Array.isArray(res?.data) ? res.data : []
+        const byName = new Map<string, { status?: string; hasErr: boolean }>()
+        let anyPending = false
+        for (const entry of rows) {
+          const name = typeof entry?.name === 'string' ? entry.name.trim() : ''
+          if (!name) continue
+          const hasErr = typeof entry.toolsError === 'string' && entry.toolsError.trim() !== ''
+          const rtStatus = extractRuntimeStatus(entry.runtimeStatus)
+          if (!hasErr && isPendingStatus(rtStatus)) anyPending = true
+          byName.set(name, { ...(rtStatus ? { status: rtStatus } : {}), hasErr })
+        }
+        if (!anyPending) {
+          if (!this.botRuntime) {
+            if (rows.length > 0 || emptyOrMissingAttempts >= 2) break
+          } else {
+            const reqStatuses = ['anywhere', 'anywhere-memory'].map((reqName) => byName.get(reqName))
+            const anyHardErr = reqStatuses.some((s) => s && (s.hasErr || isTerminalErrorStatus(s.status)))
+            const allPresent = reqStatuses.every((s) => s !== undefined)
+            if (anyHardErr || allPresent) break
+            // Allow bounded cold-start retries (~2.4s) when codex app-server has not yet finished registering MCP servers.
+            emptyOrMissingAttempts++
+            if (emptyOrMissingAttempts >= 12) break
+          }
+        }
+        await new Promise((r) => setTimeout(r, 200))
+      }
+
       const mountedTools: string[] = []
       const mountedMemoryTools: string[] = []
       const mcpServerStatuses: Array<{ name: string; status: string; error?: string; toolCount?: number }> = []
       const seenServers = new Set<string>()
       for (const entry of rows) {
-        const name = typeof entry?.name === 'string' ? entry.name : ''
+        const name = typeof entry?.name === 'string' ? entry.name.trim() : ''
         if (!name) continue
         seenServers.add(name)
-        const toolsObj = entry.tools && typeof entry.tools === 'object' ? Object.keys(entry.tools) : []
+        const toolsObj = extractToolNames(entry.tools)
         const toolsErr = typeof entry.toolsError === 'string' && entry.toolsError.trim() !== '' ? entry.toolsError.trim() : undefined
-        const rt = entry.runtimeStatus
-        const rtStatus = typeof rt === 'string'
-          ? rt
-          : (rt && typeof rt === 'object' && typeof (rt as Record<string, unknown>)['status'] === 'string'
-            ? String((rt as Record<string, unknown>)['status'])
-            : undefined)
+        const rtStatus = extractRuntimeStatus(entry.runtimeStatus)
         const status = toolsErr
           ? 'failed'
           : (rtStatus ?? (toolsObj.length > 0 ? 'connected' : 'disconnected'))
