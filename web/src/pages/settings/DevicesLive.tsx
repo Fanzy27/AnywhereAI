@@ -728,7 +728,7 @@ export function DevicesLive({ go }: { go?: PageProps['go'] } = {}) {
 }
 
 /** presence + declared tools from `node.hello` (read-only). Tools stay folded so cards remain clean. */
-function DeviceLiveDetail({ raw }: { raw: HubDevice | undefined }) {
+export function DeviceLiveDetail({ raw }: { raw: HubDevice | undefined }) {
   const t = useT(), lang = useLang()
   if (!raw) return null
   const p = raw.presence ?? {}
@@ -742,7 +742,7 @@ function DeviceLiveDetail({ raw }: { raw: HubDevice | undefined }) {
           <span>{t('settings.dev.presence')}：{t(`settings.dev.presence.${state}`)}</span>
           {typeof p.battery === 'number' && <span>{t('settings.dev.battery', { n: Math.round(p.battery * 100) })}</span>}
           {p.focusApp && <span>{t('settings.dev.focus', { app: p.focusApp })}</span>}
-          {raw.online && typeof p.lastActivityAt === 'number' && <span>{t('settings.dev.lastSeen', { when: relTime(new Date(p.lastActivityAt).toISOString(), lang) })}</span>}
+          {raw.online && typeof p.lastActivityAt === 'number' && Number.isFinite(p.lastActivityAt) && p.lastActivityAt > 0 && <span>{t('settings.dev.lastActivity', { when: relTime(new Date(p.lastActivityAt).toISOString(), lang) })}</span>}
         </span>
       )}
       {tools.length > 0 && (
