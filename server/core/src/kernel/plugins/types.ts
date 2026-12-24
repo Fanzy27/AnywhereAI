@@ -839,6 +839,19 @@ export function validatePluginManifest(
         toolName: tool.name,
       })
     }
+    if (tool.requiresHumanApproval !== undefined && typeof tool.requiresHumanApproval !== 'boolean') {
+      throw new ProtocolError('E_VALIDATION', `tool "${tool.name}" requiresHumanApproval must be a boolean in plugin "${manifest.id}"`, {
+        pluginId: manifest.id,
+        toolName: tool.name,
+      })
+    }
+    if (tool.requiresHumanApproval === true && tool.taintPolicy === 'safe_scoped_sink') {
+      throw new ProtocolError(
+        'E_VALIDATION',
+        `tool "${tool.name}" in plugin "${manifest.id}" cannot combine requiresHumanApproval: true with taintPolicy: "safe_scoped_sink"`,
+        { pluginId: manifest.id, toolName: tool.name },
+      )
+    }
     if (tool.taintScope !== undefined) {
       const validBoundaries = new Set(['bound_worktree', 'bound_pr', 'session_scope', 'project_scope'])
       if (!tool.taintScope || typeof tool.taintScope !== 'object' || !validBoundaries.has(tool.taintScope.boundary)) {

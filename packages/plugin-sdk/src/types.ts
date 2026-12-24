@@ -460,6 +460,73 @@ export interface PluginStorageApi {
   }
 }
 
+export interface PluginWidgetSummaryCard {
+  id: string
+  title: string
+  subtitle?: string
+  badge?: { text: string; tone: 'neutral' | 'info' | 'warn' | 'alert' }
+  timestamp?: number
+  sensitivity: DataSensitivity
+  deepLink: string
+}
+
+export interface PluginWorkspaceHostApi {
+  listAllocations(filter?: {
+    deviceId?: string
+    projectId?: string
+    sessionId?: string
+    status?: string
+    limit?: number
+  }): Promise<Array<Record<string, unknown>>>
+  getSessionBinding(sessionId: string): Promise<{
+    deviceId?: string | null
+    projectId?: string | null
+    cwd?: string | null
+    allocation?: Record<string, unknown> | null
+    binding?: Record<string, unknown> | null
+  } | null>
+  allocate(input: {
+    deviceId: string
+    projectId?: string | null
+    repoRoot?: string
+    branchName?: string
+    baseRef?: string
+    forkDirty?: boolean
+    sessionId?: string
+    meta?: Record<string, unknown>
+  }): Promise<Record<string, unknown>>
+  release(input: {
+    allocationId: string
+    deleteBranch?: boolean
+    confirmDestructive?: boolean
+    force?: boolean
+  }): Promise<Record<string, unknown>>
+  callDeviceVerb(
+    deviceId: string,
+    params: Record<string, unknown>,
+    opts?: { projectId?: string | null },
+  ): Promise<Record<string, unknown>>
+}
+
+export interface PluginAiHostApi {
+  assist(input: {
+    systemPrompt: string
+    userPrompt: string
+    maxTokens?: number
+    sessionId?: string
+  }): Promise<{ configured: boolean; text?: string; model?: string }>
+}
+
+export interface PluginNotificationHostApi {
+  send(input: {
+    title: string
+    body?: string
+    severity?: 'info' | 'warn' | 'alert'
+    deepLink?: string
+    category?: string
+  }): Promise<{ ok: true; id?: number }>
+}
+
 export interface PluginRuntimeContext {
   readonly pluginId: string
   readonly slug: string
@@ -473,6 +540,9 @@ export interface PluginRuntimeContext {
   readonly snapshots: {
     push(providerId: string, scopeKey: string, contentText: string, opts?: { taintLevel?: TaintLevel }): Promise<void>
   }
+  readonly workspaces?: PluginWorkspaceHostApi
+  readonly ai?: PluginAiHostApi
+  readonly notifications?: PluginNotificationHostApi
 }
 
 export type PluginToolHandler = (
@@ -492,6 +562,39 @@ export type PluginCapabilityHandler = (
   payload: unknown,
   ctx: PluginRuntimeContext,
 ) => Promise<unknown> | unknown
+
+export type PluginScheduledJobHandler = (
+  info: { jobId: string; method: string },
+  ctx: PluginRuntimeContext,
+) => Promise<unknown> | unknown
+
+export type PluginPromptBuilderHandler = (
+  params: { promptId: string; method: string; lang: 'zh' | 'en'; sessionId?: string; botTemplateId?: string | null },
+  ctx: PluginRuntimeContext,
+) => Promise<string | { text: string }> | string | { text: string }
+
+export type PluginContextPullHandler = (
+  params: { providerId: string; method: string; sessionId?: string; projectId?: string | null },
+  ctx: PluginRuntimeContext,
+) => Promise<string | { contentText: string; taintLevel?: TaintLevel } | null> | string | { contentText: string; taintLevel?: TaintLevel } | null
+
+export type PluginMobileWidgetHandler = (
+  params: { widgetId: string; summaryMethod: string; limit: number; includePrivate: boolean },
+  ctx: PluginRuntimeContext,
+) => Promise<PluginWidgetSummaryCard[] | { cards: PluginWidgetSummaryCard[] }> | PluginWidgetSummaryCard[] | { cards: PluginWidgetSummaryCard[] }
+
+export interface PluginSessionHooks {
+  beforeOpen?: (
+    params: {
+      sessionId: string
+      deviceId?: string
+      projectId?: string | null
+      cwd?: string
+      options: Record<string, unknown>
+    },
+    ctx: PluginRuntimeContext,
+  ) => Promise<Record<string, unknown> | void> | Record<string, unknown> | void
+}
 
 export type PluginMigrationExportHandler = (
   opts: { includeSensitive: boolean },
@@ -526,9 +629,15 @@ export interface PluginDefinition {
   tools?: Record<string, PluginToolHandler>
   routes?: Record<string, PluginRouteHandler>
   capabilities?: Record<string, Record<string, PluginCapabilityHandler>>
+  jobs?: Record<string, PluginScheduledJobHandler>
+  promptBuilders?: Record<string, PluginPromptBuilderHandler>
+  contextProviders?: Record<string, PluginContextPullHandler>
+  mobileWidgets?: Record<string, PluginMobileWidgetHandler>
+  sessionHooks?: PluginSessionHooks
   migration?: PluginMigrationHandlers
   onEnable?: (ctx: PluginRuntimeContext) => Promise<void> | void
   onDisable?: (ctx: PluginRuntimeContext) => Promise<void> | void
+  onConfigUpdated?: (config: Record<string, unknown>, patch: Record<string, unknown>, ctx: PluginRuntimeContext) => Promise<void> | void
 }
 
 export interface DefinedPlugin {
@@ -537,8 +646,14 @@ export interface DefinedPlugin {
   readonly tools: Readonly<Record<string, PluginToolHandler>>
   readonly routes: Readonly<Record<string, PluginRouteHandler>>
   readonly capabilities: Readonly<Record<string, Readonly<Record<string, PluginCapabilityHandler>>>>
+  readonly jobs: Readonly<Record<string, PluginScheduledJobHandler>>
+  readonly promptBuilders: Readonly<Record<string, PluginPromptBuilderHandler>>
+  readonly contextProviders: Readonly<Record<string, PluginContextPullHandler>>
+  readonly mobileWidgets: Readonly<Record<string, PluginMobileWidgetHandler>>
+  readonly sessionHooks?: Readonly<PluginSessionHooks>
   readonly migration?: Readonly<PluginMigrationHandlers>
   readonly onEnable?: (ctx: PluginRuntimeContext) => Promise<void> | void
   readonly onDisable?: (ctx: PluginRuntimeContext) => Promise<void> | void
+  readonly onConfigUpdated?: (config: Record<string, unknown>, patch: Record<string, unknown>, ctx: PluginRuntimeContext) => Promise<void> | void
   toManifestJson(indent?: number): string
 }

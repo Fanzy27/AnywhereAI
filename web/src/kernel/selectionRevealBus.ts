@@ -49,6 +49,14 @@ export interface PluginRevealRequest {
   seq?: number
 }
 
+export interface PluginSendPromptRequest {
+  pluginId?: string
+  trustTier?: 'official' | 'verified' | 'community_local'
+  text: string
+  targetBotTemplate?: string
+  sessionId?: string
+}
+
 export interface WorkspaceViewerCompanionState {
   open: boolean
   side: 'left' | 'right'
@@ -66,6 +74,7 @@ export interface WorkspaceViewerCompanionState {
 
 type InsertRefHandler = (ref: PluginSelectionRef) => void
 type RevealHandler = (req: PluginRevealRequest) => void
+type SendPromptHandler = (req: PluginSendPromptRequest) => void
 
 let revealSeq = 0
 let state: WorkspaceViewerCompanionState = {
@@ -86,6 +95,7 @@ let state: WorkspaceViewerCompanionState = {
 const stateListeners = new Set<() => void>()
 const insertRefListeners = new Set<InsertRefHandler>()
 const revealListeners = new Set<RevealHandler>()
+const sendPromptListeners = new Set<SendPromptHandler>()
 
 function emitState(): void {
   for (const fn of stateListeners) {
@@ -156,6 +166,32 @@ export function requestChatInsertRef(
 export function subscribeChatInsertRef(fn: InsertRefHandler): () => void {
   insertRefListeners.add(fn)
   return () => { insertRefListeners.delete(fn) }
+}
+
+export function requestChatSendPrompt(
+  req: PluginSendPromptRequest,
+  opts: { sessionPrivacy?: 'normal' | 'private' | 'sensitive' } = {},
+): { ok: boolean; blockedByPrivacy?: boolean } {
+  if (isBlockedBySensitivePrivacy(opts.sessionPrivacy, req.pluginId, req.trustTier)) {
+    state = { ...state, privacyBlockedReason: 'sensitive_session_privacy_gate' }
+    emitState()
+    return { ok: false, blockedByPrivacy: true }
+  }
+  const cleanText = req.text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '').trim().slice(0, 8_000)
+  if (!cleanText) return { ok: false }
+  const normalized: PluginSendPromptRequest = {
+    ...req,
+    text: cleanText,
+  }
+  for (const fn of sendPromptListeners) {
+    try { fn(normalized) } catch { /* isolated */ }
+  }
+  return { ok: true }
+}
+
+export function subscribeChatSendPrompt(fn: SendPromptHandler): () => void {
+  sendPromptListeners.add(fn)
+  return () => { sendPromptListeners.delete(fn) }
 }
 
 export function emitViewerReveal(
@@ -290,4 +326,5 @@ export function resetSelectionRevealBusForTest(): void {
   stateListeners.clear()
   insertRefListeners.clear()
   revealListeners.clear()
+  sendPromptListeners.clear()
 }

@@ -13,6 +13,7 @@ import {
   PLUGIN_SLUG_RE,
   sdui,
   validatePluginManifest,
+  WEBVIEW_BRIDGE_INLINE_SCRIPT,
   type PluginManifest,
 } from '@anywhereai/plugin-sdk'
 
@@ -106,7 +107,7 @@ export function buildScaffoldManifest(opts: {
   const isBot = opts.template === 'bot-and-tools' || isWorkspace || isWebview
   const webviewScheme = deriveSafeLinkScheme(opts.slug)
 
-  const permissions: PluginManifest['permissions'] = ['storage:kv', 'routes:http', 'ai:inject:bots']
+  const permissions: PluginManifest['permissions'] = ['storage:kv', 'routes:http', 'ai:inject:bots', 'ai:inject:user-sessions']
   if (isWebview) permissions.push('storage:blobs')
   if (isBot) permissions.push('bot:register')
   if (isWorkspace) {
@@ -148,7 +149,7 @@ export function buildScaffoldManifest(opts: {
       category: isWorkspace ? 'devtools' : isWebview ? 'research' : 'productivity',
     },
     engines: {
-      anywhereai: '>=0.2.0',
+      anywhereai: '>=0.2.0-0',
       protocolFeatures: isWorkspace
         ? ['plugins.v1', 'bot.templates.v1', 'device.verbs.git.v1']
         : isBot
@@ -560,10 +561,52 @@ npx @anywhereai/plugin-cli pack . --out dist/${slug}-1.0.0.aaplug
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>${safeDisplay} Companion</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { margin: 0; padding: 16px; font-family: var(--font-sans, system-ui, sans-serif); background: var(--bg, #ffffff); color: var(--fg, #18181b); }
+    .card { border: 1px solid var(--border, rgba(120,120,120,0.25)); background: var(--surface, rgba(120,120,120,0.06)); border-radius: 10px; padding: 14px; }
+    .muted { color: var(--fg-muted, #71717a); font-size: 13px; }
+    button { margin-top: 10px; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border, #ccc); background: var(--accent, #2563eb); color: #fff; cursor: pointer; }
+  </style>
 </head>
 <body>
-  <main id="app"><h1>${safeDisplay}</h1><p>Sandboxed companion viewer ready.</p></main>
+  <main id="app" class="card">
+    <h1>${safeDisplay}</h1>
+    <p id="status" class="muted">Connecting to AnywhereAI bridge...</p>
+    <button id="cite-btn" type="button">Insert Reference to Chat</button>
+  </main>
+  <script>${WEBVIEW_BRIDGE_INLINE_SCRIPT}</script>
+  <script>
+    (function () {
+      var bridge = window.anywherePlugin;
+      var statusEl = document.getElementById('status');
+      var citeBtn = document.getElementById('cite-btn');
+      var currentResource = 'item-1';
+      if (!bridge) return;
+      bridge.whenReady().then(function (init) {
+        currentResource = init.resourceId || currentResource;
+        statusEl.textContent = 'Connected (' + init.pluginId + ', theme=' + (init.theme || 'auto') + ')';
+        return bridge.requestApi('GET', 'items').then(function (res) {
+          var count = res && typeof res.count === 'number' ? res.count : 0;
+          statusEl.textContent = 'Ready — ' + count + ' item(s) loaded.';
+        }).catch(function () {});
+      });
+      bridge.onReveal(function (ev) {
+        if (ev && ev.resourceId) {
+          currentResource = ev.resourceId;
+          statusEl.textContent = 'Revealed resource: ' + ev.resourceId;
+        }
+      });
+      citeBtn.addEventListener('click', function () {
+        bridge.insertChatReference({
+          resourceId: currentResource,
+          label: '${safeDisplay} #' + currentResource,
+        });
+      });
+    })();
+  </script>
 </body>
 </html>
 `,

@@ -15,14 +15,21 @@ import { getHub, hubClient, onHubChange } from '../../lib/api'
 import { clientStream, type ClientStreamState } from '../../lib/api/clientStream'
 import {
   DEFAULT_GH_API_URL,
+  DEFAULT_GH_RELEASES_LIST_API_URL,
   DEFAULT_MANIFEST_URL,
   DEFAULT_MIRROR_FALLBACKS,
+  DEFAULT_RELEASES_LIST_PAGE_URL,
   DEFAULT_RELEASES_PAGE_URL,
+  GITHUB_REPO,
   compareSemver,
   deriveCombinedUpdateStatus,
   evaluateReminderCadence,
+  isAllowedIosRemindUrl,
+  isAllowedReleaseAssetUrl,
+  isAllowedReleasePageUrl,
   isNeedsAuthServerErrorCode,
   isNewerVersion,
+  isPrereleaseVersion,
   isRemoteServerOutdated,
   isSafeHttpsUrl,
   isSelfUpgradeApplyingActive,
@@ -31,7 +38,9 @@ import {
   makeIdleServerAutoState,
   nextSnoozePrefs,
   normalizeClientRelease,
+  normalizeUpdateChannel,
   parseSemver,
+  pickHighestSemverGitHubRelease,
   reconcileServerSelfUpgrade,
   resolveClientAutoSshCandidate,
   shouldOfferLinkedServerUpgrade,
@@ -41,6 +50,7 @@ import {
   type ServerAutoUpgradeOutcome,
   type ServerAutoUpgradeState,
   type ServerSelfUpgradeInfo,
+  type UpdateChannel,
   type UpdateError,
   type UpdaterState,
 } from './updateModel'
@@ -87,6 +97,7 @@ function getAndroidUpdaterPlugin(): AndroidUpdaterPluginBridge | null {
 }
 
 const REMINDER_STORAGE_KEY = 'aa.update.reminder.v1'
+const CHANNEL_STORAGE_KEY = 'aa.update.channel.v1'
 const PENDING_SERVER_SYNC_KEY = 'aa.update.pendingServerSync.v1'
 const PENDING_SERVER_SYNC_TTL_MS = 5 * 60 * 1000 // 5 minutes
 export const MOBILE_INITIAL_DELAY_MS = 8_000
@@ -154,6 +165,22 @@ function writeLocalReminderPrefs(next: ReminderPrefs): void {
   } catch { /* ignore storage quota errors */ }
 }
 
+function readLocalUpdateChannel(): UpdateChannel {
+  if (typeof window === 'undefined') return 'stable'
+  try {
+    return normalizeUpdateChannel(window.localStorage.getItem(CHANNEL_STORAGE_KEY))
+  } catch {
+    return 'stable'
+  }
+}
+
+function writeLocalUpdateChannel(channel: UpdateChannel): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(CHANNEL_STORAGE_KEY, normalizeUpdateChannel(channel))
+  } catch { /* ignore storage quota errors */ }
+}
+
 function resolveWebPlatformKey(): string {
   const plat = nativePlatform()
   if (plat === 'ios') return 'ios'
@@ -169,9 +196,11 @@ function makeInitialState(): UpdaterState {
   const plat = nativePlatform()
   const platformKey = resolveWebPlatformKey()
   const prefs = readLocalReminderPrefs()
+  const updateChannel = readLocalUpdateChannel()
   return {
     phase: 'idle',
     currentVersion: ver,
+    updateChannel,
     platform: plat,
     arch: 'unknown',
     platformKey,
@@ -182,10 +211,12 @@ function makeInitialState(): UpdaterState {
     needsInstallPermission: false,
     mirrorPrefix: '',
     latestVersion: null,
+    latestIsPrerelease: false,
+    isDowngrade: false,
     tag: null,
     publishedAt: null,
     releaseNotes: '',
-    releaseUrl: DEFAULT_RELEASES_PAGE_URL,
+    releaseUrl: updateChannel === 'beta' ? DEFAULT_RELEASES_LIST_PAGE_URL : DEFAULT_RELEASES_PAGE_URL,
     downloadUrl: null,
     downloadFilename: null,
     downloadSize: 0,
@@ -194,7 +225,7 @@ function makeInitialState(): UpdaterState {
     progress: null,
     error: null,
     justUpdated: null,
-    reminder: evaluateReminderCadence(prefs, null, ver),
+    reminder: evaluateReminderCadence(prefs, null, ver, Date.now(), { allowPrerelease: updateChannel === 'beta' }),
     serverManifest: null,
     webHotUpdate: null,
   }
@@ -247,6 +278,7 @@ let waitForIdle = false
 let bannerDismissedThisSession = false
 let lastMobileCheckAt = 0
 let lastMobileCheckAttemptAt = 0
+let mobileChannelSeq = 0
 let mobileCheckInFlight: Promise<UpdaterState> | null = null
 let serverAutoInFlight: Promise<ServerAutoUpgradeOutcome> | null = null
 let serverAutoRunSeq = 0
@@ -348,14 +380,21 @@ function setState(next: UpdaterState) {
   const prevServerVer = state.serverManifest?.version ?? null
   state = next
 
+  // Reset session-scoped banner dismissal when a genuinely newer release version arrives.
+  const nextAllowPre = normalizeUpdateChannel(next.updateChannel) === 'beta'
+  if (prevVer && next.latestVersion && next.latestVersion !== prevVer && isNewerVersion(next.latestVersion, prevVer, { allowPrerelease: nextAllowPre })) {
+    bannerDismissedThisSession = false
+  }
+
   // If a newer release arrived after an earlier server upgrade completed, clear stale `done` state immediately.
+  const srvAllowPre = Boolean(serverSummary.selfUpgrade?.supported && normalizeUpdateChannel(serverSummary.selfUpgrade.updateChannel) === 'beta')
   const nextLatestServer = next.serverManifest?.version ?? next.latestVersion ?? null
   if (
     nextLatestServer
     && !isServerUpgradeBusy(serverSummary.autoState)
     && serverSummary.autoState.phase === 'done'
     && serverSummary.autoState.toVersion
-    && isNewerVersion(nextLatestServer, serverSummary.autoState.toVersion)
+    && isNewerVersion(nextLatestServer, serverSummary.autoState.toVersion, { allowPrerelease: srvAllowPre })
   ) {
     serverSummary = {
       ...serverSummary,
@@ -422,8 +461,10 @@ function maybeNudgeServerBackgroundStage(summary: RemoteServerUpdateSummary) {
   const su = summary.selfUpgrade
   if (!su?.supported) return
   if (su.phase === 'staging' || su.phase === 'applying') return
-  const target = summary.latestVersion || state.serverManifest?.version || state.latestVersion
-  if (!target || !summary.currentVersion || !isNewerVersion(target, summary.currentVersion)) return
+  const allowPrerelease = normalizeUpdateChannel(su.updateChannel) === 'beta'
+  const rawTarget = summary.latestVersion || state.serverManifest?.version || state.latestVersion
+  const target = rawTarget && (allowPrerelease || !isPrereleaseVersion(rawTarget)) ? rawTarget : null
+  if (!target || !summary.currentVersion || !isNewerVersion(target, summary.currentVersion, { allowPrerelease })) return
   if (
     su.phase === 'staged'
     && su.stagedVersion
@@ -444,12 +485,15 @@ function maybeNudgeServerBackgroundStage(summary: RemoteServerUpdateSummary) {
     .then((res) => {
       if (serverSummary.serverUrl !== expectedServerUrl) return
       if (res?.status && typeof res.status === 'object') {
+        const liveAllowPre = normalizeUpdateChannel(res.status.updateChannel ?? serverSummary.selfUpgrade?.updateChannel) === 'beta'
+        const rawLiveTarget = serverSummary.latestVersion || state.serverManifest?.version || state.latestVersion
+        const liveTarget = rawLiveTarget && (liveAllowPre || !isPrereleaseVersion(rawLiveTarget)) ? rawLiveTarget : null
         const reconciled = reconcileServerSelfUpgrade(
           serverSummary.currentVersion,
           res.status,
           serverSummary.selfUpgrade,
           false,
-          serverSummary.latestVersion || state.serverManifest?.version || state.latestVersion,
+          liveTarget,
         )
         serverSummary = { ...serverSummary, selfUpgrade: reconciled }
         emit()
@@ -512,7 +556,7 @@ export async function refreshServerUpdateInfo(): Promise<RemoteServerUpdateSumma
       ? ctx.autoSshReason
       : (fallbackCand && !fallbackCand.ready ? fallbackCand.reason : null)
 
-    const latestVersion =
+    const rawLatestVersion =
       ctx?.latestServerRelease?.version
       ?? ctx?.latestVersion
       ?? state.serverManifest?.version
@@ -526,6 +570,11 @@ export async function refreshServerUpdateInfo(): Promise<RemoteServerUpdateSumma
     const effectiveLiveVer = useFetchedLive ? liveInfo.version : null
     const effectiveLiveSu = useFetchedLive ? liveInfo.selfUpgrade : null
     const nextCurrentVersion = effectiveLiveVer ?? (shouldResetAuto ? null : serverSummary.currentVersion)
+    const serverSuHint = effectiveLiveSu ?? (shouldResetAuto ? null : serverSummary.selfUpgrade)
+    const serverAllowPre = Boolean(serverSuHint?.supported && normalizeUpdateChannel(serverSuHint.updateChannel) === 'beta')
+    const latestVersion = rawLatestVersion && (serverAllowPre || !isPrereleaseVersion(rawLatestVersion))
+      ? rawLatestVersion
+      : null
     const nextSelfUpgrade = mode === 'remote' && connected
       ? reconcileServerSelfUpgrade(
           nextCurrentVersion,
@@ -559,7 +608,7 @@ export async function refreshServerUpdateInfo(): Promise<RemoteServerUpdateSumma
         ctx.autoState.phase === 'done'
         && latestVersion
         && ctx.autoState.toVersion
-        && isNewerVersion(latestVersion, ctx.autoState.toVersion)
+        && isNewerVersion(latestVersion, ctx.autoState.toVersion, { allowPrerelease: serverAllowPre })
       ) {
         nextAutoState = makeIdleServerAutoState()
         void bridge?.resetServerAutoState?.().catch(() => undefined)
@@ -572,7 +621,7 @@ export async function refreshServerUpdateInfo(): Promise<RemoteServerUpdateSumma
         nextAutoState.phase === 'done'
         && latestVersion
         && nextAutoState.toVersion
-        && isNewerVersion(latestVersion, nextAutoState.toVersion)
+        && isNewerVersion(latestVersion, nextAutoState.toVersion, { allowPrerelease: serverAllowPre })
       ) {
         nextAutoState = makeIdleServerAutoState()
       }
@@ -705,7 +754,8 @@ function initOnce() {
     const nextVer = getAppVersion()
     if (nextVer !== state.currentVersion && !window.aaUpdater) {
       const prefs = readLocalReminderPrefs()
-      const stillNewer = isNewerVersion(state.latestVersion, nextVer)
+      const allowPre = normalizeUpdateChannel(state.updateChannel) === 'beta'
+      const stillNewer = isNewerVersion(state.latestVersion, nextVer, { allowPrerelease: allowPre })
       const preserveBusy =
         androidDownloadInFlight
         || state.phase === 'downloading'
@@ -716,7 +766,7 @@ function initOnce() {
         ...state,
         currentVersion: nextVer,
         phase: preserveBusy ? state.phase : (state.latestVersion ? (stillNewer ? 'available' : 'up-to-date') : state.phase),
-        reminder: evaluateReminderCadence(prefs, state.latestVersion, nextVer),
+        reminder: evaluateReminderCadence(prefs, state.latestVersion, nextVer, Date.now(), { allowPrerelease: allowPre }),
       })
     }
   })
@@ -766,7 +816,9 @@ function initOnce() {
     void androidUpdater.getCapabilities().then((caps) => {
       if (!caps?.hasStagedApk) return
       const curVer = getAppVersion()
-      if (caps.stagedVersion && !isNewerVersion(caps.stagedVersion, curVer)) return
+      const allowPre = normalizeUpdateChannel(state.updateChannel ?? readLocalUpdateChannel()) === 'beta'
+      if (caps.stagedVersion && !isNewerVersion(caps.stagedVersion, curVer, { allowPrerelease: allowPre })) return
+      if (!allowPre && caps.stagedVersion && isPrereleaseVersion(caps.stagedVersion)) return
       if (state.phase === 'downloading' || state.phase === 'verifying' || state.phase === 'installing') return
       setState({
         ...state,
@@ -776,6 +828,7 @@ function initOnce() {
         installKind: 'apk',
         inAppUnavailableReason: null,
         latestVersion: caps.stagedVersion || state.latestVersion,
+        latestIsPrerelease: Boolean(caps.stagedVersion && isPrereleaseVersion(caps.stagedVersion)),
         needsInstallPermission: !caps.canRequestPackageInstalls,
       })
     }).catch(() => undefined)
@@ -817,6 +870,11 @@ function initOnce() {
     // refresh permission state and immediately hand off to the installer.
     if (state.needsInstallPermission && androidUpdater) {
       void androidUpdater.getCapabilities().then((caps) => {
+        const allowPre = normalizeUpdateChannel(state.updateChannel) === 'beta'
+        if (!allowPre && caps?.stagedVersion && isPrereleaseVersion(caps.stagedVersion)) {
+          setState({ ...state, needsInstallPermission: false })
+          return
+        }
         if (caps?.canRequestPackageInstalls && caps?.hasStagedApk) {
           setState({ ...state, needsInstallPermission: false })
           void installAndRestartUpdate()
@@ -857,6 +915,9 @@ async function checkMobileOrWeb(silent: boolean): Promise<UpdaterState> {
     return state
   }
   const prevPhase = state.phase
+  const checkSeq = mobileChannelSeq
+  const channel = normalizeUpdateChannel(state.updateChannel ?? readLocalUpdateChannel())
+  const allowPre = channel === 'beta'
   lastMobileCheckAttemptAt = Date.now()
   if (!silent) {
     setState({ ...state, phase: 'checking', error: null })
@@ -864,45 +925,109 @@ async function checkMobileOrWeb(silent: boolean): Promise<UpdaterState> {
   const platformKey = resolveWebPlatformKey()
   const currentVersion = getAppVersion()
 
-  mobileCheckInFlight = (async () => {
+  let runPromise: Promise<UpdaterState> | null = null
+  runPromise = (async () => {
     try {
       let release = null
       let lastErr: unknown = null
 
       // 1. Prefer the connected Hub's server-side cached manifest proxy (zero CORS, direct-GitHub first, no API rate limit).
+      let hubReturnedLegacyStableOnly = false
       if (getHub()?.url) {
         try {
-          const path = silent ? '/api/v1/update/manifest' : '/api/v1/update/manifest?refresh=1'
-          const raw = await hubClient.get<unknown>(path, { retries: 0 })
-          const parsed = normalizeClientRelease(raw, platformKey)
-          if (parsed) release = parsed
+          const qs = new URLSearchParams({ channel })
+          if (!silent) qs.set('refresh', '1')
+          const raw = await hubClient.get<unknown>(`/api/v1/update/manifest?${qs.toString()}`, { retries: 0 })
+          const parsed = normalizeClientRelease(raw, platformKey, { allowPrerelease: allowPre })
+          if (parsed) {
+            release = parsed
+            // Older Hub versions (v0.1.x) ignore `?channel=beta` and return a stable manifest without a `channel` field;
+            // still probe GitHub Releases so beta-opted Mobile/Web clients can discover newer prereleases.
+            const hasExplicitChannel = Boolean(raw && typeof raw === 'object' && typeof (raw as Record<string, unknown>).channel === 'string')
+            if (allowPre && !parsed.isPrerelease && !hasExplicitChannel) {
+              hubReturnedLegacyStableOnly = true
+            }
+          }
         } catch (e) {
           lastErr = e
         }
       }
 
-      // 2. Fallback to direct GitHub TLS endpoints FIRST, then CORS-friendly mirrors when Hub is unavailable.
-      if (!release) {
-        const candidates = [
-          DEFAULT_MANIFEST_URL,
-          DEFAULT_GH_API_URL,
-          'https://gh-proxy.com/' + DEFAULT_MANIFEST_URL,
-          ...DEFAULT_MIRROR_FALLBACKS.map((m) => `${m}${DEFAULT_MANIFEST_URL}`).filter((u) => !u.startsWith('https://gh-proxy.com/')),
-        ]
-        for (const url of candidates) {
+      // 2. Fallback to direct GitHub TLS endpoints FIRST, then CORS-friendly mirrors when Hub is unavailable
+      //    (or when connected to an older Hub that does not understand `?channel=beta`).
+      if (!release || hubReturnedLegacyStableOnly) {
+        if (allowPre) {
           try {
-            const raw = await fetchJson(url, 12_000)
-            const parsed = normalizeClientRelease(raw, platformKey)
-            if (parsed) {
-              release = parsed
-              break
+            const rawList = await fetchJson(DEFAULT_GH_RELEASES_LIST_API_URL, 12_000)
+            let betaCandidate = null
+            if (Array.isArray(rawList)) {
+              const best = pickHighestSemverGitHubRelease(rawList, { allowPrerelease: true })
+              if (!best) {
+                if (!release) {
+                  throw Object.assign(new Error('No releases found'), { code: 'E_UPDATE_NO_RELEASE' })
+                }
+              } else {
+                const tagName = String(best.tag_name || '').trim()
+                const expectedVer = parseSemver(tagName)?.raw || null
+                const tagManifestUrl = `https://github.com/${GITHUB_REPO}/releases/download/${encodeURIComponent(tagName)}/update-manifest.json`
+                const tagCandidates = [
+                  tagManifestUrl,
+                  'https://gh-proxy.com/' + tagManifestUrl,
+                  ...DEFAULT_MIRROR_FALLBACKS.map((m) => `${m}${tagManifestUrl}`).filter((u) => !u.startsWith('https://gh-proxy.com/')),
+                ]
+                for (const url of tagCandidates) {
+                  try {
+                    const raw = await fetchJson(url, 12_000)
+                    const parsed = normalizeClientRelease(raw, platformKey, { allowPrerelease: true })
+                    if (parsed && (!expectedVer || compareSemver(parsed.version, expectedVer) === 0)) {
+                      betaCandidate = parsed
+                      break
+                    }
+                  } catch (e) {
+                    lastErr = e
+                  }
+                }
+                if (!betaCandidate) {
+                  const fromApi = normalizeClientRelease(best, platformKey, { allowPrerelease: true })
+                  if (fromApi) betaCandidate = fromApi
+                }
+              }
+            } else {
+              const parsed = normalizeClientRelease(rawList, platformKey, { allowPrerelease: true })
+              if (parsed) betaCandidate = parsed
+            }
+            if (betaCandidate && (!release || compareSemver(betaCandidate.version, release.version) > 0)) {
+              release = betaCandidate
             }
           } catch (e) {
             lastErr = e
           }
+        } else {
+          const candidates = [
+            DEFAULT_MANIFEST_URL,
+            DEFAULT_GH_API_URL,
+            'https://gh-proxy.com/' + DEFAULT_MANIFEST_URL,
+            ...DEFAULT_MIRROR_FALLBACKS.map((m) => `${m}${DEFAULT_MANIFEST_URL}`).filter((u) => !u.startsWith('https://gh-proxy.com/')),
+          ]
+          for (const url of candidates) {
+            try {
+              const raw = await fetchJson(url, 12_000)
+              const parsed = normalizeClientRelease(raw, platformKey, { allowPrerelease: false })
+              if (parsed) {
+                release = parsed
+                break
+              }
+            } catch (e) {
+              lastErr = e
+            }
+          }
         }
       }
       if (!release) throw lastErr ?? new Error('Unable to load update manifest')
+
+      if (checkSeq !== mobileChannelSeq) {
+        return state
+      }
 
       // Do not clobber an active/staged download that started while this check was in flight.
       if (
@@ -917,9 +1042,18 @@ async function checkMobileOrWeb(silent: boolean): Promise<UpdaterState> {
 
       lastMobileCheckAt = Date.now()
       const prefs = readLocalReminderPrefs()
-      const newer = isNewerVersion(release.version, currentVersion)
+      const newer = isNewerVersion(release.version, currentVersion, { allowPrerelease: allowPre })
+      const isDowngrade = Boolean(
+        !allowPre
+        && isPrereleaseVersion(currentVersion)
+        && !release.isPrerelease
+        && parseSemver(release.version)
+        && compareSemver(release.version, currentVersion) < 0,
+      )
       const androidUpdater = getAndroidUpdaterPlugin()
+      // Android PackageInstaller prohibits in-place versionCode downgrades (requires uninstalling Beta first).
       const androidCanInApp = Boolean(
+        !isDowngrade &&
         androidUpdater &&
         platformKey === 'android' &&
         release.downloadUrl &&
@@ -930,6 +1064,7 @@ async function checkMobileOrWeb(silent: boolean): Promise<UpdaterState> {
       const next: UpdaterState = {
         ...state,
         currentVersion,
+        updateChannel: channel,
         platformKey,
         mode: androidCanInApp ? 'in-app' : 'remind',
         canInstallInApp: androidCanInApp,
@@ -939,39 +1074,52 @@ async function checkMobileOrWeb(silent: boolean): Promise<UpdaterState> {
           : nativePlatform() === 'ios'
             ? 'ios'
             : nativePlatform() === 'android'
-              ? (androidUpdater ? 'missing_checksum' : 'android')
+              ? (isDowngrade ? 'android_downgrade' : androidUpdater ? 'missing_checksum' : 'android')
               : 'web',
         phase: newer ? 'available' : 'up-to-date',
         latestVersion: release.version,
+        latestIsPrerelease: release.isPrerelease,
+        isDowngrade,
         tag: release.tag,
         publishedAt: release.publishedAt,
         releaseNotes: release.releaseNotes,
-        releaseUrl: release.releaseUrl,
+        releaseUrl: isAllowedReleasePageUrl(release.releaseUrl)
+          ? release.releaseUrl
+          : (allowPre ? DEFAULT_RELEASES_LIST_PAGE_URL : DEFAULT_RELEASES_PAGE_URL),
         downloadUrl: release.downloadUrl,
         downloadFilename: release.downloadFilename,
         downloadSize: release.downloadSize,
         downloadSha256: release.downloadSha256,
         checkedAt: lastMobileCheckAt,
         error: null,
-        reminder: evaluateReminderCadence(prefs, release.version, currentVersion, lastMobileCheckAt),
+        reminder: evaluateReminderCadence(prefs, release.version, currentVersion, lastMobileCheckAt, {
+          allowPrerelease: allowPre,
+        }),
       }
       setState(next)
       return next
     } catch (e) {
+      if (checkSeq !== mobileChannelSeq) {
+        return state
+      }
+      const errCode = (e as { code?: string } | null)?.code === 'E_UPDATE_NO_RELEASE'
+        ? 'E_UPDATE_NO_RELEASE'
+        : 'E_UPDATE_CHECK_FAILED'
       const next: UpdaterState = {
         ...state,
         phase: silent && (prevPhase === 'idle' || prevPhase === 'up-to-date') ? prevPhase : 'error',
         error: silent && (prevPhase === 'idle' || prevPhase === 'up-to-date')
           ? null
-          : { code: 'E_UPDATE_CHECK_FAILED', message: e instanceof Error ? e.message : 'Check failed' },
+          : { code: errCode, message: e instanceof Error ? e.message : 'Check failed' },
       }
       setState(next)
       return next
     } finally {
-      mobileCheckInFlight = null
+      if (mobileCheckInFlight === runPromise) mobileCheckInFlight = null
     }
   })()
-  return mobileCheckInFlight
+  mobileCheckInFlight = runPromise
+  return runPromise
 }
 
 export async function checkForUpdates(opts?: { silent?: boolean }): Promise<UpdaterState> {
@@ -987,9 +1135,9 @@ export async function checkForUpdates(opts?: { silent?: boolean }): Promise<Upda
   return checkMobileOrWeb(Boolean(opts?.silent))
 }
 
-export async function downloadAppUpdate(): Promise<UpdaterState> {
+export async function downloadAppUpdate(opts?: { allowDowngrade?: boolean }): Promise<UpdaterState> {
   if (typeof window !== 'undefined' && window.aaUpdater) {
-    const res = await window.aaUpdater.download()
+    const res = await window.aaUpdater.download(opts?.allowDowngrade === true ? { allowDowngrade: true } : undefined)
     if (res.ok && res.value) {
       setState(res.value)
       return res.value
@@ -999,6 +1147,9 @@ export async function downloadAppUpdate(): Promise<UpdaterState> {
 
   const androidUpdater = getAndroidUpdaterPlugin()
   if (androidUpdater && state.canInstallInApp && state.downloadUrl && state.downloadSha256) {
+    if (state.isDowngrade && opts?.allowDowngrade !== true) {
+      return state
+    }
     if (androidDownloadInFlight) return state
     androidDownloadInFlight = true
     const seq = ++androidDownloadSeq
@@ -1024,7 +1175,7 @@ export async function downloadAppUpdate(): Promise<UpdaterState> {
       })
       if (seq !== androidDownloadSeq) return state
       if (res?.canceled) {
-        const next: UpdaterState = { ...state, phase: 'available', progress: null, error: null }
+        const next: UpdaterState = { ...state, phase: state.isDowngrade ? 'up-to-date' : 'available', progress: null, error: null }
         setState(next)
         return next
       }
@@ -1074,7 +1225,7 @@ export async function cancelAppUpdateDownload(): Promise<UpdaterState> {
     androidDownloadInFlight = false
     androidDownloadSeq++
     await androidUpdater.cancelDownload().catch(() => undefined)
-    const next: UpdaterState = { ...state, phase: 'available', progress: null, error: null }
+    const next: UpdaterState = { ...state, phase: state.isDowngrade ? 'up-to-date' : 'available', progress: null, error: null }
     setState(next)
     return next
   }
@@ -1082,6 +1233,7 @@ export async function cancelAppUpdateDownload(): Promise<UpdaterState> {
 }
 
 export async function installAndRestartUpdate(opts?: {
+  allowDowngrade?: boolean
   serverUpgrade?: {
     triggered: boolean
     fromVersion?: string | null
@@ -1130,6 +1282,74 @@ export async function installAndRestartUpdate(opts?: {
     }
   }
   return false
+}
+
+export async function setUpdateChannel(
+  channel: UpdateChannel,
+  opts?: { checkNow?: boolean },
+): Promise<{ ok: boolean; state: UpdaterState; error?: UpdateError }> {
+  const nextChannel = normalizeUpdateChannel(channel)
+  bannerDismissedThisSession = false
+  if (typeof window !== 'undefined' && window.aaUpdater?.setChannel) {
+    const res = await window.aaUpdater.setChannel({
+      channel: nextChannel,
+      checkNow: opts?.checkNow !== false,
+    })
+    if (res.ok && res.value) {
+      setState(res.value)
+      void refreshServerUpdateInfo()
+      return { ok: true, state: res.value }
+    }
+    if (!res.ok) {
+      return { ok: false, state, error: res.error }
+    }
+  }
+
+  // Mobile / Web / older Electron fallback
+  if (state.phase === 'installing') {
+    return {
+      ok: false,
+      state,
+      error: { code: 'E_UPDATE_BUSY', message: 'Cannot switch channel while installing' },
+    }
+  }
+  const prevChannel = normalizeUpdateChannel(state.updateChannel)
+  writeLocalUpdateChannel(nextChannel)
+  if (prevChannel !== nextChannel) {
+    mobileChannelSeq += 1
+    mobileCheckInFlight = null
+    if (androidDownloadInFlight) {
+      await cancelAppUpdateDownload()
+    }
+    writeLocalReminderPrefs({})
+    setState({
+      ...state,
+      updateChannel: nextChannel,
+      phase: 'idle',
+      needsInstallPermission: false,
+      latestVersion: null,
+      latestIsPrerelease: false,
+      isDowngrade: false,
+      tag: null,
+      publishedAt: null,
+      releaseNotes: '',
+      releaseUrl: nextChannel === 'beta' ? DEFAULT_RELEASES_LIST_PAGE_URL : DEFAULT_RELEASES_PAGE_URL,
+      downloadUrl: null,
+      downloadFilename: null,
+      downloadSize: 0,
+      downloadSha256: null,
+      progress: null,
+      error: null,
+      reminder: evaluateReminderCadence({}, null, state.currentVersion, Date.now(), {
+        allowPrerelease: nextChannel === 'beta',
+      }),
+    })
+  }
+  if (opts?.checkNow !== false) {
+    const checked = await checkMobileOrWeb(false)
+    return { ok: checked.phase !== 'error', state: checked, ...(checked.error ? { error: checked.error } : {}) }
+  }
+  return { ok: true, state }
 }
 
 export async function setAutoDownloadUpdates(enabled: boolean): Promise<void> {
@@ -1971,14 +2191,23 @@ export interface UnifiedUpgradeActionResult {
 export async function restartAndUpgradeUnified(opts?: {
   includeServer?: boolean
   force?: boolean
+  checkActiveSessions?: boolean
+  allowDowngrade?: boolean
 }): Promise<UnifiedUpgradeActionResult> {
-  const wantServer = opts?.includeServer ?? includeServerUpgrade
+  const allowDowngrade = opts?.allowDowngrade === true
+  const isClientDowngrade = Boolean(state.isDowngrade)
+  if (isClientDowngrade && !allowDowngrade) {
+    return { ok: false }
+  }
+  const wantServer = isClientDowngrade ? false : (opts?.includeServer ?? includeServerUpgrade)
   const force = opts?.force === true
+  const checkActiveSessions = opts?.checkActiveSessions === true
   const combined = deriveCombinedUpdateStatus(state, serverSummary)
   const isElectronEnv = typeof window !== 'undefined' && Boolean(window.aaUpdater)
   const isRemoteDesktop = Boolean(isElectronEnv && serverSummary.mode === 'remote' && serverSummary.connected)
   const isWebPwa = !isElectronEnv && (state.platform === 'web' || state.inAppUnavailableReason === 'web')
   const shouldUpgradeServer = Boolean(
+    !isClientDowngrade &&
     wantServer &&
     serverSummary.mode === 'remote' &&
     serverSummary.connected &&
@@ -2074,7 +2303,13 @@ export async function restartAndUpgradeUnified(opts?: {
   // 3. Full native Desktop / Android update — ALREADY downloaded & staged (99% golden path!)
   if (state.phase === 'downloaded') {
     if (!shouldUpgradeServer) {
-      const ok = await installAndRestartUpdate()
+      if (checkActiveSessions && !force && state.installKind !== 'apk' && getHub()?.url) {
+        const running = await fetchRunningSessionsCount(true)
+        if (running !== null && running > 0) {
+          return { ok: false, needsForce: true, activeSessionsCount: running }
+        }
+      }
+      const ok = await installAndRestartUpdate(isClientDowngrade ? { allowDowngrade: true } : undefined)
       return { ok, restarting: ok }
     }
     // 3a. Server has privilege-separated self-upgrader -> fire apply (<300ms) + PARALLEL restart!
@@ -2083,6 +2318,12 @@ export async function restartAndUpgradeUnified(opts?: {
       const res = await triggerServerSelfUpgradeApply({ force, pollUntilSettled: isAndroidApk })
       if (res.needsForce) return { ok: false, needsForce: true, activeSessionsCount: res.activeSessionsCount }
       if (!res.ok) return { ok: false }
+      if (res.alreadyUpToDate && checkActiveSessions && !force && !isAndroidApk && getHub()?.url) {
+        const running = await fetchRunningSessionsCount(true)
+        if (running !== null && running > 0) {
+          return { ok: false, needsForce: true, activeSessionsCount: running }
+        }
+      }
       const targetVer = res.toVersion || combined.latestServerVersion
       const started = await installAndRestartUpdate({
         serverUpgrade: {
@@ -2133,11 +2374,17 @@ export async function restartAndUpgradeUnified(opts?: {
     return { ok, restarting: ok }
   }
 
-  // 4. Native update not downloaded yet (or silent background download active) -> download & auto-continue!
-  if (
-    state.canInstallInApp
-    && (state.phase === 'available' || state.phase === 'error' || state.phase === 'downloading' || state.phase === 'verifying')
-  ) {
+  // 4. Native update not downloaded yet (or explicit confirmed cross-channel rollback) -> download & auto-continue!
+  const canStartDownload = Boolean(
+    state.canInstallInApp && (
+      state.phase === 'available' ||
+      state.phase === 'error' ||
+      state.phase === 'downloading' ||
+      state.phase === 'verifying' ||
+      (isClientDowngrade && allowDowngrade && state.phase === 'up-to-date')
+    ),
+  )
+  if (canStartDownload) {
     pendingRestartAfterDownload = true
     pendingRestartIncludeServer = shouldUpgradeServer
     emit()
@@ -2147,11 +2394,23 @@ export async function restartAndUpgradeUnified(opts?: {
           ...(state.mirrorPrefix ? { mirrorPrefix: state.mirrorPrefix } : {}),
         }).catch(() => undefined)
       }
-      const after = await downloadAppUpdate()
+      const after = await downloadAppUpdate(isClientDowngrade && allowDowngrade ? { allowDowngrade: true } : undefined)
       if (after.phase === 'downloaded' && pendingRestartAfterDownload) {
         const wantSrv = pendingRestartIncludeServer
         pendingRestartAfterDownload = false
         emit()
+        // Android's `downloadAndInstall` already hands off to the system installer (or sets `needsInstallPermission`),
+        // so do not double-launch the APK installer — still trigger linked zero-SSH remote server upgrade if requested!
+        if (after.installKind === 'apk') {
+          if (!isClientDowngrade && wantSrv && !after.needsInstallPermission && combined.serverSelfUpgradeSupported) {
+            const srvRes = await triggerServerSelfUpgradeApply({ force, pollUntilSettled: true })
+            if (srvRes.needsForce) {
+              return { ok: false, needsForce: true, activeSessionsCount: srvRes.activeSessionsCount }
+            }
+            return { ok: srvRes.ok }
+          }
+          return { ok: !after.needsInstallPermission }
+        }
         // Re-check live running sessions before auto-restarting after a slow download so active work isn't interrupted!
         if (!force && getHub()?.url) {
           const running = await fetchRunningSessionsCount(true)
@@ -2159,7 +2418,11 @@ export async function restartAndUpgradeUnified(opts?: {
             return { ok: true, needsForce: true, activeSessionsCount: running }
           }
         }
-        return await restartAndUpgradeUnified({ includeServer: wantSrv, force })
+        return await restartAndUpgradeUnified({
+          includeServer: wantSrv,
+          force,
+          ...(isClientDowngrade && allowDowngrade ? { allowDowngrade: true } : {}),
+        })
       }
       return { ok: after.phase === 'downloaded' }
     } finally {
@@ -2308,7 +2571,9 @@ export async function dismissUpdateReminder(action: 'later' | 'skip' = 'later'):
   writeLocalReminderPrefs(nextPrefs)
   setState({
     ...state,
-    reminder: evaluateReminderCadence(nextPrefs, state.latestVersion, state.currentVersion),
+    reminder: evaluateReminderCadence(nextPrefs, state.latestVersion, state.currentVersion, Date.now(), {
+      allowPrerelease: normalizeUpdateChannel(state.updateChannel) === 'beta',
+    }),
   })
 }
 
@@ -2323,7 +2588,12 @@ export function openUpdateDownload(preferReleasePage = false): void {
     return
   }
   const raw = (preferReleasePage ? state.releaseUrl : state.downloadUrl) || state.releaseUrl || DEFAULT_RELEASES_PAGE_URL
-  const target = isSafeHttpsUrl(raw) ? raw.trim() : DEFAULT_RELEASES_PAGE_URL
+  const allowed = preferReleasePage
+    ? isAllowedReleasePageUrl(raw)
+    : nativePlatform() === 'ios'
+      ? isAllowedIosRemindUrl(raw)
+      : (isAllowedReleaseAssetUrl(raw) || isAllowedReleasePageUrl(raw))
+  const target = allowed && isSafeHttpsUrl(raw) ? raw.trim() : DEFAULT_RELEASES_PAGE_URL
   openExternal(target)
 }
 

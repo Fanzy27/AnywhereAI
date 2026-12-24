@@ -660,7 +660,7 @@ rl.on('line', async (line) => {
     acpAuthMode: 'host_oauth' as const,
   })
   try {
-    // 0. 'turbo' (full): wire mode 'auto'; write_to_file & run_command auto-approved, while interactive questions still reach the user!
+    // 0. 'turbo' (full): wire mode 'accept-edits'; write_to_file & run_command auto-approved, while interactive questions still reach the user!
     const sFull = await a.open({ sessionId: 'acp-tier-full', cwd: projectDir, botRuntime: makeRt('full', 'turbo') })
     const evsF: SessionEventDraft[] = []
     sFull.onEvent((e) => evsF.push(e))
@@ -728,7 +728,7 @@ rl.on('line', async (line) => {
 
     const rpcs = readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
     const setModes = rpcs.filter((r: any) => r.method === 'session/set_mode').map((r: any) => r.params?.modeId)
-    assert.deepEqual(setModes, ['auto', 'accept-edits', 'default', 'plan'])
+    assert.deepEqual(setModes, ['accept-edits', 'accept-edits', 'default', 'plan'])
   } finally {
     await a.dispose()
     rmSync(d, { recursive: true, force: true })

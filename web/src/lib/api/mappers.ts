@@ -33,7 +33,7 @@ export interface HubDeviceMeta {
   remoteHome?: string
   [k: string]: unknown
 }
-export interface HubAgent { id: string; deviceId: string; deviceName: string; deviceOnline: boolean; deviceMeta?: HubDeviceMeta; kind: string; name?: string; role?: string; instructions?: string | null; color?: string | null; botId?: string; botStatus?: 'active' | 'disabled' | 'deleted'; permissionMode?: 'read' | 'write' | 'full'; permissionModeId?: string | null; executionStance?: 'delegate_only' | 'hands_on' | 'readonly_mcp' | 'vault_mcp_only'; executionMode?: 'server' | 'local'; executorKind?: 'dsh-builtin' | 'local-cli' | 'acp' | 'external-mcp'; executorEngine?: 'dsh' | 'claude' | 'codex' | 'antigravity' | 'external' | 'other'; hostDeviceId?: string | null; hostAgentId?: string | null; primarySessionId?: string | null; runtimeHealth?: 'healthy' | 'degraded' | 'circuit_open'; followChiefConfig?: boolean; inheritedFromChief?: boolean; projectId?: string; state: string; loginHint?: string; loginCommand?: string; resumeCommand?: string; defaultModes?: AgentModeDecl[]; defaultPermission?: 'read' | 'write' | 'full'; preferences?: AgentPreferences; engine?: { runtime?: string; version?: string; model?: string }; capabilities?: { fork?: 'native' | 'snapshot' | 'none'; ask?: AskMode[]; compact?: boolean; steer?: boolean; queue?: { supported?: boolean; durable?: boolean }; commands?: boolean; skills?: boolean; planMode?: boolean; awaitingModel?: boolean; mcpServers?: boolean; transport?: string; dialect?: string }; delivery?: AgentDeliveryCapabilities }
+export interface HubAgent { id: string; deviceId: string; deviceName: string; deviceOnline: boolean; deviceMeta?: HubDeviceMeta; kind: string; name?: string; role?: string; instructions?: string | null; color?: string | null; botId?: string; botStatus?: 'active' | 'disabled' | 'deleted'; templateId?: string | null; permissionMode?: 'read' | 'write' | 'full'; permissionModeId?: string | null; executionStance?: 'delegate_only' | 'hands_on' | 'readonly_mcp' | 'vault_mcp_only'; executionMode?: 'server' | 'local'; executorKind?: 'dsh-builtin' | 'local-cli' | 'acp' | 'external-mcp'; executorEngine?: 'dsh' | 'claude' | 'codex' | 'antigravity' | 'external' | 'other'; hostDeviceId?: string | null; hostAgentId?: string | null; primarySessionId?: string | null; runtimeHealth?: 'healthy' | 'degraded' | 'circuit_open'; followChiefConfig?: boolean; inheritedFromChief?: boolean; projectId?: string; state: string; loginHint?: string; loginCommand?: string; resumeCommand?: string; defaultModes?: AgentModeDecl[]; defaultPermission?: 'read' | 'write' | 'full'; preferences?: AgentPreferences; engine?: { runtime?: string; version?: string; model?: string }; capabilities?: { fork?: 'native' | 'snapshot' | 'none'; ask?: AskMode[]; compact?: boolean; steer?: boolean; queue?: { supported?: boolean; durable?: boolean }; commands?: boolean; skills?: boolean; planMode?: boolean; awaitingModel?: boolean; mcpServers?: boolean; transport?: string; dialect?: string }; delivery?: AgentDeliveryCapabilities }
 /** `presence` / `tools` / `meta` are what the device declared in `node.hello` (GET /devices passes them through). */
 export interface HubDevice { id: string; name: string; platform: string; createdAt: number; revoked: boolean; online: boolean; role?: 'device' | 'client'; clientKind?: string; appVersion?: string; lastUsedAt?: number; lastSeenAt?: number; offlineSince?: number; presence?: { state?: string; lastActivityAt?: number; focusApp?: string; battery?: number; active?: boolean } | null; tools?: { name?: string; tier?: string; description?: string }[]; agents: unknown[]; meta?: HubDeviceMeta }
 
@@ -103,6 +103,28 @@ export const wireAgentId = (deviceId: string, uiId: string): string => uiId.star
 /** Resolve raw wire agent ID for MCP binding endpoints (never send `deviceId:agentId`). */
 export const mcpWireAgentId = (agent: { id: string; deviceId?: string | null }): string =>
   agent.deviceId ? wireAgentId(agent.deviceId, agent.id) : agent.id
+
+const KNOWN_DEVICE_ID_PREFIX_RE = /^dev_[A-Za-z0-9_.-]+$/
+
+/** Resolve a session's owning deviceId from agent metadata, known device list, or `deviceId:agentId` prefix. */
+export function resolveSessionDeviceId(
+  agentDeviceId: string | null | undefined,
+  sessionAgentId: string | undefined,
+  devices?: readonly { id: string }[],
+): string | undefined {
+  if (typeof agentDeviceId === 'string' && agentDeviceId.trim()) return agentDeviceId.trim()
+  if (typeof sessionAgentId !== 'string' || !sessionAgentId) return undefined
+  if (devices) {
+    const matched = devices.find((d) => d.id && sessionAgentId.startsWith(`${d.id}:`))
+    if (matched) return matched.id
+  }
+  const colon = sessionAgentId.indexOf(':')
+  if (colon > 0) {
+    const prefix = sessionAgentId.slice(0, colon)
+    if (KNOWN_DEVICE_ID_PREFIX_RE.test(prefix)) return prefix
+  }
+  return undefined
+}
 
 export type { HubBotEntry }
 export function mapMcpEligibleAgents(bots: readonly HubBotEntry[], monitorAgentId?: string | null): McpEligibleAgent[] {
@@ -186,6 +208,7 @@ export function mapAgent(a: HubAgent): Agent {
     ...(a.capabilities?.awaitingModel === true ? { awaitingModel: true } : {}),
     ...(str(a.botId) ? { botId: str(a.botId)! } : {}),
     ...(a.botStatus ? { botStatus: a.botStatus } : {}),
+    ...(str(a.templateId) ? { templateId: str(a.templateId)! } : {}),
     ...(permissionMode ? { permissionMode } : {}),
     ...(str(a.permissionModeId) ? { permissionModeId: str(a.permissionModeId)! } : {}),
     ...(a.executionStance === 'delegate_only' || a.executionStance === 'hands_on' || a.executionStance === 'readonly_mcp' || a.executionStance === 'vault_mcp_only'

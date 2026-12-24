@@ -6,6 +6,7 @@
  */
 import { CalendarCheck2, Check, FolderPlus, Radio, Sparkles, Terminal } from 'lucide-react'
 import type { Agent, Device } from '../../data/types'
+import { resolvePluginIconComponent } from '../plugins/PluginIcon'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { getPrefs, setPrefs, usePrefs } from '../../kernel/prefs'
@@ -223,7 +224,7 @@ export function ChiefStarterPrompts({
         const safeNavRoute = sp.actionKind === 'navigate' ? normalizeStarterPromptRoute(sp.route) : null
         return {
           key: `${sp.pluginId}:${sp.id}`,
-          icon: Sparkles,
+          icon: resolvePluginIconComponent(sp.icon || 'sparkles'),
           title,
           sub: subtitle || (promptText.length > 56 ? `${promptText.slice(0, 56)}…` : promptText),
           onClick: () => {

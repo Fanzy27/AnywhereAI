@@ -79,6 +79,7 @@ export interface Agent {
   /** Authoritative server Bot Registry metadata (present for super / server-bot agents). */
   botId?: string
   botStatus?: 'active' | 'disabled' | 'deleted'
+  templateId?: string
   permissionMode?: 'read' | 'write' | 'full'
   permissionModeId?: string
   executionStance?: 'delegate_only' | 'hands_on' | 'readonly_mcp' | 'vault_mcp_only'

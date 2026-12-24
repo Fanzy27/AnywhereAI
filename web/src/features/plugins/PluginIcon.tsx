@@ -4,13 +4,17 @@
  */
 import type { CSSProperties } from 'react'
 import {
+  Bell,
   Blocks,
+  Bookmark,
   BookOpen,
   Bot,
   Calendar,
   CalendarClock,
   CalendarDays,
+  CheckSquare,
   FileText,
+  Folder,
   FolderSync,
   GitBranch,
   Globe,
@@ -18,12 +22,17 @@ import {
   LayoutGrid,
   Package,
   Plug,
+  Plus,
   Puzzle,
   Radio,
+  Search,
+  Settings,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Terminal,
   Wrench,
+  Zap,
   type LucideIcon,
 } from 'lucide-react'
 
@@ -48,6 +57,15 @@ const ICON_MAP: Record<string, LucideIcon> = {
   terminal: Terminal,
   wrench: Wrench,
   'layout-grid': LayoutGrid,
+  sliders: SlidersHorizontal,
+  plus: Plus,
+  bookmark: Bookmark,
+  'check-square': CheckSquare,
+  bell: Bell,
+  folder: Folder,
+  search: Search,
+  settings: Settings,
+  zap: Zap,
 }
 
 export function resolvePluginIconComponent(name?: string | null): LucideIcon {

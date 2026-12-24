@@ -63,6 +63,7 @@ export interface DevicesAgentsModalProps {
   onClose: () => void
   onLaunchAgent?: (deviceId: string, agentId: string) => void
   onAgentsChanged?: () => void
+  onOpenPersonalServer?: () => void
 }
 
 export interface InstallableWorkAgent {
@@ -209,6 +210,7 @@ function DevicesAgentsModalBody({
   onClose,
   onLaunchAgent,
   onAgentsChanged,
+  onOpenPersonalServer,
 }: DevicesAgentsModalProps): JSX.Element {
   const t = useT()
   const store = useStore()
@@ -641,9 +643,30 @@ function DevicesAgentsModalBody({
         </div>
 
         {loopback && (
-          <div className="dam-warn-box" role="alert">
-            <strong>{t('devicesModal.pair.loopbackTitle')}</strong>
-            <div>{t('devicesModal.pair.loopbackBody')}</div>
+          <div className="dam-warn-box stack gap-2" role="alert">
+            <div>
+              <strong>{t('devicesModal.pair.loopbackTitle')}</strong>
+              <div>{t('devicesModal.pair.loopbackBody')}</div>
+            </div>
+            {isDesktop && (
+              <div>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  data-testid="dam-loopback-open-personal-server"
+                  onClick={() => {
+                    onClose()
+                    if (onOpenPersonalServer) {
+                      onOpenPersonalServer()
+                    } else if (typeof window !== 'undefined') {
+                      window.location.hash = '#/settings/server'
+                    }
+                  }}
+                >
+                  {t('personalServer.loopbackCta')}
+                </Button>
+              </div>
+            )}
           </div>
         )}
 

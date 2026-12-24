@@ -113,6 +113,9 @@ export function validatePluginDir(pluginDir: string): ValidatePluginDirResult {
     if (typeof arg !== 'string') continue
     if (isAbsolute(arg) || /^[A-Za-z]:[\\/]/.test(arg) || arg.startsWith('./') || arg.startsWith('../') || arg.includes('..') || arg.includes('\\')) {
       assertSafeRelativePathInside(dir, arg, 'runtime.core.args')
+      if (arg.startsWith('./') && !existsSync(resolve(dir, arg))) {
+        warnings.push(`runtime.core.args entrypoint "${arg}" does not exist yet (run "npm run build" before packing)`)
+      }
     }
   }
   if (manifest.pluginApiVersion !== '1.0') {

@@ -24,6 +24,14 @@
       "types": "./dist/sdui.d.ts",
       "default": "./dist/sdui.js"
     },
+    "./sidecar": {
+      "types": "./dist/sidecar.d.ts",
+      "default": "./dist/sidecar.js"
+    },
+    "./webview": {
+      "types": "./dist/webview.d.ts",
+      "default": "./dist/webview.js"
+    },
     "./package.json": "./package.json"
   },
   "scripts": {
@@ -33,7 +41,7 @@
     "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
   },
   "dependencies": {
-    "@anywhereai/protocol": "0.2.0-dev.2"
+    "@anywhereai/protocol": "0.2.0-dev.3"
   },
   "devDependencies": {
     "@types/node": "24.19.2",

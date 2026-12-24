@@ -168,10 +168,21 @@ function clampInt(val, min, max, fallback) {
   return Math.max(min, Math.min(max, Math.trunc(n)))
 }
 
-function buildSshRelayTerminalEnv(baseEnv = process.env) {
+function buildSshRelayTerminalEnv(baseEnv = process.env, platform = process.platform) {
   const env = { TERM: 'xterm-256color', COLORTERM: 'truecolor' }
-  for (const k of ['PATH', 'HOME', 'USER', 'SSH_AUTH_SOCK', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR']) {
-    if (baseEnv[k]) env[k] = baseEnv[k]
+  const keys = platform === 'win32'
+    ? ['PATH', 'HOME', 'USER', 'SSH_AUTH_SOCK', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'SystemRoot', 'WINDIR', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP']
+    : ['PATH', 'HOME', 'USER', 'SSH_AUTH_SOCK', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR']
+  if (platform === 'win32') {
+    const lowerMap = new Map(Object.entries(baseEnv).map(([k, v]) => [k.toLowerCase(), [k, v]]))
+    for (const k of keys) {
+      const hit = lowerMap.get(k.toLowerCase())
+      if (hit && hit[1]) env[hit[0]] = hit[1]
+    }
+  } else {
+    for (const k of keys) {
+      if (baseEnv[k]) env[k] = baseEnv[k]
+    }
   }
   return env
 }

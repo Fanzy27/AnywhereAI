@@ -58,6 +58,12 @@ export function ServerUpgradeModal({ open, onClose, onUpgraded }: ServerUpgradeM
   const [logLines, setLogLines] = useState<string[]>([])
   const [result, setResult] = useState<ServerUpgradeResult | null>(null)
 
+  // Clear prior channel's SSH inspection when user toggles update channels.
+  useEffect(() => {
+    setInspected(null)
+    setInspectError(null)
+  }, [appUpdateState.updateChannel])
+
   // Hydrate saved non-sensitive SSH coordinates from setup when opening modal.
   // Safety invariant: only prefill from `managedServer` when it matches the currently connected `serverUrl`.
   useEffect(() => {

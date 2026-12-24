@@ -151,6 +151,11 @@ export function Shell({ page, param, query, go, onSelectPage, children, detail }
   const docsEnabled = usePluginEnabled('anywhere.docs')
   const hasToday = useHasActiveTodayWidgets()
   const primaryPluginNavItems = usePluginNavItems('primary')
+  const secondaryPluginNavItems = usePluginNavItems('secondary')
+  const railPluginNavItems = useMemo(
+    () => [...primaryPluginNavItems, ...secondaryPluginNavItems],
+    [primaryPluginNavItems, secondaryPluginNavItems],
+  )
   const [quickSettingsOpen, setQuickSettingsOpen] = useState(false)
   useEffect(() => {
     setQuickSettingsOpen(false)
@@ -487,11 +492,11 @@ export function Shell({ page, param, query, go, onSelectPage, children, detail }
             return <SideItem key={n.id} n={n} active={active} go={navGo} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} />
           })}
         </nav>
-        {primaryPluginNavItems.length > 0 && (
+        {railPluginNavItems.length > 0 && (
           <>
             <div className="side-sep" role="separator" aria-hidden="true" />
             <nav className="side-nav" data-nav-group="plugins" aria-label={t('nav.plugins')}>
-              {primaryPluginNavItems.map((nav) => {
+              {railPluginNavItems.map((nav) => {
                 const navParam = pluginNavParamOf(nav)
                 const active = page === 'p' && (param === navParam || Boolean(param?.startsWith(`${navParam}/`)))
                 const label = resolvePluginText(nav.label, lang) || nav.id

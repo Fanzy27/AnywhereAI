@@ -51,6 +51,7 @@ import { useDesktopRemoteMigration } from '../../features/devices/useDesktopRemo
 import { isNativeApp } from '../../lib/native'
 import { copyText, readClipboardText } from '../../lib/clipboard'
 import { AgentSetupChat, buildExternalAgentPrompt } from './AgentSetupChat'
+import { PersonalServerPanel } from './PersonalServerPanel'
 import { ServerSetupGuide } from './ServerSetupGuide'
 import { QuickApiModal } from './QuickApiModal'
 import { SetupAgentModal } from './SetupAgentModal'
@@ -268,6 +269,10 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
       setSyncingChief(false)
     }
   }
+
+  const handlePersonalServerStatusChange = useCallback((ps: { active: boolean; publicUrl?: string }) => {
+    setPublicUrl(ps.active && ps.publicUrl ? ps.publicUrl : undefined)
+  }, [])
 
   const startLocalMode = async () => {
     if (!bridge?.startLocal || localBusy) return
@@ -662,10 +667,13 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
               data-server-action="local"
               onClick={() => { setLocalError(''); setSheet('local') }}
             >
-              <span className="onb-option-icon" aria-hidden><Laptop size={18} /></span>
+              <span className="onb-option-icon is-accent" aria-hidden><Laptop size={18} /></span>
               <div className="stack gap-1 grow">
-                <strong>{t('live.server.localCard.title')}</strong>
-                <span className="settings-hint">{t('live.server.localCard.sub')}</span>
+                <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                  <strong>{t('personalServer.card.title')}</strong>
+                  <Pill tone="ok">{t('personalServer.card.badge')}</Pill>
+                </div>
+                <span className="settings-hint">{t('personalServer.card.sub')}</span>
               </div>
               <ArrowRight size={16} className="faint" aria-hidden />
             </button>
@@ -779,6 +787,12 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
               </div>
             )
           })()}
+
+          {desktop && (desktopMode === 'local' || (desktopMode === null && isLoopbackUrl(hub?.url))) && (
+            <PersonalServerPanel
+              onStatusChange={handlePersonalServerStatusChange}
+            />
+          )}
 
           {desktop && desktopMode === 'local' && (
             <div className="onb-info-callout">

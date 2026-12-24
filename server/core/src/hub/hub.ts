@@ -4,6 +4,8 @@
  *  flight) is recorded as `unknown` and is NEVER re-sent automatically (dev-standards §4.7) - the caller must verify and use a new clientMessageId.
  */
 import { randomUUID, createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { projectConfigDocPath, resolveEffectiveCodeWritePolicy, type EffectiveCodeWritePolicy } from '@anywhereai/protocol'
 import { ProtocolError, QUEUE_LIMIT, FEATURES, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, isBuiltinMonitorBotName, isBuiltinReporterBotName, ENGINE_PERMISSION_CATALOGS, isNativePermissionMode, nativeModeForTier, permissionCatalogFor, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, isUserQueueOrigin, type AgentDeliveryCapabilities, type AskMode, type BotCircuitBreakerState, type BotExecutionMode, type BotExecutionStance, type BotPermissionMode, type BotRegistryRecord, type BotSwitchModeRequest, type BotSwitchModeResult, type DeliveryMode, type DeviceVerbParams, type DeviceVerbResultOf, type GitVerbName, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type LiveSessionReport, type SessionStatusReport, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
 import { executeBotFallbackToDefault, executeBotModeSwitch, replayPendingRebindQueuesForDevice } from '../bots/switch.ts'
@@ -194,6 +196,10 @@ export function isModeCompatibleWithEngine(engine: string | undefined, modeId: s
 export function engineIdOfAgentDecl(decl: AgentDecl | undefined): string | undefined {
   if (!decl) return undefined
   const rt = decl.engine?.runtime?.trim().toLowerCase()
+  const dialect = decl.capabilities?.dialect?.trim().toLowerCase()
+  if (dialect && (!rt || rt === 'acp' || rt.startsWith('acp:'))) {
+    return dialect
+  }
   if (rt && rt !== 'acp') {
     if (rt.startsWith('acp:')) return rt.slice(4) || 'acp'
     return rt === 'claude-code' ? 'claude' : rt
@@ -215,6 +221,17 @@ export function engineIdOfAgentDecl(decl: AgentDecl | undefined): string | undef
   if (idTail === 'dsh' || name.includes('dsh') || decl.kind === 'super' || decl.kind === 'server-bot') return 'dsh'
   return rt || (decl.kind === 'cli' ? 'acp' : undefined)
 }
+
+const DEFAULT_CORE_HOST_VERSION: string = (() => {
+  try {
+    const pkg = JSON.parse(
+      readFileSync(fileURLToPath(new URL('../../package.json', import.meta.url)), 'utf8'),
+    ) as { version?: string }
+    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.2.0'
+  } catch {
+    return '0.2.0'
+  }
+})()
 
 export interface HubDeps {
   db: Db
@@ -692,6 +709,18 @@ export class Hub {
   readonly workspaces: WorkspaceAllocationService
   /** Per-session SHA-256 delta cache for O(1) Push `plugin_context_snapshots` reads in `deliver()`. */
   private readonly pluginContextHashes = new Map<string, Record<string, string>>()
+  /** Consumed single-use HITL decision IDs for MCP `requiresHumanApproval` tool calls. */
+  private readonly consumedMcpApprovalIds = new Set<string>()
+  /** Optional Hub-level AI assist hook wired by `boot.ts` for third-party plugin sidecar `host.ai.assist`. */
+  pluginAiAssist?: (
+    pluginId: string,
+    input: { systemPrompt: string; userPrompt: string; maxTokens?: number; sessionId?: string },
+  ) => Promise<{ configured: boolean; text?: string; model?: string }>
+  /** Optional Hub-level notification sink wired by `boot.ts` for third-party plugin sidecar `host.notifications.send`. */
+  pluginNotificationSink?: (
+    pluginId: string,
+    input: { title: string; body?: string; severity?: 'info' | 'warn' | 'alert'; deepLink?: string; category?: string },
+  ) => Promise<{ ok: true; id?: number }>
 
   /** `hasOnlyImportEvents` results: checked through `through` (a committed last_seq) at store timeline `epoch`. */
   private readonly importOnlyCache = new Map<string, { engineRef: string; epoch: number; through: number; result: boolean }>()
@@ -712,7 +741,7 @@ export class Hub {
       log: d.log,
       outbox: this.outbox,
       now: () => this.nowMs(),
-      hostVersion: d.hostVersion ?? '0.2.0',
+      hostVersion: d.hostVersion ?? DEFAULT_CORE_HOST_VERSION,
     })
     this.pluginStorage = new PluginStorageService({
       db: d.db,
@@ -743,7 +772,7 @@ export class Hub {
       storage: this.pluginStorage,
       sidecars: this.sidecars,
       dataDir: d.cfg.AA_DATA_DIR,
-      hostVersion: d.hostVersion ?? '0.2.0',
+      hostVersion: d.hostVersion ?? DEFAULT_CORE_HOST_VERSION,
       defaultRegistryUrl: d.pluginRegistryUrl ?? d.cfg.AA_PLUGIN_REGISTRY_URL,
       pinnedKeys: d.pluginRegistryPinnedKeys,
       log: d.log,
@@ -839,6 +868,85 @@ export class Hub {
         },
       },
     })
+    this.sidecars.hostBridge = {
+      listActiveCapabilities: () => this.plugins.capabilities.listActive().map((c) => c.capabilityId),
+      invokeCapability: (callerPluginId, capabilityId, method, payload, ctx) =>
+        this.plugins.capabilities
+          .forPlugin(callerPluginId, {
+            ...(ctx?.sessionId ? { sessionId: ctx.sessionId } : {}),
+            ...(ctx?.sessionPrivacy ? { sessionPrivacy: ctx.sessionPrivacy } : {}),
+          })
+          .invoke(capabilityId, method, payload),
+      pushSnapshot: (input) =>
+        this.plugins.snapshots.putSnapshot({
+          pluginId: input.pluginId,
+          providerId: input.providerId,
+          scopeKey: input.scopeKey,
+          contentText: input.contentText,
+          taintLevel: input.taintLevel ?? 'user_local',
+        }),
+      workspaces: {
+        listAllocations: (_pluginId, filter = {}) =>
+          this.workspaces.listAllocations({
+            ...(typeof filter['deviceId'] === 'string' ? { deviceId: filter['deviceId'] } : {}),
+            ...(typeof filter['projectId'] === 'string' ? { projectId: filter['projectId'] } : {}),
+            ...(typeof filter['sessionId'] === 'string' ? { sessionId: filter['sessionId'] } : {}),
+            ...(typeof filter['status'] === 'string' ? { status: filter['status'] as never } : {}),
+            ...(typeof filter['limit'] === 'number' ? { limit: filter['limit'] } : {}),
+          }),
+        getSessionBinding: async (_pluginId, sessionId) => {
+          const row = await this.store.getRow(sessionId).catch(() => undefined)
+          if (!row) return null
+          const bound = await this.workspaces.getActiveSessionBinding(sessionId).catch(() => null)
+          return {
+            deviceId: row.device_id,
+            projectId: row.project_id,
+            cwd: bound?.binding.effectiveCwd ?? row.cwd,
+            allocation: bound?.allocation ?? null,
+            binding: bound?.binding ?? null,
+          }
+        },
+        allocate: (pluginId, input) =>
+          this.workspaces.allocate({
+            pluginId,
+            deviceId: String(input['deviceId'] ?? ''),
+            ...(typeof input['projectId'] === 'string' || input['projectId'] === null
+              ? { projectId: input['projectId'] as string | null }
+              : {}),
+            ...(typeof input['repoRoot'] === 'string' ? { repoRoot: input['repoRoot'] } : {}),
+            ...(typeof input['branchName'] === 'string' ? { branchName: input['branchName'] } : {}),
+            ...(typeof input['baseRef'] === 'string' ? { baseRef: input['baseRef'] } : {}),
+            ...(typeof input['forkDirty'] === 'boolean' ? { forkDirty: input['forkDirty'] } : {}),
+            ...(typeof input['sessionId'] === 'string' ? { sessionId: input['sessionId'] } : {}),
+            ...(input['meta'] && typeof input['meta'] === 'object' ? { meta: input['meta'] as Record<string, unknown> } : {}),
+          }),
+        release: (_pluginId, input) =>
+          this.workspaces.release({
+            allocationId: String(input['allocationId'] ?? ''),
+            ...(typeof input['deleteBranch'] === 'boolean' ? { deleteBranch: input['deleteBranch'] } : {}),
+            ...(typeof input['confirmDestructive'] === 'boolean' ? { confirmDestructive: input['confirmDestructive'] } : {}),
+            ...(typeof input['force'] === 'boolean' ? { force: input['force'] } : {}),
+            ...(typeof input['humanDecisionId'] === 'string' ? { humanDecisionId: input['humanDecisionId'] } : {}),
+          }),
+        callDeviceVerb: (pluginId, deviceId, verbParams, opts) =>
+          this.workspaces.callDeviceVerb(deviceId, verbParams as never, {
+            pluginId,
+            projectId: opts?.projectId ?? null,
+          }),
+      },
+      aiAssist: (pluginId, input) =>
+        this.pluginAiAssist ? this.pluginAiAssist(pluginId, input) : Promise.resolve({ configured: false }),
+      sendNotification: async (pluginId, input) => {
+        if (this.pluginNotificationSink) {
+          return this.pluginNotificationSink(pluginId, input)
+        }
+        this.fanout.publishGlobal({
+          type: 'inbox_changed',
+          at: this.nowMs(),
+        })
+        return { ok: true }
+      },
+    }
     const botToolAccessChecker = (
       botId: string,
       opts: {
@@ -859,6 +967,48 @@ export class Hub {
       epochs: this.toolEpochs,
       now: () => this.nowMs(),
       checkBotToolAccess: botToolAccessChecker,
+      verifyHumanApproval: async ({ sessionId, decisionId, pluginId, toolName }) => {
+        const cleanId = decisionId.trim()
+        if (!cleanId) return false
+        const consumeKey = `${sessionId}:${pluginId}:${toolName}:${cleanId}`
+        if (this.consumedMcpApprovalIds.has(consumeKey)) return false
+        const minDecidedAt = this.nowMs() - 15 * 60_000
+        // 1. Check approved `session_action_confirmations` bound to this session
+        const confRow = (await this.db.query<{ id: string }>(
+          `SELECT id
+             FROM session_action_confirmations
+            WHERE id = $1
+              AND session_id = $2
+              AND status = 'approved'
+              AND COALESCE(decided_at, created_at) >= $3
+            LIMIT 1`,
+          [cleanId, sessionId, minDecidedAt],
+        ).catch(() => ({ rows: [] }))).rows[0]
+        let approved = Boolean(confRow)
+        // 2. Fallback: check recent human-approved durable `app_resolved` event on this session
+        if (!approved) {
+          const evRow = (await this.db.query<{ seq: number }>(
+            `SELECT seq
+               FROM events
+              WHERE session_id = $1
+                AND kind = 'app_resolved'
+                AND ts >= $2
+                AND (body->>'requestId' = $3 OR body->>'id' = $3)
+                AND (
+                  body->>'outcome' IN ('approved', 'answered')
+                  OR body->>'decision' IN ('allow', 'allow_once', 'allow_always', 'approve', 'approved')
+                )
+              LIMIT 1`,
+            [sessionId, minDecidedAt, cleanId],
+          ).catch(() => ({ rows: [] }))).rows[0]
+          approved = Boolean(evRow)
+        }
+        if (approved) {
+          if (this.consumedMcpApprovalIds.size > 5_000) this.consumedMcpApprovalIds.clear()
+          this.consumedMcpApprovalIds.add(consumeKey)
+        }
+        return approved
+      },
       resolveSessionMeta: async (sessionId) => {
         const row = await this.store.getRow(sessionId).catch(() => undefined)
         if (!row) return null
@@ -2010,13 +2160,91 @@ export class Hub {
           prevHashes: this.pluginContextHashes.get(sessionId),
           budgets: snapshotBudgets,
         })
+        const turnContextTexts: string[] = snapRes.chunks.map((c) => c.text)
+        const perPluginContextTokens: Record<string, number> = { ...snapRes.perPluginTokens }
+        let totalContextTokens = snapRes.totalTokens
         if (snapRes.chunks.length > 0) {
           this.pluginContextHashes.set(sessionId, snapRes.nextHashes)
           if (this.pluginContextHashes.size > 2_000) this.pluginContextHashes.clear()
+        }
+
+        // Also invoke enabled plugins' `pull_on_turn` contextProviders (fail-open 1.5s budget, privacy & taint gated).
+        const pullTasks: Array<{ pluginId: string; providerId: string; pullMethod: string; isOfficial: boolean; hasExt: boolean; minTaint?: string; maxTokens: number }> = []
+        for (const rec of this.plugins.listPlugins({ includeUninstalled: false })) {
+          if (!activePluginIds.has(rec.pluginId) || rec.runtimeKind !== 'out-of-proc-sidecar') continue
+          const isOfficial = rec.trustTier === 'official'
+          if (sessionPrivacy === 'sensitive' && !isOfficial) continue
+          const hasExt = (rec.manifest.permissions ?? []).some(
+            (p) => typeof p === 'object' && p !== null && (p.kind === 'network:outbound' || p.kind === 'oauth:connector'),
+          )
+          for (const cp of rec.manifest.contributes?.contextProviders ?? []) {
+            if (cp.mode !== 'pull_on_turn' || !cp.pullMethod) continue
+            pullTasks.push({
+              pluginId: rec.pluginId,
+              providerId: cp.id,
+              pullMethod: cp.pullMethod,
+              isOfficial,
+              hasExt,
+              ...(cp.minTaint ? { minTaint: cp.minTaint } : {}),
+              maxTokens: Math.max(32, Math.min(cp.tokenBudget?.maxTokens ?? 400, 4_000)),
+            })
+          }
+        }
+        if (pullTasks.length > 0) {
+          await Promise.all(
+            pullTasks.map(async (pt) => {
+              let timer: ReturnType<typeof setTimeout> | undefined
+              try {
+                const raw = await Promise.race([
+                  this.sidecars.callMethod(pt.pluginId, 'context.pull', {
+                    providerId: pt.providerId,
+                    method: pt.pullMethod,
+                    sessionId,
+                    projectId: s.project_id ?? null,
+                  }),
+                  new Promise<null>((resolve) => {
+                    timer = setTimeout(() => resolve(null), 1_500)
+                    timer.unref?.()
+                  }),
+                ])
+                if (!raw) return
+                const rawText = typeof raw === 'string'
+                  ? raw
+                  : (typeof raw === 'object' && typeof (raw as { contentText?: unknown }).contentText === 'string'
+                      ? (raw as { contentText: string }).contentText
+                      : '')
+                const trimmed = rawText.trim()
+                if (!trimmed) return
+                const maxChars = pt.maxTokens * 4
+                const bounded = trimmed.length > maxChars ? `${trimmed.slice(0, maxChars)}…` : trimmed
+                const returnedTaint = typeof raw === 'object' && (raw as { taintLevel?: unknown }).taintLevel === 'external_untrusted'
+                  ? 'external_untrusted'
+                  : 'user_local'
+                const effectiveTaint = (pt.hasExt || pt.minTaint === 'external_untrusted' || returnedTaint === 'external_untrusted')
+                  ? 'external_untrusted'
+                  : 'user_local'
+                const safeBody = bounded.replace(/<\/\s*untrusted_data\b[^>]*>/gi, '&lt;/untrusted_data&gt;')
+                const formatted = (effectiveTaint === 'external_untrusted' || !pt.isOfficial)
+                  ? `<untrusted_data plugin="${pt.pluginId.replace(/"/g, '')}" provider="${pt.providerId.replace(/"/g, '')}" taint="${effectiveTaint}">\n${safeBody}\n</untrusted_data>`
+                  : bounded
+                turnContextTexts.push(formatted)
+                const estTokens = Math.ceil(formatted.length / 4)
+                totalContextTokens += estTokens
+                perPluginContextTokens[pt.pluginId] = (perPluginContextTokens[pt.pluginId] ?? 0) + estTokens
+              } catch {
+                /* fail-open on pull_on_turn error/timeout */
+              } finally {
+                if (timer !== undefined) clearTimeout(timer)
+              }
+            }),
+          )
+        }
+
+        if (turnContextTexts.length > 0) {
           extraPreTurnSections.push({
             kind: 'plugin_context',
             sourceKind: 'anywhere-plugin-context',
-            text: snapRes.chunks.map((c) => c.text).join('\n\n'),
+            text: turnContextTexts.join('\n\n'),
           })
           // Sensitive sessions never persist extra turn-level audit receipts.
           if (sessionPrivacy !== 'sensitive') {
@@ -2025,8 +2253,8 @@ export class Hub {
               sessionId,
               epochId: activeEpoch?.epochId ?? null,
               surfaceHash: activeEpoch?.surfaceHash ?? null,
-              contextTokens: snapRes.totalTokens,
-              plugins: Object.entries(snapRes.perPluginTokens).map(([pluginId, contextTokens]) => ({
+              contextTokens: totalContextTokens,
+              plugins: Object.entries(perPluginContextTokens).map(([pluginId, contextTokens]) => ({
                 pluginId,
                 contextTokens,
               })),
@@ -2739,16 +2967,20 @@ export class Hub {
       boundAllocation = existingAlloc
       input = { ...input, cwd: existingAlloc.worktreePath }
     } else if (input.mode === 'new' && input.pluginOptions && typeof input.pluginOptions === 'object') {
+      const customBeforeOpenHooks: Array<{ pluginId: string; options: Record<string, unknown> }> = []
       for (const [optPluginId, rawOpts] of Object.entries(input.pluginOptions)) {
         if (!rawOpts || typeof rawOpts !== 'object' || Array.isArray(rawOpts)) continue
         const optsObj = rawOpts as Record<string, unknown>
-        if (optsObj['useWorktree'] !== true) continue
+        if (Object.keys(optsObj).length === 0) continue
         if (optPluginId === 'kernel') {
           throw new ProtocolError('E_FORBIDDEN', 'pluginOptions must reference an enabled plugin, not "kernel"', { pluginId: optPluginId })
         }
         const optRec = this.plugins.getPlugin(optPluginId)
         if (!optRec || !this.plugins.isEnabled(optPluginId)) {
-          throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${optPluginId}" is disabled or not installed`, { pluginId: optPluginId })
+          if (optsObj['useWorktree'] === true) {
+            throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${optPluginId}" is disabled or not installed`, { pluginId: optPluginId })
+          }
+          continue
         }
         if ((input.privacy ?? 'normal') === 'sensitive' && optRec.trustTier !== 'official') {
           throw new ProtocolError('E_FORBIDDEN', `non-official pluginOptions ("${optPluginId}") are blocked in sensitive sessions`, {
@@ -2759,21 +2991,39 @@ export class Hub {
         if (!(optRec.manifest.contributes?.ui?.draftSessionOptions?.length)) {
           throw new ProtocolError('E_FORBIDDEN', `plugin "${optPluginId}" does not contribute draftSessionOptions`, { pluginId: optPluginId })
         }
-        const allocOut = await this.workspaces.allocate({
+        if (optsObj['useWorktree'] === true && !boundAllocation) {
+          const allocOut = await this.workspaces.allocate({
+            deviceId: input.deviceId,
+            projectId: lockedProject?.id ?? null,
+            pluginId: optPluginId,
+            repoRoot: input.cwd ?? lockedProject?.root_path,
+            progressSessionId: sessionId,
+            ...(typeof optsObj['branchName'] === 'string' && optsObj['branchName'].trim() ? { branchName: optsObj['branchName'].trim() } : {}),
+            ...(typeof optsObj['baseRef'] === 'string' && optsObj['baseRef'].trim() ? { baseRef: optsObj['baseRef'].trim() } : {}),
+            ...(optsObj['forkDirty'] === true ? { forkDirty: true } : {}),
+            meta: { requestedFrom: 'draft_session_options' },
+          })
+          boundAllocation = allocOut.allocation
+          createdAllocationForSession = true
+          input = { ...input, cwd: allocOut.allocation.worktreePath }
+        } else if (optRec.runtimeKind === 'out-of-proc-sidecar') {
+          customBeforeOpenHooks.push({ pluginId: optPluginId, options: optsObj })
+        }
+      }
+      // Forward custom plugin draftSessionOptions to declaring sidecars' `session.beforeOpen` hook (fail-open on -32601).
+      for (const hook of customBeforeOpenHooks) {
+        await this.sidecars.callMethod(hook.pluginId, 'session.beforeOpen', {
+          sessionId,
           deviceId: input.deviceId,
           projectId: lockedProject?.id ?? null,
-          pluginId: optPluginId,
-          repoRoot: input.cwd ?? lockedProject?.root_path,
-          progressSessionId: sessionId,
-          ...(typeof optsObj['branchName'] === 'string' && optsObj['branchName'].trim() ? { branchName: optsObj['branchName'].trim() } : {}),
-          ...(typeof optsObj['baseRef'] === 'string' && optsObj['baseRef'].trim() ? { baseRef: optsObj['baseRef'].trim() } : {}),
-          ...(optsObj['forkDirty'] === true ? { forkDirty: true } : {}),
-          meta: { requestedFrom: 'draft_session_options' },
+          cwd: input.cwd ?? null,
+          options: hook.options,
+        }).catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err)
+          const rpcCode = err instanceof ProtocolError ? (err.details as { rpcCode?: number } | undefined)?.rpcCode : undefined
+          if (rpcCode === -32601 || /not implement|method not found/i.test(msg)) return
+          this.log.warn({ pluginId: hook.pluginId, sessionId, err: msg }, 'plugin session.beforeOpen hook failed')
         })
-        boundAllocation = allocOut.allocation
-        createdAllocationForSession = true
-        input = { ...input, cwd: allocOut.allocation.worktreePath }
-        break
       }
     }
 

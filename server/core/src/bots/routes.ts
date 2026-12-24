@@ -120,6 +120,10 @@ const BotRegistryCreateBody = z.object({
   permissionModeId: z.string().min(1).max(80).nullable().optional(),
   executionStance: BotExecutionStanceSchema.optional(),
   declaredCapabilities: ExecutorCapabilityDeclarationSchema.partial().optional(),
+  /** Optional active plugin Bot template ID (`<pluginId>:<templateKey>`) to instantiate with kernel-enforced security floors. */
+  templateId: z.string().min(3).max(160).optional(),
+  /** Optional project binding when instantiating a `per_project` Bot template. */
+  projectId: Id.optional(),
   /** Issue an independent revocable bot token immediately (e.g. for external executors). */
   issueToken: z.boolean().optional(),
   /** Optional Routine Webhook + Remote MCP external connector configuration applied immediately on creation. */
@@ -298,7 +302,12 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
     return registry.exportForHost()
   })
 
-  // ── 3. Server-Side Bot Registry CRUD ──────────────────────────────────────────────────────────────
+  // ── 3. Server-Side Bot Registry CRUD & Active Plugin Bot Templates ────────────────────────────────
+  app.get('/api/v1/bots/templates', async (req) => {
+    await userAuth(req)
+    return { templates: hub.plugins.listActiveBotTemplates() }
+  })
+
   app.get('/api/v1/bots/registry', async (req) => {
     await userAuth(req)
     const rawQ = (req.query ?? {}) as Record<string, unknown>
@@ -340,6 +349,60 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
     if (existing && existing.status !== 'deleted') {
       throw new ProtocolError('E_CONFLICT', 'bot id already exists in registry', { botId })
     }
+
+    // Resolve optional plugin Bot template (`<pluginId>:<key>`) and enforce cardinality + security floors.
+    const activeTpl = b.templateId ? hub.plugins.getActiveBotTemplate(b.templateId) : undefined
+    if (b.templateId && !activeTpl) {
+      throw new ProtocolError('E_NOT_FOUND', `active plugin bot template "${b.templateId}" not found`, { templateId: b.templateId })
+    }
+    if (activeTpl) {
+      if (activeTpl.template.cardinality === 'singleton') {
+        const dup = (await hub.db.query<{ id: string }>(
+          `SELECT id FROM bots WHERE template_id = $1 AND status <> 'deleted' LIMIT 1`,
+          [activeTpl.templateId],
+        )).rows[0]
+        if (dup) {
+          throw new ProtocolError('E_CONFLICT', `singleton bot template "${activeTpl.templateId}" already has an active instance ("${dup.id}")`, {
+            templateId: activeTpl.templateId,
+            existingBotId: dup.id,
+          })
+        }
+      } else if (activeTpl.template.cardinality === 'per_project') {
+        if (!b.projectId) {
+          throw new ProtocolError('E_VALIDATION', `per_project bot template "${activeTpl.templateId}" requires projectId`, {
+            templateId: activeTpl.templateId,
+          })
+        }
+        const dupProj = (await hub.db.query<{ bot_id: string }>(
+          `SELECT bot_id FROM project_bot_bindings WHERE project_id = $1 AND template_id = $2 LIMIT 1`,
+          [b.projectId, activeTpl.templateId],
+        )).rows[0]
+        if (dupProj) {
+          throw new ProtocolError('E_CONFLICT', `project "${b.projectId}" already has a bot for template "${activeTpl.templateId}"`, {
+            templateId: activeTpl.templateId,
+            projectId: b.projectId,
+            existingBotId: dupProj.bot_id,
+          })
+        }
+      }
+    }
+    const resolveTplText = (t: string | { zh?: string; en?: string } | undefined): string => {
+      if (!t) return ''
+      if (typeof t === 'string') return t
+      return t.zh || t.en || ''
+    }
+    const tplBasePrompt = activeTpl ? resolveTplText(activeTpl.template.baseSystemPrompt) : undefined
+    const effectiveRole = b.role ?? (activeTpl ? resolveTplText(activeTpl.template.defaultRole) : undefined)
+    const effectiveInstructions = b.instructions ?? tplBasePrompt
+    const effectiveColor = b.color ?? activeTpl?.template.defaultColor
+    const effectiveExecutionStance = activeTpl ? activeTpl.template.executionStance : b.executionStance
+    const effectivePermissionMode = activeTpl
+      ? (activeTpl.enforcedNativeToolPolicy === 'deny_all' || activeTpl.enforcedNativeToolPolicy === 'readonly_sandbox'
+          ? 'read'
+          : (b.permissionMode === 'full' && activeTpl.trustTier !== 'official' ? 'write' : (b.permissionMode ?? 'write')))
+      : b.permissionMode
+    const effectiveReportsTo = b.reportsTo
+      ?? (activeTpl?.template.defaultReportsTo === 'none' ? undefined : CHIEF_BOT_ID)
 
     // Verify capability parity before committing the new Bot record!
     const perm = await registry.computePermissionProfile({ id: botId, kind: b.kind })
@@ -431,14 +494,15 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
       })
     }
 
-    const bot = await registry.upsertBot({
+    let bot = await registry.upsertBot({
       id: botId,
       kind: b.kind,
       name: b.name,
-      role: b.role ?? null,
-      instructions: b.instructions ?? null,
-      color: b.color ?? null,
-      reportsTo: b.reportsTo ?? CHIEF_BOT_ID,
+      role: effectiveRole ?? null,
+      instructions: effectiveInstructions ?? null,
+      color: effectiveColor ?? null,
+      reportsTo: effectiveReportsTo ?? null,
+      ...(b.projectId ? { projectId: b.projectId } : {}),
       executionMode,
       executorKind,
       executorEngine: declared.executorEngine ?? resolveExecutorEngine({ executorKind, agentDecl: createAgentDecl, targetAgentId }),
@@ -446,12 +510,46 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
       hostAgentId: targetAgentId,
       model: b.model ?? null,
       effort: b.effort ?? null,
-      ...(b.permissionMode ? { permissionMode: b.permissionMode } : {}),
+      ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}),
       ...(b.permissionModeId !== undefined ? { permissionModeId: b.permissionModeId } : {}),
-      ...(b.executionStance !== undefined ? { executionStance: b.executionStance } : {}),
+      ...(effectiveExecutionStance !== undefined ? { executionStance: effectiveExecutionStance } : {}),
       declaredCapabilities: declared,
       legacyMirrorSource: 'server_api',
     })
+    if (activeTpl) {
+      const tplPlugin = hub.plugins.getPlugin(activeTpl.pluginId)
+      const nowTpl = Date.now()
+      await hub.db.query(
+        `UPDATE bots
+            SET template_id = $2,
+                native_tool_policy = $3,
+                headless = $4,
+                template_base_prompt = $5,
+                template_base_snapshot = $5,
+                approved_template_version = $6,
+                updated_at = $7
+          WHERE id = $1`,
+        [
+          bot.id,
+          activeTpl.templateId,
+          activeTpl.enforcedNativeToolPolicy,
+          activeTpl.template.headless === true,
+          tplBasePrompt ?? '',
+          tplPlugin?.version ?? '1.0.0',
+          nowTpl,
+        ],
+      )
+      if (b.projectId) {
+        await hub.projectBotBindings.bind({
+          projectId: b.projectId,
+          botId: bot.id,
+          templateId: activeTpl.templateId,
+          cardinality: activeTpl.template.cardinality,
+        }).catch(() => undefined)
+      }
+      const refreshedBot = await registry.getBot(bot.id)
+      if (refreshedBot) bot = refreshedBot
+    }
 
     // Ensure Vault profile, memory, and bots/org entry exist (works even with zero devices online!)
     await hub.botOrg?.ensureBot({

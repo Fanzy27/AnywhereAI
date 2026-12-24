@@ -14,7 +14,14 @@
  */
 import { fetchPdfByteRange, MAX_PDF_RANGE_CHUNK_BYTES } from '../inspector/viewers/pdfRangeTransport'
 import { isSafeCustomLinkScheme } from '../../kernel/linkSchemes'
-import { requestChatInsertRef, type PluginRevealRequest, type PluginSelectionRef, type SelectionLocator } from '../../kernel/selectionRevealBus'
+import {
+  emitViewerReveal,
+  requestChatInsertRef,
+  requestChatSendPrompt,
+  type PluginRevealRequest,
+  type PluginSelectionRef,
+  type SelectionLocator,
+} from '../../kernel/selectionRevealBus'
 import { getHub } from '../../lib/api/hub'
 import { isSafeSduiNavigateRoute } from './sdui/types'
 
@@ -35,6 +42,157 @@ const OPAQUE_WEBVIEW_CSP = [
   "base-uri 'none'",
   "form-action 'none'",
 ].join('; ')
+
+const THEME_CSS_TOKEN_NAMES = [
+  '--bg',
+  '--surface',
+  '--surface-card',
+  '--surface-subtle',
+  '--fg',
+  '--fg-muted',
+  '--border',
+  '--line',
+  '--accent',
+  '--radius',
+  '--font-sans',
+  '--font-mono',
+] as const
+
+export interface WebviewThemeSnapshot {
+  theme: 'light' | 'dark'
+  accent?: string
+  tokens: Record<string, string>
+}
+
+/** Snapshot current host light/dark theme + safe CSS design tokens for `aa-plugin-bridge/1` `init` / `themeChanged`. */
+export function collectCurrentThemeBridgePayload(): WebviewThemeSnapshot {
+  if (typeof document === 'undefined' || !document.documentElement) {
+    return { theme: 'light', tokens: {} }
+  }
+  const root = document.documentElement
+  const rawTheme = root.dataset['theme']
+  const theme: 'light' | 'dark' = rawTheme === 'dark' ? 'dark' : 'light'
+  const accent = typeof root.dataset['accent'] === 'string' && root.dataset['accent'].trim()
+    ? root.dataset['accent'].trim().slice(0, 64)
+    : undefined
+  const tokens: Record<string, string> = {}
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    const cs = window.getComputedStyle(root)
+    for (const name of THEME_CSS_TOKEN_NAMES) {
+      const val = cs.getPropertyValue(name).trim()
+      if (val && val.length <= 200) tokens[name] = val
+    }
+  }
+  return { theme, ...(accent ? { accent } : {}), tokens }
+}
+
+function resolveRelativeWebAssetPath(entryHtmlPath: string, assetRef: string): string | null {
+  const cleanRef = assetRef.trim().split('#')[0]!.split('?')[0]!.trim()
+  if (!cleanRef || cleanRef.startsWith('/') || cleanRef.startsWith('//') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(cleanRef)) {
+    return null
+  }
+  const baseParts = entryHtmlPath.replace(/^\/+/, '').split('/').slice(0, -1)
+  const combined = [...baseParts, ...cleanRef.split('/')]
+  const out: string[] = []
+  for (const seg of combined) {
+    if (!seg || seg === '.') continue
+    if (seg === '..') {
+      if (out.length === 0) return null
+      out.pop()
+      continue
+    }
+    out.push(seg)
+  }
+  const rel = out.join('/')
+  return isSafeRelativePluginPath(rel) ? rel : null
+}
+
+/**
+ * Inline relative same-plugin `<link rel="stylesheet" href="./...">` and `<script src="./..."></script>`
+ * assets into opaque `srcDoc` HTML so multi-file Vite/ESM/CSS plugin webviews work on Web/Android
+ * under `connect-src 'none'` without needing Electron `aa-plugin://`.
+ */
+export async function inlineRelativeOpaqueWebviewAssets(
+  rawHtml: string,
+  entryHtmlPath: string,
+  fetchAssetText: (relPath: string) => Promise<string | null>,
+  opts: { maxAssets?: number; maxTotalBytes?: number } = {},
+): Promise<string> {
+  const maxAssets = opts.maxAssets ?? 8
+  const maxTotalBytes = opts.maxTotalBytes ?? 1_024 * 1_024
+  let usedAssets = 0
+  let usedBytes = 0
+  let html = rawHtml
+
+  const replaceAsync = async (
+    input: string,
+    regex: RegExp,
+    replacer: (match: RegExpExecArray) => Promise<string | null>,
+  ): Promise<string> => {
+    const matches: RegExpExecArray[] = []
+    regex.lastIndex = 0
+    let m: RegExpExecArray | null
+    while ((m = regex.exec(input)) !== null) {
+      matches.push(m)
+    }
+    if (matches.length === 0) return input
+    let cursor = 0
+    let out = ''
+    for (const hit of matches) {
+      out += input.slice(cursor, hit.index)
+      const replacement = await replacer(hit)
+      out += replacement ?? hit[0]!
+      cursor = hit.index + hit[0]!.length
+    }
+    out += input.slice(cursor)
+    return out
+  }
+
+  // 1. Relative `<link rel="stylesheet" href="...">`
+  html = await replaceAsync(
+    html,
+    /<link\b([^>]*?)\brel\s*=\s*["']stylesheet["']([^>]*?)\/?>/gi,
+    async (m) => {
+      if (usedAssets >= maxAssets) return null
+      const attrs = `${m[1] ?? ''} ${m[2] ?? ''}`
+      const hrefMatch = /\bhref\s*=\s*["']([^"']+)["']/i.exec(attrs)
+      if (!hrefMatch) return null
+      const relPath = resolveRelativeWebAssetPath(entryHtmlPath, hrefMatch[1]!)
+      if (!relPath || !/\.css$/i.test(relPath)) return null
+      const css = await fetchAssetText(relPath).catch(() => null)
+      if (css === null) return null
+      if (usedBytes + css.length > maxTotalBytes) return null
+      usedAssets++
+      usedBytes += css.length
+      const safeCss = css.replace(/<\/style\b/gi, '<\\/style')
+      return `<style data-inlined-src="${relPath}">\n${safeCss}\n</style>`
+    },
+  )
+
+  // 2. Relative `<script ... src="..."></script>`
+  html = await replaceAsync(
+    html,
+    /<script\b([^>]*?)\bsrc\s*=\s*["']([^"']+)["']([^>]*?)>\s*<\/script>/gi,
+    async (m) => {
+      if (usedAssets >= maxAssets) return null
+      const beforeAttrs = m[1] ?? ''
+      const srcVal = m[2] ?? ''
+      const afterAttrs = m[3] ?? ''
+      const relPath = resolveRelativeWebAssetPath(entryHtmlPath, srcVal)
+      if (!relPath || !/\.(?:m?js)$/i.test(relPath)) return null
+      const js = await fetchAssetText(relPath).catch(() => null)
+      if (js === null) return null
+      if (usedBytes + js.length > maxTotalBytes) return null
+      usedAssets++
+      usedBytes += js.length
+      const isModule = /\btype\s*=\s*["']module["']/i.test(`${beforeAttrs} ${afterAttrs}`)
+      const safeJs = js.replace(/<\/script\b/gi, '<\\/script')
+      return `<script${isModule ? ' type="module"' : ''} data-inlined-src="${relPath}">\n${safeJs}\n</script>`
+    },
+  )
+
+  return html
+}
 
 /** Inject strict CSP meta into opaque `srcDoc` HTML while stripping any attacker-supplied `<meta http-equiv>` or `<base>` tags. */
 export function injectOpaqueWebviewCsp(rawHtml: string): string {
@@ -61,6 +219,8 @@ export interface WebviewBridgeRequest {
     | 'blob.readRange'
     | 'selection.changed'
     | 'chat.insertReference'
+    | 'chat.sendPrompt'
+    | 'ui.openViewer'
     | 'ui.navigate'
   payload?: Record<string, unknown>
 }
@@ -313,6 +473,53 @@ export function createWebviewBridgeController(deps: WebviewBridgeControllerDeps)
       return true
     }
 
+    if (raw.type === 'chat.sendPrompt') {
+      const text = typeof p['text'] === 'string' ? p['text'].trim() : ''
+      if (!text) {
+        reply(false, undefined, 'E_VALIDATION: prompt text is required')
+        return true
+      }
+      const targetBotTemplate = typeof p['targetBotTemplate'] === 'string' && p['targetBotTemplate'].trim()
+        ? p['targetBotTemplate'].trim().slice(0, 128)
+        : undefined
+      const res = requestChatSendPrompt(
+        {
+          pluginId: deps.pluginId,
+          trustTier: deps.trustTier,
+          text,
+          ...(targetBotTemplate ? { targetBotTemplate } : {}),
+          ...(deps.sessionId ? { sessionId: deps.sessionId } : {}),
+        },
+        { sessionPrivacy: deps.sessionPrivacy },
+      )
+      reply(res.ok, res.ok ? { sent: true } : undefined, res.blockedByPrivacy ? 'E_FORBIDDEN' : undefined)
+      return true
+    }
+
+    if (raw.type === 'ui.openViewer') {
+      const viewerId = typeof p['viewerId'] === 'string' ? p['viewerId'].trim().slice(0, 128) : ''
+      const resourceId = typeof p['resourceId'] === 'string' ? p['resourceId'].trim() : ''
+      if (!viewerId || !resourceId || resourceId.length > 512 || /[\x00-\x1f\x7f\\]/.test(resourceId) || resourceId.includes('..')) {
+        reply(false, undefined, 'E_VALIDATION: valid viewerId and resourceId are required')
+        return true
+      }
+      const locator = sanitizeLocator(p['locator'])
+      const res = emitViewerReveal(
+        {
+          pluginId: deps.pluginId,
+          trustTier: deps.trustTier,
+          viewerId,
+          resourceId,
+          ...(locator ? { locator } : {}),
+          ...(deps.sessionId ? { sessionId: deps.sessionId } : {}),
+          openSplit: true,
+        },
+        { sessionPrivacy: deps.sessionPrivacy },
+      )
+      reply(res.ok, res.ok ? { opened: true } : undefined, res.blockedByPrivacy ? 'E_FORBIDDEN' : undefined)
+      return true
+    }
+
     if (raw.type === 'pluginApi.request') {
       const method = String(p['method'] ?? 'GET').toUpperCase()
       const subPath = String(p['path'] ?? '').replace(/^\/+/, '')
@@ -344,6 +551,19 @@ export function createWebviewBridgeController(deps: WebviewBridgeControllerDeps)
         if (targetUrl.origin !== baseParsed.origin || !targetUrl.pathname.startsWith(expectedPrefix)) {
           reply(false, undefined, 'E_VALIDATION: pluginApi URL escaped plugin prefix')
           return true
+        }
+        // Append optional validated scalar query parameters cleanly via URLSearchParams
+        if (p['query'] && typeof p['query'] === 'object' && !Array.isArray(p['query'])) {
+          let count = 0
+          for (const [qk, qv] of Object.entries(p['query'] as Record<string, unknown>)) {
+            if (count >= 32) break
+            if (!qk || qk.length > 64 || /[\x00-\x1f\x7f]/.test(qk)) continue
+            if (qv === undefined || qv === null) continue
+            if (typeof qv === 'string' || typeof qv === 'number' || typeof qv === 'boolean') {
+              targetUrl.searchParams.set(qk, String(qv).slice(0, 512))
+              count++
+            }
+          }
         }
       } catch {
         reply(false, undefined, 'E_VALIDATION: invalid hub URL')

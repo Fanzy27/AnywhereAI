@@ -34,6 +34,7 @@ import {
   type BackendRuntimeKind,
   type BotNativeToolPolicy,
   type BuiltinPluginRegistration,
+  type CapabilityMethodHandler,
   type InstalledPluginRecord,
   type PluginBotTemplateContribution,
   type PluginDataState,
@@ -42,6 +43,7 @@ import {
   type PluginToolContribution,
   type PluginToolHandler,
   type PluginTrustTier,
+  type WidgetSummaryCard,
 } from './types.ts'
 
 interface InstalledPluginRow {
@@ -103,6 +105,32 @@ function rowToRecord(r: InstalledPluginRow, isBuiltin: boolean): InstalledPlugin
     dataState: r.data_state,
     manifest,
   }
+}
+
+/**
+ * Centralized helper for kernel subsystems that only hold a `Db` handle (no `PluginManager`)
+ * to check whether one or more plugins are active (defaulting to true when unbootstrapped).
+ */
+export async function queryActivePluginsMap(
+  db: Db,
+  pluginIds: readonly string[],
+  plugins?: PluginManager | undefined,
+): Promise<Map<string, boolean>> {
+  const result = new Map<string, boolean>()
+  if (plugins) {
+    for (const id of pluginIds) result.set(id, plugins.isActiveOrUnbootstrapped(id))
+    return result
+  }
+  const rows = (await db.query<{ plugin_id: string; enabled: boolean; data_state: string }>(
+    `SELECT plugin_id, enabled, data_state FROM installed_plugins WHERE plugin_id = ANY($1::text[])`,
+    [pluginIds],
+  ).catch(() => ({ rows: [] as Array<{ plugin_id: string; enabled: boolean; data_state: string }> }))).rows
+  const byId = new Map(rows.map((r) => [r.plugin_id, r]))
+  for (const id of pluginIds) {
+    const row = byId.get(id)
+    result.set(id, !row || (row.enabled === true && row.data_state === 'active'))
+  }
+  return result
 }
 
 export class PluginManager {
@@ -197,6 +225,88 @@ export class PluginManager {
     }
     for (const wp of reg.widgetProviders ?? []) {
       this.widgets.registerProvider(wp)
+    }
+  }
+
+  private registerSidecarDeclarativeProviders(rec: InstalledPluginRecord): void {
+    if (this.builtins.has(rec.pluginId) || rec.runtimeKind !== 'out-of-proc-sidecar') return
+    // Re-sync sidecar-provided capabilities -> CapabilityRegistry
+    this.capabilities.unregisterPlugin(rec.pluginId)
+    for (const cap of rec.manifest.capabilities?.provides ?? []) {
+      const handlers: Record<string, CapabilityMethodHandler> = {}
+      for (const method of cap.methods) {
+        handlers[method] = async (payload, verifiedCtx) => {
+          if (!this.sidecars) {
+            throw new ProtocolError('E_PLUGIN_HOST_OFFLINE', `sidecar host is unavailable for "${rec.pluginId}"`)
+          }
+          return this.sidecars.callMethod(rec.pluginId, 'capabilities/invoke', {
+            capabilityId: cap.id,
+            method,
+            payload,
+            _verifiedContext: {
+              callerActor: verifiedCtx.callerActor,
+              ...(verifiedCtx.sessionId ? { sessionId: verifiedCtx.sessionId } : {}),
+              ...(verifiedCtx.sessionPrivacy ? { sessionPrivacy: verifiedCtx.sessionPrivacy } : {}),
+              ...(verifiedCtx.humanDecisionId ? { humanDecisionId: verifiedCtx.humanDecisionId } : {}),
+              ...(verifiedCtx.taintLevel ? { taintLevel: verifiedCtx.taintLevel } : {}),
+            },
+          })
+        }
+      }
+      this.capabilities.register(rec.pluginId, cap, handlers)
+    }
+
+    // Re-sync sidecar-provided mobileWidgets -> WidgetSummaryService
+    this.widgets.unregisterPlugin(rec.pluginId)
+    for (const mw of rec.manifest.contributes?.ui?.mobileWidgets ?? []) {
+      const widgetId = mw.widgetId
+      const summaryMethod = mw.summaryMethod
+      this.widgets.registerProvider({
+        widgetId,
+        pluginId: rec.pluginId,
+        title: mw.title,
+        fetchCards: async ({ limit, includePrivate }) => {
+          if (!this.sidecars) return []
+          const raw = await this.sidecars.callMethod(rec.pluginId, 'widget.summary', {
+            widgetId,
+            summaryMethod,
+            limit,
+            includePrivate,
+          })
+          const list = Array.isArray(raw)
+            ? raw
+            : (raw && typeof raw === 'object' && Array.isArray((raw as { cards?: unknown }).cards)
+                ? ((raw as { cards: unknown[] }).cards)
+                : [])
+          const sanitized: WidgetSummaryCard[] = []
+          for (const item of list.slice(0, limit)) {
+            if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+            const c = item as Record<string, unknown>
+            const id = typeof c['id'] === 'string' && c['id'].trim() ? c['id'].trim().slice(0, 120) : ''
+            const title = typeof c['title'] === 'string' && c['title'].trim() ? c['title'].trim().slice(0, 200) : ''
+            if (!id || !title) continue
+            const rawLink = typeof c['deepLink'] === 'string' ? c['deepLink'].trim() : ''
+            const deepLink = rawLink.startsWith('#/') && !/[\x00-\x1f\x7f]/.test(rawLink) ? rawLink.slice(0, 300) : `#/p/${rec.slug}`
+            const sens = c['sensitivity'] === 'private' || c['sensitivity'] === 'sealed' ? c['sensitivity'] : 'public'
+            const rawBadge = c['badge'] && typeof c['badge'] === 'object' ? (c['badge'] as Record<string, unknown>) : null
+            const tone = rawBadge && (rawBadge['tone'] === 'info' || rawBadge['tone'] === 'warn' || rawBadge['tone'] === 'alert')
+              ? rawBadge['tone']
+              : 'neutral'
+            sanitized.push({
+              id,
+              title,
+              ...(typeof c['subtitle'] === 'string' && c['subtitle'].trim() ? { subtitle: c['subtitle'].trim().slice(0, 240) } : {}),
+              ...(rawBadge && typeof rawBadge['text'] === 'string' && rawBadge['text'].trim()
+                ? { badge: { text: rawBadge['text'].trim().slice(0, 48), tone } }
+                : {}),
+              ...(typeof c['timestamp'] === 'number' && Number.isFinite(c['timestamp']) ? { timestamp: c['timestamp'] } : {}),
+              sensitivity: sens,
+              deepLink,
+            })
+          }
+          return sanitized
+        },
+      })
     }
   }
 
@@ -302,6 +412,9 @@ export class PluginManager {
         for (const tool of rec.manifest.contributes?.tools ?? []) {
           if (tool.officialAlias) this.officialToolOwners.set(tool.officialAlias, id)
         }
+      }
+      if (rec.installed) {
+        this.registerSidecarDeclarativeProviders(rec)
       }
     }
 
@@ -524,6 +637,8 @@ export class PluginManager {
       for (const cap of builtinReg.manifest.capabilities?.provides ?? []) {
         this.capabilities.register(rec.pluginId, cap, builtinReg.capabilityHandlers?.[cap.id] ?? {})
       }
+    } else {
+      this.registerSidecarDeclarativeProviders(rec)
     }
 
     if (rec.enabled) {
@@ -555,6 +670,7 @@ export class PluginManager {
   }
 
   private emitLifecycle(ev: { pluginId: string; action: 'installed' | 'enabled' | 'disabled' | 'uninstalled' }): void {
+    this.sidecars?.broadcastCapabilitiesUpdated(this.capabilities.listActive().map((c) => c.capabilityId))
     for (const fn of [...this.lifecycleListeners]) {
       try { fn(ev) } catch { /* listener failure must not break plugin lifecycle */ }
     }
@@ -718,6 +834,10 @@ export class PluginManager {
     const rec = rowToRecord(row, this.builtins.has(pluginId))
     this.records.set(pluginId, rec)
     await builtinReg?.onAfterEnable?.()
+    if (!builtinReg && rec.runtimeKind === 'out-of-proc-sidecar') {
+      this.registerSidecarDeclarativeProviders(rec)
+      await this.sidecars?.notifyLifecycle(pluginId, 'enable').catch(() => undefined)
+    }
     this.emitLifecycle({ pluginId, action: 'enabled' })
     await this.outbox?.drainMatchingConsumers('plugin.enabled').catch(() => undefined)
     return rec
@@ -897,6 +1017,7 @@ export class PluginManager {
     this.records.set(pluginId, rec)
     await builtinReg?.onAfterDisable?.()
     if (rec.runtimeKind === 'out-of-proc-sidecar') {
+      await this.sidecars?.notifyLifecycle(pluginId, 'disable').catch(() => undefined)
       await this.sidecars?.stop(pluginId).catch(() => undefined)
     }
     this.emitLifecycle({ pluginId, action: 'disabled' })
@@ -997,6 +1118,8 @@ export class PluginManager {
           if (k.startsWith(prefix)) this.toolHandlers.delete(k)
         }
         this.webAssetsDirs.delete(pluginId)
+        this.capabilities.unregisterPlugin(pluginId)
+        this.widgets.unregisterPlugin(pluginId)
       }
     }
     this.emitLifecycle({ pluginId, action: 'uninstalled' })
@@ -1129,6 +1252,9 @@ export class PluginManager {
     this.records.set(pluginId, rec)
     if (!opts.skipHook) {
       await this.builtins.get(pluginId)?.onConfigUpdated?.(rec.config, patch)
+      if (!this.builtins.has(pluginId) && rec.runtimeKind === 'out-of-proc-sidecar' && rec.enabled) {
+        await this.sidecars?.notifyConfigUpdated(pluginId, rec.config, patch).catch(() => undefined)
+      }
     }
     this.emitLifecycle({ pluginId, action: 'installed' })
     return rec

@@ -71,6 +71,17 @@ function makeMinimalValidStage(arch: 'x64' | 'arm64') {
   makePkg(nm, '@deepseek-ai/node-addon-system')
   makePkg(nm, 'sharp')
   makePkg(nm, '@vscode/ripgrep')
+
+  for (const [pluginDir, pluginId] of [
+    ['community-orca-git', 'community.orca-git'],
+    ['community-literature', 'community.literature'],
+  ] as const) {
+    const pRoot = join(stage, 'plugins', pluginDir)
+    mkdirSync(join(pRoot, 'web-dist'), { recursive: true })
+    writeFileSync(join(pRoot, 'manifest.json'), JSON.stringify({ id: pluginId, version: '1.0.0' }))
+    writeFileSync(join(pRoot, 'sidecar.mjs'), 'export default {}\n')
+    writeFileSync(join(pRoot, 'web-dist', 'index.html'), '<!doctype html><title>plugin</title>\n')
+  }
   return stage
 }
 

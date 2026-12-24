@@ -26,6 +26,11 @@ export const WORKSPACE_PACKAGES = Object.freeze([
   ["agents", "agents"],
 ]);
 
+export const FEATURED_PLUGIN_DIRS = Object.freeze([
+  "community-orca-git",
+  "community-literature",
+]);
+
 const PRUNABLE_SUBDIRS = new Set([
   "__tests__",
   "tests",
@@ -79,6 +84,43 @@ export function copyRuntimePackages(platformDir, runtimeRoot) {
   rmSync(join(runtimeRoot, "skills"), { recursive: true, force: true });
   if (existsSync(join(platformDir, "skills"))) {
     cpSync(join(platformDir, "skills"), join(runtimeRoot, "skills"), { recursive: true });
+  }
+  rmSync(join(runtimeRoot, "plugins"), { recursive: true, force: true });
+  const assertNoSymlinksInDir = (dir) => {
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, ent.name);
+      if (ent.isSymbolicLink()) {
+        throw new Error(`Refusing to stage symlink inside featured plugin: ${full}`);
+      }
+      if (ent.isDirectory()) assertNoSymlinksInDir(full);
+    }
+  };
+  for (const name of FEATURED_PLUGIN_DIRS) {
+    const srcPlugin = join(platformDir, "plugins", name);
+    if (!existsSync(srcPlugin) || lstatSync(srcPlugin).isSymbolicLink()) {
+      throw new Error(`Missing or symlinked flagship plugin directory: plugins/${name}`);
+    }
+    const destPlugin = join(runtimeRoot, "plugins", name);
+    mkdirSync(destPlugin, { recursive: true });
+    for (const entry of ["manifest.json", "sidecar.mjs", "web-dist"]) {
+      const srcEntry = join(srcPlugin, entry);
+      if (!existsSync(srcEntry)) {
+        throw new Error(`Missing required flagship plugin asset: plugins/${name}/${entry}`);
+      }
+      const st = lstatSync(srcEntry);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refusing to stage symlinked flagship plugin asset: plugins/${name}/${entry}`);
+      }
+      if (entry === "web-dist") {
+        if (!st.isDirectory()) {
+          throw new Error(`Flagship plugin asset plugins/${name}/web-dist must be a directory`);
+        }
+        assertNoSymlinksInDir(srcEntry);
+      } else if (!st.isFile() || st.size === 0) {
+        throw new Error(`Flagship plugin asset plugins/${name}/${entry} must be a non-empty regular file`);
+      }
+      cpSync(srcEntry, join(destPlugin, entry), { recursive: true });
+    }
   }
 }
 

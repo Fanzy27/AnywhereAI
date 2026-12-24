@@ -229,9 +229,10 @@ test("web-hot-updater: review hardening — pre-extract symlink/hardlink & gzip-
   const buildMod = await import(pathToFileURL(path.join(REPO_ROOT, "ops", "build-web-bundle.mjs")).href);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aa-web-hot-sec-"));
   try {
-    // 1. H2: Default buildWebBundle without explicit minNativeVersion respects the same-minor floor (>= 0.2.0 on 0.2.x line)
+    // 1. H2 + P2-6: Default buildWebBundle respects same-minor floor (>= 0.2.0 for stable 0.2.x; >= 0.2.0-0 for 0.2.0-* prereleases)
     assert.equal(buildMod.computeDefaultMinNativeVersion("0.1.3"), "0.1.0");
-    assert.equal(buildMod.computeDefaultMinNativeVersion("0.2.0-dev.1"), "0.2.0");
+    assert.equal(buildMod.computeDefaultMinNativeVersion("0.2.0-dev.1"), "0.2.0-0");
+    assert.equal(buildMod.computeDefaultMinNativeVersion("0.2.1"), "0.2.0");
     const webSrc = path.join(tmp, "web-src");
     fs.mkdirSync(webSrc, { recursive: true });
     fs.writeFileSync(path.join(webSrc, "index.html"), "<html>0.2.1</html>");
@@ -240,6 +241,26 @@ test("web-hot-updater: review hardening — pre-extract symlink/hardlink & gzip-
       defaultBuilt.meta.minNativeVersion,
       "0.2.0",
       `expected minNativeVersion === 0.2.0 for 0.2.x hot-update bundle, got ${defaultBuilt.meta.minNativeVersion}`,
+    );
+    const preBuilt = buildMod.buildWebBundle({ webDir: webSrc, outDir: path.join(tmp, "out-pre"), version: "0.2.0-dev.3" });
+    assert.equal(
+      preBuilt.meta.minNativeVersion,
+      "0.2.0-0",
+      `expected minNativeVersion === 0.2.0-0 for 0.2.0-dev.* prerelease hot-update bundle so 0.2.0-dev.2 shells stay eligible while 0.1.x is blocked, got ${preBuilt.meta.minNativeVersion}`,
+    );
+    assert.equal(
+      hotMod.evaluateWebBundleCandidate(
+        { webVersion: "0.2.0-dev.3", minNativeVersion: preBuilt.meta.minNativeVersion, url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.2.0-dev.3/anywhereai-web-bundle.tar.gz", sha256: "a".repeat(64) },
+        { nativeVersion: "0.2.0-dev.2", activeWebVersion: "0.2.0-dev.2", allowPrerelease: true },
+      ).available,
+      true,
+    );
+    assert.equal(
+      hotMod.evaluateWebBundleCandidate(
+        { webVersion: "0.2.0-dev.3", minNativeVersion: preBuilt.meta.minNativeVersion, url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.2.0-dev.3/anywhereai-web-bundle.tar.gz", sha256: "a".repeat(64) },
+        { nativeVersion: "0.1.10", activeWebVersion: "0.1.10", allowPrerelease: true },
+      ).reason,
+      "native_too_old",
     );
 
     // 2. H4: Pre-extraction validateTarEntries MUST reject symlink ('2') and hardlink ('1') tar entries BEFORE extraction
@@ -536,7 +557,130 @@ test("web-hot-updater: strict prerelease channel gate & AA_WEB_BUNDLE_PUBLIC_KEY
     const stagedPre = await hotPre.downloadAndApply(null, { deferReload: true });
     assert.equal(stagedPre.phase, "staged", JSON.stringify(stagedPre.error));
     assert.equal(stagedPre.stagedVersion, "0.2.0-dev.1");
+
+    // 3. Dynamic setUpdateChannel("stable") discards staged prerelease bundle & blocks prereleases immediately
+    const afterSwitchStable = hotPre.setUpdateChannel("stable", { silent: true });
+    assert.equal(afterSwitchStable.phase, "idle");
+    assert.equal(afterSwitchStable.stagedVersion, null);
+    const reEvalPre = hotPre.evaluateManifest({
+      url: `http://127.0.0.1:${port}/pre.tar.gz`,
+      sha256: builtPre.sha256,
+      size: builtPre.size,
+      webVersion: "0.2.0-dev.1",
+      minNativeVersion: "0.1.2",
+    });
+    assert.equal(reEvalPre.available, false);
+    assert.equal(reEvalPre.unavailableReason, "prerelease_blocked");
     hotPre.dispose();
+
+    // 4. Cold boot after native rollback (0.2.0-dev.1 -> 0.1.10) prunes persisted bundle whose minNativeVersion > 0.1.10
+    const udRollback = path.join(tmp, "ud-hot-rollback-prune");
+    const fakeBundleDir = path.join(udRollback, "web-bundles", "bundle-0.2.0-dev.2");
+    fs.mkdirSync(fakeBundleDir, { recursive: true });
+    fs.writeFileSync(path.join(fakeBundleDir, "index.html"), "<html>beta</html>");
+    fs.writeFileSync(
+      path.join(udRollback, "web-bundles", "state.json"),
+      JSON.stringify({
+        activeVersion: "0.2.0-dev.2",
+        activeDir: fakeBundleDir,
+        minNativeVersion: "0.2.0",
+        pendingConfirm: false,
+        bootFailures: 0,
+        nativeVersion: "0.2.0-dev.1",
+        appliedAt: Date.now(),
+      }),
+    );
+    const hotAfterNativeRollback = hotMod.createWebHotUpdater({
+      userDataDir: udRollback,
+      builtinWebDir: builtinWeb,
+      nativeVersion: "0.1.10",
+      env: {},
+    });
+    assert.equal(hotAfterNativeRollback.getState().usingHotBundle, false);
+    assert.equal(hotAfterNativeRollback.getState().activeWebVersion, "0.1.10");
+    assert.equal(hotAfterNativeRollback.getActiveWebDir(), path.resolve(builtinWeb));
+    assert.equal(fs.existsSync(fakeBundleDir), false, "incompatible beta hot bundle should be pruned on rollback boot");
+    hotAfterNativeRollback.dispose();
+
+    // 5. P0-3 + P2-2 + P1-2: Cold boot WITH updateChannel='beta' preserves installed Beta hot-bundle;
+    //    legacy state.json without minNativeVersion falls back to web-bundle-manifest.json;
+    //    live setUpdateChannel('stable', { silent: false }) reloads window & reverts cleanly!
+    const udBetaHotBoot = path.join(tmp, "ud-beta-hot-boot");
+    const betaHotDir = path.join(udBetaHotBoot, "web-bundles", "bundle-0.2.0-dev.3");
+    fs.mkdirSync(betaHotDir, { recursive: true });
+    fs.writeFileSync(path.join(betaHotDir, "index.html"), "<html>beta-dev-3</html>");
+    fs.writeFileSync(
+      path.join(betaHotDir, "web-bundle-manifest.json"),
+      JSON.stringify({ schemaVersion: 1, webVersion: "0.2.0-dev.3", minNativeVersion: "0.2.0-0", entry: "index.html", files: {} }),
+    );
+    fs.writeFileSync(
+      path.join(udBetaHotBoot, "web-bundles", "state.json"),
+      JSON.stringify({
+        activeVersion: "0.2.0-dev.3",
+        activeDir: betaHotDir,
+        pendingConfirm: false,
+        bootFailures: 0,
+        nativeVersion: "0.2.0-dev.2",
+        appliedAt: Date.now(),
+      }),
+    );
+    let reloadCount = 0;
+    const hotBetaBoot = hotMod.createWebHotUpdater({
+      userDataDir: udBetaHotBoot,
+      builtinWebDir: builtinWeb,
+      nativeVersion: "0.2.0-dev.2",
+      updateChannel: "beta",
+      onReloadWindow: () => { reloadCount += 1; },
+      env: {},
+    });
+    assert.equal(hotBetaBoot.getState().usingHotBundle, true, "Beta hot-bundle must survive cold boot when channel is beta");
+    assert.equal(hotBetaBoot.getState().activeWebVersion, "0.2.0-dev.3");
+    // Live switch back to stable triggers window reload & reverts to built-in UI
+    hotBetaBoot.setUpdateChannel("stable", { silent: false });
+    assert.equal(hotBetaBoot.getState().usingHotBundle, false);
+    assert.equal(reloadCount, 1, "switching live from active Beta hot-bundle to stable must reload window");
+    hotBetaBoot.dispose();
+
+    // 6. P2-6: buildWebBundle computes 0.2.0-0 floor for prerelease 0.2.0-dev.3 so 0.2.0-dev.2 shells qualify while 0.1.10 is rejected
+    assert.equal(buildMod.computeDefaultMinNativeVersion("0.2.0-dev.3"), "0.2.0-0");
+    assert.equal(buildMod.computeDefaultMinNativeVersion("0.2.0"), "0.2.0");
+    const evDev2 = hotMod.evaluateWebBundleCandidate(
+      { url: `http://127.0.0.1:${port}/pre.tar.gz`, sha256: builtPre.sha256, size: builtPre.size, webVersion: "0.2.0-dev.3", minNativeVersion: "0.2.0-0" },
+      { nativeVersion: "0.2.0-dev.2", activeWebVersion: "0.2.0-dev.2", allowLoopbackHttp: true, allowCustomFeedHost: true, allowPrerelease: true },
+    );
+    assert.equal(evDev2.available, true, "0.2.0-dev.2 shell should accept 0.2.0-dev.3 hot-bundle");
+    const evOld0110 = hotMod.evaluateWebBundleCandidate(
+      { url: `http://127.0.0.1:${port}/pre.tar.gz`, sha256: builtPre.sha256, size: builtPre.size, webVersion: "0.2.0-dev.3", minNativeVersion: "0.2.0-0" },
+      { nativeVersion: "0.1.10", activeWebVersion: "0.1.10", allowLoopbackHttp: true, allowCustomFeedHost: true, allowPrerelease: true },
+    );
+    assert.equal(evOld0110.available, false);
+    assert.equal(evOld0110.reason, "native_too_old");
+
+    // 7. P1-5: Aborting an in-flight hot-bundle download via setUpdateChannel('stable') leaves phase='idle'
+    const hotAbort = hotMod.createWebHotUpdater({
+      userDataDir: path.join(tmp, "ud-hot-abort-ch"),
+      builtinWebDir: builtinWeb,
+      nativeVersion: "0.1.9",
+      updateChannel: "beta",
+      env: { AA_UPDATE_FEED_URL: `http://127.0.0.1:${port}/update-manifest.json` },
+      fetchImpl: (_url, init) => new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      }),
+    });
+    hotAbort.evaluateManifest({
+      url: `http://127.0.0.1:${port}/pre.tar.gz`,
+      sha256: builtPre.sha256,
+      size: builtPre.size,
+      webVersion: "0.2.0-dev.1",
+      minNativeVersion: "0.1.2",
+    });
+    const dlProm = hotAbort.downloadAndApply(null, { deferReload: true });
+    await new Promise((r) => setTimeout(r, 15));
+    hotAbort.setUpdateChannel("stable", { silent: true });
+    await dlProm;
+    assert.equal(hotAbort.getState().phase, "idle", "aborting hot download via channel switch must settle in idle, not available with null bundle");
+    assert.equal(hotAbort.getState().available, false);
+    hotAbort.dispose();
   } finally {
     srv.close();
     fs.rmSync(tmp, { recursive: true, force: true });

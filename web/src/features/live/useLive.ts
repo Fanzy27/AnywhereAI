@@ -20,6 +20,7 @@ import type { DeliverResult, MessageMentionRef, SessionEvent, SessionMeta, Sessi
 import type { InputAttachment } from '../../../../packages/protocol/src/deliver.ts'
 import type { ConnState } from '../../lib/api/stream'
 import { clientStream, type ClientStreamState } from '../../lib/api/clientStream'
+import { reconnectAll } from './reconnect'
 import { onNativeAppState } from '../../lib/native'
 import { ensureOpeningBlock, ensureSnapshot, hydrateFromCache, revealOlder, storeEnsure, storeGet, storeOptimisticQueue, storeSetMeta, storeSetQueue, storeView, subscribeSession } from './sessionStore'
 import { usePluginEnabled } from '../../kernel/uiRegistry'
@@ -32,7 +33,7 @@ function useInterval(fn: () => void, ms: number, on: boolean) {
     if (!on) return
     const id = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) return
+      if (typeof navigator !== 'undefined' && navigator.onLine === false && clientStream().state !== 'live') return
       ref.current()
     }, ms)
     return () => window.clearInterval(id)
@@ -105,8 +106,8 @@ function useLiveList<R, T>(
   useSharedFeed(on ? `list:${cacheKey}` : null, c.refresh, (refreshShared) => {
     const pollId = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) return
       const live = clientStream().state === 'live'
+      if (typeof navigator !== 'undefined' && navigator.onLine === false && !live) return
       void refreshShared({ coalesceMs: live ? REFRESH_LIVE_MS - 5_000 : REFRESH_DEGRADED_MS - 3_000 })
     }, REFRESH_DEGRADED_MS)
     const c = { refresh: refreshShared }
@@ -640,7 +641,7 @@ export interface LiveSession {
   stop: (dropQueue?: boolean, stopBackgroundTasks?: boolean) => Promise<void>
   stopTask: (taskId: string) => Promise<{ stopped: boolean }>
   archive: () => Promise<void>
-  retry: () => void
+  retry: () => Promise<unknown>
   /** Pending requests the snapshot reported (minus those resolved by later events): for clients that joined after the request was raised. */
   pending: PendingRequestSummary[]
   /** Older history is loaded in chunks on demand: true while more can still be revealed. */
@@ -858,9 +859,8 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
   }, [hk, id, pendingOpen, view?.meta?.state])
 
   const retry = useCallback(() => {
-    clientStream().kick()
-    if (hk && id) void ensureSnapshot(hk, id, { history: false }).catch(() => { /* badge keeps showing the state */ })
-  }, [hk, id])
+    return reconnectAll({ reason: 'manual', ...(id ? { sessionId: id } : {}) }).catch(() => undefined)
+  }, [id])
 
   const send = useCallback(async (text: string, when: 'now' | 'after_turn' | 'when_idle' | 'interrupt' = 'now', attachments?: InputAttachment[], providedInputId?: string, opts?: LiveSendOptions) => {
     if (!id) throw new ApiError('E_SESSION_NOT_FOUND', 'no session')

@@ -7,6 +7,7 @@ import { useHub } from '../../lib/api'
 import { useStore } from '../../lib/store'
 import { relTime } from '../../lib/format'
 import { copyText } from '../../lib/clipboard'
+import { nativePlatform } from '../../lib/native'
 import {
   buildAgentDiagnosticReport,
   clearClientErrors,
@@ -28,11 +29,23 @@ import {
   retryOrForceAutoServerUpgrade,
   rollbackWebHotUpdate,
   setAutoDownloadUpdates,
+  setUpdateChannel,
   setUpdateMirrorPrefix,
   useAppUpdate,
 } from '../../features/update/useAppUpdate'
 import { ServerUpgradeModal } from '../../features/update/ServerUpgradeModal'
-import { DEFAULT_SERVER_UPGRADE_CMD, deriveCombinedUpdateStatus, formatBytes, formatSpeed } from '../../features/update/updateModel'
+import '../../features/update/top-bar-update.css'
+import {
+  DEFAULT_SERVER_UPGRADE_CMD,
+  deriveCombinedUpdateStatus,
+  formatBytes,
+  formatSpeed,
+  isPrereleaseVersion,
+  isUpdateManualFallbackErrorCode,
+  normalizeUpdateChannel,
+  resolveManualExternalTarget,
+  type UpdateChannel,
+} from '../../features/update/updateModel'
 
 export function About() {
   const t = useT()
@@ -50,10 +63,16 @@ export function About() {
   const [togglingVerbose, setTogglingVerbose] = useState(false)
   const [serverModalOpen, setServerModalOpen] = useState(false)
   const [actionBusy, setActionBusy] = useState(false)
+  const [switchingChannel, setSwitchingChannel] = useState(false)
+  const [confirmRollbackOpen, setConfirmRollbackOpen] = useState(false)
 
   useEffect(() => {
     setMirrorInput(state.mirrorPrefix || '')
   }, [state.mirrorPrefix])
+
+  useEffect(() => {
+    setConfirmRollbackOpen(false)
+  }, [state.updateChannel, state.latestVersion, state.isDowngrade])
 
   useEffect(() => {
     setClientErrorCount(getRecentClientErrors().length)
@@ -140,14 +159,37 @@ export function About() {
   const badgeTargetVersion = nativeHasNewer
     ? state.latestVersion
     : (preferHotPath ? (webHot?.stagedVersion ?? webHot?.availableVersion ?? null) : null)
-  const runUnifiedFromAbout = async (opts?: { includeServer?: boolean; force?: boolean }) => {
+  const runUnifiedFromAbout = async (opts?: { includeServer?: boolean; force?: boolean; allowDowngrade?: boolean }) => {
     if (actionBusy) return
     setActionBusy(true)
     try {
       const res = await restartAndUpgradeUnified(opts)
-      if (res.needsSshModal) setServerModalOpen(true)
+      if (res.needsSshModal) {
+        setServerModalOpen(true)
+      } else if (res.needsForce && serverAuto.phase !== 'needs_force') {
+        toast(t('update.handoff.activeTasksWarn', { n: Math.max(1, res.activeSessionsCount || 1) }), { tone: 'danger' })
+      }
     } finally {
       setActionBusy(false)
+    }
+  }
+  const activeChannel: UpdateChannel = normalizeUpdateChannel(state.updateChannel)
+  const runningPrerelease = isPrereleaseVersion(state.currentVersion)
+  const channelSwitchBusy = switchingChannel || checking || downloading || verifying || installing || hotBusy
+  const handleSelectChannel = async (next: UpdateChannel) => {
+    if (channelSwitchBusy || next === activeChannel) return
+    setSwitchingChannel(true)
+    setConfirmRollbackOpen(false)
+    try {
+      const res = await setUpdateChannel(next, { checkNow: true })
+      if (res.ok) {
+        toast(t(next === 'beta' ? 'update.channel.switchedBeta' : 'update.channel.switchedStable'), { tone: 'ok' })
+      } else if (res.error) {
+        const key = `update.err.${res.error.code}`
+        toast(t(key) === key ? t('update.err.generic') : t(key), { tone: 'danger' })
+      }
+    } finally {
+      setSwitchingChannel(false)
     }
   }
   const onCopyServerCmd = async () => {
@@ -165,9 +207,13 @@ export function About() {
     : state.installKind === 'apk'
       ? t('update.action.installApk')
       : t('update.action.restartNow')
+  const manualExternal = resolveManualExternalTarget(state, nativePlatform())
+  const isManualFallbackError = state.phase === 'error' && isUpdateManualFallbackErrorCode(state.error?.code)
   const showClientOnlyButton = Boolean(
     !serverOnlyUpdate
     && !isWebServerSelfUpgrade
+    && !isManualFallbackError
+    && !(state.phase === 'error' && state.error?.code === 'E_UPDATE_CHECK_FAILED')
     && serverLinkedNeeded
     && (clientReady || state.canInstallInApp || preferHotPath)
     && !downloading
@@ -279,6 +325,12 @@ export function About() {
           <dd className="num">
             <code>v{state.currentVersion}</code>
             {' '}
+            {runningPrerelease && (
+              <>
+                <Pill tone="warn">{t('update.channel.betaBadge')}</Pill>
+                {' '}
+              </>
+            )}
             {webHot?.usingHotBundle && (
               <>
                 <Pill tone="accent">{t('update.hot.activeBadge', { version: webHot.activeWebVersion })}</Pill>
@@ -287,7 +339,7 @@ export function About() {
             )}
             {clientUpdateAvailable && badgeTargetVersion
               ? <Pill tone={downloaded ? 'ok' : 'accent'}>{t('update.availableHint', { version: badgeTargetVersion })}</Pill>
-              : (state.phase === 'up-to-date' || webOnlySatisfied) && !clientUpdateAvailable && !hotAvailable && !hotStaged
+              : (state.phase === 'up-to-date' || webOnlySatisfied) && !clientUpdateAvailable && !hotAvailable && !hotStaged && !state.isDowngrade
                 ? <Pill tone="ok">{t('update.devices.upToDate')}</Pill>
                 : null}
           </dd>
@@ -307,7 +359,7 @@ export function About() {
               <h3 style={{ margin: 0 }}>{t('update.sectionTitle')}</h3>
             </div>
             <span className="settings-hint">
-              {t(state.canInstallInApp ? 'update.channel.inApp' : 'update.channel.remind')}
+              {t(state.canInstallInApp || downloaded ? 'update.channel.inApp' : 'update.channel.remind')}
             </span>
           </div>
           <div className="row gap-2 wrap">
@@ -338,7 +390,7 @@ export function About() {
                 {t('update.action.grantInstallPerm')}
               </Button>
             )}
-            {downloaded && !(state.installKind === 'apk' && state.needsInstallPermission) && (
+            {downloaded && !(state.installKind === 'apk' && state.needsInstallPermission) && !state.isDowngrade && (
               <Button
                 size="sm"
                 variant="primary"
@@ -364,14 +416,14 @@ export function About() {
                   : t('update.action.reloadNow')}
               </Button>
             )}
-            {!downloaded && !preferHotPath && state.canInstallInApp && !hotBusy && (state.phase === 'available' || state.phase === 'error') && (
+            {!downloaded && !preferHotPath && !state.isDowngrade && state.canInstallInApp && !isManualFallbackError && !hotBusy && (state.phase === 'available' || state.phase === 'error') && (
               <Button
                 size="sm"
                 variant="primary"
                 icon={state.phase === 'error' ? RefreshCw : Download}
                 disabled={actionBusy}
                 onClick={() => {
-                  if (state.phase === 'error' && state.error?.code === 'E_UPDATE_CHECK_FAILED') {
+                  if (state.phase === 'error' && (state.error?.code === 'E_UPDATE_CHECK_FAILED' || state.error?.code === 'E_UPDATE_NO_RELEASE')) {
                     void checkForUpdates({ silent: false })
                     return
                   }
@@ -397,9 +449,14 @@ export function About() {
                 {t('update.action.copyServerCmd')}
               </Button>
             )}
-            {!state.canInstallInApp && clientUpdateAvailable && !preferHotPath && !isWebServerSelfUpgrade && (
-              <Button size="sm" variant="primary" icon={ExternalLink} onClick={() => openUpdateDownload(false)}>
-                {t('update.action.openDownload')}
+            {!downloaded && ((!state.canInstallInApp && clientUpdateAvailable) || isManualFallbackError) && !preferHotPath && !isWebServerSelfUpgrade && (
+              <Button size="sm" variant="primary" icon={ExternalLink} onClick={() => openUpdateDownload(manualExternal.preferReleasePage)}>
+                {t(manualExternal.actionLabelKey)}
+              </Button>
+            )}
+            {!downloaded && isManualFallbackError && !preferHotPath && clientUpdateAvailable && state.canInstallInApp && state.error?.code !== 'E_UPDATE_INAPP_UNSUPPORTED' && !hotBusy && (
+              <Button size="sm" variant="secondary" icon={RefreshCw} disabled={actionBusy} onClick={() => void runUnifiedFromAbout({ includeServer: true })}>
+                {t('update.action.retry')}
               </Button>
             )}
             {showClientOnlyButton && (
@@ -419,6 +476,154 @@ export function About() {
             )}
           </div>
         </div>
+
+        {/* Dual Update Channel Selector (Stable default vs opt-in Beta) */}
+        <div className="aa-upd-channel-block" data-testid="about-update-channel">
+          <div className="aa-upd-channel-head">
+            <span className="aa-upd-channel-label">{t('update.channel.label')}</span>
+            <span className="settings-hint">{t('update.channel.defaultNote')}</span>
+          </div>
+          <div className="aa-upd-channel-grid" role="radiogroup" aria-label={t('update.channel.label')}>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={activeChannel === 'stable'}
+              disabled={channelSwitchBusy}
+              data-testid="about-channel-stable"
+              className={`aa-upd-channel-opt${activeChannel === 'stable' ? ' is-active' : ''}`}
+              onClick={() => void handleSelectChannel('stable')}
+            >
+              <span className="aa-upd-channel-opt-title">
+                <span>{t('update.channel.stableTitle')}</span>
+                {activeChannel === 'stable' && <Pill tone="accent">{t('update.channel.activeBadge')}</Pill>}
+              </span>
+              <span className="aa-upd-channel-opt-desc">{t('update.channel.stableDesc')}</span>
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={activeChannel === 'beta'}
+              disabled={channelSwitchBusy}
+              data-testid="about-channel-beta"
+              className={`aa-upd-channel-opt${activeChannel === 'beta' ? ' is-active' : ''}`}
+              onClick={() => void handleSelectChannel('beta')}
+            >
+              <span className="aa-upd-channel-opt-title">
+                <span>{t('update.channel.betaTitle')}</span>
+                {activeChannel === 'beta' && <Pill tone="warn">{t('update.channel.activeBadge')}</Pill>}
+              </span>
+              <span className="aa-upd-channel-opt-desc">{t('update.channel.betaDesc')}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Beta update hint when a prerelease version is ready/available */}
+        {activeChannel === 'beta' && clientUpdateAvailable && state.latestIsPrerelease && state.latestVersion && !downloading && !verifying && !installing && (
+          <div className="aa-upd-callout" style={{ marginTop: 10 }} data-testid="about-beta-available-hint">
+            <Sparkles size={15} className="aa-upd-callout-ic" aria-hidden />
+            <span>{t('update.channel.betaAvailableHint', { version: state.latestVersion })}</span>
+          </div>
+        )}
+
+        {/* Controlled cross-channel switch from Beta back to lower-version Stable */}
+        {activeChannel === 'stable' && state.isDowngrade && state.latestVersion && !downloading && !verifying && !installing && (
+          <div className="aa-upd-callout is-warn" style={{ marginTop: 10 }} data-testid="about-stable-rollback-card">
+            <AlertTriangle size={15} className="aa-upd-callout-ic" aria-hidden />
+            <div className="stack gap-2" style={{ flex: 1, minWidth: 0 }}>
+              <strong style={{ fontSize: 'var(--fs-ui)' }}>
+                {t('update.channel.rollbackTitle', { version: state.latestVersion })}
+              </strong>
+              <span>
+                {downloaded
+                  ? t('update.channel.rollbackReadyDesc', { version: state.latestVersion })
+                  : state.inAppUnavailableReason === 'android_downgrade'
+                    ? t('update.channel.rollbackAndroidHint', { current: state.currentVersion, version: state.latestVersion })
+                    : t('update.channel.rollbackDesc', { current: state.currentVersion, version: state.latestVersion })}
+              </span>
+              {downloaded ? (
+                <div className="aa-upd-inline-actions">
+                  {state.installKind === 'apk' && state.needsInstallPermission ? (
+                    <Button size="sm" variant="primary" icon={ExternalLink} onClick={() => void openAndroidInstallPermission()}>
+                      {t('update.action.grantInstallPerm')}
+                    </Button>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      icon={RotateCcw}
+                      disabled={actionBusy}
+                      data-testid="about-stable-rollback-restart-btn"
+                      onClick={() => void runUnifiedFromAbout({ includeServer: false, allowDowngrade: true })}
+                    >
+                      {state.installKind === 'installer'
+                        ? t('update.channel.rollbackLaunchInstallerBtn')
+                        : state.installKind === 'apk'
+                          ? t('update.channel.rollbackInstallApkBtn')
+                          : t('update.channel.rollbackRestartBtn')}
+                    </Button>
+                  )}
+                </div>
+              ) : !confirmRollbackOpen ? (
+                <div className="aa-upd-inline-actions">
+                  {state.canInstallInApp ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      icon={RotateCcw}
+                      disabled={actionBusy}
+                      data-testid="about-stable-rollback-btn"
+                      onClick={() => setConfirmRollbackOpen(true)}
+                    >
+                      {t('update.channel.rollbackAction', { version: state.latestVersion })}
+                    </Button>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      icon={ExternalLink}
+                      data-testid="about-stable-rollback-manual-btn"
+                      onClick={() => openUpdateDownload(manualExternal.preferReleasePage)}
+                    >
+                      {t('update.channel.rollbackManualAction', { version: state.latestVersion })}
+                    </Button>
+                  )}
+                </div>
+              ) : (
+                <div className="stack gap-2" data-testid="about-stable-rollback-confirm">
+                  <span>
+                    {t('update.channel.rollbackConfirmPrompt', {
+                      current: state.currentVersion,
+                      version: state.latestVersion,
+                    })}
+                  </span>
+                  <div className="aa-upd-inline-actions">
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      icon={Download}
+                      disabled={actionBusy}
+                      data-testid="about-stable-rollback-confirm-btn"
+                      onClick={() => {
+                        setConfirmRollbackOpen(false)
+                        void runUnifiedFromAbout({ includeServer: false, allowDowngrade: true })
+                      }}
+                    >
+                      {t('update.channel.rollbackConfirmBtn')}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={actionBusy}
+                      onClick={() => setConfirmRollbackOpen(false)}
+                    >
+                      {t('update.channel.rollbackCancelBtn')}
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
 
         {(downloading || verifying || installing) && (
           <div className="aa-upd-progress-card" style={{ marginTop: 10 }}>
@@ -485,10 +690,16 @@ export function About() {
           </div>
         )}
 
-        {state.phase === 'up-to-date' && !clientUpdateAvailable && !serverOutdated && !serverBusy && (
+        {state.phase === 'up-to-date' && !clientUpdateAvailable && !serverOutdated && !serverBusy && !state.isDowngrade && (
           <p className="settings-hint" style={{ margin: '8px 0 0', display: 'flex', alignItems: 'center', gap: 6 }}>
             <CheckCircle2 size={14} aria-hidden />
-            <span>{t('update.upToDate', { version: state.currentVersion })}</span>
+            <span>
+              {activeChannel === 'beta'
+                ? t(state.latestIsPrerelease ? 'update.upToDateBeta' : 'update.upToDateNoNewerBeta', {
+                    version: state.currentVersion,
+                  })
+                : t('update.upToDateStable', { version: state.currentVersion })}
+            </span>
           </p>
         )}
 
@@ -556,7 +767,7 @@ export function About() {
                     <Button size="sm" variant="primary" icon={ServerCog} onClick={() => setServerModalOpen(true)}>
                       {t('update.action.configureSshUpgrade')}
                     </Button>
-                    {!serverOnlyUpdate && (clientReady || state.canInstallInApp || preferHotPath) && (
+                    {!serverOnlyUpdate && !isManualFallbackError && !(state.phase === 'error' && state.error?.code === 'E_UPDATE_CHECK_FAILED') && (clientReady || state.canInstallInApp || preferHotPath) && (
                       <Button
                         size="sm"
                         variant="ghost"
@@ -626,7 +837,7 @@ export function About() {
                         {t('update.action.openServerDetails')}
                       </Button>
                     )}
-                    {!serverOnlyUpdate && (clientReady || state.canInstallInApp || preferHotPath) && (
+                    {!serverOnlyUpdate && !isManualFallbackError && !(state.phase === 'error' && state.error?.code === 'E_UPDATE_CHECK_FAILED') && (clientReady || state.canInstallInApp || preferHotPath) && (
                       <Button
                         size="sm"
                         variant="ghost"

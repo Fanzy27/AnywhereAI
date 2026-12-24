@@ -46,7 +46,7 @@ import type { ToolRouter } from '../chief/tools.ts'
 import { buildChiefBoard } from '../chief/board.ts'
 import { buildVaultOverview } from '../docs/structure.ts'
 import { buildBotMemoryContext } from '../docs/memory.ts'
-import { compilePrompt } from '../kernel/prompt-compiler.ts'
+import { compilePromptAsync } from '../kernel/prompt-compiler.ts'
 import { injectionScopesForBotKind, type SessionToolEpoch } from '../kernel/plugins/index.ts'
 import { newId } from '../util/ids.ts'
 import {
@@ -644,8 +644,9 @@ export class BotInjectionService {
     // slots (`{{work_tracking_rule}}`, `{{delivery_rule}}`, `{{memory_rule}}`) always resolve cleanly
     // (to active plugins OR domain-neutral defaults with zero leaked placeholders).
     const compiled = this.hub.plugins?.isBootstrapped
-      ? compilePrompt({
+      ? await compilePromptAsync({
           lang: 'zh',
+          sessionId: rawReq.sessionId ?? bot.primarySessionId ?? undefined,
           botIdentityText: rawRoleContract,
           epoch: activeEpoch,
           officialAllowedTools: allowedTools,

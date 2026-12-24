@@ -62,7 +62,7 @@ export const starterBookmarksPlugin = definePlugin({
       category: 'productivity',
     },
     engines: {
-      anywhereai: '>=0.2.0',
+      anywhereai: '>=0.2.0-0',
       protocolFeatures: ['plugins.v1'],
     },
     runtime: {

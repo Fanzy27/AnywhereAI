@@ -121,13 +121,14 @@ contextBridge.exposeInMainWorld('aaSessionLog', {
   drop: (space, id) => call('aa:sessionlog:drop', { space: String(space), id: String(id) }),
 })
 contextBridge.exposeInMainWorld('aaSetup', {
-  ...Object.fromEntries(['status','disconnect','startLocal','connectRemote','scanAgents','scanSshHosts','configureModel','syncModelToServer','listModels','enableAgents','openAssistant','disconnectAgent','joinRemote','inspectMigration','connectRemoteWithMigrationCheck','completeRemoteSwitch','resolvePendingMigration','cancelPendingRemoteSwitch','vaultSyncStatus','probeServer','provisionServer','pickSshKeyFile','bootstrapStart','bootstrapSend','bootstrapStop','bootstrapSubmitSecret','bootstrapConfirm','bootstrapClose','listCustomAcp','saveCustomAcp','deleteCustomAcp','getInteropPrefs','setInteropPrefs'].map(method => [method, input => call('aa:setup:' + method, input)])),
+  ...Object.fromEntries(['status','disconnect','reconnect','startLocal','connectRemote','scanAgents','scanSshHosts','configureModel','syncModelToServer','listModels','enableAgents','openAssistant','disconnectAgent','joinRemote','inspectMigration','connectRemoteWithMigrationCheck','completeRemoteSwitch','resolvePendingMigration','cancelPendingRemoteSwitch','vaultSyncStatus','probeServer','provisionServer','pickSshKeyFile','bootstrapStart','bootstrapSend','bootstrapStop','bootstrapSubmitSecret','bootstrapConfirm','bootstrapClose','listCustomAcp','saveCustomAcp','deleteCustomAcp','getInteropPrefs','setInteropPrefs','personalServerStatus','personalServerProbeTailscale','personalServerEnable','personalServerDisable','personalServerVerifyTunnel','personalServerListLanInterfaces','personalServerSetPrefs'].map(method => [method, input => call('aa:setup:' + method, input)])),
   onProvisionProgress: (cb) => sub('aa:setup:provision-progress', cb),
   onMigrationProgress: (cb) => sub('aa:setup:migration-progress', cb),
   onPendingMigrationChanged: (cb) => sub('aa:setup:pending-migration-changed', cb),
   onVaultSyncState: (cb) => sub('aa:setup:vault-sync-state', cb),
   onBootstrapEvent: (cb) => sub('aa:setup:bootstrap-event', cb),
   onAgentsUpdated: (cb) => sub('aa:setup:agents-updated', cb),
+  onPersonalServerChanged: (cb) => sub('aa:setup:personal-server-changed', cb),
 })
 contextBridge.exposeInMainWorld('aaRemote', Object.fromEntries(['list','probe','add','update','connect','disconnect','disconnectAgent','remove','removeByDeviceId'].map(method => [method, input => call('aa:remote:' + method, input)])))
 // Cache browser secrets and small JSON stores in renderer memory so React `useSyncExternalStore`
@@ -292,9 +293,11 @@ contextBridge.exposeInMainWorld('aaUpdater', {
   } : {}),
   download: (opts) => call('aa:updater:download', opts && typeof opts === 'object' ? {
     ...(typeof opts.mirrorPrefix === 'string' ? { mirrorPrefix: opts.mirrorPrefix.slice(0, 512) } : {}),
+    ...(opts.allowDowngrade === true ? { allowDowngrade: true } : {}),
   } : {}),
   cancelDownload: () => call('aa:updater:cancel-download'),
   installAndRestart: (opts) => call('aa:updater:install', opts && typeof opts === 'object' ? {
+    ...(opts.allowDowngrade === true ? { allowDowngrade: true } : {}),
     ...(opts.serverUpgrade && typeof opts.serverUpgrade === 'object' ? {
       serverUpgrade: {
         triggered: Boolean(opts.serverUpgrade.triggered),
@@ -309,6 +312,10 @@ contextBridge.exposeInMainWorld('aaUpdater', {
   setAutoDownload: (enabled) => call('aa:updater:set-auto-download', {
     enabled: Boolean(enabled),
   }),
+  setChannel: (opts) => call('aa:updater:set-channel', opts && typeof opts === 'object' ? {
+    channel: typeof opts.channel === 'string' ? opts.channel.slice(0, 24) : 'stable',
+    ...(typeof opts.checkNow === 'boolean' ? { checkNow: opts.checkNow } : {}),
+  } : { channel: 'stable' }),
   applyWebHotUpdate: (opts) => call('aa:updater:web-apply', opts && typeof opts === 'object' ? {
     ...(typeof opts.mirrorPrefix === 'string' ? { mirrorPrefix: opts.mirrorPrefix.slice(0, 512) } : {}),
     ...(opts.deferReload === true ? { deferReload: true } : {}),

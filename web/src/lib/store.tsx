@@ -312,11 +312,23 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (typeof window === 'undefined') return
     const onOnline = () => setBrowserOnline(true)
     const onOffline = () => setBrowserOnline(false)
+    const syncNav = () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine !== false) setBrowserOnline(true)
+    }
+    const onVisible = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') syncNav()
+    }
     window.addEventListener('online', onOnline)
     window.addEventListener('offline', onOffline)
+    window.addEventListener('focus', syncNav)
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible)
+    const offReachable = hubClient.onReachable(() => setBrowserOnline(true))
     return () => {
       window.removeEventListener('online', onOnline)
       window.removeEventListener('offline', onOffline)
+      window.removeEventListener('focus', syncNav)
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
+      offReachable()
     }
   }, [])
   const [streamState, setStreamState] = useState<ClientStreamState>(() => (live ? clientStream().state : 'idle'))
@@ -324,7 +336,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (!live) { setStreamState('idle'); return }
     const cs = clientStream()
     setStreamState(cs.state)
-    return cs.onState((st) => setStreamState(st))
+    if (cs.state === 'live') setBrowserOnline(true)
+    return cs.onState((st) => {
+      setStreamState(st)
+      if (st === 'live') setBrowserOnline(true)
+    })
   }, [live])
   const online = computeOnlineState(browserOnline, live, streamState)
   const [documentMeta, setDocumentMeta] = useState<Record<string, DocumentMeta>>(() => (demo ? readDocumentMeta() : {}))

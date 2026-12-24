@@ -162,8 +162,86 @@ export interface InspectorStore {
   closeFile: (path: string) => void
   listDirectory: (path: string) => Promise<DirListResult>
   /** Resolve the effective device or session target for read-only file fetches (used for HTML relative assets). */
-  resolveFileTarget?: (deviceId?: string) => { target: FileApiTarget | undefined; online: boolean }
+  resolveFileTarget?: (deviceId?: string, reqPath?: string) => { target: FileApiTarget | undefined; online: boolean }
   refresh: () => Promise<void>
+}
+
+export interface InspectorFileTargetInput {
+  reqDeviceId?: string
+  reqPath?: string
+  fileDeviceId?: string
+  botHostDeviceId?: string
+  botHostCwd?: string
+  projectRootPath?: string
+  effectiveFileSessionId?: string
+  defaultDeviceId?: string
+  effectiveFileOnline: boolean
+  deviceOnline: boolean
+  deviceOnlineById?: Readonly<Record<string, boolean>>
+}
+
+export function isPathWithinBaseDir(candidate: string | undefined, baseDir: string | undefined): boolean {
+  if (!candidate || !baseDir) return false
+  const normCandidate = candidate.trim().replace(/\\/g, '/')
+  const normBase = baseDir.trim().replace(/\\/g, '/')
+  if (!normBase || !normCandidate) return false
+  if (normBase === '/') return normCandidate.startsWith('/')
+  const winDriveRoot = /^[a-z]:\/+$/i.test(normBase)
+  const cleanBase = winDriveRoot ? `${normBase.slice(0, 2).toLowerCase()}/` : normBase.replace(/\/+$/, '')
+  if (!cleanBase) return false
+  const isWin = /^[a-z]:\//i.test(cleanBase) || /^[a-z]:$/i.test(cleanBase)
+  const cmpPath = isWin ? normCandidate.toLowerCase() : normCandidate
+  const cmpBase = isWin ? cleanBase.toLowerCase() : cleanBase
+  if (winDriveRoot) return cmpPath.startsWith(cmpBase)
+  return cmpPath === cmpBase || cmpPath.startsWith(`${cmpBase}/`)
+}
+
+/**
+ * Pure file target resolver shared by `useInspector` and unit tests:
+ * prefers concrete device targets (`/api/v1/devices/:id/files/*`) whenever the owning `deviceId` is known
+ * so Desktop Electron's loopback gateway can serve local & locally-relayed SSH files directly without a Cloud Hub hop,
+ * while preserving Project Bot host-workspace separation and legacy session-scoped fallbacks.
+ */
+export function resolveInspectorFileTarget(input: InspectorFileTargetInput): { target: FileApiTarget | undefined; online: boolean } {
+  const {
+    reqDeviceId,
+    reqPath,
+    fileDeviceId,
+    botHostDeviceId,
+    botHostCwd,
+    projectRootPath,
+    effectiveFileSessionId,
+    defaultDeviceId,
+    effectiveFileOnline,
+    deviceOnline,
+    deviceOnlineById,
+  } = input
+  if (reqDeviceId) {
+    const online = deviceOnlineById && reqDeviceId in deviceOnlineById ? deviceOnlineById[reqDeviceId] !== false : true
+    return { target: { kind: 'device', deviceId: reqDeviceId }, online }
+  }
+  if (fileDeviceId) {
+    const normalizedReq = reqPath?.trim() === '.' && projectRootPath ? projectRootPath : reqPath
+    if (
+      botHostDeviceId
+      && botHostCwd
+      && botHostDeviceId !== fileDeviceId
+      && isPathWithinBaseDir(normalizedReq, botHostCwd)
+    ) {
+      const online = deviceOnlineById && botHostDeviceId in deviceOnlineById ? deviceOnlineById[botHostDeviceId] !== false : deviceOnline
+      return { target: { kind: 'device', deviceId: botHostDeviceId }, online }
+    }
+    const online = deviceOnlineById && fileDeviceId in deviceOnlineById ? deviceOnlineById[fileDeviceId] !== false : effectiveFileOnline
+    return { target: { kind: 'device', deviceId: fileDeviceId }, online }
+  }
+  if (effectiveFileSessionId) {
+    return { target: { kind: 'session', sessionId: effectiveFileSessionId }, online: effectiveFileOnline }
+  }
+  if (defaultDeviceId) {
+    const online = deviceOnlineById && defaultDeviceId in deviceOnlineById ? deviceOnlineById[defaultDeviceId] !== false : effectiveFileOnline
+    return { target: { kind: 'device', deviceId: defaultDeviceId }, online }
+  }
+  return { target: undefined, online: false }
 }
 
 export const INSPECTOR_STORAGE_KEY = 'aa.inspector.v1'
@@ -212,6 +290,14 @@ export function useInspector(options: {
   sessionId?: string
   /** Optional alternate session id for `/files/*` APIs (e.g. Project Bot browsing its bound device). */
   fileSessionId?: string
+  /** Optional owning device ID for direct `/api/v1/devices/:id/files/*` access (enables local/SSH direct fast-path on Desktop). */
+  fileDeviceId?: string
+  /** Optional Project Bot host device ID (when bot runtime lives on a different host than `fileDeviceId`). */
+  botHostDeviceId?: string
+  /** Optional Project Bot runtime workspace cwd (files inside it route to `botHostDeviceId`). */
+  botHostCwd?: string
+  /** Optional Project root path (used when resolving `.` for Project Bots). */
+  projectRootPath?: string
   /** Optional online status for the file device (defaults to `deviceOnline`). */
   fileDeviceOnline?: boolean
   /** Optional default device ID for direct device-level `/api/v1/devices/:id/files/*` access (e.g. Inbox acceptance cards). */
@@ -233,7 +319,7 @@ export function useInspector(options: {
   deviceOnline?: boolean
   cwd?: string
 }): InspectorStore {
-  const { sessionId, events, defaultDeviceId, deviceOnlineById, externalPresented, allowedTabs } = options
+  const { sessionId, events, fileDeviceId, botHostDeviceId, botHostCwd, projectRootPath, defaultDeviceId, deviceOnlineById, externalPresented, allowedTabs } = options
   const storageKey = options.storageKey ?? INSPECTOR_STORAGE_KEY
   const enabled = options.enabled !== false
   const deviceOnline = options.deviceOnline !== false
@@ -604,20 +690,21 @@ export function useInspector(options: {
     commitPanelState((cur) => ({ ...cur, hidden: false, tab: 'subagents' }))
   }, [disableSubagents, subagents, liveEvents.length, enabled, commitPanelState])
 
-  const resolveFileTarget = useCallback((reqDeviceId?: string): { target: FileApiTarget | undefined; online: boolean } => {
-    if (reqDeviceId) {
-      const online = deviceOnlineById && reqDeviceId in deviceOnlineById ? deviceOnlineById[reqDeviceId] !== false : true
-      return { target: { kind: 'device', deviceId: reqDeviceId }, online }
-    }
-    if (effectiveFileSessionId) {
-      return { target: { kind: 'session', sessionId: effectiveFileSessionId }, online: effectiveFileOnline }
-    }
-    if (defaultDeviceId) {
-      const online = deviceOnlineById && defaultDeviceId in deviceOnlineById ? deviceOnlineById[defaultDeviceId] !== false : effectiveFileOnline
-      return { target: { kind: 'device', deviceId: defaultDeviceId }, online }
-    }
-    return { target: undefined, online: false }
-  }, [effectiveFileSessionId, effectiveFileOnline, defaultDeviceId, deviceOnlineById])
+  const resolveFileTarget = useCallback((reqDeviceId?: string, reqPath?: string): { target: FileApiTarget | undefined; online: boolean } =>
+    resolveInspectorFileTarget({
+      reqDeviceId,
+      reqPath,
+      fileDeviceId,
+      botHostDeviceId,
+      botHostCwd,
+      projectRootPath,
+      effectiveFileSessionId,
+      defaultDeviceId,
+      effectiveFileOnline,
+      deviceOnline,
+      deviceOnlineById,
+    }),
+  [fileDeviceId, botHostDeviceId, botHostCwd, projectRootPath, effectiveFileSessionId, effectiveFileOnline, deviceOnline, defaultDeviceId, deviceOnlineById])
 
   const fetchLegacyFile = useCallback(async (
     target: FileApiTarget | undefined,
@@ -692,7 +779,7 @@ export function useInspector(options: {
     const ctl = new AbortController()
     fileAbort.current.set(key, ctl)
 
-    const { target, online } = resolveFileTarget(reqDeviceId)
+    const { target, online } = resolveFileTarget(reqDeviceId, path)
     if (opts?.forceReload && target) {
       invalidateCachedFileContent(target, path)
     }
@@ -1160,7 +1247,7 @@ export function useInspector(options: {
     if (!hub) return
     const incomplete = filesRef.current.filter((file) => !file.eof && !file.loading && !file.error)
     for (const file of incomplete) {
-      const { target, online } = resolveFileTarget(file.deviceId)
+      const { target, online } = resolveFileTarget(file.deviceId, file.path)
       if (!target || !online) continue
       showFile(file.path, file.source, undefined, file.description, file.line, {
         background: true,
@@ -1313,7 +1400,7 @@ export function useInspector(options: {
 
   const prefetchFile = useCallback((req: { path: string; byteSize?: number; mtimeMs?: number; kind?: DirEntry['kind']; deviceId?: string }) => {
     if (!hub || !req.path) return
-    const { target, online } = resolveFileTarget(req.deviceId)
+    const { target, online } = resolveFileTarget(req.deviceId, req.path)
     if (!target || !online) return
     void prefetchSessionFile(target, req.path, {
       ...(req.byteSize !== undefined ? { byteSize: req.byteSize } : {}),
@@ -1367,7 +1454,7 @@ export function useInspector(options: {
   ): Promise<DownloadResult> => {
     const existing = filesRef.current.find((f) => openFileKey(f) === keyOrPath || f.path === keyOrPath)
     const filePath = existing?.path ?? keyOrPath
-    const { target, online } = resolveFileTarget(existing?.deviceId)
+    const { target, online } = resolveFileTarget(existing?.deviceId, filePath)
     // Prefer Hub attachment when the file is Hub-hosted and has no online device backing (offline-resilient!).
     if (existing?.attachmentId && (!target || !online)) {
       if (!hub) return { ok: false, code: 'E_DEVICE_OFFLINE', message: 'not connected to hub' }
@@ -1401,12 +1488,17 @@ export function useInspector(options: {
   }, [commitFiles])
 
   const listDirectory = useCallback(async (path: string): Promise<DirListResult> => {
-    const { target, online } = resolveFileTarget(undefined)
-    if (!target || !hub || !online || !path.trim()) return { ok: false, error: 'E_DEVICE_OFFLINE' }
+    const trimmed = path.trim()
+    if (!trimmed) return { ok: false, error: 'E_DEVICE_OFFLINE' }
+    const effectivePath = trimmed === '.' && (projectRootPath || options.cwd)
+      ? (projectRootPath || options.cwd!)
+      : trimmed
+    const { target, online } = resolveFileTarget(undefined, effectivePath)
+    if (!target || !hub || !online) return { ok: false, error: 'E_DEVICE_OFFLINE' }
     try {
       const result = await hubClient.get<{ path: string; entries: DirEntry[]; truncated: boolean }>(
         `${fileApiBase(target)}/list`,
-        { query: { path: path.trim() } },
+        { query: { path: effectivePath } },
       )
       return {
         ok: true,
@@ -1426,7 +1518,7 @@ export function useInspector(options: {
       }
       return { ok: false, error: 'E_NETWORK' }
     }
-  }, [resolveFileTarget, hub])
+  }, [resolveFileTarget, hub, projectRootPath, options.cwd])
 
   const hidden = drawerMode ? !drawerOpen : panelState.hidden
   const tab = normalizeInspectorTab(panelState.tab, allowedTabs)

@@ -184,32 +184,52 @@ export function buildUpdateManifest(opts = {}) {
   }
   const defaultMinNative = (() => {
     const m = /^(\d+)\.(\d+)\./.exec(version)
-    const sameMinorFloor = m ? `${Number(m[1])}.${Number(m[2])}.0` : version
+    const isPreVer = version.split('+')[0].includes('-')
+    const sameMinorFloor = m ? `${Number(m[1])}.${Number(m[2])}.0${isPreVer ? '-0' : ''}` : version
     if (!pkgWebMinNative) return sameMinorFloor
-    const ma = /^(\d+)\.(\d+)\.(\d+)/.exec(pkgWebMinNative.replace(/^v/i, ''))
+    const cleanPkg = pkgWebMinNative.trim().replace(/^v/i, '')
+    const pkgIsPre = cleanPkg.split('+')[0].includes('-')
+    const ma = /^(\d+)\.(\d+)\.(\d+)/.exec(cleanPkg)
     const mb = /^(\d+)\.(\d+)\.(\d+)/.exec(sameMinorFloor.replace(/^v/i, ''))
-    if (!ma || !mb) return pkgWebMinNative
+    if (!ma || !mb) return cleanPkg
     for (let i = 1; i <= 3; i++) {
       const da = Number(ma[i])
       const db = Number(mb[i])
-      if (da !== db) return da > db ? pkgWebMinNative : sameMinorFloor
+      if (da < db) return sameMinorFloor
+      if (da > db) {
+        const mv = /^(\d+)\.(\d+)\.(\d+)/.exec(version)
+        if (
+          !pkgIsPre &&
+          isPreVer &&
+          mv &&
+          Number(ma[1]) === Number(mv[1]) &&
+          Number(ma[2]) === Number(mv[2]) &&
+          Number(ma[3]) === Number(mv[3])
+        ) {
+          return `${cleanPkg.split('+')[0]}-0`
+        }
+        return cleanPkg
+      }
     }
-    return pkgWebMinNative
+    return isPreVer && !pkgIsPre ? sameMinorFloor : cleanPkg
   })()
   const webOnlyRelease = Boolean(
     opts.webOnly === true ||
     webBundleMeta?.webOnly === true ||
     rootPkg?.anywhereai?.webOnlyRelease === true,
   )
+  const webBundleVersion = typeof webBundleMeta?.webVersion === 'string' && webBundleMeta.webVersion.trim()
+    ? webBundleMeta.webVersion.trim()
+    : version
+  const webBundleIsPrerelease = Boolean(webBundleMeta?.prerelease === true || webBundleVersion.split('+')[0].includes('-'))
   const webBundle = inspectAsset(dir, 'anywhereai-web-bundle.tar.gz', baseUrl, {
     strategy: 'hot-reload',
-    webVersion: typeof webBundleMeta?.webVersion === 'string' && webBundleMeta.webVersion.trim()
-      ? webBundleMeta.webVersion.trim()
-      : version,
+    webVersion: webBundleVersion,
     minNativeVersion: typeof webBundleMeta?.minNativeVersion === 'string' && webBundleMeta.minNativeVersion.trim()
       ? webBundleMeta.minNativeVersion.trim()
       : (opts.webMinNativeVersion || defaultMinNative),
     signed: Boolean(webBundleMeta?.signed),
+    ...(webBundleIsPrerelease ? { prerelease: true } : {}),
     ...(webOnlyRelease ? { webOnly: true } : {}),
   })
 
@@ -218,6 +238,7 @@ export function buildUpdateManifest(opts = {}) {
     schemaVersion: 1,
     version,
     tag,
+    channel: isPrerelease ? 'beta' : 'stable',
     ...(isPrerelease ? { prerelease: true } : {}),
     publishedAt: opts.publishedAt || new Date().toISOString(),
     repo,

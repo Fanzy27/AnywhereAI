@@ -46,6 +46,7 @@ import { PaneErrorBoundary } from '../../ui/PaneErrorBoundary'
 import { resolvePluginText } from '../../lib/api/plugins'
 import { SduiPanel } from '../plugins/sdui'
 import { SandboxedPluginWebview } from '../plugins/SandboxedPluginWebview'
+import { PluginIcon } from '../plugins/PluginIcon'
 import { emitViewerReveal, emitViewerSelection, requestChatInsertRef } from '../../kernel/selectionRevealBus'
 import {
   matchesInspectorTabContext,
@@ -382,6 +383,26 @@ function WorkspaceLauncher({
     return out.slice(0, 12)
   }, [trimmed, allowFiles, cwd, sessionArtifacts, recentOpenFiles, dirCache])
 
+  const latestPresentedCount = useMemo(() => {
+    const keys = new Set<string>()
+    for (const item of store.presented) keys.add(openFileKey(item))
+    return keys.size
+  }, [store.presented])
+
+  const subagentSubtitle = runningSubagents > 0
+    ? t('wb.ws.card.subagentsLive', { running: runningSubagents, total: store.subagents.length })
+    : store.subagents.length > 0
+      ? t('wb.ws.card.subagentsCount', { total: store.subagents.length })
+      : t('wb.ws.card.subagentsDesc')
+
+  const hasLauncherCards =
+    allowFiles
+    || allowTerminal
+    || allowBrowser
+    || allowSubagents
+    || allowAcceptance
+    || pluginTabs.length > 0
+
   const handleSubmit = (ev: React.FormEvent) => {
     ev.preventDefault()
     if (!trimmed) return
@@ -507,99 +528,128 @@ function WorkspaceLauncher({
           </div>
         )}
 
-        {/* Compact Quick-Launch Tool Bar so Session Artifacts stays front-and-center above the fold */}
-        <div className="aa-launcher-tools" role="group" aria-label={t('wb.ws.tablist')}>
-          {allowFiles && (
-            <button
-              type="button"
-              className="aa-launcher-tool-chip"
-              data-testid="launcher-open-files"
-              title={t(allowChanges ? 'wb.ws.card.filesDesc' : 'wb.ws.card.filesDescNoChanges')}
-              onClick={() => onPickFiles()}
-            >
-              <Files size={13} strokeWidth={1.75} aria-hidden />
-              <span>{t('insp.tab.files')}</span>
-              {allowChanges && store.changes.length > 0 && (
-                <span className="orca-pane-count">{store.changes.length}</span>
-              )}
-            </button>
-          )}
-          {allowTerminal && (
-            <button
-              type="button"
-              className="aa-launcher-tool-chip"
-              data-testid="launcher-open-terminal"
-              title={`${t('wb.ws.card.terminalDesc')} (${formatShortcut('Ctrl+`')})`}
-              onClick={onPickTerminal}
-            >
-              <TerminalSquare size={13} strokeWidth={1.75} aria-hidden />
-              <span>{t('wb.tabs.terminal')}</span>
-            </button>
-          )}
-          {allowBrowser && (
-            <button
-              type="button"
-              className="aa-launcher-tool-chip"
-              data-testid="launcher-open-browser"
-              title={`${t('wb.ws.card.browserDesc')} (${formatShortcut('Alt+T')})`}
-              onClick={() => onPickBrowser()}
-            >
-              <Globe size={13} strokeWidth={1.75} aria-hidden />
-              <span>{t('wb.tabs.browser')}</span>
-            </button>
-          )}
-          {allowSubagents && (
-            <button
-              type="button"
-              className="aa-launcher-tool-chip"
-              data-testid="launcher-open-subagents"
-              title={t('wb.ws.card.subagentsDesc')}
-              onClick={onPickSubagents}
-            >
-              <Bot size={13} strokeWidth={1.75} aria-hidden />
-              <span>{t('insp.tab.subagents')}</span>
-              {runningSubagents > 0 ? (
-                <span className="orca-agent-dot is-running" aria-hidden />
-              ) : store.subagents.length > 0 ? (
-                <span className="orca-pane-count">{store.subagents.length}</span>
-              ) : null}
-            </button>
-          )}
-          {allowAcceptance && (
-            <button
-              type="button"
-              className="aa-launcher-tool-chip"
-              data-testid="launcher-open-acceptance"
-              title={t('wb.ws.card.acceptanceDesc')}
-              onClick={onPickAcceptance}
-            >
-              <PackageCheck size={13} strokeWidth={1.75} aria-hidden />
-              <span>{t('wb.tabs.acceptance')}</span>
-              {pendingAcceptancesCount > 0 && (
-                <span className="orca-pane-count is-terra">{pendingAcceptancesCount}</span>
-              )}
-            </button>
-          )}
-          {pluginTabs.map((pt) => {
-            const title = resolvePluginText(pt.title, lang) || pt.id
-            const isGitTab = isGitWorktreeInspectorTabId(pt.id)
-            return (
+        {/* 2x2 Bento Quick-Launch Grid (restored large cards; Files includes Changes) */}
+        {hasLauncherCards && (
+          <div className="aa-launcher-grid" role="group" aria-label={t('wb.ws.newTab')}>
+            {allowFiles && (
               <button
-                key={pt.id}
                 type="button"
-                className="aa-launcher-tool-chip"
-                data-testid={`launcher-open-plugin-${pt.id}`}
-                title={isGitTab ? t('gitWt.env.newWorktreeSub') : pt.pluginId}
-                onClick={() => onPickPluginTab(pt.id)}
+                className="aa-launcher-card"
+                data-testid="launcher-open-files"
+                onClick={() => onPickFiles()}
               >
-                {isGitTab
-                  ? <GitBranch size={13} strokeWidth={1.75} aria-hidden />
-                  : <Puzzle size={13} strokeWidth={1.75} aria-hidden />}
-                <span>{title}</span>
+                <span className="aa-launcher-card-top">
+                  <span className="aa-launcher-card-ic"><Files size={15} strokeWidth={1.75} aria-hidden /></span>
+                  {allowChanges && store.changes.length > 0 ? (
+                    <span className="orca-pane-count" aria-hidden>{store.changes.length}</span>
+                  ) : latestPresentedCount > 0 ? (
+                    <span className="orca-pane-count" aria-hidden>{latestPresentedCount}</span>
+                  ) : null}
+                </span>
+                <span className="aa-launcher-card-title">{t('insp.tab.files')}</span>
+                <span className="aa-launcher-card-desc">
+                  {t(allowChanges ? 'wb.ws.card.filesDesc' : 'wb.ws.card.filesDescNoChanges')}
+                </span>
               </button>
-            )
-          })}
-        </div>
+            )}
+
+            {allowTerminal && (
+              <button
+                type="button"
+                className="aa-launcher-card"
+                data-testid="launcher-open-terminal"
+                onClick={onPickTerminal}
+              >
+                <span className="aa-launcher-card-top">
+                  <span className="aa-launcher-card-ic"><TerminalSquare size={15} strokeWidth={1.75} aria-hidden /></span>
+                  <span className="aa-launcher-kbd" aria-hidden>{formatShortcut('Ctrl+`')}</span>
+                </span>
+                <span className="aa-launcher-card-title">{t('wb.tabs.terminal')}</span>
+                <span className="aa-launcher-card-desc">{t('wb.ws.card.terminalDesc')}</span>
+              </button>
+            )}
+
+            {allowBrowser && (
+              <button
+                type="button"
+                className="aa-launcher-card"
+                data-testid="launcher-open-browser"
+                onClick={() => onPickBrowser()}
+              >
+                <span className="aa-launcher-card-top">
+                  <span className="aa-launcher-card-ic"><Globe size={15} strokeWidth={1.75} aria-hidden /></span>
+                </span>
+                <span className="aa-launcher-card-title">{t('wb.tabs.browser')}</span>
+                <span className="aa-launcher-card-desc">{t('wb.ws.card.browserDesc')}</span>
+              </button>
+            )}
+
+            {allowSubagents && (
+              <button
+                type="button"
+                className="aa-launcher-card"
+                data-testid="launcher-open-subagents"
+                onClick={onPickSubagents}
+              >
+                <span className="aa-launcher-card-top">
+                  <span className="aa-launcher-card-ic"><Bot size={15} strokeWidth={1.75} aria-hidden /></span>
+                  {runningSubagents > 0 ? (
+                    <span className="orca-agent-dot is-running" aria-hidden />
+                  ) : store.subagents.length > 0 ? (
+                    <span className="orca-pane-count" aria-hidden>{store.subagents.length}</span>
+                  ) : null}
+                </span>
+                <span className="aa-launcher-card-title">{t('insp.tab.subagents')}</span>
+                <span className="aa-launcher-card-desc">{subagentSubtitle}</span>
+              </button>
+            )}
+
+            {allowAcceptance && (
+              <button
+                type="button"
+                className="aa-launcher-card"
+                data-testid="launcher-open-acceptance"
+                onClick={onPickAcceptance}
+              >
+                <span className="aa-launcher-card-top">
+                  <span className="aa-launcher-card-ic"><PackageCheck size={15} strokeWidth={1.75} aria-hidden /></span>
+                  {pendingAcceptancesCount > 0 ? (
+                    <span className="orca-pane-count is-terra" aria-hidden>{pendingAcceptancesCount}</span>
+                  ) : null}
+                </span>
+                <span className="aa-launcher-card-title">{t('wb.tabs.acceptance')}</span>
+                <span className="aa-launcher-card-desc">
+                  {pendingAcceptancesCount > 0
+                    ? t('wb.ws.card.acceptancePending', { n: pendingAcceptancesCount })
+                    : t('wb.ws.card.acceptanceDesc')}
+                </span>
+              </button>
+            )}
+
+            {pluginTabs.map((pt) => {
+              const title = resolvePluginText(pt.title, lang) || pt.id
+              const isGitTab = isGitWorktreeInspectorTabId(pt.id)
+              const desc = isGitTab ? t('gitWt.env.newWorktreeSub') : pt.pluginId
+              return (
+                <button
+                  key={pt.id}
+                  type="button"
+                  className="aa-launcher-card"
+                  data-testid={`launcher-open-plugin-${pt.id}`}
+                  onClick={() => onPickPluginTab(pt.id)}
+                >
+                  <span className="aa-launcher-card-top">
+                    <span className="aa-launcher-card-ic">
+                      <PluginIcon name={isGitTab ? 'git-branch' : pt.icon} size={15} strokeWidth={1.75} />
+                    </span>
+                  </span>
+                  <span className="aa-launcher-card-title" title={title}>{title}</span>
+                  <span className="aa-launcher-card-desc" title={desc}>{desc}</span>
+                </button>
+              )
+            })}
+          </div>
+        )}
 
         {/* Primary Section: All output artifacts of the current session with full metadata */}
         {allowFiles && (
@@ -835,6 +885,7 @@ export const Inspector = memo(function Inspector({
   gitWorktreeCtx,
   pendingAcceptancesCount = 0,
   sessionPrivacy = 'normal',
+  botTemplate,
   go,
 }: {
   store: InspectorStore
@@ -877,6 +928,8 @@ export const Inspector = memo(function Inspector({
   pendingAcceptancesCount?: number
   /** Active session privacy level for enforcing `session.privacy === 'sensitive'` gate on plugin views. */
   sessionPrivacy?: 'normal' | 'private' | 'sensitive'
+  /** Optional bot template ID (`<pluginId>:<templateKey>`) for `when.botTemplates` tab matching. */
+  botTemplate?: string
   go: PageProps['go']
 }) {
   const t = useT()
@@ -889,15 +942,17 @@ export const Inspector = memo(function Inspector({
   const effectiveProjectId = acceptanceCtx?.projectId ?? botInfoCtx?.project?.id ?? gitWorktreeCtx?.project?.id
   const effectiveDeviceId = deviceId ?? gitWorktreeCtx?.project?.deviceId ?? botInfoCtx?.project?.deviceId
   const effectiveRepoPath = cwd ?? gitWorktreeCtx?.project?.rootPath ?? botInfoCtx?.project?.rootPath
-  const workspaceHints = useRepoGitWorkspaceHints({
+  const effectiveBotTemplate = botTemplate ?? (botInfoCtx?.agent as { templateId?: string } | undefined)?.templateId
+  const gitHints = useRepoGitWorkspaceHints({
     deviceId: effectiveDeviceId,
     repoPath: effectiveRepoPath,
     projectId: effectiveProjectId,
     sessionPrivacy,
   })
+  const workspaceHints = gitHints ?? (effectiveRepoPath ? undefined : ([] as const))
   const changesReplacement = useMemo(
-    () => resolveCoreTabReplacement('changes', { surface: inspectorSurface, hasProject, sessionPrivacy, workspaceHints }, uiContrib),
-    [inspectorSurface, hasProject, sessionPrivacy, workspaceHints, uiContrib],
+    () => resolveCoreTabReplacement('changes', { surface: inspectorSurface, hasProject, sessionPrivacy, workspaceHints, botTemplate: effectiveBotTemplate }, uiContrib),
+    [inspectorSurface, hasProject, sessionPrivacy, workspaceHints, effectiveBotTemplate, uiContrib],
   )
   const replacedChangesTabIdsRef = useRef<Set<string>>(new Set())
   useEffect(() => {
@@ -905,6 +960,30 @@ export const Inspector = memo(function Inspector({
       replacedChangesTabIdsRef.current.add(changesReplacement.qualifiedId)
     }
   }, [changesReplacement])
+  type ManifestInspectorTabEntry = NonNullable<typeof uiContrib.serverManifest>['inspectorTabs'] extends ReadonlyArray<infer T> | undefined ? T : never
+  type CachedManifestTabSpec = {
+    raw: ManifestInspectorTabEntry
+    pluginId: string
+    slug: string
+    trustTier: NonNullable<RegisteredInspectorTab['trustTier']>
+    hasWebview: boolean
+    fallbackSdui: ManifestInspectorTabEntry['sdui']
+  }
+  const manifestTabEnvRef = useRef({
+    sessionId,
+    lang,
+    gitWorktreeCtx,
+    onOpenWorkSession: acceptanceCtx?.onOpenWorkSession,
+    store,
+  })
+  manifestTabEnvRef.current.sessionId = sessionId
+  manifestTabEnvRef.current.lang = lang
+  manifestTabEnvRef.current.gitWorktreeCtx = gitWorktreeCtx
+  manifestTabEnvRef.current.onOpenWorkSession = acceptanceCtx?.onOpenWorkSession
+  manifestTabEnvRef.current.store = store
+  const manifestSpecByIdRef = useRef<Map<string, CachedManifestTabSpec>>(new Map())
+  const manifestRendererCacheRef = useRef<Map<string, RegisteredInspectorTab['render']>>(new Map())
+
   const pluginInspectorTabs = useMemo(() => {
     const isEnabled = (pid: string) => {
       if (pid === 'kernel') return true
@@ -917,7 +996,7 @@ export const Inspector = memo(function Inspector({
       if (!isEnabled(tab.pluginId)) return false
       const tier = tab.trustTier ?? (tab.pluginId.startsWith('anywhere.') ? 'official' : 'community_local')
       if (sessionPrivacy === 'sensitive' && tier !== 'official') return false
-      return matchesInspectorTabContext(tab, { surface: inspectorSurface, hasProject, sessionPrivacy, workspaceHints })
+      return matchesInspectorTabContext(tab, { surface: inspectorSurface, hasProject, sessionPrivacy, workspaceHints, botTemplate: effectiveBotTemplate })
     })
     const seenIds = new Set(codeTabs.map((tab) => tab.id))
     const manifestTabs: RegisteredInspectorTab[] = []
@@ -933,45 +1012,48 @@ export const Inspector = memo(function Inspector({
       const slug = raw.slug ?? pluginId.split('.').pop() ?? pluginId
       const trustTier = raw.trustTier ?? (pluginId.startsWith('anywhere.') ? 'official' : 'community_local')
       if (sessionPrivacy === 'sensitive' && trustTier !== 'official') continue
-      const tabDef: RegisteredInspectorTab = {
-        id: qualifiedId,
+      manifestSpecByIdRef.current.set(qualifiedId, {
+        raw,
         pluginId,
+        slug,
         trustTier,
-        replacesCoreTab: raw.replacesCoreTab,
-        title: raw.title,
-        icon: raw.icon,
-        order: raw.order,
-        keepMounted: raw.keepMounted,
-        when,
-        render: ({ ctx }) => {
-          if (pluginId === GIT_WORKTREE_PLUGIN_ID && raw.id === 'worktree-pr') {
+        hasWebview,
+        fallbackSdui,
+      })
+      let stableRender = manifestRendererCacheRef.current.get(qualifiedId)
+      if (!stableRender) {
+        stableRender = ({ ctx }) => {
+          const spec = manifestSpecByIdRef.current.get(qualifiedId)
+          if (!spec) return null
+          const env = manifestTabEnvRef.current
+          if (spec.pluginId === GIT_WORKTREE_PLUGIN_ID && spec.raw.id === 'worktree-pr') {
             return (
               <GitWorktreeInspectorTab
-                sessionId={ctx.sessionId ?? sessionId}
+                sessionId={ctx.sessionId ?? env.sessionId}
                 deviceId={ctx.deviceId}
                 projectId={ctx.projectId}
-                project={gitWorktreeCtx?.project}
+                project={env.gitWorktreeCtx?.project}
                 cwd={ctx.cwd}
                 sessionPrivacy={ctx.sessionPrivacy ?? 'normal'}
-                availableAgents={gitWorktreeCtx?.availableAgents}
-                sessions={gitWorktreeCtx?.sessions}
-                onOpenFile={(req) => store.openFile(req)}
-                onOpenSession={gitWorktreeCtx?.onOpenSession ?? acceptanceCtx?.onOpenWorkSession}
-                onSendChatFeedback={gitWorktreeCtx?.onSendChatFeedback}
+                availableAgents={env.gitWorktreeCtx?.availableAgents}
+                sessions={env.gitWorktreeCtx?.sessions}
+                onOpenFile={(req) => env.store.openFile(req)}
+                onOpenSession={env.gitWorktreeCtx?.onOpenSession ?? env.onOpenWorkSession}
+                onSendChatFeedback={env.gitWorktreeCtx?.onSendChatFeedback}
               />
             )
           }
-          if (hasWebview && raw.view?.entry) {
+          if (spec.hasWebview && spec.raw.view?.entry) {
             return (
               <SandboxedPluginWebview
-                pluginId={pluginId}
-                slug={slug}
-                trustTier={trustTier}
-                entry={raw.view.entry}
-                title={resolvePluginText(raw.title, lang) || raw.id}
+                pluginId={spec.pluginId}
+                slug={spec.slug}
+                trustTier={spec.trustTier}
+                entry={spec.raw.view.entry}
+                title={resolvePluginText(spec.raw.title, env.lang) || spec.raw.id}
                 sessionId={ctx.sessionId}
                 sessionPrivacy={ctx.sessionPrivacy ?? 'normal'}
-                mobileFallback={fallbackSdui}
+                mobileFallback={spec.fallbackSdui}
                 routeParams={{
                   sessionId: ctx.sessionId,
                   deviceId: ctx.deviceId,
@@ -985,13 +1067,14 @@ export const Inspector = memo(function Inspector({
               />
             )
           }
+          if (!spec.fallbackSdui) return null
           return (
             <SduiPanel
-              pluginId={pluginId}
-              spec={fallbackSdui!}
+              pluginId={spec.pluginId}
+              spec={spec.fallbackSdui}
               sessionId={ctx.sessionId}
               sessionPrivacy={ctx.sessionPrivacy ?? 'normal'}
-              trustTier={trustTier}
+              trustTier={spec.trustTier}
               routeParams={{
                 sessionId: ctx.sessionId,
                 deviceId: ctx.deviceId,
@@ -1005,8 +1088,8 @@ export const Inspector = memo(function Inspector({
                   if (viewerId && resourceId) {
                     emitViewerReveal(
                       {
-                        pluginId,
-                        trustTier,
+                        pluginId: spec.pluginId,
+                        trustTier: spec.trustTier,
                         viewerId,
                         resourceId,
                         locator: resolved['locator'] as Record<string, unknown> | undefined,
@@ -1021,9 +1104,9 @@ export const Inspector = memo(function Inspector({
                   if (ref && typeof ref['id'] === 'string' && typeof ref['label'] === 'string') {
                     requestChatInsertRef(
                       {
-                        kind: typeof ref['kind'] === 'string' ? ref['kind'] : slug,
-                        pluginId,
-                        trustTier,
+                        kind: typeof ref['kind'] === 'string' ? ref['kind'] : spec.slug,
+                        pluginId: spec.pluginId,
+                        trustTier: spec.trustTier,
                         resourceId: ref['id'],
                         label: ref['label'],
                         ...(typeof ref['quote'] === 'string' ? { quote: ref['quote'] } : {}),
@@ -1037,28 +1120,41 @@ export const Inspector = memo(function Inspector({
               }}
             />
           )
-        },
+        }
+        manifestRendererCacheRef.current.set(qualifiedId, stableRender)
       }
-      if (matchesInspectorTabContext(tabDef, { surface: inspectorSurface, hasProject, sessionPrivacy, workspaceHints })) {
+      const tabDef: RegisteredInspectorTab = {
+        id: qualifiedId,
+        pluginId,
+        trustTier,
+        replacesCoreTab: raw.replacesCoreTab,
+        title: raw.title,
+        icon: raw.icon,
+        order: raw.order,
+        keepMounted: raw.keepMounted,
+        when,
+        render: stableRender,
+      }
+      if (matchesInspectorTabContext(tabDef, { surface: inspectorSurface, hasProject, sessionPrivacy, workspaceHints, botTemplate: effectiveBotTemplate })) {
         manifestTabs.push(tabDef)
       }
     }
     return [...codeTabs, ...manifestTabs].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
-  }, [uiContrib, inspectorSurface, hasProject, sessionPrivacy, workspaceHints, lang, gitWorktreeCtx, acceptanceCtx?.onOpenWorkSession, store])
+  }, [uiContrib, inspectorSurface, hasProject, sessionPrivacy, workspaceHints, effectiveBotTemplate])
   const pluginTabById = useMemo(
     () => new Map(pluginInspectorTabs.map((pt) => [pt.id, pt])),
     [pluginInspectorTabs],
   )
   const pluginTabCtx = useMemo<InspectorPluginTabContext>(() => ({
     sessionId,
-    deviceId,
-    projectId: acceptanceCtx?.projectId ?? botInfoCtx?.project?.id,
+    deviceId: effectiveDeviceId,
+    projectId: effectiveProjectId,
     agentId,
-    cwd,
+    cwd: effectiveRepoPath,
     sessionPrivacy,
     surface: inspectorSurface,
     hasProject,
-  }), [sessionId, deviceId, acceptanceCtx?.projectId, botInfoCtx?.project?.id, agentId, cwd, sessionPrivacy, inspectorSurface, hasProject])
+  }), [sessionId, effectiveDeviceId, effectiveProjectId, agentId, effectiveRepoPath, sessionPrivacy, inspectorSurface, hasProject])
   const activePage = useActivePage()
   const panelRef = useRef<HTMLElement>(null)
   const emptyPanelRef = useRef<HTMLElement>(null)

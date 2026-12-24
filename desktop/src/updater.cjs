@@ -45,10 +45,14 @@ const execFileAsync = promisify(execFile);
 const {
   GITHUB_REPO,
   DEFAULT_UPDATE_MANIFEST_URL,
+  DEFAULT_BETA_UPDATE_MANIFEST_URL,
   DEFAULT_GITHUB_RELEASES_API_URL,
+  DEFAULT_GITHUB_RELEASES_LIST_API_URL,
   DEFAULT_RELEASES_PAGE_URL,
+  DEFAULT_RELEASES_LIST_PAGE_URL,
   DEFAULT_IOS_TESTFLIGHT_URL,
   PINNED_RELEASE_PUBLIC_KEY_PEM,
+  normalizeUpdateChannel,
   normalizeMirrorPrefix,
   buildMirrorCandidateUrls,
 } = require("./release-config.cjs");
@@ -386,6 +390,31 @@ function isNewerVersion(candidate, current, opts = {}) {
   return compareSemver(c.raw, cur.raw) > 0;
 }
 
+function pickHighestSemverGitHubRelease(rawList, opts = {}) {
+  if (!Array.isArray(rawList)) return null;
+  const allowPre = opts.allowPrerelease === true;
+  const valid = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    if (item.draft === true) continue;
+    const tag = typeof item.tag_name === "string" ? item.tag_name.trim() : "";
+    const parsed = parseSemver(tag);
+    if (!parsed) continue;
+    const isPre = item.prerelease === true || parsed.prerelease.length > 0;
+    if (!allowPre && isPre) continue;
+    const assets = Array.isArray(item.assets) ? item.assets : [];
+    valid.push({ rel: item, ver: parsed.raw, hasAssets: assets.length > 0 });
+  }
+  if (valid.length === 0) return null;
+  const withAssets = valid.filter((e) => e.hasAssets);
+  const pool = withAssets.length > 0 ? withAssets : valid;
+  let best = pool[0];
+  for (let i = 1; i < pool.length; i++) {
+    if (compareSemver(pool[i].ver, best.ver) > 0) best = pool[i];
+  }
+  return best.rel;
+}
+
 function isSafeDownloadUrl(rawUrl, { allowLoopbackHttp = false } = {}) {
   if (typeof rawUrl !== "string") return false;
   const trimmed = rawUrl.trim();
@@ -431,6 +460,25 @@ function isAllowedReleaseAssetUrl(
       return u.pathname.toLowerCase().startsWith(`/${String(repo || GITHUB_REPO).toLowerCase()}/releases/`);
     }
     return h === "objects.githubusercontent.com" || h === "release-assets.githubusercontent.com";
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedReleasePageUrl(
+  rawUrl,
+  { repo = GITHUB_REPO, allowLoopbackHttp = false, allowCustomFeedHost = false } = {},
+) {
+  if (!isSafeDownloadUrl(rawUrl, { allowLoopbackHttp })) return false;
+  if (allowCustomFeedHost) return true;
+  try {
+    const u = new URL(String(rawUrl || "").trim());
+    if (u.protocol !== "https:") return false;
+    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (h !== "github.com") return false;
+    const basePath = `/${String(repo || GITHUB_REPO).toLowerCase()}/releases`;
+    const p = u.pathname.toLowerCase();
+    return p === basePath || p.startsWith(`${basePath}/`);
   } catch {
     return false;
   }
@@ -645,6 +693,38 @@ function detectInstallCapability(opts = {}) {
  * Normalize either `update-manifest.json` (schema v1) or a GitHub Releases API payload
  * into a single canonical release descriptor.
  */
+function isAllowedIosRemindUrl(rawUrl, urlCheckOpts) {
+  if (isAllowedReleaseAssetUrl(rawUrl, urlCheckOpts) || isAllowedReleasePageUrl(rawUrl, urlCheckOpts)) {
+    return true;
+  }
+  if (!isSafeDownloadUrl(rawUrl, { allowLoopbackHttp: false })) return false;
+  try {
+    const u = new URL(String(rawUrl).trim());
+    const h = u.hostname.toLowerCase();
+    return u.protocol === "https:" && (h === "testflight.apple.com" || h === "apps.apple.com");
+  } catch {
+    return false;
+  }
+}
+
+function readSavedUpdateChannel(userDataDir, env = process.env) {
+  if (userDataDir && typeof userDataDir === "string") {
+    try {
+      const raw = fs.readFileSync(path.join(userDataDir, "updates", "update-prefs.json"), "utf8").replace(/^\uFEFF/, "");
+      const parsed = JSON.parse(raw);
+      if (parsed && (parsed.updateChannel === "stable" || parsed.updateChannel === "beta")) {
+        return parsed.updateChannel;
+      }
+    } catch {
+      /* ignore missing/corrupt prefs */
+    }
+  }
+  if (env && typeof env.AA_UPDATE_CHANNEL === "string" && env.AA_UPDATE_CHANNEL.trim()) {
+    return normalizeUpdateChannel(env.AA_UPDATE_CHANNEL);
+  }
+  return "stable";
+}
+
 function normalizeReleaseManifest(raw, opts = {}) {
   if (!raw || typeof raw !== "object") return null;
 
@@ -654,7 +734,13 @@ function normalizeReleaseManifest(raw, opts = {}) {
   if (raw.schemaVersion === 1 && typeof raw.version === "string" && raw.platforms && typeof raw.platforms === "object" && !Array.isArray(raw.platforms)) {
     const parsed = parseSemver(raw.version);
     if (!parsed) return null;
-    const isPre = raw.prerelease === true || parsed.prerelease.length > 0 || (typeof raw.tag === "string" && isPrereleaseVersion(raw.tag));
+    const rawCh = typeof raw.channel === "string" ? raw.channel.trim().toLowerCase() : "";
+    const isPre =
+      raw.prerelease === true ||
+      rawCh === "beta" ||
+      rawCh === "prerelease" ||
+      parsed.prerelease.length > 0 ||
+      (typeof raw.tag === "string" && isPrereleaseVersion(raw.tag));
     if (!allowPrerelease && isPre) return null;
     const tag = typeof raw.tag === "string" && raw.tag.trim() ? raw.tag.trim() : `v${parsed.raw}`;
     const urlCheckOpts = {
@@ -663,7 +749,7 @@ function normalizeReleaseManifest(raw, opts = {}) {
       allowCustomFeedHost: Boolean(opts.allowCustomFeedHost),
     };
     const safeReleaseUrl =
-      typeof raw.releaseUrl === "string" && isSafeDownloadUrl(raw.releaseUrl, { allowLoopbackHttp: urlCheckOpts.allowLoopbackHttp })
+      typeof raw.releaseUrl === "string" && isAllowedReleasePageUrl(raw.releaseUrl, urlCheckOpts)
         ? raw.releaseUrl
         : DEFAULT_RELEASES_PAGE_URL;
     const cleanPlatforms = {};
@@ -672,15 +758,18 @@ function normalizeReleaseManifest(raw, opts = {}) {
       const rec = { ...v };
       const isRemind = rec.strategy === "remind";
       if (typeof rec.url === "string") {
-        const ok = isRemind
-          ? isSafeDownloadUrl(rec.url, { allowLoopbackHttp: urlCheckOpts.allowLoopbackHttp })
-          : isAllowedReleaseAssetUrl(rec.url, urlCheckOpts);
+        const ok =
+          k === "ios" && isRemind
+            ? isAllowedIosRemindUrl(rec.url, urlCheckOpts)
+            : isRemind
+              ? isAllowedReleaseAssetUrl(rec.url, urlCheckOpts) || isAllowedReleasePageUrl(rec.url, urlCheckOpts)
+              : isAllowedReleaseAssetUrl(rec.url, urlCheckOpts);
         if (!ok) continue;
       }
-      if (typeof rec.fallbackUrl === "string" && !isSafeDownloadUrl(rec.fallbackUrl, { allowLoopbackHttp: urlCheckOpts.allowLoopbackHttp })) {
+      if (typeof rec.fallbackUrl === "string" && !isAllowedReleaseAssetUrl(rec.fallbackUrl, urlCheckOpts)) {
         delete rec.fallbackUrl;
       }
-      if (typeof rec.releaseUrl === "string" && !isSafeDownloadUrl(rec.releaseUrl, { allowLoopbackHttp: urlCheckOpts.allowLoopbackHttp })) {
+      if (typeof rec.releaseUrl === "string" && !isAllowedReleasePageUrl(rec.releaseUrl, urlCheckOpts)) {
         delete rec.releaseUrl;
       }
       cleanPlatforms[k] = rec;
@@ -713,6 +802,7 @@ function normalizeReleaseManifest(raw, opts = {}) {
       schemaVersion: 1,
       version: parsed.raw,
       tag,
+      channel: isPre ? "beta" : "stable",
       ...(isPre ? { prerelease: true } : {}),
       publishedAt: typeof raw.publishedAt === "string" ? raw.publishedAt : null,
       releaseUrl: safeReleaseUrl,
@@ -778,7 +868,7 @@ function normalizeReleaseManifest(raw, opts = {}) {
     const webBundleAsset = pick("anywhereai-web-bundle.tar.gz", {
       strategy: "hot-reload",
       webVersion: parsed.raw,
-      minNativeVersion: `${parsed.major}.${parsed.minor}.0`,
+      minNativeVersion: `${parsed.major}.${parsed.minor}.0${isPre ? "-0" : ""}`,
     });
 
     const serverX64 = pick("anywhereai-server-linux-x64.tar.gz");
@@ -795,13 +885,24 @@ function normalizeReleaseManifest(raw, opts = {}) {
           }
         : null;
 
+    const safeHtmlUrl =
+      typeof raw.html_url === "string" &&
+      isAllowedReleasePageUrl(raw.html_url, {
+        repo: opts.repo || GITHUB_REPO,
+        allowLoopbackHttp: Boolean(opts.allowLoopbackHttp),
+        allowCustomFeedHost: Boolean(opts.allowCustomFeedHost),
+      })
+        ? raw.html_url
+        : DEFAULT_RELEASES_PAGE_URL;
+
     return {
       schemaVersion: 1,
       version: parsed.raw,
       tag: raw.tag_name,
+      channel: isPre ? "beta" : "stable",
       ...(isPre ? { prerelease: true } : {}),
       publishedAt: typeof raw.published_at === "string" ? raw.published_at : null,
-      releaseUrl: typeof raw.html_url === "string" ? raw.html_url : DEFAULT_RELEASES_PAGE_URL,
+      releaseUrl: safeHtmlUrl,
       releaseNotes: extractReleaseNotesBody(raw.body || ""),
       platforms,
       webBundle: webBundleAsset || null,
@@ -1076,12 +1177,12 @@ function verifyWindowsPeHeader(filePath, fsImpl = fs) {
   }
 }
 
-function evaluateReminderCadence(prefs = {}, latestVersion, currentVersion, nowMs = Date.now()) {
+function evaluateReminderCadence(prefs = {}, latestVersion, currentVersion, nowMs = Date.now(), opts = {}) {
   const skippedVersion = typeof prefs.skippedVersion === "string" ? prefs.skippedVersion : null;
   const snoozeUntil = typeof prefs.snoozeUntil === "number" && Number.isFinite(prefs.snoozeUntil) ? prefs.snoozeUntil : 0;
   const snoozeCount = typeof prefs.snoozeCount === "number" && Number.isFinite(prefs.snoozeCount) ? Math.max(0, Math.floor(prefs.snoozeCount)) : 0;
 
-  if (!latestVersion || !isNewerVersion(latestVersion, currentVersion)) {
+  if (!latestVersion || !isNewerVersion(latestVersion, currentVersion, { allowPrerelease: opts.allowPrerelease === true })) {
     return {
       skippedVersion,
       snoozeUntil: 0,
@@ -1644,11 +1745,21 @@ function createAppUpdater(deps = {}) {
 
   const capability = detectInstallCapability({ platform, arch, isPackaged, execPath, env });
   const customFeedUrl = typeof env.AA_UPDATE_FEED_URL === "string" ? env.AA_UPDATE_FEED_URL.trim() : "";
-  const allowLoopbackHttp = isLoopbackFeedUrl(customFeedUrl);
-  const allowCustomFeedHost = Boolean(customFeedUrl);
+  const customBetaFeedUrl =
+    typeof env.AA_UPDATE_BETA_FEED_URL === "string"
+      ? env.AA_UPDATE_BETA_FEED_URL.trim()
+      : DEFAULT_BETA_UPDATE_MANIFEST_URL;
+  // Strictly isolate per-channel custom feed flags so AA_UPDATE_BETA_FEED_URL never relaxes stable channel trust or loopback rules!
+  const getChannelFeedConfig = (ch) => {
+    const norm = normalizeUpdateChannel(ch);
+    const feedUrl = norm === "beta" ? (customBetaFeedUrl || customFeedUrl) : customFeedUrl;
+    return {
+      feedUrl,
+      allowLoopbackHttp: isLoopbackFeedUrl(feedUrl),
+      allowCustomFeedHost: Boolean(feedUrl),
+    };
+  };
   const githubRepo = String(env.AA_GITHUB_REPO || GITHUB_REPO).trim();
-  const updateChannel = String(deps.updateChannel || env.AA_UPDATE_CHANNEL || "stable").trim().toLowerCase();
-  const allowPrerelease = deps.allowPrerelease === true || updateChannel === "prerelease" || updateChannel === "beta";
 
   const readJsonSafe = (file, fallback) => {
     try {
@@ -1667,6 +1778,25 @@ function createAppUpdater(deps = {}) {
   };
 
   let prefs = readJsonSafe(prefsFile(), {});
+  const resolveInitialChannel = () => {
+    if (prefs.updateChannel === "stable" || prefs.updateChannel === "beta") {
+      return prefs.updateChannel;
+    }
+    if (deps.allowPrerelease === true) return "beta";
+    if (deps.updateChannel) return normalizeUpdateChannel(deps.updateChannel);
+    if (env.AA_UPDATE_CHANNEL) return normalizeUpdateChannel(env.AA_UPDATE_CHANNEL);
+    return "stable";
+  };
+  let activeChannel = resolveInitialChannel();
+  const getUpdateChannel = () => activeChannel;
+  const isAllowPrerelease = () => activeChannel === "beta";
+  let channelSeq = 0;
+
+  try {
+    webHotUpdater?.setUpdateChannel?.(activeChannel, { silent: true });
+  } catch {
+    /* non-fatal */
+  }
   let latestManifest = null;
   let activeDownloadAbort = null;
   let activeDownloadPromise = null;
@@ -1716,6 +1846,9 @@ function createAppUpdater(deps = {}) {
     inAppUnavailableReason: capability.reason,
     backgroundDownloading: false,
     latestVersion: null,
+    latestIsPrerelease: false,
+    isDowngrade: false,
+    stagedIsDowngrade: false,
     tag: null,
     publishedAt: null,
     releaseNotes: "",
@@ -1732,7 +1865,7 @@ function createAppUpdater(deps = {}) {
     stagingRoot: null,
     error: null,
     justUpdated: null,
-    reminder: evaluateReminderCadence(prefs, null, currentVersion, nowFn()),
+    reminder: evaluateReminderCadence(prefs, null, currentVersion, nowFn(), { allowPrerelease: isAllowPrerelease() }),
     serverManifest: null,
     webBundleManifest: null,
   };
@@ -1745,6 +1878,7 @@ function createAppUpdater(deps = {}) {
   const getPublicState = () => ({
     phase: state.phase,
     currentVersion: state.currentVersion,
+    updateChannel: activeChannel,
     platform: state.platform,
     arch: state.arch,
     platformKey: state.platformKey,
@@ -1755,6 +1889,8 @@ function createAppUpdater(deps = {}) {
     backgroundDownloading: Boolean(state.backgroundDownloading),
     autoDownloadEnabled: isAutoDownloadEnabled(),
     latestVersion: state.latestVersion,
+    latestIsPrerelease: Boolean(state.latestIsPrerelease),
+    isDowngrade: Boolean(state.isDowngrade),
     tag: state.tag,
     publishedAt: state.publishedAt,
     releaseNotes: state.releaseNotes,
@@ -1767,7 +1903,9 @@ function createAppUpdater(deps = {}) {
     progress: state.progress ? { ...state.progress } : null,
     error: state.error ? { ...state.error } : null,
     justUpdated: state.justUpdated ? { ...state.justUpdated } : null,
-    reminder: evaluateReminderCadence(prefs, state.latestVersion, state.currentVersion, nowFn()),
+    reminder: evaluateReminderCadence(prefs, state.latestVersion, state.currentVersion, nowFn(), {
+      allowPrerelease: isAllowPrerelease(),
+    }),
     mirrorPrefix: normalizeMirrorPrefix(prefs.mirrorPrefix || ""),
     serverManifest: state.serverManifest,
     webHotUpdate: webHotUpdater
@@ -1805,10 +1943,19 @@ function createAppUpdater(deps = {}) {
     } catch {
       /* ignore */
     }
-    if (parseSemver(currentVersion) && parseSemver(pending.toVersion) && compareSemver(currentVersion, pending.toVersion) >= 0) {
+    const pendingIsDowngrade = pending.isDowngrade === true;
+    const versionReached = Boolean(
+      parseSemver(currentVersion) &&
+        parseSemver(pending.toVersion) &&
+        (pendingIsDowngrade
+          ? compareSemver(currentVersion, pending.toVersion) === 0
+          : compareSemver(currentVersion, pending.toVersion) >= 0),
+    );
+    if (versionReached) {
       const startedAt = typeof pending.startedAt === "number" && Number.isFinite(pending.startedAt) ? pending.startedAt : 0;
       const serverUpgradeFresh = startedAt > 0 && nowFn() - startedAt <= MAX_PENDING_SERVER_UPGRADE_AGE_MS;
       const su =
+        !pendingIsDowngrade &&
         serverUpgradeFresh &&
         pending.serverUpgrade &&
         typeof pending.serverUpgrade === "object" &&
@@ -1823,6 +1970,7 @@ function createAppUpdater(deps = {}) {
         fromVersion: String(pending.fromVersion || ""),
         toVersion: currentVersion,
         completedAt: nowFn(),
+        ...(pendingIsDowngrade ? { isDowngrade: true } : {}),
         ...(su ? { serverUpgrade: su } : {}),
       };
       diagnostics?.log?.("main", "info", "updater.reconcile_ok", {
@@ -1894,6 +2042,7 @@ function createAppUpdater(deps = {}) {
 
       failedInstallVersion = pending.toVersion;
       state.latestVersion = pending.toVersion;
+      state.isDowngrade = pendingIsDowngrade;
       state.tag = `v${pending.toVersion}`;
       state.phase = "error";
       state.error = {
@@ -1938,7 +2087,7 @@ function createAppUpdater(deps = {}) {
   reconcilePendingUpdate();
   cleanupStaleArtifacts();
 
-  async function fetchJsonWithTimeout(url, timeoutMs = MANIFEST_TIMEOUT_MS, headers = {}) {
+  async function fetchJsonWithTimeout(url, timeoutMs = MANIFEST_TIMEOUT_MS, headers = {}, allowLoopback = false) {
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), timeoutMs);
     timer.unref?.();
@@ -1950,7 +2099,7 @@ function createAppUpdater(deps = {}) {
           ...headers,
         },
         signal: ctl.signal,
-        allowLoopbackHttp,
+        allowLoopbackHttp: allowLoopback,
       });
       if (!res.ok) {
         const err = new Error(`HTTP ${res.status}`);
@@ -1967,7 +2116,7 @@ function createAppUpdater(deps = {}) {
     }
   }
 
-  async function fetchTextWithTimeout(url, timeoutMs = MANIFEST_TIMEOUT_MS) {
+  async function fetchTextWithTimeout(url, timeoutMs = MANIFEST_TIMEOUT_MS, allowLoopback = false) {
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), timeoutMs);
     timer.unref?.();
@@ -1975,7 +2124,7 @@ function createAppUpdater(deps = {}) {
       const res = await fetchWithSafeRedirects(fetchImpl, url, {
         headers: { "user-agent": `AnywhereAI-Desktop/${currentVersion}` },
         signal: ctl.signal,
-        allowLoopbackHttp,
+        allowLoopbackHttp: allowLoopback,
       });
       if (!res.ok) return "";
       return await readBoundedText(res, MAX_MANIFEST_BYTES);
@@ -1984,21 +2133,22 @@ function createAppUpdater(deps = {}) {
     }
   }
 
-  async function fetchLatestManifest(opts = {}) {
-    const manifestBaseUrl = customFeedUrl || DEFAULT_UPDATE_MANIFEST_URL;
-    const mirrorPrefix = getEffectiveMirrorPrefix(opts.mirrorPrefix);
-    const mirrorCandidates = buildMirrorCandidateUrls(manifestBaseUrl, {
-      mirrorPrefix,
-    });
-
-    const normalizeOpts = { repo: githubRepo, allowLoopbackHttp, allowCustomFeedHost, allowPrerelease };
+  async function fetchManifestCandidates({
+    baseManifestUrl,
+    mirrorPrefix,
+    normalizeOpts,
+    expectedVersion = null,
+    allowLoopback = false,
+    allowCustomHost = false,
+  }) {
+    const mirrorCandidates = buildMirrorCandidateUrls(baseManifestUrl, { mirrorPrefix });
     let lastErr = null;
     let signatureErr = null;
     let fallbackUnsignedMirror = null;
     for (const candidateUrl of mirrorCandidates) {
-      if (!isSafeDownloadUrl(candidateUrl, { allowLoopbackHttp })) continue;
+      if (!isSafeDownloadUrl(candidateUrl, { allowLoopbackHttp: allowLoopback })) continue;
       try {
-        const raw = await fetchJsonWithTimeout(candidateUrl, MANIFEST_TIMEOUT_MS);
+        const raw = await fetchJsonWithTimeout(candidateUrl, MANIFEST_TIMEOUT_MS, {}, allowLoopback);
         const sigCheck = verifyReleaseManifestSignature(raw, manifestPublicKeyPem);
         if (sigCheck.checked && !sigCheck.valid) {
           throw Object.assign(new Error("Release manifest Ed25519 signature verification failed"), {
@@ -2007,29 +2157,242 @@ function createAppUpdater(deps = {}) {
         }
         const normalized = normalizeReleaseManifest(raw, normalizeOpts);
         if (normalized) {
+          if (expectedVersion && compareSemver(normalized.version, expectedVersion) !== 0) {
+            lastErr = new Error(`Release manifest version mismatch (expected ${expectedVersion}, got ${normalized.version})`);
+            continue;
+          }
+          const isDirectCustomOrigin = Boolean(allowCustomHost && candidateUrl === baseManifestUrl);
           const trust = sigCheck.valid
             ? "signed"
-            : isDirectGithubHostUrl(candidateUrl, allowLoopbackHttp) || allowCustomFeedHost
+            : isDirectGithubHostUrl(candidateUrl, allowLoopback) || isDirectCustomOrigin
               ? "direct-github"
               : "mirror-unsigned";
           if (trust === "mirror-unsigned") {
-            // Keep unsigned mirror as last-resort fallback, but ALWAYS attempt direct GitHub & authenticated Hub first!
             if (!fallbackUnsignedMirror) fallbackUnsignedMirror = { ...normalized, manifestTrust: trust };
             continue;
           }
-          return { ...normalized, manifestTrust: trust };
+          return { trusted: { ...normalized, manifestTrust: trust }, fallbackUnsignedMirror, signatureErr, lastErr };
         }
       } catch (err) {
         if (err?.code === "E_UPDATE_SIGNATURE_INVALID") signatureErr = err;
         lastErr = err;
       }
     }
+    return { trusted: null, fallbackUnsignedMirror, signatureErr, lastErr };
+  }
+
+  async function normalizeGitHubApiReleaseWithMacMirrorMerge(ghRaw, normalizeOpts, fallbackUnsignedMirror) {
+    let checksums = new Map();
+    const shaAsset = Array.isArray(ghRaw?.assets)
+      ? ghRaw.assets.find((a) => a?.name === "SHA256SUMS.txt" && typeof a.browser_download_url === "string")
+      : null;
+    if (shaAsset) {
+      // Only trust checksums fetched directly from official GitHub TLS (never unsigned from a 3rd-party mirror)
+      if (isAllowedReleaseAssetUrl(shaAsset.browser_download_url, { repo: githubRepo, allowLoopbackHttp: false, allowCustomFeedHost: false })) {
+        try {
+          const txt = await fetchTextWithTimeout(shaAsset.browser_download_url, 10_000);
+          if (txt) checksums = parseSha256Sums(txt);
+        } catch {
+          /* checksum fetch best-effort */
+        }
+      }
+    }
+    const normalized = normalizeReleaseManifest(ghRaw, { ...normalizeOpts, checksums });
+    if (!normalized) return null;
+
+    // On macOS, binary integrity is enforced by OS `codesign --verify --deep --strict` + TeamID parity.
+    // If direct GitHub Releases API confirmed an in-app asset exists for this EXACT version & filename,
+    // and only `SHA256SUMS.txt` failed/timed out (leaving `sha256: null`), merge ONLY the matching
+    // 64-hex `sha256` from the mirror manifest onto `normalized` while keeping GitHub's authentic
+    // releaseUrl/releaseNotes/asset URL and keeping unverified server/webBundle withheld!
+    const apiAsset = normalized.platforms?.[capability.platformKey] || null;
+    const mirrorAsset = fallbackUnsignedMirror?.platforms?.[capability.platformKey] || null;
+    const apiHasInApp = manifestHasInAppAssetForPlatform(normalized, capability.platformKey);
+    const mirrorMatchesExactApiAsset =
+      platform === "darwin" &&
+      capability.canInstallInApp &&
+      apiAsset &&
+      apiAsset.strategy === "in-app" &&
+      fallbackUnsignedMirror &&
+      compareSemver(fallbackUnsignedMirror.version, normalized.version) === 0 &&
+      manifestHasInAppAssetForPlatform(fallbackUnsignedMirror, capability.platformKey) &&
+      mirrorAsset &&
+      mirrorAsset.filename === apiAsset.filename &&
+      mirrorAsset.url === apiAsset.url;
+    if (!apiHasInApp && mirrorMatchesExactApiAsset) {
+      return {
+        ...normalized,
+        platforms: {
+          ...normalized.platforms,
+          [capability.platformKey]: {
+            ...apiAsset,
+            sha256: mirrorAsset.sha256.toLowerCase(),
+          },
+        },
+        server: null,
+        webBundle: null,
+        manifestTrust: "mirror-unsigned",
+      };
+    }
+    return { ...normalized, manifestTrust: "direct-github" };
+  }
+
+  async function fetchLatestManifest(opts = {}) {
+    const channel = normalizeUpdateChannel(opts.channel || activeChannel);
+    const allowPre = channel === "beta";
+    const mirrorPrefix = getEffectiveMirrorPrefix(opts.mirrorPrefix);
+    const feedCfg = getChannelFeedConfig(channel);
+    const normalizeOpts = {
+      repo: githubRepo,
+      allowLoopbackHttp: feedCfg.allowLoopbackHttp,
+      allowCustomFeedHost: feedCfg.allowCustomFeedHost,
+      allowPrerelease: allowPre,
+    };
+
+    if (allowPre) {
+      const effectiveBetaFeed = feedCfg.feedUrl;
+      if (effectiveBetaFeed) {
+        const res = await fetchManifestCandidates({
+          baseManifestUrl: effectiveBetaFeed,
+          mirrorPrefix,
+          normalizeOpts,
+          allowLoopback: feedCfg.allowLoopbackHttp,
+          allowCustomHost: true,
+        });
+        if (res.trusted) return res.trusted;
+        if (res.fallbackUnsignedMirror && !res.signatureErr) return res.fallbackUnsignedMirror;
+        throw res.signatureErr || res.lastErr || new Error("Unable to fetch beta update metadata");
+      }
+
+      let lastErr = null;
+      let signatureErr = null;
+      let fallbackUnsignedMirror = null;
+
+      // 1. Discover highest-semver non-draft release (prerelease or stable) via GitHub Releases API,
+      //    then fetch & verify THAT tag's official `update-manifest.json` (preserving Ed25519 signature pinning).
+      try {
+        const releasesListUrl =
+          githubRepo === GITHUB_REPO
+            ? DEFAULT_GITHUB_RELEASES_LIST_API_URL
+            : `https://api.github.com/repos/${githubRepo}/releases?per_page=20`;
+        const ghList = await fetchJsonWithTimeout(releasesListUrl, MANIFEST_TIMEOUT_MS, {
+          accept: "application/vnd.github+json",
+        });
+        if (Array.isArray(ghList)) {
+          const best = pickHighestSemverGitHubRelease(ghList, { allowPrerelease: true });
+          if (!best) {
+            throw Object.assign(new Error("No releases found on GitHub"), { code: "E_UPDATE_NO_RELEASE" });
+          }
+          const tagName = String(best.tag_name || "").trim();
+          const expectedVer = parseSemver(tagName)?.raw || null;
+          const manifestAsset = Array.isArray(best.assets)
+            ? best.assets.find((a) => a?.name === "update-manifest.json" && typeof a.browser_download_url === "string")
+            : null;
+          const tagManifestUrl =
+            manifestAsset &&
+            isAllowedReleaseAssetUrl(manifestAsset.browser_download_url, {
+              repo: githubRepo,
+              allowLoopbackHttp: false,
+              allowCustomFeedHost: false,
+            })
+              ? manifestAsset.browser_download_url
+              : `https://github.com/${githubRepo}/releases/download/${encodeURIComponent(tagName)}/update-manifest.json`;
+
+          const tagRes = await fetchManifestCandidates({
+            baseManifestUrl: tagManifestUrl,
+            mirrorPrefix,
+            normalizeOpts: { ...normalizeOpts, allowLoopbackHttp: false, allowCustomFeedHost: false },
+            expectedVersion: expectedVer,
+            allowLoopback: false,
+            allowCustomHost: false,
+          });
+          if (tagRes.trusted) return tagRes.trusted;
+          if (tagRes.signatureErr) signatureErr = tagRes.signatureErr;
+          if (tagRes.fallbackUnsignedMirror) fallbackUnsignedMirror = tagRes.fallbackUnsignedMirror;
+          if (tagRes.lastErr) lastErr = tagRes.lastErr;
+
+          if (!signatureErr && !manifestPublicKeyPem) {
+            const normalized = await normalizeGitHubApiReleaseWithMacMirrorMerge(best, normalizeOpts, fallbackUnsignedMirror);
+            if (normalized) return normalized;
+          }
+        } else if (ghList && typeof ghList === "object") {
+          const sigCheck = verifyReleaseManifestSignature(ghList, manifestPublicKeyPem);
+          if (sigCheck.checked && !sigCheck.valid) {
+            signatureErr = Object.assign(new Error("Release manifest Ed25519 signature verification failed"), {
+              code: "E_UPDATE_SIGNATURE_INVALID",
+            });
+          } else {
+            const normalized = normalizeReleaseManifest(ghList, normalizeOpts);
+            if (normalized) {
+              return { ...normalized, manifestTrust: sigCheck.valid ? "signed" : "direct-github" };
+            }
+          }
+        }
+      } catch (err) {
+        if (err?.code === "E_UPDATE_SIGNATURE_INVALID") signatureErr = err;
+        lastErr = err;
+      }
+
+      // 2. Authenticated Remote Hub fallback for beta channel (zero rate-limit / works in restricted networks)
+      if (!signatureErr && typeof hubManifestFetcher === "function") {
+        try {
+          const hubRes = await hubManifestFetcher({ refresh: opts.silent !== true, channel: "beta" });
+          if (hubRes && hubRes.raw) {
+            const sigCheck = verifyReleaseManifestSignature(hubRes.raw, manifestPublicKeyPem);
+            if (sigCheck.checked && !sigCheck.valid) {
+              signatureErr = Object.assign(new Error("Release manifest Ed25519 signature verification failed"), {
+                code: "E_UPDATE_SIGNATURE_INVALID",
+              });
+            } else {
+              const normalized = normalizeReleaseManifest(hubRes.raw, normalizeOpts);
+              if (normalized) {
+                const trust = sigCheck.valid
+                  ? "signed"
+                  : hubRes.trust === "signed" || hubRes.trust === "direct-github"
+                    ? "direct-github"
+                    : "mirror-unsigned";
+                if (trust !== "mirror-unsigned") {
+                  return { ...normalized, manifestTrust: trust };
+                }
+                if (!fallbackUnsignedMirror) fallbackUnsignedMirror = { ...normalized, manifestTrust: trust };
+              }
+            }
+          }
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+
+      if (fallbackUnsignedMirror && !signatureErr) {
+        return fallbackUnsignedMirror;
+      }
+      throw signatureErr || lastErr || new Error("Unable to fetch beta update metadata");
+    }
+
+    // Stable channel (default): strictly rejects all prereleases.
+    const manifestBaseUrl =
+      feedCfg.feedUrl ||
+      (githubRepo === GITHUB_REPO
+        ? DEFAULT_UPDATE_MANIFEST_URL
+        : `https://github.com/${githubRepo}/releases/latest/download/update-manifest.json`);
+
+    const stableRes = await fetchManifestCandidates({
+      baseManifestUrl: manifestBaseUrl,
+      mirrorPrefix,
+      normalizeOpts,
+      allowLoopback: feedCfg.allowLoopbackHttp,
+      allowCustomHost: feedCfg.allowCustomFeedHost,
+    });
+    if (stableRes.trusted) return stableRes.trusted;
+    let lastErr = stableRes.lastErr;
+    let signatureErr = stableRes.signatureErr;
+    let fallbackUnsignedMirror = stableRes.fallbackUnsignedMirror;
 
     // Authenticated Remote Hub fallback: if direct GitHub failed locally (e.g. restricted network)
     // and the connected Hub fetched a trusted manifest directly from GitHub or signed, accept it!
     if (!customFeedUrl && !signatureErr && typeof hubManifestFetcher === "function") {
       try {
-        const hubRes = await hubManifestFetcher({ refresh: opts.silent !== true });
+        const hubRes = await hubManifestFetcher({ refresh: opts.silent !== true, channel: "stable" });
         if (hubRes && hubRes.raw) {
           const sigCheck = verifyReleaseManifestSignature(hubRes.raw, manifestPublicKeyPem);
           if (sigCheck.checked && !sigCheck.valid) {
@@ -2060,28 +2423,15 @@ function createAppUpdater(deps = {}) {
     // Disabled whenever an Ed25519 public key is pinned so unsigned API responses can never bypass signature enforcement!
     if (!customFeedUrl && !signatureErr && !manifestPublicKeyPem) {
       try {
-        const ghRaw = await fetchJsonWithTimeout(DEFAULT_GITHUB_RELEASES_API_URL, MANIFEST_TIMEOUT_MS, {
+        const latestApiUrl =
+          githubRepo === GITHUB_REPO
+            ? DEFAULT_GITHUB_RELEASES_API_URL
+            : `https://api.github.com/repos/${githubRepo}/releases/latest`;
+        const ghRaw = await fetchJsonWithTimeout(latestApiUrl, MANIFEST_TIMEOUT_MS, {
           accept: "application/vnd.github+json",
         });
-        let checksums = new Map();
-        const shaAsset = Array.isArray(ghRaw?.assets)
-          ? ghRaw.assets.find((a) => a?.name === "SHA256SUMS.txt" && typeof a.browser_download_url === "string")
-          : null;
-        if (shaAsset) {
-          // Only trust checksums fetched directly from official GitHub TLS (never unsigned from a 3rd-party mirror)
-          if (isAllowedReleaseAssetUrl(shaAsset.browser_download_url, { repo: githubRepo, allowLoopbackHttp: false, allowCustomFeedHost: false })) {
-            try {
-              const txt = await fetchTextWithTimeout(shaAsset.browser_download_url, 10_000);
-              if (txt) checksums = parseSha256Sums(txt);
-            } catch {
-              /* checksum fetch best-effort */
-            }
-          }
-        }
-        const normalized = normalizeReleaseManifest(ghRaw, { ...normalizeOpts, checksums });
-        if (normalized) {
-          return { ...normalized, manifestTrust: "direct-github" };
-        }
+        const normalized = await normalizeGitHubApiReleaseWithMacMirrorMerge(ghRaw, normalizeOpts, fallbackUnsignedMirror);
+        if (normalized) return normalized;
       } catch (err) {
         lastErr = err;
       }
@@ -2094,32 +2444,63 @@ function createAppUpdater(deps = {}) {
     throw signatureErr || lastErr || new Error("Unable to fetch update metadata");
   }
 
+  function manifestHasInAppAssetForPlatform(manifest, platformKey) {
+    const asset = manifest?.platforms?.[platformKey];
+    return Boolean(
+      asset &&
+        asset.strategy === "in-app" &&
+        typeof asset.url === "string" &&
+        typeof asset.sha256 === "string" &&
+        /^[0-9a-f]{64}$/i.test(asset.sha256),
+    );
+  }
+
+  function syncWebHotManifestSilent() {
+    if (!webHotUpdater) return;
+    try {
+      webHotUpdater.evaluateManifest(state.webBundleManifest, { silent: true });
+    } catch {
+      /* non-fatal */
+    }
+  }
+
   function applyManifestToState(manifest, applyOpts = {}) {
-    latestManifest = manifest;
+    const allowPre = isAllowPrerelease();
+    const manifestIsPre = Boolean(
+      manifest.prerelease === true ||
+        manifest.channel === "beta" ||
+        isPrereleaseVersion(manifest.version) ||
+        isPrereleaseVersion(manifest.tag),
+    );
+    if (!allowPre && manifestIsPre) {
+      throw Object.assign(new Error(`Refusing prerelease manifest v${manifest.version} on stable channel`), {
+        code: "E_PRERELEASE_REJECTED",
+      });
+    }
+
     const manifestTrust = manifest.manifestTrust || "direct-github";
     const manifestTrustedForUnsignedPayloads = manifestTrust === "signed" || manifestTrust === "direct-github";
+    const fallbackReleasesPage = activeChannel === "beta" ? DEFAULT_RELEASES_LIST_PAGE_URL : DEFAULT_RELEASES_PAGE_URL;
+    const safeOfficialReleaseUrl = manifestTrustedForUnsignedPayloads
+      ? (manifest.releaseUrl || fallbackReleasesPage)
+      : fallbackReleasesPage;
 
-    state.checkedAt = nowFn();
-    state.latestVersion = manifest.version;
-    state.tag = manifest.tag;
-    state.publishedAt = manifest.publishedAt;
-    state.releaseNotes = manifest.releaseNotes;
-    state.releaseUrl = manifest.releaseUrl || DEFAULT_RELEASES_PAGE_URL;
-    // Only offer Web UI hot-update when manifest authenticity is verified (Ed25519 signature or direct GitHub TLS)
-    state.webBundleManifest = manifestTrustedForUnsignedPayloads ? (manifest.webBundle || null) : null;
-    if (webHotUpdater) {
-      try {
-        webHotUpdater.evaluateManifest(state.webBundleManifest);
-      } catch {
-        /* non-fatal */
-      }
-    }
-    state.serverManifest = manifestTrustedForUnsignedPayloads && manifest.server
+    const isNewer = isNewerVersion(manifest.version, currentVersion, { allowPrerelease: allowPre });
+    const isCrossChannelDowngrade = Boolean(
+      !allowPre &&
+        isPrereleaseVersion(currentVersion) &&
+        !manifestIsPre &&
+        parseSemver(manifest.version) &&
+        compareSemver(manifest.version, currentVersion) < 0,
+    );
+
+    // Never offer automated remote-server downgrade when rolling client back from beta -> stable.
+    const nextServerManifest = !isCrossChannelDowngrade && manifestTrustedForUnsignedPayloads && manifest.server
       ? {
           version: manifest.version,
           tag: manifest.tag,
           releaseNotes: manifest.releaseNotes,
-          releaseUrl: manifest.releaseUrl,
+          releaseUrl: safeOfficialReleaseUrl,
           migrationCount: manifest.server.migrationCount ?? null,
           latestMigration: manifest.server.latestMigration ?? null,
           assets: {
@@ -2131,11 +2512,6 @@ function createAppUpdater(deps = {}) {
       : null;
 
     const platformAsset = manifest.platforms?.[capability.platformKey] || null;
-    state.downloadUrl = platformAsset?.url || manifest.releaseUrl || DEFAULT_RELEASES_PAGE_URL;
-    state.downloadFilename = platformAsset?.filename || null;
-    state.downloadSize = Number(platformAsset?.size) || 0;
-    state.downloadSha256 = typeof platformAsset?.sha256 === "string" ? platformAsset.sha256.toLowerCase() : null;
-
     // Platform binary OS-level trust: macOS enforces codesign --verify --deep --strict + TeamID parity.
     // Windows unsigned .exe and Linux AppImage rely on manifest authenticity, so refuse unsigned third-party mirror manifests!
     const platformEnforcesOsCodeSign = platform === "darwin";
@@ -2151,6 +2527,79 @@ function createAppUpdater(deps = {}) {
         typeof platformAsset.sha256 === "string" &&
         /^[0-9a-f]{64}$/i.test(platformAsset.sha256),
     );
+
+    const alreadyStagedSameVersion = Boolean(
+      (isNewer || (isCrossChannelDowngrade && state.stagedIsDowngrade === true)) &&
+        (state.phase === "downloaded" || state.phase === "installing") &&
+        state.stagedVersion === manifest.version &&
+        state.stagedPath &&
+        fs.existsSync(state.stagedPath),
+    );
+
+    state.checkedAt = nowFn();
+    state.latestVersion = manifest.version;
+    state.latestIsPrerelease = manifestIsPre;
+    state.isDowngrade = isCrossChannelDowngrade;
+    state.tag = manifest.tag;
+    if (manifest.publishedAt) state.publishedAt = manifest.publishedAt;
+
+    // If THIS EXACT version is already downloaded, SHA-256/codesign verified, and staged on disk,
+    // NEVER downgrade `mode`/`canInstallInApp`/`installKind`/`inAppUnavailableReason`, overwrite a trusted
+    // `latestManifest` (used by ServerUpdater SSH), or wipe trusted `releaseNotes`/`releaseUrl`/`serverManifest`
+    // when a subsequent silent check transiently falls back to a lower-trust or incomplete manifest!
+    if (alreadyStagedSameVersion) {
+      const prevLatestTrusted =
+        latestManifest &&
+        latestManifest.version === manifest.version &&
+        (latestManifest.manifestTrust === "signed" || latestManifest.manifestTrust === "direct-github");
+      if (manifestTrustedForUnsignedPayloads || !prevLatestTrusted) {
+        latestManifest = manifest;
+      }
+      if (manifestTrustedForUnsignedPayloads) {
+        state.releaseUrl = safeOfficialReleaseUrl;
+        state.webBundleManifest = isCrossChannelDowngrade ? null : (manifest.webBundle || null);
+        if (nextServerManifest) state.serverManifest = nextServerManifest;
+      } else if (!state.releaseUrl) {
+        state.releaseUrl = fallbackReleasesPage;
+      }
+      if (manifest.releaseNotes && (manifestTrustedForUnsignedPayloads || !state.releaseNotes)) {
+        state.releaseNotes = manifest.releaseNotes;
+      }
+      if (assetSupportsInApp) {
+        state.downloadUrl = platformAsset.url;
+        state.downloadFilename = platformAsset.filename || state.downloadFilename;
+        state.downloadSize = Number(platformAsset.size) || state.downloadSize;
+        state.downloadSha256 = platformAsset.sha256.toLowerCase();
+        state.installKind = platformAsset.installKind || state.installKind || capability.installKind || "swap";
+      } else {
+        state.installKind = state.installKind || capability.installKind || "swap";
+      }
+      state.mode = capability.mode;
+      state.canInstallInApp = Boolean(capability.canInstallInApp);
+      state.inAppUnavailableReason = null;
+      syncWebHotManifestSilent();
+      return;
+    }
+
+    latestManifest = manifest;
+    state.releaseNotes = manifest.releaseNotes;
+    state.releaseUrl = safeOfficialReleaseUrl;
+
+    // Only offer Web UI hot-update when manifest authenticity is verified AND NOT a cross-channel downgrade
+    state.webBundleManifest = !isCrossChannelDowngrade && manifestTrustedForUnsignedPayloads ? (manifest.webBundle || null) : null;
+    state.serverManifest = nextServerManifest;
+
+    // Only trust an unsigned mirror's download URL when it passes full in-app verification criteria
+    // (macOS codesign + TeamID parity); for manual-only / remind fallback, always point to official releases.
+    state.downloadUrl =
+      (assetSupportsInApp && platformAsset?.url)
+        ? platformAsset.url
+        : (manifestTrustedForUnsignedPayloads && platformAsset?.url)
+          ? platformAsset.url
+          : safeOfficialReleaseUrl;
+    state.downloadFilename = platformAsset?.filename || null;
+    state.downloadSize = Number(platformAsset?.size) || 0;
+    state.downloadSha256 = typeof platformAsset?.sha256 === "string" ? platformAsset.sha256.toLowerCase() : null;
 
     if (!platformAsset) {
       state.mode = "remind";
@@ -2174,15 +2623,8 @@ function createAppUpdater(deps = {}) {
       state.inAppUnavailableReason = capability.reason;
     }
 
-    if (!isNewerVersion(manifest.version, currentVersion, { allowPrerelease })) {
-      failedInstallVersion = null;
-      state.phase = "up-to-date";
-      state.error = null;
-      return;
-    }
-
     // Keep an unacknowledged post-restart install-failure banner visible across silent auto-checks
-    // for the same version (while still hydrating releaseNotes/downloadUrl so Retry works immediately).
+    // for the same version — INCLUDING controlled beta->stable rollback failures (where !isNewer)!
     if (
       applyOpts.silent === true &&
       failedInstallVersion &&
@@ -2190,19 +2632,28 @@ function createAppUpdater(deps = {}) {
       state.phase === "error" &&
       state.error?.code === "E_UPDATE_INSTALL_ROLLBACK"
     ) {
+      syncWebHotManifestSilent();
       return;
     }
     if (failedInstallVersion && manifest.version !== failedInstallVersion) {
       failedInstallVersion = null;
     }
 
-    // Preserve downloaded/installing state ONLY if we already downloaded THIS EXACT target version
-    if (
-      (state.phase === "downloaded" || state.phase === "installing") &&
-      state.stagedVersion === manifest.version &&
-      state.stagedPath &&
-      fs.existsSync(state.stagedPath)
-    ) {
+    if (!isNewer) {
+      failedInstallVersion = null;
+      if (state.phase === "downloaded" && state.stagedVersion && state.stagedVersion !== manifest.version) {
+        if (state.stagingRoot) {
+          try { fs.rmSync(state.stagingRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+        state.stagedPath = null;
+        state.stagedVersion = null;
+        state.stagingRoot = null;
+        state.stagedIsDowngrade = false;
+        state.downloadedFile = null;
+      }
+      state.phase = "up-to-date";
+      state.error = null;
+      syncWebHotManifestSilent();
       return;
     }
 
@@ -2218,11 +2669,13 @@ function createAppUpdater(deps = {}) {
       state.stagedPath = null;
       state.stagedVersion = null;
       state.stagingRoot = null;
+      state.stagedIsDowngrade = false;
       state.downloadedFile = null;
     }
 
     state.phase = "available";
     state.error = null;
+    syncWebHotManifestSilent();
   }
 
   async function check(opts = {}) {
@@ -2231,6 +2684,7 @@ function createAppUpdater(deps = {}) {
     }
     if (activeCheckPromise) return activeCheckPromise;
 
+    const checkChannelSeq = channelSeq;
     const prevPhase = state.phase;
     const isSilent = opts.silent === true;
     lastCheckAttemptAt = nowFn();
@@ -2245,18 +2699,29 @@ function createAppUpdater(deps = {}) {
       emit();
     }
 
-    activeCheckPromise = (async () => {
+    const p = (async () => {
       try {
         const manifest = await fetchLatestManifest(opts);
-        applyManifestToState(manifest, { silent: isSilent });
-        emit();
-        const pub = getPublicState();
-        if (opts.autoStage === true && isAutoDownloadEnabled()) {
-          maybeTriggerBackgroundStage(opts);
+        if (channelSeq !== checkChannelSeq) {
+          return getPublicState();
         }
-        return pub;
+        applyManifestToState(manifest, { silent: isSilent });
+        const stageKind =
+          opts.autoStage === true && isAutoDownloadEnabled()
+            ? maybeTriggerBackgroundStage(opts)
+            : false;
+        // When `download({ background: true })` starts synchronously, it already emitted `downloading`
+        // with `backgroundDownloading: true`; skip the transient `available` emit to prevent a 1-frame popup flash.
+        if (stageKind !== "native") {
+          emit();
+        }
+        return getPublicState();
       } catch (err) {
+        if (channelSeq !== checkChannelSeq) {
+          return getPublicState();
+        }
         const isSigErr = err?.code === "E_UPDATE_SIGNATURE_INVALID";
+        const isNoReleaseErr = err?.code === "E_UPDATE_NO_RELEASE";
         if (
           isSilent &&
           !isSigErr &&
@@ -2265,34 +2730,46 @@ function createAppUpdater(deps = {}) {
           // Silent background check failures must not disrupt the user with noisy errors or clobber a staged update
           state.phase = prevPhase;
         } else {
-          const errCode = isSigErr ? "E_UPDATE_SIGNATURE_INVALID" : "E_UPDATE_CHECK_FAILED";
+          const errCode = isSigErr
+            ? "E_UPDATE_SIGNATURE_INVALID"
+            : isNoReleaseErr
+              ? "E_UPDATE_NO_RELEASE"
+              : "E_UPDATE_CHECK_FAILED";
           state.phase = "error";
           state.error = {
             code: errCode,
-            message: errCode === "E_UPDATE_SIGNATURE_INVALID" ? "Release manifest signature verification failed" : "Failed to check for updates",
+            message:
+              errCode === "E_UPDATE_SIGNATURE_INVALID"
+                ? "Release manifest signature verification failed"
+                : errCode === "E_UPDATE_NO_RELEASE"
+                  ? "No matching release found for this channel"
+                  : "Failed to check for updates",
             detail: String(err?.message || err).slice(0, 300),
           };
         }
         emit();
         return getPublicState();
       } finally {
-        activeCheckPromise = null;
+        if (activeCheckPromise === p) activeCheckPromise = null;
       }
     })();
-
-    return activeCheckPromise;
+    activeCheckPromise = p;
+    return p;
   }
 
   function maybeTriggerBackgroundStage(opts = {}) {
-    if (!isAutoDownloadEnabled()) return;
-    if (activeDownloadPromise) return;
+    if (!isAutoDownloadEnabled()) return false;
+    if (activeDownloadPromise) return false;
+    if (state.isDowngrade) return false; // Never auto-stage a cross-channel downgrade
     if (state.phase === "downloading" || state.phase === "verifying" || state.phase === "downloaded" || state.phase === "installing") {
-      return;
+      return false;
     }
-    const rem = evaluateReminderCadence(prefs, state.latestVersion, state.currentVersion, nowFn());
-    if (rem.isSkipped) return;
-    if (state.latestVersion && canceledAutoDownloadVersion === state.latestVersion) return;
-    if (state.latestVersion && failedInstallVersion === state.latestVersion) return;
+    const rem = evaluateReminderCadence(prefs, state.latestVersion, state.currentVersion, nowFn(), {
+      allowPrerelease: isAllowPrerelease(),
+    });
+    if (rem.isSkipped) return false;
+    if (state.latestVersion && canceledAutoDownloadVersion === state.latestVersion) return false;
+    if (state.latestVersion && failedInstallVersion === state.latestVersion) return false;
 
     const webOnly = Boolean(state.webBundleManifest?.webOnly === true);
     const hotSt = webHotUpdater ? webHotUpdater.getState() : null;
@@ -2303,12 +2780,14 @@ function createAppUpdater(deps = {}) {
     );
     if (shouldStageWebHot) {
       void applyWebHotUpdate({ deferReload: true, background: true, mirrorPrefix: opts.mirrorPrefix }).catch(() => undefined);
-      return;
+      return "web-hot";
     }
 
     if (state.phase === "available" && state.canInstallInApp && state.downloadUrl && state.downloadSha256) {
       void download({ background: true, mirrorPrefix: opts.mirrorPrefix }).catch(() => undefined);
+      return "native";
     }
+    return false;
   }
 
   function download(opts = {}) {
@@ -2343,16 +2822,55 @@ function createAppUpdater(deps = {}) {
 
   async function runDownloadInternal(opts = {}) {
     const runId = opts.runId || 0;
+    const startChannelSeq = channelSeq;
     const userAbort = opts.userAbort || new AbortController();
-    const isStaleRun = () => userAbort.signal.aborted || activeDownloadRunId !== runId;
+    const isStaleRun = () => userAbort.signal.aborted || activeDownloadRunId !== runId || channelSeq !== startChannelSeq;
+    const isBackground = opts?.background === true;
+    const allowDowngrade = opts?.allowDowngrade === true && !isBackground;
 
-    if (!state.latestVersion || !isNewerVersion(state.latestVersion, currentVersion, { allowPrerelease })) {
+    const isEligibleControlledDowngrade = () => Boolean(
+      allowDowngrade &&
+        activeChannel === "stable" &&
+        isPrereleaseVersion(currentVersion) &&
+        state.latestVersion &&
+        !isPrereleaseVersion(state.latestVersion) &&
+        parseSemver(state.latestVersion) &&
+        compareSemver(state.latestVersion, currentVersion) < 0,
+    );
+
+    const needsMetadataHydration = Boolean(
+      !state.latestVersion ||
+        (!isNewerVersion(state.latestVersion, currentVersion, { allowPrerelease: isAllowPrerelease() }) &&
+          !isEligibleControlledDowngrade()) ||
+        (state.canInstallInApp && (!state.downloadUrl || !state.downloadSha256)),
+    );
+    if (needsMetadataHydration) {
       await check({ silent: false, mirrorPrefix: opts.mirrorPrefix });
+      if (isStaleRun()) {
+        return getPublicState();
+      }
+      // Preserve check/signature failure error instead of overwriting it with E_UPDATE_INAPP_UNSUPPORTED
+      if (state.phase === "error") {
+        return getPublicState();
+      }
     }
     if (isStaleRun()) {
       return getPublicState();
     }
-    if (!state.latestVersion || !isNewerVersion(state.latestVersion, currentVersion, { allowPrerelease })) {
+    const isNewer = Boolean(
+      state.latestVersion && isNewerVersion(state.latestVersion, currentVersion, { allowPrerelease: isAllowPrerelease() }),
+    );
+    const isControlledDowngrade = !isNewer && isEligibleControlledDowngrade();
+    if (!isNewer && !isControlledDowngrade) {
+      if (opts?.allowDowngrade === true) {
+        state.phase = "error";
+        state.backgroundDownloading = false;
+        state.error = {
+          code: "E_UPDATE_DOWNGRADE_NOT_ALLOWED",
+          message: "Controlled rollback is only permitted when switching from a prerelease build to an official stable release.",
+        };
+        emit();
+      }
       return getPublicState();
     }
     if (!state.canInstallInApp || !state.downloadUrl || !state.downloadSha256) {
@@ -2367,7 +2885,6 @@ function createAppUpdater(deps = {}) {
       return getPublicState();
     }
 
-    const isBackground = opts?.background === true;
     state.phase = "downloading";
     state.backgroundDownloading = isBackground;
     state.error = null;
@@ -2410,8 +2927,9 @@ function createAppUpdater(deps = {}) {
 
       if (!downloadedOk) {
       const mirrorPrefix = getEffectiveMirrorPrefix(opts.mirrorPrefix);
+      const dlAllowLoopback = getChannelFeedConfig(activeChannel).allowLoopbackHttp;
       const candidates = buildMirrorCandidateUrls(state.downloadUrl, { mirrorPrefix })
-        .filter((u) => isSafeDownloadUrl(u, { allowLoopbackHttp }));
+        .filter((u) => isSafeDownloadUrl(u, { allowLoopbackHttp: dlAllowLoopback }));
       if (candidates.length === 0) {
         throw Object.assign(new Error("No valid download URL"), { code: "E_UPDATE_URL_INVALID" });
       }
@@ -2462,7 +2980,7 @@ function createAppUpdater(deps = {}) {
           const res = await fetchWithSafeRedirects(fetchImpl, candidateUrl, {
             headers: { "user-agent": `AnywhereAI-Desktop/${currentVersion}` },
             signal: attemptCtl.signal,
-            allowLoopbackHttp,
+            allowLoopbackHttp: dlAllowLoopback,
           });
           clearTimeout(connectTimer);
           connectTimer = null;
@@ -2533,8 +3051,8 @@ function createAppUpdater(deps = {}) {
 
       if (isStaleRun()) {
         try { fs.unlinkSync(partPath); } catch { /* ignore */ }
-        if (activeDownloadRunId === 0 && (state.phase === "downloading" || state.phase === "verifying")) {
-          state.phase = "available";
+        if (activeDownloadRunId === 0 && channelSeq === startChannelSeq && (state.phase === "downloading" || state.phase === "verifying")) {
+          state.phase = state.isDowngrade ? "up-to-date" : "available";
           state.backgroundDownloading = false;
           state.progress = null;
           state.error = null;
@@ -2585,8 +3103,8 @@ function createAppUpdater(deps = {}) {
           fs.rmSync(stagingRoot, { recursive: true, force: true });
           if (isStaleRun()) {
             try { fs.unlinkSync(finalPath); } catch { /* ignore */ }
-            if (activeDownloadRunId === 0 && (state.phase === "downloading" || state.phase === "verifying")) {
-              state.phase = "available";
+            if (activeDownloadRunId === 0 && channelSeq === startChannelSeq && (state.phase === "downloading" || state.phase === "verifying")) {
+              state.phase = state.isDowngrade ? "up-to-date" : "available";
               state.backgroundDownloading = false;
               state.progress = null;
               state.error = null;
@@ -2619,8 +3137,8 @@ function createAppUpdater(deps = {}) {
         if (isStaleRun()) {
           fs.rmSync(stagingRoot, { recursive: true, force: true });
           try { fs.unlinkSync(finalPath); } catch { /* ignore */ }
-          if (activeDownloadRunId === 0 && (state.phase === "downloading" || state.phase === "verifying")) {
-            state.phase = "available";
+          if (activeDownloadRunId === 0 && channelSeq === startChannelSeq && (state.phase === "downloading" || state.phase === "verifying")) {
+            state.phase = state.isDowngrade ? "up-to-date" : "available";
             state.backgroundDownloading = false;
             state.progress = null;
             state.error = null;
@@ -2679,12 +3197,13 @@ function createAppUpdater(deps = {}) {
           try { fs.rmSync(state.stagingRoot, { recursive: true, force: true }); } catch { /* ignore */ }
         }
         try { fs.unlinkSync(finalPath); } catch { /* ignore */ }
-        if (activeDownloadRunId === 0) {
+        if (activeDownloadRunId === 0 && channelSeq === startChannelSeq) {
           state.stagedPath = null;
           state.stagedVersion = null;
           state.stagingRoot = null;
+          state.stagedIsDowngrade = false;
           state.downloadedFile = null;
-          state.phase = "available";
+          state.phase = state.isDowngrade ? "up-to-date" : "available";
           state.backgroundDownloading = false;
           state.progress = null;
           state.error = null;
@@ -2693,6 +3212,7 @@ function createAppUpdater(deps = {}) {
         return getPublicState();
       }
 
+      state.stagedIsDowngrade = isControlledDowngrade;
       state.phase = "downloaded";
       state.backgroundDownloading = false;
       state.error = null;
@@ -2713,8 +3233,8 @@ function createAppUpdater(deps = {}) {
         if (state.downloadedFile === finalPath) state.downloadedFile = null;
       }
       if (isStaleRun()) {
-        if (activeDownloadRunId === 0 && (state.phase === "downloading" || state.phase === "verifying")) {
-          state.phase = "available";
+        if (activeDownloadRunId === 0 && channelSeq === startChannelSeq && (state.phase === "downloading" || state.phase === "verifying")) {
+          state.phase = state.isDowngrade ? "up-to-date" : "available";
           state.backgroundDownloading = false;
           state.progress = null;
           state.error = null;
@@ -2726,7 +3246,7 @@ function createAppUpdater(deps = {}) {
       state.backgroundDownloading = false;
       if (wasBackground) {
         // Silent background download failure must never flash a jarring error pill; revert cleanly to available.
-        state.phase = "available";
+        state.phase = state.isDowngrade ? "up-to-date" : "available";
         state.progress = null;
         state.error = null;
         emit();
@@ -2745,8 +3265,8 @@ function createAppUpdater(deps = {}) {
     }
   }
 
-  function cancelDownload() {
-    if (state.latestVersion) {
+  function cancelDownload(cancelOpts = {}) {
+    if (state.latestVersion && cancelOpts?.preserveAutoDownload !== true) {
       canceledAutoDownloadVersion = state.latestVersion;
     }
     const hadActive = Boolean(activeDownloadAbort || activeDownloadPromise || state.phase === "downloading" || state.phase === "verifying");
@@ -2759,7 +3279,7 @@ function createAppUpdater(deps = {}) {
       try { prevAbort.abort(); } catch { /* ignore */ }
     }
     if (hadActive && (state.phase === "downloading" || state.phase === "verifying")) {
-      state.phase = "available";
+      state.phase = state.isDowngrade ? "up-to-date" : "available";
       state.backgroundDownloading = false;
       state.progress = null;
       state.error = null;
@@ -2893,15 +3413,39 @@ function createAppUpdater(deps = {}) {
       });
     }
 
+    const targetVer = state.stagedVersion || state.latestVersion;
+    const targetIsDowngrade = Boolean(
+      state.stagedIsDowngrade === true ||
+        (parseSemver(targetVer) && parseSemver(currentVersion) && compareSemver(targetVer, currentVersion) < 0),
+    );
+    if (targetIsDowngrade) {
+      const allowedControlledRollback = Boolean(
+        opts?.allowDowngrade === true &&
+          activeChannel === "stable" &&
+          isPrereleaseVersion(currentVersion) &&
+          targetVer &&
+          !isPrereleaseVersion(targetVer),
+      );
+      if (!allowedControlledRollback) {
+        throw Object.assign(
+          new Error("Refusing version downgrade without explicit prerelease-to-stable confirmation"),
+          { code: "E_UPDATE_DOWNGRADE_NOT_ALLOWED" },
+        );
+      }
+    } else if (parseSemver(targetVer) && parseSemver(currentVersion) && compareSemver(targetVer, currentVersion) <= 0) {
+      throw Object.assign(new Error("Target version is not newer than currently installed version"), {
+        code: "E_UPDATE_DOWNGRADE_NOT_ALLOWED",
+      });
+    }
+
     state.phase = "installing";
     state.backgroundDownloading = false;
     state.error = null;
     emit();
 
-    const targetVer = state.stagedVersion || state.latestVersion;
     const installKind = state.installKind || capability.installKind || "swap";
 
-    const rawServerUpgrade = opts && typeof opts === "object" ? opts.serverUpgrade : null;
+    const rawServerUpgrade = !targetIsDowngrade && opts && typeof opts === "object" ? opts.serverUpgrade : null;
     const sanitizedServerUpgrade =
       rawServerUpgrade && typeof rawServerUpgrade === "object" && rawServerUpgrade.triggered === true
         ? {
@@ -2952,6 +3496,7 @@ function createAppUpdater(deps = {}) {
         fromVersion: currentVersion,
         toVersion: targetVer,
         installKind,
+        ...(targetIsDowngrade ? { isDowngrade: true } : {}),
         startedAt: nowFn(),
         targetPath: capability.targetPath,
         stagedPath: state.stagedPath,
@@ -3183,11 +3728,90 @@ function createAppUpdater(deps = {}) {
       !opts?.preferReleasePage && mirrorPrefix
         ? buildMirrorCandidateUrls(rawTarget, { mirrorPrefix })[0] || rawTarget
         : rawTarget;
-    if (isSafeDownloadUrl(targetUrl, { allowLoopbackHttp })) {
+    if (isSafeDownloadUrl(targetUrl, { allowLoopbackHttp: getChannelFeedConfig(activeChannel).allowLoopbackHttp })) {
       openExternal?.(targetUrl);
       return { opened: true, url: targetUrl };
     }
     return { opened: false, url: null };
+  }
+
+  async function setUpdateChannel(rawChannel, opts = {}) {
+    const cleaned = String(rawChannel ?? "").trim().toLowerCase();
+    if (cleaned !== "stable" && cleaned !== "beta" && cleaned !== "prerelease") {
+      throw Object.assign(new Error("Update channel must be 'stable' or 'beta'"), {
+        code: "E_UPDATE_CHANNEL_INVALID",
+      });
+    }
+    if (state.phase === "installing") {
+      throw Object.assign(new Error("Cannot change update channel while installation is in progress"), {
+        code: "E_UPDATE_BUSY",
+      });
+    }
+    const nextChannel = normalizeUpdateChannel(cleaned);
+    const changed = nextChannel !== activeChannel;
+    if (changed) {
+      channelSeq += 1;
+      activeCheckPromise = null;
+      cancelDownload({ preserveAutoDownload: true });
+      if (state.stagingRoot) {
+        try { fs.rmSync(state.stagingRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+      state.stagedPath = null;
+      state.stagedVersion = null;
+      state.stagingRoot = null;
+      state.stagedIsDowngrade = false;
+      state.downloadedFile = null;
+      latestManifest = null;
+      failedInstallVersion = null;
+      canceledAutoDownloadVersion = null;
+
+      activeChannel = nextChannel;
+      prefs = {
+        ...prefs,
+        updateChannel: nextChannel,
+        skippedVersion: null,
+        snoozeUntil: 0,
+        snoozeCount: 0,
+        lastSnoozedVersion: null,
+      };
+      try {
+        writeJsonAtomic(prefsFile(), prefs);
+      } catch {
+        /* non-fatal */
+      }
+      state.phase = "idle";
+      state.latestVersion = null;
+      state.latestIsPrerelease = false;
+      state.isDowngrade = false;
+      state.tag = null;
+      state.publishedAt = null;
+      state.releaseNotes = "";
+      state.releaseUrl = nextChannel === "beta" ? DEFAULT_RELEASES_LIST_PAGE_URL : DEFAULT_RELEASES_PAGE_URL;
+      state.downloadUrl = null;
+      state.downloadFilename = null;
+      state.downloadSize = 0;
+      state.downloadSha256 = null;
+      state.serverManifest = null;
+      state.webBundleManifest = null;
+      state.progress = null;
+      state.error = null;
+      try {
+        const hotStateBefore = webHotUpdater?.getState?.();
+        const shouldReloadActivePreHot = Boolean(
+          nextChannel === "stable" &&
+            hotStateBefore?.usingHotBundle &&
+            isPrereleaseVersion(hotStateBefore.activeWebVersion),
+        );
+        webHotUpdater?.setUpdateChannel?.(nextChannel, { silent: !shouldReloadActivePreHot });
+      } catch {
+        /* non-fatal */
+      }
+      emit();
+    }
+    if (opts?.checkNow !== false) {
+      return await check({ silent: false, autoStage: false, mirrorPrefix: opts?.mirrorPrefix });
+    }
+    return getPublicState();
   }
 
   function setAutoDownload(enabled) {
@@ -3302,6 +3926,7 @@ function createAppUpdater(deps = {}) {
 
   return {
     getState: getPublicState,
+    getUpdateChannel,
     getLatestManifest: () => latestManifest,
     check,
     maybeCheckOnActivity,
@@ -3310,6 +3935,7 @@ function createAppUpdater(deps = {}) {
     installAndRestart,
     setMirrorPrefix,
     setAutoDownload,
+    setUpdateChannel,
     applyWebHotUpdate,
     reloadWebBundle,
     cancelWebHotUpdate,
@@ -3335,6 +3961,9 @@ module.exports = {
   compareSemver,
   isPrereleaseVersion,
   isNewerVersion,
+  normalizeUpdateChannel,
+  readSavedUpdateChannel,
+  pickHighestSemverGitHubRelease,
   isSafeDownloadUrl,
   parseSha256Sums,
   extractReleaseNotesBody,

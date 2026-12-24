@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
 import { ProtocolError, type PluginContentPart } from '@anywhereai/protocol'
 import type { Hub } from '../../hub/hub.ts'
+import { resolveFeaturedPluginDir } from '../../kernel/plugins/registry.ts'
 import type { InstalledPluginRecord, PluginManifest } from '../../kernel/plugins/types.ts'
 
 export const LITERATURE_PLUGIN_ID = 'community.literature' as const
@@ -54,8 +55,8 @@ export interface LiteratureBridgeState {
 
 export function resolveLiteraturePluginDir(): string {
   const here = fileURLToPath(new URL('.', import.meta.url))
-  const candidate = resolve(here, '../../../../../plugins/community-literature')
-  if (existsSync(resolve(candidate, 'manifest.json'))) return candidate
+  const { resolvedDir } = resolveFeaturedPluginDir('community-literature', { moduleDir: resolve(here, '../..') })
+  if (resolvedDir) return resolvedDir
   return resolve(process.cwd(), 'plugins/community-literature')
 }
 

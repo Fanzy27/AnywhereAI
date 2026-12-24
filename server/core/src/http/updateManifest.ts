@@ -13,6 +13,7 @@ import crypto from 'node:crypto'
 import { Readable } from 'node:stream'
 
 export type ManifestTrust = 'signed' | 'direct-github' | 'mirror-unsigned'
+export type UpdateChannel = 'stable' | 'beta'
 
 // Optional pinned Ed25519 release public key (SPKI PEM). May be injected at build time or via AA_RELEASE_PUBLIC_KEY.
 const PINNED_RELEASE_PUBLIC_KEY_PEM = ''
@@ -27,10 +28,92 @@ const MAX_REDIRECT_HOPS = 5
 const MAX_MANIFEST_BYTES = 2 * 1024 * 1024 // 2 MB
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
 
-export function isPrereleaseVersion(raw: string | null | undefined): boolean {
+export function normalizeUpdateChannel(raw: unknown): UpdateChannel {
+  const s = String(raw ?? '').trim().toLowerCase()
+  return s === 'beta' || s === 'prerelease' ? 'beta' : 'stable'
+}
+
+export function parseSemver(raw: string | null | undefined): {
+  major: number
+  minor: number
+  patch: number
+  prerelease: Array<number | string>
+  raw: string
+} | null {
   const s = String(raw ?? '').trim().replace(/^v/i, '')
   const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(s)
-  return Boolean(m && m[4] && m[4].length > 0)
+  if (!m) return null
+  const prerelease = m[4]
+    ? m[4].split('.').map((p) => (/^\d+$/.test(p) ? Number(p) : p))
+    : []
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    prerelease,
+    raw: `${Number(m[1])}.${Number(m[2])}.${Number(m[3])}${m[4] ? '-' + m[4] : ''}`,
+  }
+}
+
+export function compareSemver(aRaw: string | null | undefined, bRaw: string | null | undefined): number {
+  const a = parseSemver(aRaw)
+  const b = parseSemver(bRaw)
+  if (!a || !b) return 0
+  if (a.major !== b.major) return a.major > b.major ? 1 : -1
+  if (a.minor !== b.minor) return a.minor > b.minor ? 1 : -1
+  if (a.patch !== b.patch) return a.patch > b.patch ? 1 : -1
+  if (a.prerelease.length === 0 && b.prerelease.length === 0) return 0
+  if (a.prerelease.length === 0) return 1
+  if (b.prerelease.length === 0) return -1
+  const len = Math.max(a.prerelease.length, b.prerelease.length)
+  for (let i = 0; i < len; i++) {
+    const ai = a.prerelease[i]
+    const bi = b.prerelease[i]
+    if (ai === undefined) return -1
+    if (bi === undefined) return 1
+    if (ai === bi) continue
+    const aNum = typeof ai === 'number'
+    const bNum = typeof bi === 'number'
+    if (aNum && bNum) return ai > bi ? 1 : -1
+    if (aNum !== bNum) return aNum ? -1 : 1
+    return String(ai).localeCompare(String(bi)) > 0 ? 1 : -1
+  }
+  return 0
+}
+
+export function isPrereleaseVersion(raw: string | null | undefined): boolean {
+  const parsed = parseSemver(raw)
+  return Boolean(parsed && parsed.prerelease.length > 0)
+}
+
+export function pickHighestSemverGitHubRelease(
+  rawList: unknown,
+  opts: { allowPrerelease?: boolean } = {},
+): Record<string, unknown> | null {
+  if (!Array.isArray(rawList)) return null
+  const allowPre = opts.allowPrerelease === true
+  const valid: Array<{ rel: Record<string, unknown>; ver: string; hasAssets: boolean }> = []
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const rec = item as Record<string, unknown>
+    if (rec['draft'] === true) continue
+    const tag = typeof rec['tag_name'] === 'string' ? rec['tag_name'].trim() : ''
+    const parsed = parseSemver(tag)
+    if (!parsed) continue
+    const isPre = rec['prerelease'] === true || parsed.prerelease.length > 0
+    if (!allowPre && isPre) continue
+    const assets = Array.isArray(rec['assets']) ? rec['assets'] : []
+    valid.push({ rel: rec, ver: parsed.raw, hasAssets: assets.length > 0 })
+  }
+  if (valid.length === 0) return null
+  const withAssets = valid.filter((e) => e.hasAssets)
+  const pool = withAssets.length > 0 ? withAssets : valid
+  let best = pool[0]!
+  for (let i = 1; i < pool.length; i++) {
+    const cur = pool[i]!
+    if (compareSemver(cur.ver, best.ver) > 0) best = cur
+  }
+  return best.rel
 }
 
 export interface UpdateManifestProxyOptions {
@@ -316,9 +399,10 @@ function sanitizeValidatedManifest(
   if (obj['schemaVersion'] !== 1) return null
   const version = typeof obj['version'] === 'string' ? obj['version'].trim().replace(/^v/i, '') : ''
   if (!SEMVER_RE.test(version)) return null
+  const rawChannel = typeof obj['channel'] === 'string' ? obj['channel'].trim().toLowerCase() : ''
   if (
     opts.allowPrerelease !== true &&
-    (obj['prerelease'] === true || isPrereleaseVersion(version) || (typeof obj['tag'] === 'string' && isPrereleaseVersion(obj['tag'])))
+    (obj['prerelease'] === true || rawChannel === 'beta' || rawChannel === 'prerelease' || isPrereleaseVersion(version) || (typeof obj['tag'] === 'string' && isPrereleaseVersion(obj['tag'])))
   ) {
     return null
   }
@@ -434,10 +518,11 @@ function normalizeGitHubReleasePayload(
   const iosUrl = rawIos && isSafeManifestUrl(rawIos, false) ? rawIos : releaseUrl
   platforms['ios'] = { strategy: 'remind', url: iosUrl, releaseUrl }
 
+  const isPre = raw['prerelease'] === true || isPrereleaseVersion(version)
   const webBundle = pick('anywhereai-web-bundle.tar.gz', {
     strategy: 'hot-reload',
     webVersion: version,
-    minNativeVersion: `${Number(verParts[1])}.${Number(verParts[2])}.0`,
+    minNativeVersion: `${Number(verParts[1])}.${Number(verParts[2])}.0${isPre ? '-0' : ''}`,
   })
 
   const serverX64 = pick('anywhereai-server-linux-x64.tar.gz')
@@ -453,11 +538,11 @@ function normalizeGitHubReleasePayload(
       }
     : undefined
 
-  const isPre = raw['prerelease'] === true || isPrereleaseVersion(version)
   return {
     schemaVersion: 1,
     version,
     tag: tagName,
+    channel: isPre ? 'beta' : 'stable',
     ...(isPre ? { prerelease: true } : {}),
     publishedAt: typeof raw['published_at'] === 'string' ? raw['published_at'] : null,
     repo,
@@ -501,13 +586,20 @@ export function createUpdateManifestProxy(opts: UpdateManifestProxyOptions = {})
   const minRefreshCooldownMs = opts.minRefreshCooldownMs ?? DEFAULT_MIN_REFRESH_COOLDOWN_MS
   const fetchTimeoutMs = opts.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS
   const nowFn = opts.nowFn ?? (() => Date.now())
-  const updateChannel = String(env['AA_UPDATE_CHANNEL'] || 'stable').trim().toLowerCase()
-  const allowPrerelease = opts.allowPrerelease === true || updateChannel === 'prerelease' || updateChannel === 'beta'
+  const defaultChannel: UpdateChannel = opts.allowPrerelease === true
+    ? 'beta'
+    : normalizeUpdateChannel(env['AA_UPDATE_CHANNEL'])
 
-  let cachedManifest: Record<string, unknown> | null = null
-  let cachedTrust: ManifestTrust = 'mirror-unsigned'
-  let cachedAt = 0
-  let inFlight: Promise<{ manifest: Record<string, unknown>; trust: ManifestTrust }> | null = null
+  interface ChannelCacheSlot {
+    manifest: Record<string, unknown> | null
+    trust: ManifestTrust
+    fetchedAt: number
+    inFlight: Promise<{ manifest: Record<string, unknown>; trust: ManifestTrust }> | null
+  }
+  const caches: Record<UpdateChannel, ChannelCacheSlot> = {
+    stable: { manifest: null, trust: 'mirror-unsigned', fetchedAt: 0, inFlight: null },
+    beta: { manifest: null, trust: 'mirror-unsigned', fetchedAt: 0, inFlight: null },
+  }
 
   async function fetchWithSafeRedirects(startUrl: string, allowLoopbackHttp: boolean, headers: Record<string, string> = {}): Promise<Response> {
     const ctl = new AbortController()
@@ -562,28 +654,34 @@ export function createUpdateManifestProxy(opts: UpdateManifestProxyOptions = {})
     return await readBoundedText(res, MAX_MANIFEST_BYTES)
   }
 
-  async function loadFresh(): Promise<{ manifest: Record<string, unknown>; trust: ManifestTrust }> {
-    const repo = (env['AA_GITHUB_REPO'] || DEFAULT_GITHUB_REPO).trim()
-    const customFeedUrl = (env['AA_UPDATE_FEED_URL'] || '').trim()
-    const allowLoopbackHttp = isLoopbackFeedUrl(customFeedUrl)
-    const allowCustomFeedHost = Boolean(customFeedUrl)
-    const baseManifestUrl = customFeedUrl || `https://github.com/${repo}/releases/latest/download/update-manifest.json`
-    const mirrorPrefix = (env['AA_MIRROR_PREFIX'] || '').trim()
-    const publicKeyPem = (env['AA_RELEASE_PUBLIC_KEY'] || PINNED_RELEASE_PUBLIC_KEY_PEM || '').trim()
-    const mirrorFallbacks = (env['AA_MIRROR_FALLBACKS'] || DEFAULT_MIRROR_FALLBACKS.join(','))
-      .split(/[,\s]+/)
-      .map((s) => s.trim())
-      .filter(Boolean)
-
-    const candidates = buildManifestCandidateUrls(baseManifestUrl, { mirrorPrefix, mirrorFallbacks })
+  async function tryFetchManifestCandidates(params: {
+    baseManifestUrl: string
+    repo: string
+    mirrorPrefix: string
+    mirrorFallbacks: string[]
+    publicKeyPem: string
+    allowLoopbackHttp: boolean
+    allowCustomFeedHost: boolean
+    allowPrerelease: boolean
+    expectedVersion?: string | null
+  }): Promise<{
+    trusted: { manifest: Record<string, unknown>; trust: ManifestTrust } | null
+    fallbackUnsignedMirror: { manifest: Record<string, unknown>; trust: ManifestTrust } | null
+    signatureErr: (Error & { code?: string }) | null
+    lastErr: unknown
+  }> {
+    const candidates = buildManifestCandidateUrls(params.baseManifestUrl, {
+      mirrorPrefix: params.mirrorPrefix,
+      mirrorFallbacks: params.mirrorFallbacks,
+    })
     let lastErr: unknown = null
     let signatureErr: (Error & { code?: string }) | null = null
     let fallbackUnsignedMirror: { manifest: Record<string, unknown>; trust: ManifestTrust } | null = null
     for (const url of candidates) {
-      if (!isSafeManifestUrl(url, allowLoopbackHttp)) continue
+      if (!isSafeManifestUrl(url, params.allowLoopbackHttp)) continue
       try {
-        const raw = await fetchJson(url, allowLoopbackHttp)
-        const sigCheck = verifyManifestSignature(raw, publicKeyPem)
+        const raw = await fetchJson(url, params.allowLoopbackHttp)
+        const sigCheck = verifyManifestSignature(raw, params.publicKeyPem)
         if (sigCheck.checked && !sigCheck.valid) {
           signatureErr = Object.assign(new Error('Release manifest Ed25519 signature verification failed'), {
             code: 'E_UPDATE_SIGNATURE_INVALID',
@@ -592,30 +690,186 @@ export function createUpdateManifestProxy(opts: UpdateManifestProxyOptions = {})
           continue
         }
         const validated = sanitizeValidatedManifest(raw, {
-          allowLoopbackHttp,
-          repo,
-          allowCustomFeedHost,
+          allowLoopbackHttp: params.allowLoopbackHttp,
+          repo: params.repo,
+          allowCustomFeedHost: params.allowCustomFeedHost,
           preserveSigned: sigCheck.valid,
-          allowPrerelease,
+          allowPrerelease: params.allowPrerelease,
         })
         if (validated) {
+          if (
+            params.expectedVersion &&
+            compareSemver(String(validated['version'] || ''), params.expectedVersion) !== 0
+          ) {
+            lastErr = new Error(`Manifest version mismatch for tag (expected ${params.expectedVersion})`)
+            continue
+          }
+          const isDirectCustomOrigin = Boolean(params.allowCustomFeedHost && url === params.baseManifestUrl)
           const trust: ManifestTrust = sigCheck.valid
             ? 'signed'
-            : isDirectGithubHostUrl(url, allowLoopbackHttp) || allowCustomFeedHost
+            : isDirectGithubHostUrl(url, params.allowLoopbackHttp) || isDirectCustomOrigin
               ? 'direct-github'
               : 'mirror-unsigned'
           if (trust === 'mirror-unsigned') {
-            // Keep unsigned mirror as last-resort fallback, but ALWAYS attempt direct GitHub first
-            // so AA_MIRROR_PREFIX never starves trusted server self-upgrades!
             if (!fallbackUnsignedMirror) fallbackUnsignedMirror = { manifest: validated, trust }
             continue
           }
-          return { manifest: validated, trust }
+          return { trusted: { manifest: validated, trust }, fallbackUnsignedMirror, signatureErr, lastErr }
         }
       } catch (err) {
         lastErr = err
       }
     }
+    return { trusted: null, fallbackUnsignedMirror, signatureErr, lastErr }
+  }
+
+  async function normalizeGitHubReleaseWithChecksums(
+    rec: Record<string, unknown>,
+    repo: string,
+    allowPrerelease: boolean,
+  ): Promise<Record<string, unknown> | null> {
+    let checksums = new Map<string, string>()
+    const assets = Array.isArray(rec['assets']) ? (rec['assets'] as Array<Record<string, unknown>>) : []
+    const shaAsset = assets.find((a) => a?.['name'] === 'SHA256SUMS.txt' && typeof a['browser_download_url'] === 'string')
+    if (shaAsset && typeof shaAsset['browser_download_url'] === 'string') {
+      if (isAllowedReleaseAssetUrl(shaAsset['browser_download_url'], repo, false, false)) {
+        try {
+          const txt = await fetchText(shaAsset['browser_download_url'], false)
+          if (txt) checksums = parseSha256Sums(txt)
+        } catch { /* best-effort */ }
+      }
+    }
+    return normalizeGitHubReleasePayload(rec, checksums, repo, env, allowPrerelease)
+  }
+
+  async function loadFresh(channel: UpdateChannel): Promise<{ manifest: Record<string, unknown>; trust: ManifestTrust }> {
+    const allowPrerelease = channel === 'beta'
+    const repo = (env['AA_GITHUB_REPO'] || DEFAULT_GITHUB_REPO).trim()
+    const customFeedUrl = (env['AA_UPDATE_FEED_URL'] || '').trim()
+    const customBetaFeedUrl = (env['AA_UPDATE_BETA_FEED_URL'] || '').trim()
+    const mirrorPrefix = (env['AA_MIRROR_PREFIX'] || '').trim()
+    const publicKeyPem = (env['AA_RELEASE_PUBLIC_KEY'] || PINNED_RELEASE_PUBLIC_KEY_PEM || '').trim()
+    const mirrorFallbacks = (env['AA_MIRROR_FALLBACKS'] || DEFAULT_MIRROR_FALLBACKS.join(','))
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+
+    if (allowPrerelease) {
+      const effectiveBetaFeed = customBetaFeedUrl || customFeedUrl
+      if (effectiveBetaFeed) {
+        const allowLoopbackHttp = isLoopbackFeedUrl(effectiveBetaFeed)
+        const res = await tryFetchManifestCandidates({
+          baseManifestUrl: effectiveBetaFeed,
+          repo,
+          mirrorPrefix,
+          mirrorFallbacks,
+          publicKeyPem,
+          allowLoopbackHttp,
+          allowCustomFeedHost: true,
+          allowPrerelease: true,
+        })
+        if (res.trusted) return res.trusted
+        if (res.fallbackUnsignedMirror && !res.signatureErr) return res.fallbackUnsignedMirror
+        const finalErr = res.signatureErr ?? res.lastErr
+        throw finalErr instanceof Error ? finalErr : new Error('Unable to load beta update manifest')
+      }
+
+      // Discover highest-semver non-draft release (prerelease or stable) via GitHub Releases API,
+      // then fetch & verify THAT tag's official `update-manifest.json` (preserving Ed25519 pinning).
+      let lastErr: unknown = null
+      let signatureErr: (Error & { code?: string }) | null = null
+      let fallbackUnsignedMirror: { manifest: Record<string, unknown>; trust: ManifestTrust } | null = null
+      try {
+        const ghList = await fetchJson(`https://api.github.com/repos/${repo}/releases?per_page=20`, false, {
+          accept: 'application/vnd.github+json',
+        })
+        if (Array.isArray(ghList)) {
+          const best = pickHighestSemverGitHubRelease(ghList, { allowPrerelease: true })
+          if (!best) {
+            throw Object.assign(new Error('No releases available on GitHub'), { code: 'E_UPDATE_NO_RELEASE' })
+          }
+          const tagName = String(best['tag_name'] || '').trim()
+          const expectedVer = parseSemver(tagName)?.raw ?? null
+          const assets = Array.isArray(best['assets']) ? (best['assets'] as Array<Record<string, unknown>>) : []
+          const manifestAsset = assets.find((a) => a?.['name'] === 'update-manifest.json' && typeof a['browser_download_url'] === 'string')
+          const tagManifestUrl =
+            manifestAsset &&
+            typeof manifestAsset['browser_download_url'] === 'string' &&
+            isAllowedReleaseAssetUrl(manifestAsset['browser_download_url'], repo, false, false)
+              ? manifestAsset['browser_download_url']
+              : `https://github.com/${repo}/releases/download/${encodeURIComponent(tagName)}/update-manifest.json`
+
+          const tagRes = await tryFetchManifestCandidates({
+            baseManifestUrl: tagManifestUrl,
+            repo,
+            mirrorPrefix,
+            mirrorFallbacks,
+            publicKeyPem,
+            allowLoopbackHttp: false,
+            allowCustomFeedHost: false,
+            allowPrerelease: true,
+            expectedVersion: expectedVer,
+          })
+          if (tagRes.trusted) return tagRes.trusted
+          if (tagRes.signatureErr) signatureErr = tagRes.signatureErr
+          if (tagRes.fallbackUnsignedMirror) fallbackUnsignedMirror = tagRes.fallbackUnsignedMirror
+          if (tagRes.lastErr) lastErr = tagRes.lastErr
+
+          // If this tag didn't upload `update-manifest.json` and no Ed25519 key is pinned, normalize GitHub API payload + SHA256SUMS.
+          if (!signatureErr && !publicKeyPem) {
+            const normalized = await normalizeGitHubReleaseWithChecksums(best, repo, true)
+            if (normalized) return { manifest: normalized, trust: 'direct-github' }
+          }
+        } else if (ghList && typeof ghList === 'object') {
+          // Compatibility for direct-manifest mocks returning schemaVersion 1 objects
+          const sigCheck = verifyManifestSignature(ghList, publicKeyPem)
+          if (sigCheck.checked && !sigCheck.valid) {
+            signatureErr = Object.assign(new Error('Release manifest Ed25519 signature verification failed'), {
+              code: 'E_UPDATE_SIGNATURE_INVALID',
+            })
+          } else {
+            const validated = sanitizeValidatedManifest(ghList, {
+              allowLoopbackHttp: false,
+              repo,
+              allowCustomFeedHost: false,
+              preserveSigned: sigCheck.valid,
+              allowPrerelease: true,
+            })
+            if (validated) {
+              return { manifest: validated, trust: sigCheck.valid ? 'signed' : 'direct-github' }
+            }
+          }
+        }
+      } catch (err) {
+        lastErr = err
+      }
+
+      if (fallbackUnsignedMirror && !signatureErr) {
+        return fallbackUnsignedMirror
+      }
+      const finalErr = signatureErr ?? lastErr
+      throw finalErr instanceof Error ? finalErr : new Error('Unable to load beta update manifest')
+    }
+
+    // Stable channel (default): strictly rejects all prereleases and never mixes with beta cache.
+    const allowLoopbackHttp = isLoopbackFeedUrl(customFeedUrl)
+    const allowCustomFeedHost = Boolean(customFeedUrl)
+    const baseManifestUrl = customFeedUrl || `https://github.com/${repo}/releases/latest/download/update-manifest.json`
+
+    const stableRes = await tryFetchManifestCandidates({
+      baseManifestUrl,
+      repo,
+      mirrorPrefix,
+      mirrorFallbacks,
+      publicKeyPem,
+      allowLoopbackHttp,
+      allowCustomFeedHost,
+      allowPrerelease: false,
+    })
+    if (stableRes.trusted) return stableRes.trusted
+    let lastErr: unknown = stableRes.lastErr
+    const signatureErr = stableRes.signatureErr
+    const fallbackUnsignedMirror = stableRes.fallbackUnsignedMirror
 
     // Fallback to GitHub Releases API when latest release has not uploaded update-manifest.json.
     // Disabled when an Ed25519 public key is pinned so unsigned API responses can never bypass signature enforcement.
@@ -625,19 +879,7 @@ export function createUpdateManifestProxy(opts: UpdateManifestProxyOptions = {})
           accept: 'application/vnd.github+json',
         })
         if (ghRaw && typeof ghRaw === 'object' && !Array.isArray(ghRaw)) {
-          const rec = ghRaw as Record<string, unknown>
-          let checksums = new Map<string, string>()
-          const assets = Array.isArray(rec['assets']) ? rec['assets'] as Array<Record<string, unknown>> : []
-          const shaAsset = assets.find((a) => a?.['name'] === 'SHA256SUMS.txt' && typeof a['browser_download_url'] === 'string')
-          if (shaAsset && typeof shaAsset['browser_download_url'] === 'string') {
-            if (isAllowedReleaseAssetUrl(shaAsset['browser_download_url'], repo, false, false)) {
-              try {
-                const txt = await fetchText(shaAsset['browser_download_url'], false)
-                if (txt) checksums = parseSha256Sums(txt)
-              } catch { /* best-effort */ }
-            }
-          }
-          const normalized = normalizeGitHubReleasePayload(rec, checksums, repo, env, allowPrerelease)
+          const normalized = await normalizeGitHubReleaseWithChecksums(ghRaw as Record<string, unknown>, repo, false)
           if (normalized) return { manifest: normalized, trust: 'direct-github' }
         }
       } catch (err) {
@@ -654,35 +896,46 @@ export function createUpdateManifestProxy(opts: UpdateManifestProxyOptions = {})
   }
 
   return {
-    async getManifest(opts: { refresh?: boolean } = {}): Promise<{ manifest: Record<string, unknown>; cached: boolean; fetchedAt: number; trust: ManifestTrust }> {
+    getDefaultChannel(): UpdateChannel {
+      return defaultChannel
+    },
+    async getManifest(opts: { refresh?: boolean; channel?: UpdateChannel | string } = {}): Promise<{
+      manifest: Record<string, unknown>
+      cached: boolean
+      fetchedAt: number
+      trust: ManifestTrust
+      channel: UpdateChannel
+    }> {
+      const channel: UpdateChannel = opts.channel ? normalizeUpdateChannel(opts.channel) : defaultChannel
+      const slot = caches[channel]
       const now = nowFn()
-      const ageMs = now - cachedAt
-      if (cachedManifest && ageMs < cacheTtlMs) {
+      const ageMs = now - slot.fetchedAt
+      if (slot.manifest && ageMs < cacheTtlMs) {
         // Respect minimum refresh cooldown so `?refresh=1` cannot amplify upstream traffic
         if (!opts.refresh || ageMs < minRefreshCooldownMs) {
-          return { manifest: cachedManifest, cached: true, fetchedAt: cachedAt, trust: cachedTrust }
+          return { manifest: slot.manifest, cached: true, fetchedAt: slot.fetchedAt, trust: slot.trust, channel }
         }
       }
-      if (!inFlight) {
-        inFlight = loadFresh()
+      if (!slot.inFlight) {
+        slot.inFlight = loadFresh(channel)
           .then((res) => {
-            cachedManifest = res.manifest
-            cachedTrust = res.trust
-            cachedAt = nowFn()
+            slot.manifest = res.manifest
+            slot.trust = res.trust
+            slot.fetchedAt = nowFn()
             return res
           })
           .finally(() => {
-            inFlight = null
+            slot.inFlight = null
           })
       }
       try {
-        const res = await inFlight
-        return { manifest: res.manifest, cached: false, fetchedAt: cachedAt, trust: res.trust }
+        const res = await slot.inFlight
+        return { manifest: res.manifest, cached: false, fetchedAt: slot.fetchedAt, trust: res.trust, channel }
       } catch (err) {
         const errCode = (err as { code?: string } | null)?.code
         // Never mask Ed25519 signature rejection or serve unbounded stale cache (> 24h)
-        if (cachedManifest && errCode !== 'E_UPDATE_SIGNATURE_INVALID' && nowFn() - cachedAt <= MAX_STALE_CACHE_AGE_MS) {
-          return { manifest: cachedManifest, cached: true, fetchedAt: cachedAt, trust: cachedTrust }
+        if (slot.manifest && errCode !== 'E_UPDATE_SIGNATURE_INVALID' && nowFn() - slot.fetchedAt <= MAX_STALE_CACHE_AGE_MS) {
+          return { manifest: slot.manifest, cached: true, fetchedAt: slot.fetchedAt, trust: slot.trust, channel }
         }
         throw err
       }

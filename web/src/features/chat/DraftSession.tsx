@@ -479,12 +479,24 @@ export function DraftSession({
       }
     } catch { /* ignore */ }
     const refs = opts?.references?.length ? opts.references : undefined
-    const activePluginOptions = liveOn && agent.deviceId && !preAllocatedWorktree
+    const rawPluginOptions = liveOn && agent.deviceId
       ? buildActiveDraftPluginOptionsPayload(uiContrib.draftSessionOptions, pluginOptions, {
           hasProject: Boolean(matchedProject),
           cwd,
         })
       : undefined
+    // If a worktree was already pre-allocated, strip ONLY the worktree plugin's allocation trigger
+    // so other plugins' draftSessionOptions still pass through to Core `session.beforeOpen`.
+    const activePluginOptions = (() => {
+      if (!rawPluginOptions) return undefined
+      if (!preAllocatedWorktree) return rawPluginOptions
+      const filtered: Record<string, Record<string, unknown>> = {}
+      for (const [pid, optsVal] of Object.entries(rawPluginOptions)) {
+        if (pid === GIT_WORKTREE_PLUGIN_ID) continue
+        filtered[pid] = optsVal
+      }
+      return Object.keys(filtered).length > 0 ? filtered : undefined
+    })()
     // No waiting here: the chat page opens the conversation immediately, so there is no intermediate "opening" screen.
     onStart(
       {

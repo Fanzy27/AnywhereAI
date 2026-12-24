@@ -188,6 +188,7 @@ export interface BotRegistryRecordView {
   executionStance?: BotExecutionStance
   reportsTo?: string | null
   projectId?: string | null
+  templateId?: string | null
   executionMode: BotExecutionMode
   executorKind: BotExecutorKind
   executorEngine?: BotExecutorEngine

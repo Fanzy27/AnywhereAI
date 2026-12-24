@@ -661,8 +661,9 @@ function createWebHotUpdater(deps = {}) {
     nowFn = () => Date.now(),
   } = deps;
 
-  const updateChannel = String(deps.updateChannel || env.AA_UPDATE_CHANNEL || "stable").trim().toLowerCase();
-  const allowPrerelease = deps.allowPrerelease === true || updateChannel === "prerelease" || updateChannel === "beta";
+  const initialChannel = String(deps.allowPrerelease === true ? "beta" : (deps.updateChannel || env.AA_UPDATE_CHANNEL || "stable")).trim().toLowerCase();
+  let activeChannel = initialChannel === "beta" || initialChannel === "prerelease" ? "beta" : "stable";
+  const isAllowPrerelease = () => activeChannel === "beta";
 
   const nativeVersion = String(explicitNativeVersion || app?.getVersion?.() || "0.1.2").trim();
   const resolvedBuiltinDir = path.resolve(builtinWebDir || path.join(__dirname, "..", "..", "web", "dist"));
@@ -693,6 +694,7 @@ function createWebHotUpdater(deps = {}) {
   let activeDownloadAbort = null;
   let activeDownloadPromise = null;
   let confirmTimer = null;
+  let channelSeq = 0;
 
   const runtime = {
     phase: "idle", // idle | available | downloading | verifying | staged | applying | applied | rolled-back | error
@@ -737,8 +739,29 @@ function createWebHotUpdater(deps = {}) {
     const candidateDir = path.resolve(persisted.activeDir);
     const insideRoot = candidateDir.startsWith(path.resolve(rootDir()) + path.sep);
 
-    // Invalid persisted version or native app upgraded to >= hot bundle version -> deactivate!
-    if (!parseSemver(persisted.activeVersion) || !parseSemver(nativeVersion) || compareSemver(nativeVersion, persisted.activeVersion) >= 0) {
+    // Invalid persisted version, native app upgraded to >= hot bundle version, incompatible minNativeVersion
+    // (e.g. after switching back from beta to an older stable shell), or prerelease hot bundle on stable channel -> deactivate!
+    let effectiveMinNative = typeof persisted.minNativeVersion === "string" ? persisted.minNativeVersion : "";
+    if (!effectiveMinNative && insideRoot) {
+      const legacyManifest = readJsonSafe(path.join(candidateDir, "web-bundle-manifest.json"), null);
+      if (typeof legacyManifest?.minNativeVersion === "string") {
+        effectiveMinNative = legacyManifest.minNativeVersion;
+      }
+    }
+    const incompatibleNativeFloor = Boolean(
+      effectiveMinNative &&
+      parseSemver(effectiveMinNative) &&
+      parseSemver(nativeVersion) &&
+      compareSemver(nativeVersion, effectiveMinNative) < 0,
+    );
+    const blockedPrereleaseOnStable = Boolean(!isAllowPrerelease() && isPrereleaseVersion(persisted.activeVersion));
+    if (
+      !parseSemver(persisted.activeVersion) ||
+      !parseSemver(nativeVersion) ||
+      compareSemver(nativeVersion, persisted.activeVersion) >= 0 ||
+      incompatibleNativeFloor ||
+      blockedPrereleaseOnStable
+    ) {
       persisted = null;
       try { fs.unlinkSync(stateFile()); } catch { /* ignore */ }
       pruneOldBundles([]);
@@ -811,7 +834,7 @@ function createWebHotUpdater(deps = {}) {
     return resolvedBuiltinDir;
   }
 
-  function evaluateManifest(webBundle) {
+  function evaluateManifest(webBundle, opts = {}) {
     const effectiveActive =
       runtime.stagedWebVersion && compareSemver(runtime.stagedWebVersion, runtime.activeWebVersion) > 0
         ? runtime.stagedWebVersion
@@ -821,7 +844,7 @@ function createWebHotUpdater(deps = {}) {
       activeWebVersion: effectiveActive,
       allowLoopbackHttp,
       allowCustomFeedHost,
-      allowPrerelease,
+      allowPrerelease: isAllowPrerelease(),
       repo: githubRepo,
     });
     runtime.availableBundle = evalRes;
@@ -838,7 +861,9 @@ function createWebHotUpdater(deps = {}) {
         runtime.phase = "idle";
       }
     }
-    emit();
+    if (opts?.silent !== true) {
+      emit();
+    }
     return getPublicState();
   }
 
@@ -876,7 +901,7 @@ function createWebHotUpdater(deps = {}) {
       prevDir &&
       typeof persisted?.previousVersion === "string" &&
       parseSemver(persisted.previousVersion) &&
-      isNewerVersion(persisted.previousVersion, nativeVersion, { allowPrerelease })
+      isNewerVersion(persisted.previousVersion, nativeVersion, { allowPrerelease: isAllowPrerelease() })
         ? persisted.previousVersion
         : null;
 
@@ -986,11 +1011,11 @@ function createWebHotUpdater(deps = {}) {
             activeWebVersion: effectiveStaged,
             allowLoopbackHttp,
             allowCustomFeedHost,
-            allowPrerelease,
+            allowPrerelease: isAllowPrerelease(),
             repo: githubRepo,
           })
         : runtime.availableBundle;
-      if (newerCand?.available && newerCand.webVersion && isNewerVersion(newerCand.webVersion, effectiveStaged, { allowPrerelease })) {
+      if (newerCand?.available && newerCand.webVersion && isNewerVersion(newerCand.webVersion, effectiveStaged, { allowPrerelease: isAllowPrerelease() })) {
         // Newer release arrived while an older bundle was staged -> proceed to download & replace it.
       } else if (opts?.deferReload !== true) {
         return Promise.resolve(reloadWindow());
@@ -1023,7 +1048,7 @@ function createWebHotUpdater(deps = {}) {
           activeWebVersion: effectiveActive,
           allowLoopbackHttp,
           allowCustomFeedHost,
-          allowPrerelease,
+          allowPrerelease: isAllowPrerelease(),
           repo: githubRepo,
         })
       : runtime.availableBundle;
@@ -1040,6 +1065,7 @@ function createWebHotUpdater(deps = {}) {
       return getPublicState();
     }
 
+    const startChannelSeq = channelSeq;
     const userAbort = new AbortController();
     activeDownloadAbort = userAbort;
     runtime.phase = "downloading";
@@ -1172,11 +1198,14 @@ function createWebHotUpdater(deps = {}) {
         }
       }
 
-      if (userAbort.signal.aborted) {
-        runtime.phase = "available";
-        runtime.progress = null;
-        runtime.error = null;
-        emit();
+      if (userAbort.signal.aborted || channelSeq !== startChannelSeq) {
+        if (channelSeq === startChannelSeq) {
+          runtime.phase = runtime.availableBundle?.available ? "available" : "idle";
+          runtime.backgroundDownloading = false;
+          runtime.progress = null;
+          runtime.error = null;
+          emit();
+        }
         return getPublicState();
       }
       if (!downloadedOk) {
@@ -1198,12 +1227,15 @@ function createWebHotUpdater(deps = {}) {
 
       // Validate tar entry headers, types (no symlinks/hardlinks), and uncompressed size BEFORE extracting
       await validateTarEntries(finalTarPath);
-      if (userAbort.signal.aborted) {
+      if (userAbort.signal.aborted || channelSeq !== startChannelSeq) {
         try { fs.unlinkSync(finalTarPath); } catch { /* ignore */ }
-        runtime.phase = "available";
-        runtime.progress = null;
-        runtime.error = null;
-        emit();
+        if (channelSeq === startChannelSeq) {
+          runtime.phase = runtime.availableBundle?.available ? "available" : "idle";
+          runtime.backgroundDownloading = false;
+          runtime.progress = null;
+          runtime.error = null;
+          emit();
+        }
         return getPublicState();
       }
 
@@ -1214,14 +1246,17 @@ function createWebHotUpdater(deps = {}) {
         signal: userAbort.signal,
       });
 
-      if (userAbort.signal.aborted) {
+      if (userAbort.signal.aborted || channelSeq !== startChannelSeq) {
         try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch { /* ignore */ }
         try { fs.unlinkSync(finalTarPath); } catch { /* ignore */ }
         stageDir = null;
-        runtime.phase = "available";
-        runtime.progress = null;
-        runtime.error = null;
-        emit();
+        if (channelSeq === startChannelSeq) {
+          runtime.phase = runtime.availableBundle?.available ? "available" : "idle";
+          runtime.backgroundDownloading = false;
+          runtime.progress = null;
+          runtime.error = null;
+          emit();
+        }
         return getPublicState();
       }
 
@@ -1230,7 +1265,7 @@ function createWebHotUpdater(deps = {}) {
         expectedVersion: candidate.webVersion,
         nativeVersion,
         publicKeyPem,
-        allowPrerelease,
+        allowPrerelease: isAllowPrerelease(),
       });
       if (!verified.ok) {
         throw Object.assign(new Error(verified.message), { code: verified.code });
@@ -1246,6 +1281,7 @@ function createWebHotUpdater(deps = {}) {
       persisted = {
         activeVersion: verified.webVersion,
         activeDir: stageDir,
+        minNativeVersion: verified.minNativeVersion,
         previousVersion: prevVer,
         previousDir: prevDir,
         pendingConfirm: true,
@@ -1313,8 +1349,11 @@ function createWebHotUpdater(deps = {}) {
       }
       const wasBackground = Boolean(runtime.backgroundDownloading);
       runtime.backgroundDownloading = false;
+      if (channelSeq !== startChannelSeq) {
+        return getPublicState();
+      }
       if (userAbort.signal.aborted || wasBackground) {
-        runtime.phase = "available";
+        runtime.phase = runtime.availableBundle?.available ? "available" : "idle";
         runtime.progress = null;
         runtime.error = null;
         emit();
@@ -1341,6 +1380,52 @@ function createWebHotUpdater(deps = {}) {
     return getPublicState();
   }
 
+  function setUpdateChannel(rawChannel, opts = {}) {
+    const norm = String(rawChannel ?? "").trim().toLowerCase();
+    const nextChannel = norm === "beta" || norm === "prerelease" ? "beta" : "stable";
+    if (nextChannel === activeChannel) return getPublicState();
+    channelSeq += 1;
+    activeChannel = nextChannel;
+    if (activeChannel === "stable") {
+      cancelDownload();
+      runtime.backgroundDownloading = false;
+      runtime.progress = null;
+      if (runtime.phase === "downloading" || runtime.phase === "verifying") {
+        runtime.phase = "idle";
+      }
+      if (runtime.stagedWebVersion && isPrereleaseVersion(runtime.stagedWebVersion)) {
+        if (runtime.stagedWebDir) {
+          try { fs.rmSync(runtime.stagedWebDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+        runtime.stagedWebDir = null;
+        runtime.stagedWebVersion = null;
+        runtime.pendingReload = false;
+        if (runtime.phase === "staged") runtime.phase = "idle";
+      }
+      if (runtime.availableBundle?.webVersion && isPrereleaseVersion(runtime.availableBundle.webVersion)) {
+        runtime.availableBundle = null;
+        if (runtime.phase === "available") runtime.phase = "idle";
+      }
+      if (runtime.usingHotBundle && isPrereleaseVersion(runtime.activeWebVersion)) {
+        // Revert prerelease hot-bundle cleanly back to built-in UI when returning to stable channel.
+        if (opts?.silent === true) {
+          clearConfirmWatchdog();
+          runtime.activeWebDir = resolvedBuiltinDir;
+          runtime.activeWebVersion = nativeVersion;
+          runtime.usingHotBundle = false;
+          runtime.pendingConfirm = false;
+          persisted = null;
+          try { fs.unlinkSync(stateFile()); } catch { /* ignore */ }
+          pruneOldBundles([]);
+        } else {
+          return rollback("Switched update channel back to stable", { toBuiltin: true });
+        }
+      }
+    }
+    if (opts?.silent !== true) emit();
+    return getPublicState();
+  }
+
   function dispose() {
     clearConfirmWatchdog();
     cancelDownload();
@@ -1349,6 +1434,7 @@ function createWebHotUpdater(deps = {}) {
   return {
     getActiveWebDir,
     getState: getPublicState,
+    setUpdateChannel,
     evaluateManifest,
     downloadAndApply,
     reloadWindow,

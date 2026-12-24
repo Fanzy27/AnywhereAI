@@ -466,6 +466,22 @@ for (const builtinDir of ['anywhere-reports', 'anywhere-sources', 'anywhere-inbo
   }
 }
 
+// Verify flagship community showcase plugins are staged & verified across Desktop and Server packagers
+for (const featuredDir of ['community-orca-git', 'community-literature']) {
+  for (const [category, relFile, text] of [
+    ['featured-plugin-packaging', 'desktop/scripts/runtime.mjs', desktopRuntimeMjs],
+    ['featured-plugin-packaging', 'desktop/scripts/check-runtime.cjs', checkRuntimeCjs],
+    ['featured-plugin-packaging', 'desktop/scripts/verify-package.mjs', verifyPkgMjs],
+    ['featured-plugin-packaging', 'ops/build-server-bundle.mjs', buildServerMjs],
+    ['featured-plugin-packaging', 'ops/verify-server-bundle.mjs', verifyServerMjs],
+    ['featured-plugin-packaging', 'ops/build-release.mjs', buildReleaseMjs],
+  ]) {
+    if (!text.includes(featuredDir)) {
+      fail(category, join(REPO_ROOT, relFile), `Packager/verifier missing flagship community plugin "${featuredDir}"`)
+    }
+  }
+}
+
 if (violations.length > 0) {
   console.error(`\n[check-workspace-manifests] FAILED with ${violations.length} violation(s):\n`)
   for (const v of violations) {

@@ -56,6 +56,7 @@ export interface ServerSelfUpgradeResult {
 
 export interface ServerSelfUpgradeStatus {
   supported: boolean
+  updateChannel?: 'stable' | 'beta'
   phase: ServerSelfUpgradePhase
   currentVersion: string
   targetVersion: string | null
@@ -209,6 +210,7 @@ export function createServerUpgrader(opts: ServerUpgraderOptions) {
   function makeUnsupportedStatus(activeSessionsCount = 0): ServerSelfUpgradeStatus {
     return {
       supported: false,
+      updateChannel: allowPrerelease ? 'beta' : 'stable',
       phase: 'idle',
       currentVersion: opts.currentVersion,
       targetVersion: null,
@@ -314,6 +316,7 @@ export function createServerUpgrader(opts: ServerUpgraderOptions) {
 
     return {
       supported: true,
+      updateChannel: allowPrerelease ? 'beta' : 'stable',
       phase,
       currentVersion: opts.currentVersion,
       targetVersion,

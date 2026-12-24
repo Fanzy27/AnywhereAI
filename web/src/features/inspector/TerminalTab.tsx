@@ -64,6 +64,7 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, agentN
   const [status, setStatus] = useState<'opening' | 'running' | 'exited' | 'error'>('opening')
   const [attempt, setAttempt] = useState(0)
   const [mode, setMode] = useState<'detecting' | 'local' | 'remote'>('detecting')
+  const directFallbackRef = useRef<string | null>(null)
   const [resourceId, setResourceId] = useState<string | null>(null)
   const [handedOff, setHandedOff] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)
@@ -78,6 +79,7 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, agentN
   const labels = useRef(t); labels.current = t
   useEffect(() => {
     let cancelled = false
+    directFallbackRef.current = null
     setMode('detecting')
     void (async () => {
       let local = false
@@ -124,11 +126,27 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, agentN
     }
     resizeRef.current = resize
     const observer = new ResizeObserver(resize); observer.observe(host.current)
+    const fallbackKey = `${deviceId ?? ''}:${attempt}`
     void bridge.open({ id, cols: 80, rows: 24, ...(cwd ? { cwd } : {}), ...(deviceId ? { deviceId } : {}) }).then((result) => {
       if (closed) { void bridge.close({ id }).catch(() => undefined); return }
-      if (!result.ok) { setStatus('error'); setError(result.error.code); screen.write(`\r\n${labels.current('insp.terminal.disconnected')} (${result.error.code})\r\n`); return }
+      if (!result.ok) {
+        if ((result.error.code === 'E_TERMINAL_UNAVAILABLE' || result.error.code === 'E_NOT_FOUND') && directFallbackRef.current !== fallbackKey) {
+          directFallbackRef.current = fallbackKey
+          setMode('remote')
+          return
+        }
+        setStatus('error'); setError(result.error.code); screen.write(`\r\n${labels.current('insp.terminal.disconnected')} (${result.error.code})\r\n`); return
+      }
       setResourceId(result.value.terminalId); setStatus('running'); resize(); screen.focus()
-    }).catch(() => { if (!closed) { setStatus('error'); setError('E_TERMINAL_UNAVAILABLE') } })
+    }).catch(() => {
+      if (closed) return
+      if (directFallbackRef.current !== fallbackKey) {
+        directFallbackRef.current = fallbackKey
+        setMode('remote')
+        return
+      }
+      setStatus('error'); setError('E_TERMINAL_UNAVAILABLE')
+    })
     const input = screen.onData((data) => { if (!closed && !exited) void bridge.input({ id, data }).catch(() => undefined) })
     sendLineRef.current = (cmd: string) => { if (!closed && !exited) void bridge.input({ id, data: `${cmd}\r` }).catch(() => undefined) }
     const hide = () => { void bridge.close({ id }).catch(() => undefined) }

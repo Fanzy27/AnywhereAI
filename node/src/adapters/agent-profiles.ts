@@ -80,6 +80,7 @@ export interface AgentCapabilityOverrides {
 
 export interface DeclarativeFullAccessMode extends AgentModeDecl {
   wireModeId?: string
+  fallbackWireModeIds?: string[]
 }
 
 export interface AgentProfilePatch {
@@ -638,7 +639,23 @@ export function validateAgentProfilePatch(raw: Record<string, unknown>, inherite
     if (!isRec(raw['fullAccessMode'])) throw validationError('fullAccessMode must be an object')
     const baseMode = validateModeDecl(raw['fullAccessMode'], 'fullAccessMode')
     const wireModeId = validateOptionalShortText(raw['fullAccessMode']['wireModeId'], 'fullAccessMode.wireModeId', 120)
-    out.fullAccessMode = { ...baseMode, ...(wireModeId ? { wireModeId } : {}) }
+    let fallbackWireModeIds: string[] | undefined
+    if (raw['fullAccessMode']['fallbackWireModeIds'] !== undefined) {
+      if (!Array.isArray(raw['fullAccessMode']['fallbackWireModeIds']) || raw['fullAccessMode']['fallbackWireModeIds'].length > 8) {
+        throw validationError('fullAccessMode.fallbackWireModeIds must be an array of up to 8 mode ids')
+      }
+      fallbackWireModeIds = []
+      for (const entry of raw['fullAccessMode']['fallbackWireModeIds']) {
+        const clean = validateOptionalShortText(entry, 'fullAccessMode.fallbackWireModeIds[]', 120)
+        if (!clean) throw validationError('fullAccessMode.fallbackWireModeIds entries must be non-empty strings')
+        if (!fallbackWireModeIds.includes(clean)) fallbackWireModeIds.push(clean)
+      }
+    }
+    out.fullAccessMode = {
+      ...baseMode,
+      ...(wireModeId ? { wireModeId } : {}),
+      ...(fallbackWireModeIds && fallbackWireModeIds.length > 0 ? { fallbackWireModeIds } : {}),
+    }
   }
 
   if (raw['defaultModes'] !== undefined) {
@@ -967,10 +984,34 @@ function mergeDialectHooks(base: AcpDialectHooks | undefined, patch: AgentProfil
     : base?.permissionModes
   const mergedClientCaps = mergeClientCapabilities(base?.clientCapabilities, patch.clientCapabilities)
 
+  const mergedFullAccessMode = patch.fullAccessMode
+    ? (() => {
+        const baseFm = base?.fullAccessMode
+        const sameId = Boolean(baseFm && patch.fullAccessMode!.id === baseFm.id)
+        const wireModeId = patch.fullAccessMode!.wireModeId ?? (sameId ? baseFm?.wireModeId : undefined)
+        const inheritFallbacks = Boolean(
+          sameId
+          && patch.fullAccessMode!.fallbackWireModeIds === undefined
+          && baseFm?.fallbackWireModeIds
+          && (patch.fullAccessMode!.wireModeId === undefined || patch.fullAccessMode!.wireModeId === baseFm.wireModeId),
+        )
+        const fallbackWireModeIds = patch.fullAccessMode!.fallbackWireModeIds
+          ? [...patch.fullAccessMode!.fallbackWireModeIds]
+          : inheritFallbacks
+            ? [...baseFm!.fallbackWireModeIds!]
+            : undefined
+        return {
+          ...patch.fullAccessMode!,
+          ...(wireModeId ? { wireModeId } : {}),
+          ...(fallbackWireModeIds && fallbackWireModeIds.length > 0 ? { fallbackWireModeIds } : {}),
+        }
+      })()
+    : undefined
+
   return {
     ...(base ?? {}),
     ...(mergedPerm ? { permissionModes: mergedPerm } : {}),
-    ...(patch.fullAccessMode ? { fullAccessMode: { ...patch.fullAccessMode } } : {}),
+    ...(mergedFullAccessMode ? { fullAccessMode: mergedFullAccessMode } : {}),
     ...(patch.defaultModes ? { defaultModes: patch.defaultModes.map((m) => ({ ...m })) } : {}),
     ...(patch.withheldCommands ? { withheldCommands: [...patch.withheldCommands] } : {}),
     ...(patch.compactCommand ? { compactCommand: patch.compactCommand } : {}),

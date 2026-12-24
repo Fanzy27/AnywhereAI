@@ -69,10 +69,13 @@ import {
   useGitWorktreeActive,
   useWorkspaceAllocationsStore,
 } from '../../features/git-worktree'
-import { useHasActiveTodayWidgets, usePluginEnabled, useUiContributions } from '../../kernel/uiRegistry'
+import { pluginNavParamOf, useHasActiveTodayWidgets, usePluginEnabled, usePluginNavItems, useUiContributions } from '../../kernel/uiRegistry'
+import { resolvePluginText } from '../../lib/api/plugins'
+import { resolvePluginIconComponent } from '../../features/plugins/PluginIcon'
 import { isSafeCustomLinkScheme } from '../../kernel/linkSchemes'
 import {
   subscribeChatInsertRef,
+  subscribeChatSendPrompt,
   syncWorkspaceViewerSessionContext,
   useWorkspaceViewerState,
 } from '../../kernel/selectionRevealBus'
@@ -131,7 +134,7 @@ import { invalidateAgentCatalog, modelOf, useAgentCatalog } from '../../lib/api/
 import { findMatchingSlashCommand, isCompactSlashCommand, pickNonEmptyList } from '../../features/chat/slashCommands'
 import { executeSessionCommand, useAgentCommands, useSessionCommands } from '../../lib/api/commands'
 import { projectsApi, sameWorkspacePath } from '../../lib/api/projects'
-import { mapSession, mcpWireAgentId, uiAgentId } from '../../lib/api/mappers'
+import { mapSession, mcpWireAgentId, resolveSessionDeviceId, uiAgentId } from '../../lib/api/mappers'
 import { isMcpEligibleBot } from '../../lib/api/mcp'
 import { isQueuedItemCancellable, isQueuedItemEditable, QueueDock, ReadOnlyDock, TodoStrip } from '../../features/chat/docks'
 import { PendingDecisions, type DecisionHandlers, type DecisionItem } from '../../features/chat/decisionCards'
@@ -151,6 +154,7 @@ import { setupValue, type ScanAgent, type SshRelayStatus } from '../../lib/setup
 import { useMonitor } from '../../lib/api/monitor'
 import { ConnBadge } from '../../features/live/ConnBadge'
 import { installLiveIngest } from '../../features/live/liveIngest'
+import { reconnectAll } from '../../features/live/reconnect'
 import { prefetchSession, prefetchSessions, prehydrateCachedSessions, ensureSnapshot, resolveEffectiveModeId, storeDropSession, storeGet, storePatchMeta, storeSetMeta } from '../../features/live/sessionStore'
 import { errText } from '../../features/live/errors'
 import { Inspector } from '../../features/inspector/Inspector'
@@ -2604,6 +2608,10 @@ function ChatPageInner({ param, query, go }: PageProps) {
       initialTab={devicesModal.tab}
       onClose={() => setDevicesModal((cur) => ({ ...cur, open: false }))}
       onLaunchAgent={handleLaunchModalAgent}
+      onOpenPersonalServer={() => {
+        setDevicesModal((cur) => ({ ...cur, open: false }))
+        go('settings', 'server')
+      }}
       onAgentsChanged={() => {
         if (liveOn) void Promise.all([liveAgents.refresh(), liveDevices.refresh(), liveSessions.refresh()])
       }}
@@ -2748,8 +2756,9 @@ function ChatPageInner({ param, query, go }: PageProps) {
     const orphanParam = Boolean(param && !pushedProject && !pushed)
     const retryConnection = () => {
       if (liveOn) {
-        clientStream().kick()
-        void Promise.all([liveSessions.refresh(), liveAgents.refresh(), liveDevices.refresh(), liveProjects.refresh()])
+        void reconnectAll({ reason: 'manual' }).finally(() => {
+          void Promise.all([liveSessions.refresh(), liveAgents.refresh(), liveDevices.refresh(), liveProjects.refresh()])
+        })
       }
     }
     const retryOrphanParam = () => {
@@ -3714,7 +3723,7 @@ export const SessionList = memo(function SessionList({
   dockMode?: boolean
   dockMorphing?: boolean
   onExpandDock?: () => void
-  onNavigatePage?: (page: PageId) => void
+  onNavigatePage?: (page: PageId, param?: string) => void
   inboxBadgeCount?: number
   serverDockMode?: ServerDockModeInfo
   serverDock?: ReactNode
@@ -4046,6 +4055,7 @@ export const SessionList = memo(function SessionList({
   const inboxEnabled = usePluginEnabled('anywhere.inbox')
   const docsEnabled = usePluginEnabled('anywhere.docs')
   const hasToday = useHasActiveTodayWidgets()
+  const pluginRailNavItems = usePluginNavItems()
   const gitWorktreeActive = useGitWorktreeActive('normal')
   const {
     allocations: sidebarAllocations,
@@ -4913,13 +4923,22 @@ export const SessionList = memo(function SessionList({
     return false
   })()
 
-  const dockNavItems: { id: PageId; icon: typeof MessageCircle; label: string; badge?: number }[] = [
-    { id: 'chat', icon: MessageCircle, label: t('nav.chat') },
-    ...(inboxEnabled ? [{ id: 'inbox' as PageId, icon: Inbox, label: t('nav.inbox'), badge: inboxBadgeCount > 0 ? inboxBadgeCount : undefined }] : []),
-    ...(hasToday ? [{ id: 'today' as PageId, icon: CalendarDays, label: t('nav.today') }] : []),
-    ...(docsEnabled ? [{ id: 'docs' as PageId, icon: FileText, label: t('nav.docs') }] : []),
-    { id: 'plugins', icon: Puzzle, label: t('nav.plugins') },
-    { id: 'settings', icon: Settings, label: t('nav.settings') },
+  const dockNavItems: { key: string; id: PageId; param?: string; icon: typeof MessageCircle; label: string; badge?: number }[] = [
+    { key: 'chat', id: 'chat', icon: MessageCircle, label: t('nav.chat') },
+    ...(inboxEnabled ? [{ key: 'inbox', id: 'inbox' as PageId, icon: Inbox, label: t('nav.inbox'), badge: inboxBadgeCount > 0 ? inboxBadgeCount : undefined }] : []),
+    ...(hasToday ? [{ key: 'today', id: 'today' as PageId, icon: CalendarDays, label: t('nav.today') }] : []),
+    ...(docsEnabled ? [{ key: 'docs', id: 'docs' as PageId, icon: FileText, label: t('nav.docs') }] : []),
+    ...pluginRailNavItems
+      .filter((nav) => nav.placement === 'primary' || nav.placement === 'secondary')
+      .map((nav) => ({
+        key: `p:${nav.pluginId}:${nav.id}`,
+        id: 'p' as PageId,
+        param: pluginNavParamOf(nav),
+        icon: resolvePluginIconComponent(nav.icon) as typeof MessageCircle,
+        label: resolvePluginText(nav.label, lang) || nav.id,
+      })),
+    { key: 'plugins', id: 'plugins', icon: Puzzle, label: t('nav.plugins') },
+    { key: 'settings', id: 'settings', icon: Settings, label: t('nav.settings') },
   ]
   const dockServerIsRemote = serverDockMode?.kind === 'remote'
   const dockServerTipTitle = dockServerIsRemote ? t('chat.dock.serverRemote') : t('chat.dock.serverLocal')
@@ -6189,17 +6208,17 @@ export const SessionList = memo(function SessionList({
                     const isCurrent = item.id === 'chat'
                     return (
                       <button
-                        key={item.id}
+                        key={item.key}
                         type="button"
                         className={cx('chat-dock-nav-btn', isCurrent && 'is-active')}
-                        data-dock-nav={item.id}
+                        data-dock-nav={item.key}
                         onClick={() => {
                           setDockPopover(null)
                           if (item.id === 'settings') {
                             window.dispatchEvent(new CustomEvent('anywhereai:toggle-quick-settings'))
                             return
                           }
-                          if (!isCurrent) onNavigatePage?.(item.id)
+                          if (!isCurrent) onNavigatePage?.(item.id, item.param)
                         }}
                       >
                         <Icon size={14} strokeWidth={1.8} aria-hidden />
@@ -6872,13 +6891,20 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   // Right-hand inspector (contract §2): unified Orca 5-tab sidebar for all sessions (including Project Bots).
   // For a Project Bot whose runtime lives on a different host than the project's bound device, resolve files
   // against the project's bound device/rootPath while still keying open files and subagents by this session (`sid`).
+  const sessionResolvedDeviceId = useMemo(
+    () => resolveSessionDeviceId(agent.deviceId, session.agentId, devices),
+    [agent.deviceId, session.agentId, devices],
+  )
+  const effectiveInspectorDeviceId = botProject
+    ? (botProject.deviceId || sessionResolvedDeviceId)
+    : sessionResolvedDeviceId
   const projectDevice = botProject ? devices.find((d) => d.id === botProject.deviceId) : undefined
-  const sessionDevice = agent.deviceId ? devices.find((d) => d.id === agent.deviceId) : undefined
+  const sessionDevice = sessionResolvedDeviceId ? devices.find((d) => d.id === sessionResolvedDeviceId) : undefined
   const inspectorFileOnline = botProject
     ? online && (projectDevice ? projectDevice.state !== 'offline' : botProject.deviceOnline !== false)
     : (deviceOnline || (sessionDevice !== undefined && online && sessionDevice.state !== 'offline'))
   const projectFileSessionId = useMemo(() => {
-    if (!botProject || !botProject.deviceId || botProject.deviceId === agent.deviceId) return sid
+    if (!botProject || !botProject.deviceId || botProject.deviceId === sessionResolvedDeviceId) return sid
     const agentById = new Map(allAgents.map((a) => [a.id, a]))
     const child = sessions.find((s) =>
       s.id !== sid
@@ -6887,11 +6913,20 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       && (agentById.get(s.agentId)?.deviceId === botProject.deviceId || s.agentId.startsWith(`${botProject.deviceId}:`)),
     )
     return child?.id ?? sid
-  }, [botProject, agent.deviceId, allAgents, sessions, sid])
-  const inspectorCwd = botProject?.rootPath || (ls.meta ?? ls.pendingMeta)?.cwd || session.cwd
+  }, [botProject, sessionResolvedDeviceId, allAgents, sessions, sid])
+  const botHostCwd = (ls.meta ?? ls.pendingMeta)?.cwd || session.cwd
+  const inspectorCwd = botProject?.rootPath || botHostCwd
   const inspector = useInspector({
     sessionId: sid,
     fileSessionId: projectFileSessionId,
+    fileDeviceId: effectiveInspectorDeviceId,
+    ...(botProject && sessionResolvedDeviceId && botProject.deviceId && botProject.deviceId !== sessionResolvedDeviceId
+      ? {
+          botHostDeviceId: sessionResolvedDeviceId,
+          ...(botHostCwd ? { botHostCwd } : {}),
+          ...(botProject.rootPath ? { projectRootPath: botProject.rootPath } : {}),
+        }
+      : {}),
     fileDeviceOnline: inspectorFileOnline,
     events: events ?? [],
     enabled: !phone,
@@ -8276,7 +8311,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   ) ? ownerProject.name : undefined
   const sessionWorkspaceControl = liveOn && !isBotAgent ? (
     <WorkspaceControl
-      deviceId={agent.deviceId ?? undefined}
+      deviceId={sessionResolvedDeviceId}
       cwd={effectiveMeta?.cwd ?? session.cwd}
       displayName={sessionWorkspaceDisplayName}
       align={showGitComposerBar ? 'left' : 'right'}
@@ -8396,6 +8431,21 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       const snippet = `${quoteBlock}${uriLine}\n\n`
       const cur = draftRef.current
       const nextText = cur.text ? `${cur.text.trimEnd()}\n\n${snippet}` : snippet
+      handleComposerDraft({ ...cur, text: nextText })
+      window.setTimeout(() => {
+        const el = document.querySelector<HTMLTextAreaElement>('.chat-conv textarea.chat-input')
+        el?.focus()
+      }, 20)
+    })
+  }, [sid, sessionPrivacy, handleComposerDraft])
+  useEffect(() => {
+    return subscribeChatSendPrompt((req) => {
+      if (req.sessionId && req.sessionId !== sid) return
+      if (sessionPrivacy === 'sensitive' && req.pluginId !== 'kernel' && req.trustTier !== 'official') return
+      const text = req.text.trim()
+      if (!text) return
+      const cur = draftRef.current
+      const nextText = cur.text ? `${cur.text.trimEnd()}\n\n${text}` : text
       handleComposerDraft({ ...cur, text: nextText })
       window.setTimeout(() => {
         const el = document.querySelector<HTMLTextAreaElement>('.chat-conv textarea.chat-input')
@@ -8735,7 +8785,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
           initialTab={phoneFilesTab}
           store={inspector}
           sessionId={sid}
-          deviceId={botProject ? (botProject.deviceId || agent.deviceId || undefined) : (agent.deviceId ?? undefined)}
+          deviceId={effectiveInspectorDeviceId}
           projectId={ownerProject?.id ?? botProject?.id}
           project={ownerProject ?? botProject}
           cwd={effectiveCwd}
@@ -8761,7 +8811,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
               <OrcaFilePreviewPane
                 store={inspector}
                 file={modalActiveFile}
-                sessionDeviceId={botProject ? (botProject.deviceId || agent.deviceId || undefined) : (agent.deviceId ?? undefined)}
+                sessionDeviceId={effectiveInspectorDeviceId}
                 sessionId={sid}
                 hideBack
               />
@@ -8780,7 +8830,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
             <SubagentsTab
               store={inspector}
               sessionId={sid}
-              deviceId={botProject ? (botProject.deviceId || agent.deviceId || undefined) : (agent.deviceId ?? undefined)}
+              deviceId={effectiveInspectorDeviceId}
               cwd={effectiveCwd}
               events={events ?? []}
               go={go}
@@ -8819,7 +8869,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         agentId={session.agentId}
         agentName={agent.name}
         agentResumeCommand={agent.resumeCommand}
-        deviceId={botProject ? (botProject.deviceId || agent.deviceId || undefined) : (agent.deviceId ?? undefined)}
+        deviceId={effectiveInspectorDeviceId}
         cwd={effectiveCwd}
         events={events ?? []}
         acceptanceCtx={acceptanceCtx}
@@ -8827,6 +8877,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         gitWorktreeCtx={gitWorktreeCtx}
         pendingAcceptancesCount={pendingAcceptancesCount}
         sessionPrivacy={sessionPrivacy}
+        botTemplate={liveBotReg?.templateId ?? agent.templateId}
         go={go}
       />
     )}

@@ -59,6 +59,16 @@ export const REQUIRED_SERVER_PACKAGES = Object.freeze([
   'yaml',
 ])
 
+export const REQUIRED_FEATURED_PLUGINS = Object.freeze([
+  'community-orca-git',
+  'community-literature',
+])
+
+const REQUIRED_FEATURED_PLUGIN_IDS = Object.freeze({
+  'community-orca-git': 'community.orca-git',
+  'community-literature': 'community.literature',
+})
+
 // Intentionally omitted desktop-only or try/catch-guarded optional imports inside `packages/` or `node_modules/`.
 const ALLOWED_MISSING_STATIC_IMPORTS = new Set([
   // Desktop-only Claude Code SDK (lazy-checked in node/dist/adapters/claude-sdk.js when local CLI runs)
@@ -304,6 +314,58 @@ export function verifyServerBundleIntegrity(stageDir, targetArch) {
   for (const pkgName of REQUIRED_SERVER_PACKAGES) {
     if (!canResolvePkg(root, root, pkgName)) {
       errors.push(`missing required package: ${pkgName}`)
+    }
+  }
+
+  // 1b. Check bundled flagship community showcase plugins exist & are structurally valid so Marketplace Discover ships them offline
+  const hasHtmlAsset = (dir) => {
+    if (!existsSync(dir) || !lstatSync(dir).isDirectory()) return false
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, ent.name)
+      if (ent.isFile() && ent.name.toLowerCase().endsWith('.html')) return true
+      if (ent.isDirectory() && hasHtmlAsset(full)) return true
+    }
+    return false
+  }
+  const scanPluginSymlinks = (dir) => {
+    if (!existsSync(dir)) return
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, ent.name)
+      if (ent.isSymbolicLink()) {
+        errors.push(`forbidden symlink inside bundled featured plugin: ${relative(root, full)}`)
+      } else if (ent.isDirectory()) {
+        scanPluginSymlinks(full)
+      }
+    }
+  }
+  for (const pluginName of REQUIRED_FEATURED_PLUGINS) {
+    const pDir = join(root, 'plugins', pluginName)
+    if (!existsSync(pDir) || lstatSync(pDir).isSymbolicLink() || !lstatSync(pDir).isDirectory()) {
+      errors.push(`missing bundled featured plugin directory: plugins/${pluginName}`)
+      continue
+    }
+    scanPluginSymlinks(pDir)
+    const mPath = join(pDir, 'manifest.json')
+    if (!existsSync(mPath) || lstatSync(mPath).isSymbolicLink() || !lstatSync(mPath).isFile()) {
+      errors.push(`missing bundled featured plugin asset: plugins/${pluginName}/manifest.json`)
+    } else {
+      try {
+        const parsed = JSON.parse(readFileSync(mPath, 'utf8'))
+        const expectedId = REQUIRED_FEATURED_PLUGIN_IDS[pluginName]
+        if (expectedId && parsed?.id !== expectedId) {
+          errors.push(`bundled featured plugin manifest id mismatch in plugins/${pluginName}/manifest.json (expected ${expectedId}, got ${String(parsed?.id)})`)
+        }
+      } catch {
+        errors.push(`invalid JSON in bundled featured plugin manifest: plugins/${pluginName}/manifest.json`)
+      }
+    }
+    const sPath = join(pDir, 'sidecar.mjs')
+    if (!existsSync(sPath) || lstatSync(sPath).isSymbolicLink() || !lstatSync(sPath).isFile() || statSync(sPath).size === 0) {
+      errors.push(`missing or empty bundled featured plugin asset: plugins/${pluginName}/sidecar.mjs`)
+    }
+    const wPath = join(pDir, 'web-dist')
+    if (!existsSync(wPath) || lstatSync(wPath).isSymbolicLink() || !hasHtmlAsset(wPath)) {
+      errors.push(`missing or empty bundled featured plugin web-dist HTML assets: plugins/${pluginName}/web-dist`)
     }
   }
 

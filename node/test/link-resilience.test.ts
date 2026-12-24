@@ -278,3 +278,201 @@ test('HubLink tolerates transient E_UNAUTHENTICATED without wiping credentials, 
     await hub.close()
   }
 })
+
+test('HubLink.kick({ force: true }): aborts fresh in-flight handshake immediately and probes even within recent activity window', async () => {
+  const root = tmp()
+  const stateDir = join(root, 'state')
+  mkdirSync(stateDir)
+  const hub = await FakeHub.start()
+  const homeDir = join(root, 'home')
+  mkdirSync(homeDir)
+  const locs = resolveLocations({ homeDir, userDataDir: join(root, 'ud'), args: { home: join(root, 'h'), vault: join(root, 'v'), workspace: join(root, 'w') } })
+  const device = { id: 'dev-force-kick-1', name: 'ForceKickNode', platform: 'linux' as const, os: {}, app: { name: 'n', version: '1' } }
+  const link = new HubLink({
+    url: hub.url,
+    store: fileTokenStore(join(stateDir, 'token.json')),
+    device,
+    hello: () => ({
+      device,
+      presence: { state: 'online' as const, since: Date.now() },
+      tools: [],
+      agents: [],
+      paths: { home: { ...locs.home }, vault: { ...locs.vault }, workspace: { ...locs.workspace }, shellData: { ...locs.shellData }, denied: [] },
+      revision: 1,
+      meta: {},
+    }),
+    backoff: { baseMs: 25, capMs: 60 },
+    wakeProbeTimeoutMs: 300,
+    // Large recent-activity & stale-connect windows: non-forced kick() would skip both!
+    wakeRecentActivityMs: 60_000,
+    staleConnectMs: 60_000,
+    stableConnectionMs: 0,
+  })
+  try {
+    hub.pairCodes.add('code-force-0001')
+    await link.pair('code-force-0001')
+    link.start()
+    await waitFor(() => hub.hellos.length === 1 && link.state() === 'online', 3000)
+
+    // 1) Non-forced kick() skips probe within 60s recent window; forced kick({ force: true }) probes immediately!
+    const pingsBefore = hub.corePingCalls
+    link.kick()
+    await new Promise((r) => setTimeout(r, 60))
+    assert.equal(hub.corePingCalls, pingsBefore, 'non-forced kick respects recent activity grace')
+
+    link.kick({ force: true })
+    await waitFor(() => hub.corePingCalls > pingsBefore, 2000, 'forced kick must probe even within recent activity window')
+
+    // 2) Forced kick({ force: true }) aborts a brand-new hung handshake immediately without waiting 60s staleConnectMs!
+    hub.holdNextHello = true
+    link.forceDisconnect()
+    await waitFor(() => link.state() === 'connecting', 2000, 'entered fresh connecting state')
+    link.kick({ force: true })
+    await waitFor(() => hub.hellos.length >= 2 && link.state() === 'online', 2500, 'forced kick aborted fresh hung handshake immediately')
+  } finally {
+    await link.stop()
+    await hub.close()
+  }
+})
+
+test('VaultReplica.wake(): interrupts long SSE backoff immediately', async () => {
+  const http = await import('node:http')
+  const { VaultReplica } = await import('../src/vault-replica.ts')
+  let ticketCalls = 0
+  let failTickets = false
+  const srv = http.createServer((req, res) => {
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1')
+    if (u.pathname === '/api/v1/docs/sync') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ asOfSeq: 1, docs: [], folders: [] }))
+      return
+    }
+    if (u.pathname === '/api/v1/docs/sync-ticket') {
+      ticketCalls++
+      if (failTickets) {
+        res.writeHead(503, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: { code: 'E_INTERNAL' } }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ticket: `vt_${ticketCalls}` }))
+      return
+    }
+    if (u.pathname === '/api/v1/docs/stream') {
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+      res.write('event: subscribed\ndata: {"cursor":1,"latestSeq":1}\n\n')
+      return
+    }
+    res.writeHead(404); res.end()
+  })
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve))
+  const port = (srv.address() as { port: number }).port
+  const root = tmp()
+  const vaultDir = join(root, 'vault')
+  const stateDir = join(root, 'state')
+  mkdirSync(vaultDir)
+  mkdirSync(stateDir)
+  const states: string[] = []
+  const replica = new VaultReplica({
+    root: vaultDir,
+    stateDir,
+    hubUrl: `http://127.0.0.1:${port}`,
+    token: () => 'tok-dev',
+    onState: (s) => states.push(s.state),
+  })
+  try {
+    failTickets = true
+    await replica.start()
+    // Let it accumulate a few failed ticket attempts into multi-second backoff
+    await waitFor(() => ticketCalls >= 3, 4000, 'accumulated backoff')
+    failTickets = false
+    const callsBeforeWake = ticketCalls
+    const t0 = Date.now()
+    replica.wake({ force: true })
+    await waitFor(() => ticketCalls > callsBeforeWake, 1500, 'wake() bypassed backoff immediately')
+    assert.ok(Date.now() - t0 < 1500)
+  } finally {
+    await replica.stop()
+    srv.closeAllConnections()
+    await new Promise<void>((r) => srv.close(() => r()))
+  }
+})
+
+test('VaultReplica.wake({ force: true }) during subscribe()->bootstrap() retries instead of permanently breaking out of loop (P0-1)', async () => {
+  const http = await import('node:http')
+  const { VaultReplica } = await import('../src/vault-replica.ts')
+  let syncCalls = 0
+  let streamCalls = 0
+  let releaseSecondSync: (() => void) | null = null
+  const srv = http.createServer((req, res) => {
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1')
+    if (u.pathname === '/api/v1/docs/sync') {
+      syncCalls++
+      if (syncCalls === 1) {
+        // Initial start() bootstrap fails so subscribe() owns bootstrap()
+        res.writeHead(503, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: { code: 'E_INTERNAL' } }))
+        return
+      }
+      if (syncCalls === 2) {
+        // Second sync (inside subscribe()) responds after wake aborts connCtl so bootstrap returns cleanly while aborted
+        const docs = Array.from({ length: 20 }, (_, i) => ({
+          path: `notes/d${i}`,
+          revision: 1,
+          body: `doc-${i}`,
+          lang: 'en',
+          updatedAt: Date.now(),
+        }))
+        releaseSecondSync = () => {
+          if (!res.writableEnded) {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ asOfSeq: 20, docs, folders: [] }))
+          }
+        }
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ asOfSeq: 21, docs: [{ path: 'notes/final', revision: 1, body: 'ok', lang: 'en', updatedAt: Date.now() }], folders: [] }))
+      return
+    }
+    if (u.pathname === '/api/v1/docs/sync-ticket') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ticket: 'vt_midboot' }))
+      return
+    }
+    if (u.pathname === '/api/v1/docs/stream') {
+      streamCalls++
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+      res.write('event: subscribed\ndata: {"cursor":21,"latestSeq":21}\n\n')
+      return
+    }
+    res.writeHead(404); res.end()
+  })
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve))
+  const port = (srv.address() as { port: number }).port
+  const root = tmp()
+  const vaultDir = join(root, 'vault')
+  const stateDir = join(root, 'state')
+  mkdirSync(vaultDir)
+  mkdirSync(stateDir)
+  const replica = new VaultReplica({
+    root: vaultDir,
+    stateDir,
+    hubUrl: `http://127.0.0.1:${port}`,
+    token: () => 'tok-dev',
+  })
+  try {
+    await replica.start()
+    await waitFor(() => syncCalls === 2 && releaseSecondSync !== null, 3000, 'subscribe entered bootstrap')
+    // Release response then immediately wake({ force: true }) to abort connCtl mid-bootstrap
+    releaseSecondSync!()
+    replica.wake({ force: true })
+    await waitFor(() => syncCalls >= 3 && streamCalls >= 1 && replica.stateSummary().state === 'live', 4000, 'subscribe continued after mid-bootstrap wake and reached live')
+    assert.ok(syncCalls >= 3)
+    assert.ok(streamCalls >= 1)
+  } finally {
+    await replica.stop()
+    srv.closeAllConnections()
+    await new Promise<void>((r) => srv.close(() => r()))
+  }
+})

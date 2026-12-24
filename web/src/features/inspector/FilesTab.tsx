@@ -432,10 +432,10 @@ function useFilePreviewController(store: InspectorStore, file: OpenFile | undefi
 
   const resolvePreviewTarget = useCallback(() => {
     if (!file) return undefined
-    const resolved = storeRef.current.resolveFileTarget?.(file.deviceId)
+    const resolved = storeRef.current.resolveFileTarget?.(file.deviceId, file.path)
     if (resolved) return resolved.online ? resolved.target : undefined
     return file.deviceId ? ({ kind: 'device' as const, deviceId: file.deviceId }) : undefined
-  }, [file?.deviceId])
+  }, [file?.deviceId, file?.path])
 
   const resolvedPreviewTarget = file && (effectiveKind === 'html' || effectiveKind === 'markdown')
     ? resolvePreviewTarget()

@@ -44,9 +44,11 @@ export function computeDefaultMinNativeVersion(version) {
   const cleaned = String(version || '').trim().replace(/^v/i, '')
   const m = /^(\d+)\.(\d+)\.(\d+)/.exec(cleaned)
   if (!m) return '0.1.2'
-  // Default compatibility floor: same minor line (e.g. 0.1.3 hot-bundle runs on >= 0.1.0 native shells)
+  // Default compatibility floor: same minor line (e.g. 0.1.3 hot-bundle runs on >= 0.1.0 native shells;
+  // prerelease 0.2.0-dev.3 uses 0.2.0-0 so 0.2.0-dev.2 shells remain eligible while 0.1.x stays blocked)
   // unless `package.json -> anywhereai.webCompatMinNativeVersion` or `--min-native-version` pins a higher floor.
-  return `${Number(m[1])}.${Number(m[2])}.0`
+  const isPre = cleaned.split('+')[0].includes('-')
+  return isPre ? `${Number(m[1])}.${Number(m[2])}.0-0` : `${Number(m[1])}.${Number(m[2])}.0`
 }
 
 function compareCoreVersionTriplet(a, b) {
@@ -61,9 +63,25 @@ function compareCoreVersionTriplet(a, b) {
   return 0
 }
 
-export function resolveMinNativeFloor(pkgMinNative, sameMinorFloor) {
+export function resolveMinNativeFloor(pkgMinNative, sameMinorFloor, webVersion = '') {
   if (!pkgMinNative) return sameMinorFloor
-  return compareCoreVersionTriplet(pkgMinNative, sameMinorFloor) >= 0 ? pkgMinNative : sameMinorFloor
+  const cleanPkg = String(pkgMinNative).trim().replace(/^v/i, '')
+  const pkgIsPre = cleanPkg.split('+')[0].includes('-')
+  const sameIsPre = String(sameMinorFloor).split('+')[0].includes('-')
+  const cmp = compareCoreVersionTriplet(cleanPkg, sameMinorFloor)
+  if (cmp < 0) return sameMinorFloor
+  if (cmp === 0) {
+    return sameIsPre && !pkgIsPre ? sameMinorFloor : cleanPkg
+  }
+  if (
+    !pkgIsPre &&
+    webVersion &&
+    String(webVersion).split('+')[0].includes('-') &&
+    compareCoreVersionTriplet(cleanPkg, webVersion) === 0
+  ) {
+    return `${cleanPkg.split('+')[0]}-0`
+  }
+  return cleanPkg
 }
 
 export function collectWebFiles(rootDir) {
@@ -118,7 +136,7 @@ export function buildWebBundle(opts = {}) {
   const webVersion = String(opts.version || pkgVersion).trim().replace(/^v/i, '')
   const sameMinorFloor = computeDefaultMinNativeVersion(webVersion)
   const minNativeVersion = String(
-    opts.minNativeVersion || process.env.AA_WEB_MIN_NATIVE_VERSION || resolveMinNativeFloor(pkgMinNative, sameMinorFloor),
+    opts.minNativeVersion || process.env.AA_WEB_MIN_NATIVE_VERSION || resolveMinNativeFloor(pkgMinNative, sameMinorFloor, webVersion),
   ).trim().replace(/^v/i, '')
 
   if (!existsSync(join(webDir, 'index.html'))) {
@@ -178,11 +196,13 @@ export function buildWebBundle(opts = {}) {
     const size = statSync(tarballPath).size
     writeFileSync(`${tarballPath}.sha256`, `${sha256}  ${tarballName}\n`, 'utf8')
 
+    const isPrereleaseWeb = webVersion.split('+')[0].includes('-')
     const meta = {
       schemaVersion: 1,
       filename: tarballName,
       webVersion,
       minNativeVersion,
+      ...(isPrereleaseWeb ? { prerelease: true } : {}),
       size,
       sha256,
       fileCount: manifest.fileCount,

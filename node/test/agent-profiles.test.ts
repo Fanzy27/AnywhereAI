@@ -247,6 +247,8 @@ test('extends and versionRules inherit Antigravity dialect hooks and layer flags
   assert.equal(canarySpec.command, '/opt/agy-canary/agy')
   assert.equal(canarySpec.extendsId, 'antigravity')
   assert.equal(canarySpec.dialect?.fullAccessMode?.id, 'turbo')
+  assert.equal(canarySpec.dialect?.fullAccessMode?.wireModeId, 'accept-edits')
+  assert.deepEqual(canarySpec.dialect?.fullAccessMode?.fallbackWireModeIds, ['default'])
   assert.equal(typeof canarySpec.dialect?.transformModels, 'function')
   assert.equal(typeof canarySpec.discardProbeSession, 'function')
   assert.deepEqual(canarySpec.authCheckArgs, ['models'])
@@ -286,11 +288,47 @@ test('extends and versionRules inherit Antigravity dialect hooks and layer flags
     extends: 'antigravity',
     command: '/tmp/agy-exp',
     extraArgs: ['--sandbox'],
+    fullAccessMode: {
+      id: 'turbo',
+      label: 'Turbo',
+      wireModeId: 'accept-edits',
+      fallbackWireModeIds: ['default', 'default'],
+    },
   })
   const customSpec = specFromCustomAcp(validatedCustom)
   assert.equal(customSpec.extendsId, 'antigravity')
   assert.equal(customSpec.dialect?.fullAccessMode?.id, 'turbo')
+  assert.equal(customSpec.dialect?.fullAccessMode?.wireModeId, 'accept-edits')
+  assert.deepEqual(customSpec.dialect?.fullAccessMode?.fallbackWireModeIds, ['default'])
   assert.deepEqual(customSpec.args({ mode: 'full', remote: true }), ['acp', '--dangerously-skip-permissions', '--sandbox'])
+  assert.throws(
+    () => validateCustomAcpAgent({
+      id: 'agy-bad-fb',
+      name: 'AGY Bad Fallback',
+      extends: 'antigravity',
+      command: '/tmp/agy-bad',
+      fullAccessMode: {
+        id: 'turbo',
+        label: 'Turbo',
+        fallbackWireModeIds: [''],
+      },
+    }),
+    /fallbackWireModeIds/,
+  )
+  // Partial fullAccessMode patch (same id, only updating label/description) inherits wireModeId & fallbackWireModeIds
+  const patchedLabelSpec = specFromCustomAcp(validateCustomAcpAgent({
+    id: 'agy-label-only',
+    name: 'AGY Label Patch',
+    extends: 'antigravity',
+    command: '/tmp/agy-label',
+    fullAccessMode: {
+      id: 'turbo',
+      label: 'Turbo Max',
+    },
+  }))
+  assert.equal(patchedLabelSpec.dialect?.fullAccessMode?.label, 'Turbo Max')
+  assert.equal(patchedLabelSpec.dialect?.fullAccessMode?.wireModeId, 'accept-edits')
+  assert.deepEqual(patchedLabelSpec.dialect?.fullAccessMode?.fallbackWireModeIds, ['default'])
 
   // Declarative auth parser & capability merge helpers
   const parser = buildDeclarativeAuthParser({

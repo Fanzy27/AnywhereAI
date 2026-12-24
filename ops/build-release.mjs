@@ -1,5 +1,5 @@
 // Own release packager: build locally, install only pinned runtime dependencies remotely.
-import { mkdtempSync, mkdirSync, cpSync, writeFileSync, readFileSync, chmodSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, cpSync, existsSync, lstatSync, readdirSync, writeFileSync, readFileSync, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -14,6 +14,34 @@ for(const [name,relative]of [['core','server/core'],['docs','packages/docs'],['p
   delete manifest.devDependencies;delete manifest.scripts;delete manifest.optionalDependencies
   writeFileSync(join(dest,'package.json'),JSON.stringify(manifest,null,2)+'\n')
   if(name==='core')cpSync(join(platform,relative,'migrations'),join(dest,'migrations'),{recursive:true})
+}
+const assertNoSymlinks = (dir) => {
+  for (const ent of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, ent.name)
+    if (ent.isSymbolicLink()) throw new Error(`Refusing to stage symlink in flagship plugin: ${full}`)
+    if (ent.isDirectory()) assertNoSymlinks(full)
+  }
+}
+for (const pluginName of ['community-orca-git', 'community-literature']) {
+  const srcPlugin = join(platform, 'plugins', pluginName)
+  if (!existsSync(srcPlugin) || lstatSync(srcPlugin).isSymbolicLink()) {
+    throw new Error(`Missing or symlinked flagship plugin directory: plugins/${pluginName}`)
+  }
+  const destPlugin = join(root, 'plugins', pluginName)
+  mkdirSync(destPlugin, { recursive: true })
+  for (const entry of ['manifest.json', 'sidecar.mjs', 'web-dist']) {
+    const srcEntry = join(srcPlugin, entry)
+    if (!existsSync(srcEntry)) throw new Error(`Missing required flagship plugin asset: plugins/${pluginName}/${entry}`)
+    const st = lstatSync(srcEntry)
+    if (st.isSymbolicLink()) throw new Error(`Refusing to stage symlinked flagship plugin asset: plugins/${pluginName}/${entry}`)
+    if (entry === 'web-dist') {
+      if (!st.isDirectory()) throw new Error(`Flagship plugin web-dist must be a directory: plugins/${pluginName}/web-dist`)
+      assertNoSymlinks(srcEntry)
+    } else if (!st.isFile() || st.size === 0) {
+      throw new Error(`Flagship plugin asset must be a non-empty regular file: plugins/${pluginName}/${entry}`)
+    }
+    cpSync(srcEntry, join(destPlugin, entry), { recursive: true })
+  }
 }
 cpSync(join(platform,'ops/runtime-package.json'),join(root,'package.json'))
 cpSync(join(platform,'ops/runtime-package-lock.json'),join(root,'package-lock.json'))

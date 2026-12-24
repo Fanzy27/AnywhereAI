@@ -229,8 +229,9 @@ export class HubLink {
   forceDisconnect(): void { this.ws?.terminate() }
 
   /** Wake the link after sleep or network recovery: reset backoff, abort stalled handshakes, or run a decisive end-to-end probe. */
-  kick(): void {
+  kick(opts?: { force?: boolean }): void {
     if (this.stopped || this.st === 'revoked') return
+    const force = opts?.force === true
     // Wake / network return always resets the reconnect backoff ladder (failures while asleep do not prove current unreachability).
     this.attempt = 0
     if (this.st === 'backoff' || this.st === 'idle') {
@@ -241,7 +242,7 @@ export class HubLink {
     }
     if (this.st === 'connecting') {
       const staleMs = this.o.staleConnectMs ?? DEFAULT_STALE_CONNECT_MS
-      if (Date.now() - this.connectStartedAt >= staleMs) {
+      if (force || Date.now() - this.connectStartedAt >= staleMs) {
         this.connectGeneration++
         const stalePending = this.connectingWs
         this.connectingWs = undefined
@@ -256,8 +257,23 @@ export class HubLink {
       }
       return
     }
-    if (this.st === 'online' && this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.runDecisiveWakeProbe(this.ws, 'wake')
+    if (this.st === 'online') {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.runDecisiveWakeProbe(this.ws, 'wake', force)
+      } else {
+        // Socket stuck in CLOSING/CLOSED while state is still 'online': force immediate teardown and redial.
+        const staleWs = this.ws
+        this.ws = undefined
+        clearInterval(this.hbTimer); this.hbTimer = undefined
+        clearTimeout(this.stableResetTimer); this.stableResetTimer = undefined
+        clearTimeout(this.flushRetryTimer); this.flushRetryTimer = undefined
+        this.sessionStalledSince.clear()
+        this.clearWakeProbe()
+        this.appProbeInFlight = false
+        this.failPending(new ProtocolError('E_OUTCOME_UNKNOWN', 'connection lost; reconnecting'))
+        try { staleWs?.terminate() } catch { /* ignore */ }
+        void this.connectOnce()
+      }
     }
   }
 
@@ -272,12 +288,12 @@ export class HubLink {
    * sends BOTH a WS transport ping and an end-to-end `core.ping` RPC so proxy/NAT-answered WS pongs
    * cannot mask a wedged or orphaned Hub connection. Any valid protocol frame settles the probe immediately.
    */
-  private runDecisiveWakeProbe(ws: WebSocket, cause: 'wake' | 'clock_jump'): void {
+  private runDecisiveWakeProbe(ws: WebSocket, cause: 'wake' | 'clock_jump', force = false): void {
     if (this.stopped || ws !== this.ws || ws.readyState !== WebSocket.OPEN) return
     if (this.wakeProbeInFlight) return
     const probeAt = Date.now()
     const recentMs = this.o.wakeRecentActivityMs ?? DEFAULT_WAKE_RECENT_ACTIVITY_MS
-    if (cause === 'wake' && probeAt - this.lastAppRxAt < recentMs) return
+    if (!force && cause === 'wake' && probeAt - this.lastAppRxAt < recentMs) return
     const timeoutMs = Math.max(200, this.o.wakeProbeTimeoutMs ?? DEFAULT_WAKE_PROBE_TIMEOUT_MS)
     this.wakeProbeInFlight = true
     this.wakeProbeStartedAt = probeAt
@@ -504,7 +520,7 @@ export class HubLink {
     clearInterval(this.hbTimer)
     const hb = Math.max(1_000, this.hello_.heartbeatMs)
     const appIntervalMs = this.o.appHeartbeatMs ?? Math.round(hb * 1.5)
-    const appTimeoutMs = this.o.appHeartbeatTimeoutMs ?? Math.round(hb * 1.5)
+    const appTimeoutMs = this.o.appHeartbeatTimeoutMs ?? Math.min(Math.round(hb * 1.5), 10_000)
     this.hbTimer = setInterval(() => {
       if (ws !== this.ws) return
       const now = Date.now()

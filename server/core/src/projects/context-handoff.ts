@@ -17,6 +17,7 @@
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { nativeQuestionReply } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
+import { queryActivePluginsMap } from '../kernel/plugins/manager.ts'
 import { scrubText } from '../util/scrub.ts'
 import { truncateText } from '../digest/summarize.ts'
 
@@ -577,10 +578,7 @@ export async function buildContextTransferPacket(
   }
 
   if (accClauses.length > 0) {
-    const inboxRow = (await db.query<{ enabled: boolean; data_state: string }>(
-      `SELECT enabled, data_state FROM installed_plugins WHERE plugin_id = 'anywhere.inbox' LIMIT 1`,
-    ).catch(() => ({ rows: [] as Array<{ enabled: boolean; data_state: string }> }))).rows[0]
-    const inboxActive = !inboxRow || (inboxRow.enabled === true && inboxRow.data_state === 'active')
+    const inboxActive = (await queryActivePluginsMap(db, ['anywhere.inbox'])).get('anywhere.inbox') ?? true
     const accRows = inboxActive
       ? (await db.query<AcceptanceContextRow>(
           `SELECT a.id, a.task_id, a.session_id, a.status, a.title, a.summary, a.reason, a.decision_note, a.decided_by, a.decided_at,

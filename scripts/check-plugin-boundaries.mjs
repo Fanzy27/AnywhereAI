@@ -473,6 +473,42 @@ if (existsSync(webHotUpdaterPath)) {
   }
 }
 
+// =========================================================================
+// 6. Unified community plugin framework anti-hardcoding & SQL isolation guard
+// =========================================================================
+const LEGACY_SHOWCASE_COMMUNITY_IDS = new Set(['community.orca-git', 'community.literature'])
+const COMMUNITY_ID_LITERAL_RE = /['"`](community\.[a-z0-9][a-z0-9._-]{1,60})['"`]/g
+
+for (const file of walkTs(CORE_SRC)) {
+  const rel = relative(CORE_SRC, file).split('\\').join('/')
+  const stripped = stripCommentsPreserveNewlines(readFileSync(file, 'utf8'))
+  // Raw `FROM installed_plugins` queries belong exclusively inside `kernel/plugins/*`
+  if (!rel.startsWith('kernel/plugins/') && /\bFROM\s+installed_plugins\b/i.test(stripped)) {
+    fail('plugin-sql-leak', file, 'Use PluginManager or queryActivePluginsMap() instead of raw `FROM installed_plugins` SQL')
+  }
+  // Core kernel/business modules must never hardcode new `community.*` plugin IDs
+  if (!rel.startsWith('plugins/')) {
+    COMMUNITY_ID_LITERAL_RE.lastIndex = 0
+    let m
+    while ((m = COMMUNITY_ID_LITERAL_RE.exec(stripped)) !== null) {
+      if (!LEGACY_SHOWCASE_COMMUNITY_IDS.has(m[1])) {
+        fail('community-hardcode', file, `Core source must not hardcode community plugin ID "${m[1]}"`)
+      }
+    }
+  }
+}
+
+for (const file of walkTs(WEB_SRC)) {
+  const stripped = stripCommentsPreserveNewlines(readFileSync(file, 'utf8'))
+  COMMUNITY_ID_LITERAL_RE.lastIndex = 0
+  let m
+  while ((m = COMMUNITY_ID_LITERAL_RE.exec(stripped)) !== null) {
+    if (!LEGACY_SHOWCASE_COMMUNITY_IDS.has(m[1])) {
+      fail('community-hardcode', file, `Web source must not hardcode community plugin ID "${m[1]}"`)
+    }
+  }
+}
+
 if (violations.length > 0) {
   console.error(`\n[check-plugin-boundaries] FAILED with ${violations.length} violation(s):\n`)
   for (const v of violations) {

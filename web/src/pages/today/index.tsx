@@ -141,6 +141,11 @@ function TodayPageInner({ param, query, go }: PageProps) {
   const bp = useBreakpoint()
   const live = useLiveMode()
   const prefs = usePrefs()
+  const uiContrib = useUiContributions()
+  const pluginHomeWidgets = useMemo(
+    () => (uiContrib.serverManifest?.homeWidgets ?? []).filter((w) => isPluginEnabled(w.pluginId) && Boolean(w.sdui)),
+    [uiContrib],
+  )
   const phoneHome = bp === 'phone'
   const routeTodoId = useMemo(() => {
     const raw = parseRouteQuery(query).get('todo')?.trim()
@@ -489,6 +494,17 @@ function TodayPageInner({ param, query, go }: PageProps) {
               />
             </section>
           ) : null}
+          {pluginHomeWidgets.length > 0 && (
+            <section className="wb-plugin-home-widgets" data-testid="today-plugin-home-widgets">
+              {pluginHomeWidgets.map((w) => (
+                w.sdui ? (
+                  <div key={`${w.pluginId}:${w.id}`} className="wb-widget" data-plugin-id={w.pluginId}>
+                    <SduiPanel pluginId={w.pluginId} spec={w.sdui} />
+                  </div>
+                ) : null
+              ))}
+            </section>
+          )}
         </main>
         <Overlay open={customizeOpen} onClose={() => setCustomizeOpen(false)} title={t('home.customize.title')}>
           <HomeLayoutEditor compact onOpenSource={() => { setCustomizeOpen(false); go('docs', WORKBENCH_PATH) }} />
@@ -691,6 +707,17 @@ function TodayPageInner({ param, query, go }: PageProps) {
                         hideHeader
                       />
                     </div>
+                  </section>
+                )}
+                {pluginHomeWidgets.length > 0 && (
+                  <section className="wb-plugin-home-widgets" data-testid="today-plugin-home-widgets">
+                    {pluginHomeWidgets.map((w) => (
+                      w.sdui ? (
+                        <div key={`${w.pluginId}:${w.id}`} className="wb-widget" data-plugin-id={w.pluginId}>
+                          <SduiPanel pluginId={w.pluginId} spec={w.sdui} />
+                        </div>
+                      ) : null
+                    ))}
                   </section>
                 )}
               </main>

@@ -142,4 +142,52 @@ export class LlmClient {
       model: payload?.model ?? model,
     }
   }
+
+  /** Plain-text completion helper for lightweight plugin AI assist (`host.ai.assist`). */
+  async text(
+    messages: LlmMessage[],
+    o: { model?: string; maxTokens?: number; temperature?: number } = {},
+  ): Promise<{ text: string; tokensIn: number; tokensOut: number; model: string }> {
+    if (!this.configured) throw new LlmError('E_ANALYSIS_UNAVAILABLE', 'no model configured', false)
+    const model = o.model ?? this.model
+    const ac = new AbortController()
+    const timer = setTimeout(() => ac.abort(), this.timeoutMs)
+    let payload: { choices?: { message?: { content?: unknown }; finish_reason?: unknown }[]; usage?: { prompt_tokens?: number; completion_tokens?: number }; model?: string } | null
+    try {
+      let res: Response
+      try {
+        res = await this.f(`${this.baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${this.apiKey}` },
+          body: JSON.stringify({
+            model,
+            messages,
+            temperature: o.temperature ?? 0.2,
+            max_tokens: o.maxTokens ?? this.maxTokens,
+          }),
+          signal: ac.signal,
+        })
+      } catch (e) {
+        const aborted = (e as Error).name === 'AbortError' || ac.signal.aborted
+        throw new LlmError(aborted ? 'E_TIMEOUT' : 'E_ANALYSIS_UNAVAILABLE', aborted ? 'model call timed out' : `model transport failed: ${(e as Error).message}`, true)
+      }
+      if (!res.ok) {
+        const body = await res.text().catch(() => '')
+        throw new LlmError('E_ANALYSIS_UNAVAILABLE', `model HTTP ${String(res.status)}${body ? ': ' + body.slice(0, 300) : ''}`, res.status === 408 || res.status === 429 || res.status >= 500)
+      }
+      payload = (await res.json().catch(() => null)) as typeof payload
+    } finally {
+      clearTimeout(timer)
+    }
+    const content = payload?.choices?.[0]?.message?.content
+    if (typeof content !== 'string' || content.trim() === '') {
+      throw new LlmError('E_INTERNAL', 'model reply has no content', true)
+    }
+    return {
+      text: content,
+      tokensIn: Number(payload?.usage?.prompt_tokens ?? 0) || 0,
+      tokensOut: Number(payload?.usage?.completion_tokens ?? 0) || 0,
+      model: payload?.model ?? model,
+    }
+  }
 }

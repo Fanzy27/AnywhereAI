@@ -64,7 +64,15 @@ async function loadBundle(): Promise<Bundle> {
           buildApi.onLoad({ filter: /.*/, namespace: 'stub-css' }, () => ({ contents: '', loader: 'js' }))
           buildApi.onResolve({ filter: /^lucide-react$/ }, () => ({ path: 'lucide-react', namespace: 'stub-lucide' }))
           buildApi.onLoad({ filter: /.*/, namespace: 'stub-lucide' }, () => ({
-            contents: 'export const GitBranch = () => null; export const Puzzle = () => null;',
+            contents: [
+              'const Stub = () => null;',
+              'export const Bell = Stub, Blocks = Stub, Bookmark = Stub, BookOpen = Stub, Bot = Stub,',
+              '  Calendar = Stub, CalendarClock = Stub, CalendarDays = Stub, CheckSquare = Stub,',
+              '  FileText = Stub, Folder = Stub, FolderSync = Stub, GitBranch = Stub, Globe = Stub,',
+              '  Inbox = Stub, LayoutGrid = Stub, Package = Stub, Plug = Stub, Plus = Stub, Puzzle = Stub,',
+              '  Radio = Stub, Search = Stub, Settings = Stub, ShieldCheck = Stub, SlidersHorizontal = Stub,',
+              '  Sparkles = Stub, Terminal = Stub, Wrench = Stub, Zap = Stub;',
+            ].join('\n'),
             loader: 'js',
           }))
           buildApi.onResolve({ filter: /\/lib\/i18n(?:\.tsx?)?$/ }, () => ({ path: 'i18n', namespace: 'stub-i18n' }))

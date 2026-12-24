@@ -25,7 +25,7 @@
  *    fields, platform tokens, DSNs, credentialed URLs, and bearer headers before serialization.
  */
 import { createHash, createPublicKey, timingSafeEqual, verify as cryptoVerify } from 'node:crypto'
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { ProtocolError } from '@anywhereai/protocol'
 import type { Db } from '../../db/pool.ts'
@@ -1095,6 +1095,11 @@ export class PluginRegistryService {
     this.featuredCatalog.set(item.id, item)
   }
 
+  /** Look up a registered bundled flagship showcase plugin by ID. */
+  getFeaturedPlugin(pluginId: string): FeaturedPluginCatalogItem | undefined {
+    return this.featuredCatalog.get(pluginId)
+  }
+
   /** Register a table-row-count callback for a built-in plugin's archived data breakdown (keeps kernel domain-agnostic). */
   registerBuiltinTableStatsProvider(pluginId: string, provider: BuiltinTableStatsProvider): void {
     this.builtinTableStatsProviders.set(pluginId, provider)
@@ -1143,16 +1148,48 @@ export class PluginRegistryService {
       )
     }
 
-    // Rehydrate verified web assets dirs for active installed plugins across Core restarts
+    // Rehydrate verified web assets dirs (including `keep_data` archived plugins so restore works immediately)
+    // and self-heal bundled `featured-local` plugin paths across release upgrades.
     const provMap = await this.listProvenance()
     for (const [pluginId, prov] of provMap.entries()) {
-      if (!prov.installedDir) continue
       const rec = this.plugins.getPlugin(pluginId)
-      if (!rec || !rec.installed) continue
+      if (!rec || rec.dataState === 'purged') continue
+      let effectiveDir = prov.installedDir
+      let healedFeaturedDir = false
+      const isFeaturedLocal = prov.sourceId === 'featured-local'
+      if (isFeaturedLocal) {
+        const feat = this.featuredCatalog.get(pluginId)
+        const featDir = feat?.sourceDir
+        if (
+          featDir
+          && existsSync(featDir)
+          && (!effectiveDir || !existsSync(effectiveDir) || (feat.version === rec.version && effectiveDir !== featDir))
+        ) {
+          effectiveDir = featDir
+          healedFeaturedDir = true
+        }
+      }
+      if (!effectiveDir || !existsSync(effectiveDir)) continue
+      if (healedFeaturedDir) {
+        await this.db.query(
+          `UPDATE plugin_provenance SET installed_dir = $2, updated_at = $3 WHERE plugin_id = $1`,
+          [pluginId, effectiveDir, now],
+        ).catch(() => undefined)
+      }
+      if (isFeaturedLocal && this.sidecars && rec.runtimeKind === 'out-of-proc-sidecar') {
+        const existingPlacement = await this.sidecars.getPlacement(pluginId).catch(() => null)
+        if (!existingPlacement) {
+          await this.configureInstalledSidecar(rec, effectiveDir).catch(() => undefined)
+        } else if (existingPlacement.meta['devMode'] !== true && existingPlacement.meta['installedDir'] !== effectiveDir) {
+          await this.sidecars.configurePlacement(pluginId, {
+            meta: { installedDir: effectiveDir },
+          }).catch(() => undefined)
+        }
+      }
       const relWebDir = rec.manifest.runtime?.web?.assetsDir
-      if (typeof relWebDir === 'string' && relWebDir.trim() && existsSync(prov.installedDir)) {
+      if (typeof relWebDir === 'string' && relWebDir.trim()) {
         try {
-          const resolvedWeb = resolveSafeSubdirInPluginRoot(prov.installedDir, relWebDir)
+          const resolvedWeb = resolveSafeSubdirInPluginRoot(effectiveDir, relWebDir)
           if (resolvedWeb) this.plugins.setPluginWebAssetsDir(pluginId, resolvedWeb)
         } catch {
           // ignore tampered or removed directory on startup
@@ -1806,6 +1843,14 @@ export class PluginRegistryService {
       )
     }
     if (!existing) return
+    // Unpinned bundled `featured-local` provenance carries no immutable GitHub repo/owner/maintainer IDs;
+    // upgrading to a signed Official Registry release establishes the initial triple-immutable provenance pin.
+    const isUnpinnedFeaturedLocal =
+      existing.sourceId === 'featured-local'
+      && existing.githubRepoId === null
+      && existing.githubOwnerId === null
+      && existing.maintainerUserIds.length === 0
+    if (isUnpinnedFeaturedLocal) return
     if (existing.repo && existing.repo.toLowerCase() !== detail.repo.trim().toLowerCase()) {
       throw new ProtocolError(
         'E_OWNERSHIP_CHANGED',
@@ -3190,7 +3235,7 @@ export class PluginRegistryService {
       pluginId: plugin.pluginId,
       sourceType: 'registry',
       sourceId: 'featured-local',
-      repo: featured.repo ?? null,
+      repo: null,
       installedVersion: plugin.version,
       capabilityTier: deriveCapabilityTier(plugin.manifest),
       reviewedVersion: plugin.version,
@@ -3485,6 +3530,8 @@ export class PluginRegistryService {
     for (const src of sources) {
       if (!src.enabled || !src.lastIndex) continue
       const isOfficialSource = src.isDefault && src.sourceId === DEFAULT_REGISTRY_SOURCE_ID
+      const indexExpiresMs = Date.parse(src.lastIndex.expiresAt)
+      const indexExpired = Number.isNaN(indexExpiresMs) || this.now() > indexExpiresMs + CLOCK_SKEW_TOLERANCE_MS
       for (const entry of src.lastIndex.plugins) {
         if (entry.id.startsWith('anywhere.')) continue
         // Never allow a custom source to hijack an existing builtin, featured, or official-registry catalog entry!
@@ -3499,6 +3546,10 @@ export class PluginRegistryService {
         if (!channelVersion) continue
         const compat = satisfiesHostEngine(this.hostVersion, entry.engines?.anywhereai)
         if (!isPreHost && !compat && entry.engines?.anywhereai && entry.engines.anywhereai.includes('-')) continue
+        // Never let an expired or incompatible cached registry entry overwrite a compatible bundled featured plugin.
+        if (prevItem?.origin === 'featured' && prevItem.compatibleWithHost && (!compat || indexExpired)) {
+          continue
+        }
 
         const rec = installedById.get(entry.id)
         const prov = provMap.get(entry.id) ?? null
@@ -3530,8 +3581,8 @@ export class PluginRegistryService {
           tags: entry.tags ?? [],
           origin: 'registry',
           sourceId: src.sourceId,
-          repo: prov?.repo ?? null,
-          homepage: null,
+          repo: prov?.repo ?? prevItem?.repo ?? null,
+          homepage: prevItem?.homepage ?? null,
           installed: rec?.installed ?? false,
           enabled: rec?.enabled ?? false,
           dataState: rec?.dataState ?? 'not_installed',
@@ -3542,7 +3593,11 @@ export class PluginRegistryService {
           compatibleWithHost: compat,
           revocation: revById.get(entry.id) ?? null,
           provenance: prov,
-          ...(rec?.manifest ? { manifest: rec.manifest } : {}),
+          ...(rec?.manifest
+            ? { manifest: rec.manifest }
+            : prevItem?.origin === 'featured' && prevItem.manifest && prevItem.version === channelVersion
+              ? { manifest: prevItem.manifest }
+              : {}),
         })
       }
     }
@@ -4351,14 +4406,155 @@ export class PluginRegistryService {
   }
 }
 
-/** Helper to load a repo-local plugin manifest JSON safely for `registerFeaturedPlugin`. */
-export function loadFeaturedManifestFromDir(pluginDir: string): FeaturedPluginCatalogItem | null {
+/** Bundled flagship showcase community plugins (subdir -> expected plugin ID) shipped alongside Core runtimes. */
+export const BUNDLED_FEATURED_PLUGINS: ReadonlyArray<{ subdir: string; expectedId: string }> = Object.freeze([
+  { subdir: 'community-orca-git', expectedId: 'community.orca-git' },
+  { subdir: 'community-literature', expectedId: 'community.literature' },
+])
+
+/** Bundled flagship showcase community plugin directory names shipped alongside Core runtimes. */
+export const BUNDLED_FEATURED_PLUGIN_DIRS: readonly string[] = Object.freeze(
+  BUNDLED_FEATURED_PLUGINS.map((p) => p.subdir),
+)
+
+const SAFE_FEATURED_SUBDIR_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i
+const MAX_FEATURED_MANIFEST_BYTES = 512 * 1024
+
+function isSafeContainedFeaturedPluginDir(baseRoot: string, candidateDir: string): boolean {
   try {
-    const absDir = realpathSync(resolve(pluginDir))
+    if (!existsSync(baseRoot) || !existsSync(candidateDir)) return false
+    if (lstatSync(candidateDir).isSymbolicLink()) return false
+    const mPath = join(candidateDir, 'manifest.json')
+    if (!existsSync(mPath)) return false
+    const mLst = lstatSync(mPath)
+    if (mLst.isSymbolicLink() || !mLst.isFile()) return false
+    const realRoot = realpathSync(baseRoot)
+    const realDir = realpathSync(candidateDir)
+    const rel = relative(realRoot, realDir)
+    if (!rel || rel === '.' || rel.startsWith('..') || rel.includes(`..${sep}`) || isAbsolute(rel)) {
+      return false
+    }
+    const realManifest = realpathSync(mPath)
+    const mRel = relative(realDir, realManifest)
+    if (mRel !== 'manifest.json') return false
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Resolve a bundled flagship plugin directory across every Core deployment layout:
+ *  - explicit `AA_FEATURED_PLUGINS_DIR` override (strictly validated absolute path without `..`)
+ *  - monorepo TS/JS (`server/core/{src,dist}` -> `../../../plugins/<name>`)
+ *  - Linux server bundle (`packages/core/dist` -> `../../../plugins/<name>`)
+ *  - Electron Desktop packaged runtime (`runtime/node_modules/@anywhereai/core/dist` -> `../../../../plugins/<name>`)
+ *  - colocated inside `@anywhereai/core` (`../plugins/<name>`)
+ *  - optional `cwd` fallback ONLY when explicitly requested or when `moduleDir` is omitted (prevents CWD planting)
+ */
+export function resolveFeaturedPluginDir(
+  pluginSubdir: string,
+  opts: {
+    moduleDir?: string | undefined
+    cwd?: string | undefined
+    envDir?: string | undefined
+  } = {},
+): { resolvedDir: string | null; searchedPaths: string[] } {
+  if (typeof pluginSubdir !== 'string' || pluginSubdir.includes('\0')) {
+    return { resolvedDir: null, searchedPaths: [] }
+  }
+  const cleanName = pluginSubdir.replace(/^plugins[\\/]/, '')
+  if (!SAFE_FEATURED_SUBDIR_RE.test(cleanName) || cleanName.includes('..') || cleanName.includes('/') || cleanName.includes('\\')) {
+    return { resolvedDir: null, searchedPaths: [] }
+  }
+  const candidates: Array<{ baseRoot: string; dir: string }> = []
+  const seenDirs = new Set<string>()
+  const pushUnique = (baseRoot: string, dir: string): void => {
+    const absRoot = resolve(baseRoot)
+    const absDir = resolve(dir)
+    if (!seenDirs.has(absDir)) {
+      seenDirs.add(absDir)
+      candidates.push({ baseRoot: absRoot, dir: absDir })
+    }
+  }
+
+  const rawEnv = opts.envDir !== undefined ? opts.envDir : process.env['AA_FEATURED_PLUGINS_DIR']
+  if (typeof rawEnv === 'string' && rawEnv.trim()) {
+    const trimmedEnv = rawEnv.trim()
+    if (isAbsolute(trimmedEnv) && !trimmedEnv.includes('\0') && !trimmedEnv.split(/[\\/]/).includes('..')) {
+      const envBase = resolve(trimmedEnv)
+      pushUnique(envBase, join(envBase, cleanName))
+      pushUnique(envBase, join(envBase, 'plugins', cleanName))
+    }
+  }
+  if (opts.moduleDir) {
+    const modDir = resolve(opts.moduleDir)
+    const root3 = resolve(modDir, '..', '..', '..')
+    const root4 = resolve(modDir, '..', '..', '..', '..')
+    const root1 = resolve(modDir, '..')
+    pushUnique(root3, join(root3, 'plugins', cleanName))
+    pushUnique(root4, join(root4, 'plugins', cleanName))
+    pushUnique(root1, join(root1, 'plugins', cleanName))
+  }
+  if (opts.cwd !== undefined || !opts.moduleDir) {
+    const cwdBase = resolve(opts.cwd ?? process.cwd())
+    pushUnique(cwdBase, join(cwdBase, 'plugins', cleanName))
+  }
+
+  const searchedPaths = candidates.map((c) => c.dir)
+  for (const cand of candidates) {
+    if (isSafeContainedFeaturedPluginDir(cand.baseRoot, cand.dir)) {
+      return { resolvedDir: cand.dir, searchedPaths }
+    }
+  }
+  return { resolvedDir: null, searchedPaths }
+}
+
+/** Helper to load & validate a repo/runtime-bundled plugin manifest JSON safely for `registerFeaturedPlugin`. */
+export function loadFeaturedManifestFromDir(
+  pluginDir: string,
+  opts: { log?: Log | undefined; expectedId?: string | undefined } = {},
+): FeaturedPluginCatalogItem | null {
+  try {
+    const resolvedInput = resolve(pluginDir)
+    if (!existsSync(resolvedInput) || lstatSync(resolvedInput).isSymbolicLink()) {
+      opts.log?.warn({ pluginDir }, 'rejected missing or symlinked featured plugin directory')
+      return null
+    }
+    const absDir = realpathSync(resolvedInput)
     const mPath = join(absDir, 'manifest.json')
     if (!existsSync(mPath)) return null
+    const mLst = lstatSync(mPath)
+    if (mLst.isSymbolicLink() || !mLst.isFile()) {
+      opts.log?.warn({ pluginDir: absDir }, 'rejected symlinked or non-file featured plugin manifest.json')
+      return null
+    }
+    if (statSync(mPath).size > MAX_FEATURED_MANIFEST_BYTES) {
+      opts.log?.warn({ pluginDir: absDir }, 'rejected oversized featured plugin manifest.json')
+      return null
+    }
     const manifest = JSON.parse(readFileSync(mPath, 'utf8')) as PluginManifest
-    if (!manifest || typeof manifest.id !== 'string' || manifest.id.startsWith('anywhere.')) return null
+    if (
+      !manifest
+      || typeof manifest !== 'object'
+      || Array.isArray(manifest)
+      || typeof manifest.id !== 'string'
+      || typeof manifest.slug !== 'string'
+      || typeof manifest.version !== 'string'
+    ) {
+      opts.log?.warn({ pluginDir: absDir }, 'ignored invalid featured plugin manifest')
+      return null
+    }
+    const lowerId = manifest.id.toLowerCase()
+    if (lowerId === 'anywhere' || lowerId.startsWith('anywhere.') || manifest.distribution?.builtin === true) {
+      opts.log?.warn({ pluginDir: absDir, pluginId: manifest.id }, 'rejected featured plugin claiming official namespace or builtin flag')
+      return null
+    }
+    if (opts.expectedId && manifest.id !== opts.expectedId) {
+      opts.log?.warn({ pluginDir: absDir, pluginId: manifest.id, expectedId: opts.expectedId }, 'rejected featured plugin with unexpected manifest id')
+      return null
+    }
+    validatePluginManifest(manifest, 'community_local')
     return {
       id: manifest.id,
       slug: manifest.slug,
@@ -4371,7 +4567,11 @@ export function loadFeaturedManifestFromDir(pluginDir: string): FeaturedPluginCa
       manifest,
       sourceDir: absDir,
     }
-  } catch {
+  } catch (err) {
+    opts.log?.warn(
+      { pluginDir, err: err instanceof Error ? err.message : String(err) },
+      'failed to load featured plugin manifest',
+    )
     return null
   }
 }

@@ -24,9 +24,17 @@ const DEFAULT_UPDATE_MANIFEST_URL =
   process.env.AA_UPDATE_FEED_URL ||
   `${RELEASE_BASE_URL}/update-manifest.json`;
 
+const DEFAULT_BETA_UPDATE_MANIFEST_URL = (process.env.AA_UPDATE_BETA_FEED_URL || "").trim();
 const DEFAULT_GITHUB_RELEASES_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
+const DEFAULT_GITHUB_RELEASES_LIST_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=20`;
 const DEFAULT_RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;
+const DEFAULT_RELEASES_LIST_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases`;
 const DEFAULT_IOS_TESTFLIGHT_URL = (process.env.AA_IOS_TESTFLIGHT_URL || "").trim();
+
+function normalizeUpdateChannel(raw) {
+  const s = String(raw ?? "").trim().toLowerCase();
+  return s === "beta" || s === "prerelease" ? "beta" : "stable";
+}
 
 // Empty by default when passed to install-server.sh so the installer auto-selects linux-x64 vs linux-arm64
 // based on the target server's `uname -m`. Explicit AA_SERVER_BUNDLE_URL overrides auto-detection.
@@ -105,13 +113,17 @@ module.exports = {
   DEFAULT_SERVER_UPGRADER_URL,
   DEFAULT_SERVER_BUNDLE_URL,
   DEFAULT_UPDATE_MANIFEST_URL,
+  DEFAULT_BETA_UPDATE_MANIFEST_URL,
   DEFAULT_GITHUB_RELEASES_API_URL,
+  DEFAULT_GITHUB_RELEASES_LIST_API_URL,
   DEFAULT_RELEASES_PAGE_URL,
+  DEFAULT_RELEASES_LIST_PAGE_URL,
   DEFAULT_IOS_TESTFLIGHT_URL,
   DEFAULT_MIRROR_PREFIX,
   DEFAULT_MIRROR_FALLBACKS,
   PINNED_RELEASE_PUBLIC_KEY_PEM,
   PINNED_WEB_BUNDLE_PUBLIC_KEY_PEM,
+  normalizeUpdateChannel,
   normalizeMirrorPrefix,
   buildMirrorCandidateUrls,
 };

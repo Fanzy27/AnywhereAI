@@ -9,9 +9,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ShieldAlert } from 'lucide-react'
 import { hubClient } from '../../../lib/api'
+import { clientStream } from '../../../lib/api/clientStream'
 import type { HubClient } from '../../../lib/api/client'
+import { onPluginMutated } from '../../../lib/api/plugins'
 import { useLang, useT } from '../../../lib/i18n'
 import { useStore } from '../../../lib/store'
+import {
+  emitViewerReveal,
+  requestChatInsertRef,
+  requestChatSendPrompt,
+  type SelectionLocator,
+} from '../../../kernel/selectionRevealBus'
 import { SduiRenderer, type SduiActionDispatchContext } from './SduiRenderer'
 import {
   interpolateSduiString,
@@ -19,9 +27,37 @@ import {
   isSafeSduiNavigateRoute,
   resolveSduiTemplateObject,
   type SduiAction,
+  type SduiNode,
   type SduiViewSpec,
 } from './types'
 import { validateSduiViewSpecClient } from './validate'
+
+/** Recursively extract `SelectFilter.defaultValue` entries from an SDUI tree to seed initial query filters. */
+export function collectSelectFilterDefaults(node: SduiNode | undefined): Record<string, string> {
+  const out: Record<string, string> = {}
+  const walk = (n: SduiNode | undefined): void => {
+    if (!n) return
+    if (n.type === 'SelectFilter') {
+      if (n.paramKey && !(n.paramKey in out)) {
+        const initial = n.defaultValue ?? n.options[0]?.value
+        if (typeof initial === 'string' && initial !== '') out[n.paramKey] = initial
+      }
+      return
+    }
+    if (n.type === 'Stack' || n.type === 'Grid') {
+      for (const c of n.children) walk(c)
+    } else if (n.type === 'SplitPane') {
+      walk(n.left)
+      walk(n.right)
+    } else if (n.type === 'Tabs') {
+      for (const tab of n.tabs) walk(tab.content)
+    } else if (n.type === 'DataList') {
+      walk(n.itemTemplate)
+    }
+  }
+  walk(node)
+  return out
+}
 
 export interface SduiPanelProps {
   pluginId: string
@@ -60,11 +96,28 @@ export function SduiPanel({
   const effectiveSessionId = sessionId ?? routeParams?.['sessionId']
   const blockedByPrivacy = sessionPrivacy === 'sensitive' && effectiveTrustTier !== 'official'
   const validation = useMemo(() => validateSduiViewSpecClient(spec), [spec])
+  const defaultFilters = useMemo(() => collectSelectFilterDefaults(spec.root), [spec.root])
   const [data, setData] = useState<unknown>(initialData ?? {})
-  const [filters, setFilters] = useState<Record<string, string>>({})
+  const [filters, setFilters] = useState<Record<string, string>>(defaultFilters)
   const [loading, setLoading] = useState<boolean>(Boolean(spec.dataEndpoint && initialData === undefined && !blockedByPrivacy))
   const [error, setError] = useState<string | null>(null)
   const reqSeq = useRef(0)
+  const filtersRef = useRef(filters)
+  filtersRef.current = filters
+
+  useEffect(() => {
+    setFilters((prev) => {
+      let changed = false
+      const next = { ...prev }
+      for (const [k, v] of Object.entries(defaultFilters)) {
+        if (!(k in next)) {
+          next[k] = v
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [defaultFilters])
 
   const reqHeaders = useMemo(
     () => (effectiveSessionId ? { 'X-AA-Session-Id': effectiveSessionId } : undefined),
@@ -104,6 +157,52 @@ export function SduiPanel({
     if (!validation.ok || !spec.dataEndpoint) return
     void loadData(filters)
   }, [blockedByPrivacy, validation.ok, spec.dataEndpoint, filters, loadData])
+
+  // Subscribe to live Hub/shell events when `spec.refreshOnEvent` is declared so third-party SDUI panels auto-refresh.
+  useEffect(() => {
+    const evt = spec.refreshOnEvent?.trim()
+    if (!evt || blockedByPrivacy || !validation.ok || !spec.dataEndpoint) return
+    const triggerRefresh = () => { void loadData(filtersRef.current) }
+    const unsubs: Array<() => void> = []
+    try {
+      const stream = clientStream()
+      if (evt === 'plugins_changed' || evt === '*' || evt === 'plugin') {
+        unsubs.push(stream.subscribePlugins(triggerRefresh))
+      }
+      if (evt === 'workspace_allocation_progress' || evt === 'workspace_allocations' || evt === '*') {
+        unsubs.push(stream.subscribeWorkspaceAllocations(triggerRefresh))
+      }
+      if (evt === 'inbox_changed' || evt === '*') {
+        unsubs.push(stream.subscribeInbox(triggerRefresh))
+      }
+      if (evt === 'projects_changed' || evt === 'project_created' || evt === 'project_updated' || evt === '*') {
+        unsubs.push(stream.subscribeProjects(triggerRefresh))
+      }
+      if (evt === 'bots_changed' || evt === '*') {
+        unsubs.push(stream.subscribeBots(triggerRefresh))
+      }
+      if (evt === 'mcp_changed' || evt === '*') {
+        unsubs.push(stream.subscribeMcpChanged(triggerRefresh))
+      }
+      unsubs.push(stream.subscribeReset(triggerRefresh))
+    } catch { /* ignore when stream unavailable in unit tests */ }
+    unsubs.push(onPluginMutated(triggerRefresh))
+    const onCustom = (e: Event) => {
+      const detail = (e as CustomEvent<{ event?: string; pluginId?: string }>).detail
+      if (!detail || detail.event === evt || detail.event === '*' || detail.pluginId === pluginId) {
+        triggerRefresh()
+      }
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('anywhereai:plugin-event', onCustom)
+      unsubs.push(() => window.removeEventListener('anywhereai:plugin-event', onCustom))
+    }
+    return () => {
+      for (const off of unsubs) {
+        try { off() } catch { /* ignore */ }
+      }
+    }
+  }, [blockedByPrivacy, loadData, pluginId, spec.dataEndpoint, spec.refreshOnEvent, validation.ok])
 
   const handleFilterChange = useCallback((paramKey: string, value: string) => {
     setFilters((prev) => ({ ...prev, [paramKey]: value }))
@@ -150,7 +249,22 @@ export function SduiPanel({
           return
         }
         const locator = resolveSduiTemplateObject(action.locator, ctx.data)
-        await onHostAction?.(action, { viewerId: action.viewerId, resourceId, locator })
+        if (onHostAction) {
+          await onHostAction(action, { viewerId: action.viewerId, resourceId, locator })
+        } else {
+          emitViewerReveal(
+            {
+              pluginId,
+              trustTier: effectiveTrustTier,
+              viewerId: action.viewerId,
+              resourceId,
+              ...(locator ? { locator: locator as SelectionLocator } : {}),
+              ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+              openSplit: true,
+            },
+            { sessionPrivacy },
+          )
+        }
         return
       }
       case 'chat_insert_ref': {
@@ -169,16 +283,47 @@ export function SduiPanel({
           ...(action.ref.locator ? { locator: resolveSduiTemplateObject(action.ref.locator, ctx.data) } : {}),
           ...(action.ref.attachmentId ? { attachmentId: interpolateSduiString(action.ref.attachmentId, ctx.data, routeParams) } : {}),
         }
-        await onHostAction?.(action, { ref })
+        if (onHostAction) {
+          await onHostAction(action, { ref })
+        } else {
+          requestChatInsertRef(
+            {
+              kind: ref.kind,
+              pluginId,
+              trustTier: effectiveTrustTier,
+              resourceId: ref.id,
+              label: ref.label,
+              ...(ref.quote ? { quote: ref.quote } : {}),
+              ...(ref.locator ? { locator: ref.locator as SelectionLocator } : {}),
+              ...(ref.attachmentId ? { attachmentId: ref.attachmentId } : {}),
+              ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+            },
+            { sessionPrivacy },
+          )
+        }
         return
       }
       case 'chat_send_prompt': {
-        const text = interpolateSduiString(action.textTemplate, ctx.data, routeParams)
-        await onHostAction?.(action, { text, targetBotTemplate: action.targetBotTemplate })
+        const text = interpolateSduiString(action.textTemplate, ctx.data, routeParams).trim()
+        if (!text) return
+        if (onHostAction) {
+          await onHostAction(action, { text, targetBotTemplate: action.targetBotTemplate })
+        } else {
+          requestChatSendPrompt(
+            {
+              pluginId,
+              trustTier: effectiveTrustTier,
+              text,
+              ...(action.targetBotTemplate ? { targetBotTemplate: action.targetBotTemplate } : {}),
+              ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+            },
+            { sessionPrivacy },
+          )
+        }
         return
       }
     }
-  }, [blockedByPrivacy, client, filters, lang, loadData, onHostAction, onNavigate, pluginId, reqHeaders, routeParams, spec.dataEndpoint, toast])
+  }, [blockedByPrivacy, client, effectiveSessionId, effectiveTrustTier, filters, lang, loadData, onHostAction, onNavigate, pluginId, reqHeaders, routeParams, sessionPrivacy, spec.dataEndpoint, toast])
 
   if (blockedByPrivacy) {
     return (

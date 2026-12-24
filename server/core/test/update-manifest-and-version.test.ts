@@ -522,4 +522,97 @@ describe('server version visibility & update manifest proxy', () => {
     const allowed = await preProxy.getManifest()
     assert.equal(allowed.manifest['version'], '0.2.0-dev.1')
   })
+
+  test('updateManifest proxy isolates stable vs beta caches and verifies signed beta tag manifests from releases list', async () => {
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519')
+    const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString()
+    const privPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
+
+    const signManifest = (m: Record<string, unknown>) => {
+      const sig = crypto.sign(null, Buffer.from(canonicalUpdateManifestPayload(m), 'utf8'), privPem).toString('base64')
+      return { ...m, signatureAlg: 'ed25519', signature: sig }
+    }
+
+    const stableM = signManifest({
+      schemaVersion: 1,
+      version: '0.1.10',
+      tag: 'v0.1.10',
+      channel: 'stable',
+      releaseUrl: 'https://github.com/Fanzy27/AnywhereAI/releases/tag/v0.1.10',
+      platforms: {},
+    })
+    const betaM = signManifest({
+      schemaVersion: 1,
+      version: '0.2.0-dev.2',
+      tag: 'v0.2.0-dev.2',
+      channel: 'beta',
+      prerelease: true,
+      releaseUrl: 'https://github.com/Fanzy27/AnywhereAI/releases/tag/v0.2.0-dev.2',
+      platforms: {},
+    })
+    const ghList = [
+      { tag_name: 'v0.3.0-dev.1', draft: true, prerelease: true, assets: [{ name: 'update-manifest.json', browser_download_url: 'https://github.com/Fanzy27/AnywhereAI/releases/download/v0.3.0-dev.1/update-manifest.json' }] },
+      { tag_name: 'v0.1.11', draft: false, prerelease: false, assets: [{ name: 'update-manifest.json', browser_download_url: 'https://github.com/Fanzy27/AnywhereAI/releases/download/v0.1.11/update-manifest.json' }] },
+      { tag_name: 'v0.2.0-dev.2', draft: false, prerelease: true, assets: [{ name: 'update-manifest.json', browser_download_url: 'https://github.com/Fanzy27/AnywhereAI/releases/download/v0.2.0-dev.2/update-manifest.json' }] },
+    ]
+
+    let tamperBeta = false
+    const proxy = createUpdateManifestProxy({
+      env: { AA_GITHUB_REPO: 'Fanzy27/AnywhereAI', AA_RELEASE_PUBLIC_KEY: pubPem },
+      fetchImpl: (async (url: string | URL) => {
+        const s = String(url)
+        if (s.includes('/releases/latest/download/update-manifest.json')) {
+          return new Response(JSON.stringify(stableM), { status: 200 })
+        }
+        if (s.includes('/repos/Fanzy27/AnywhereAI/releases?per_page=20')) {
+          return new Response(JSON.stringify(ghList), { status: 200 })
+        }
+        if (s.includes('/releases/download/v0.2.0-dev.2/update-manifest.json')) {
+          const payload = tamperBeta ? { ...betaM, releaseNotes: 'tampered' } : betaM
+          return new Response(JSON.stringify(payload), { status: 200 })
+        }
+        return new Response('not found', { status: 404 })
+      }) as typeof fetch,
+    })
+
+    // Default (stable) returns 0.1.10; explicit beta returns signed 0.2.0-dev.2; caches never mix!
+    const rStable = await proxy.getManifest()
+    assert.equal(rStable.channel, 'stable')
+    assert.equal(rStable.manifest['version'], '0.1.10')
+    assert.equal(rStable.trust, 'signed')
+
+    const rBeta = await proxy.getManifest({ channel: 'beta' })
+    assert.equal(rBeta.channel, 'beta')
+    assert.equal(rBeta.manifest['version'], '0.2.0-dev.2')
+    assert.equal(rBeta.trust, 'signed')
+
+    // Stable cache still serves 0.1.10 untouched
+    const rStableCached = await proxy.getManifest({ channel: 'stable' })
+    assert.equal(rStableCached.cached, true)
+    assert.equal(rStableCached.manifest['version'], '0.1.10')
+
+    // Tampered beta signature fails closed with E_UPDATE_SIGNATURE_INVALID even on beta channel
+    tamperBeta = true
+    const proxyTampered = createUpdateManifestProxy({
+      env: { AA_GITHUB_REPO: 'Fanzy27/AnywhereAI', AA_RELEASE_PUBLIC_KEY: pubPem },
+      fetchImpl: (async (url: string | URL) => {
+        const s = String(url)
+        if (s.includes('/repos/Fanzy27/AnywhereAI/releases?per_page=20')) {
+          return new Response(JSON.stringify(ghList), { status: 200 })
+        }
+        return new Response(JSON.stringify({ ...betaM, releaseNotes: 'tampered' }), { status: 200 })
+      }) as typeof fetch,
+    })
+    await assert.rejects(
+      () => proxyTampered.getManifest({ channel: 'beta' }),
+      (err: unknown) => (err as { code?: string })?.code === 'E_UPDATE_SIGNATURE_INVALID',
+    )
+
+    // Channel='beta' manifest field is rejected on stable channel even without '-' in version
+    const betaLabeledStableProxy = createUpdateManifestProxy({
+      env: { AA_GITHUB_REPO: 'Fanzy27/AnywhereAI' },
+      fetchImpl: (async () => new Response(JSON.stringify({ schemaVersion: 1, version: '0.2.0', tag: 'v0.2.0', channel: 'beta', platforms: {} }), { status: 200 })) as typeof fetch,
+    })
+    await assert.rejects(() => betaLabeledStableProxy.getManifest({ channel: 'stable' }))
+  })
 })

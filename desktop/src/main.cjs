@@ -5,6 +5,7 @@
 // Later it also hosts the device node (tools the Super Agent can call on this computer) — see design doc §3.2.
 const path = require('node:path')
 const fs = require('node:fs')
+const { isAllowedTailscaleAuthUrl } = require('./personal-server.cjs')
 
 const MAC = process.platform === 'darwin'
 const STRIP_H = 38                 // height of the web drag strip == window controls overlay height
@@ -929,7 +930,7 @@ function createQuitCoordinator({
 }
 
 function startDesktopShell() {
-  const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, nativeTheme, net, powerMonitor, protocol, screen, shell, session, dialog, safeStorage, clipboard, systemPreferences, desktopCapturer, utilityProcess } = require('electron')
+  const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, nativeTheme, net, powerMonitor, powerSaveBlocker, protocol, screen, shell, session, dialog, safeStorage, clipboard, systemPreferences, desktopCapturer, utilityProcess } = require('electron')
   const {
     AA_PLUGIN_SCHEME,
     AA_PLUGIN_PRIVILEGES,
@@ -954,7 +955,7 @@ function startDesktopShell() {
   const { createDesktopPetManager } = require('./desktop-pet.cjs')
   const { createTrayPopoverManager } = require('./tray-popover.cjs')
   const { getDesktopSystemLocales, resolveDesktopInitialLang } = require('./locale.cjs')
-  const { createAppUpdater } = require('./updater.cjs')
+  const { createAppUpdater, readSavedUpdateChannel } = require('./updater.cjs')
   const { createWebHotUpdater } = require('./web-hot-updater.cjs')
   const { createServerUpdater } = require('./server-updater.cjs')
   const { createDiagnosticsManager, registerDiagnosticsIpc, parseElectronConsoleMessageArgs } = require('./diagnostics.cjs')
@@ -1408,6 +1409,7 @@ function startDesktopShell() {
         app,
         fetchImpl: updaterFetch,
         builtinWebDir: path.dirname(WEB_INDEX),
+        updateChannel: readSavedUpdateChannel(app.getPath('userData'), process.env),
         onReloadWindow: () => {
           try { win?.webContents?.reloadIgnoringCache?.() } catch { /* window closed */ }
         },
@@ -1452,6 +1454,10 @@ function startDesktopShell() {
     onLocalCoreReady: () => {
       try { win?.webContents?.send('aa:system-resume') } catch { /* window closed */ }
     },
+    onPersonalServerChanged: (status) => {
+      try { win?.webContents?.send('aa:setup:personal-server-changed', status) } catch { /* window closed */ }
+    },
+    powerSaveBlocker,
     // Local Core + embedded PG run in a utility process (set AA_INPROCESS_CORE=1 to keep them in main).
     utilityProcess,
     diagnostics,
@@ -1565,7 +1571,7 @@ function startDesktopShell() {
     openExternal,
     webHotUpdater,
     autoDownload: process.env.AA_DISABLE_AUTO_UPDATE_DOWNLOAD !== '1',
-    hubManifestFetcher: async ({ refresh = false } = {}) => {
+    hubManifestFetcher: async ({ refresh = false, channel = 'stable' } = {}) => {
       const st = await setup.status().catch(() => null)
       if (!st || st.mode !== 'remote' || !st.hub?.url || !st.hub?.token) return null
       let hubUrl
@@ -1580,7 +1586,12 @@ function startDesktopShell() {
         ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(hubUrl.hostname.toLowerCase())
       if (!isHttpsHub && !isLoopbackHttpHub) return null
       const base = `${hubUrl.origin}${hubUrl.pathname}`.replace(/\/+$/, '')
-      const url = `${base}/api/v1/update/manifest${refresh ? '?refresh=1' : ''}`
+      const qs = new URLSearchParams()
+      if (refresh) qs.set('refresh', '1')
+      const normCh = String(channel || '').trim().toLowerCase()
+      if (normCh === 'beta' || normCh === 'prerelease') qs.set('channel', 'beta')
+      else qs.set('channel', 'stable')
+      const url = `${base}/api/v1/update/manifest?${qs.toString()}`
       const ctl = new AbortController()
       const timer = setTimeout(() => ctl.abort(), 10_000)
       timer.unref?.()
@@ -1668,6 +1679,7 @@ function startDesktopShell() {
   handleUpdater('aa:updater:install', (opts) => appUpdater.installAndRestart(opts))
   handleUpdater('aa:updater:set-mirror', (input) => appUpdater.setMirrorPrefix(typeof input?.mirrorPrefix === 'string' ? input.mirrorPrefix : ''))
   handleUpdater('aa:updater:set-auto-download', (input) => appUpdater.setAutoDownload(input?.enabled !== false))
+  handleUpdater('aa:updater:set-channel', (input) => appUpdater.setUpdateChannel(typeof input?.channel === 'string' ? input.channel : 'stable', { checkNow: input?.checkNow !== false }))
   handleUpdater('aa:updater:web-apply', (opts) => appUpdater.applyWebHotUpdate(opts))
   handleUpdater('aa:updater:web-reload', () => appUpdater.reloadWebBundle())
   handleUpdater('aa:updater:web-cancel', () => appUpdater.cancelWebHotUpdate())
@@ -1683,7 +1695,7 @@ function startDesktopShell() {
   handleUpdater('aa:updater:server-auto-state', () => serverUpdater.getAutoState())
   handleUpdater('aa:updater:server-auto-reset', () => serverUpdater.resetAutoState())
   handleUpdater('aa:updater:server-cancel', () => serverUpdater.cancelUpgrade())
-  for (const method of ['status', 'disconnect', 'startLocal', 'connectRemote', 'scanAgents', 'scanSshHosts', 'configureModel', 'syncModelToServer', 'listModels', 'enableAgents', 'openAssistant', 'disconnectAgent', 'joinRemote', 'inspectMigration', 'connectRemoteWithMigrationCheck', 'completeRemoteSwitch', 'resolvePendingMigration', 'cancelPendingRemoteSwitch', 'vaultSyncStatus', 'probeServer', 'provisionServer', 'listCustomAcp', 'saveCustomAcp', 'deleteCustomAcp', 'getInteropPrefs', 'setInteropPrefs']) {
+  for (const method of ['status', 'disconnect', 'reconnect', 'startLocal', 'connectRemote', 'scanAgents', 'scanSshHosts', 'configureModel', 'syncModelToServer', 'listModels', 'enableAgents', 'openAssistant', 'disconnectAgent', 'joinRemote', 'inspectMigration', 'connectRemoteWithMigrationCheck', 'completeRemoteSwitch', 'resolvePendingMigration', 'cancelPendingRemoteSwitch', 'vaultSyncStatus', 'probeServer', 'provisionServer', 'listCustomAcp', 'saveCustomAcp', 'deleteCustomAcp', 'getInteropPrefs', 'setInteropPrefs', 'personalServerStatus', 'personalServerProbeTailscale', 'personalServerEnable', 'personalServerDisable', 'personalServerVerifyTunnel', 'personalServerListLanInterfaces', 'personalServerSetPrefs']) {
     ipcMain.handle('aa:setup:' + method, async (e, input) => {
       trusted(e)
       try {
@@ -1697,6 +1709,9 @@ function startDesktopShell() {
             message: String(err?.message || 'Setup failed').slice(0, 240),
             ...(typeof err?.phase === 'string' ? { phase: err.phase.slice(0, 40) } : {}),
             ...(typeof err?.detail === 'string' && err.detail ? { detail: err.detail.slice(0, 600) } : {}),
+            ...(typeof err?.authUrl === 'string' && isAllowedTailscaleAuthUrl(err.authUrl) ? { authUrl: err.authUrl.slice(0, 1024) } : {}),
+            ...(Number.isInteger(err?.conflictPort) ? { conflictPort: err.conflictPort } : {}),
+            ...(typeof err?.conflictTarget === 'string' && err.conflictTarget ? { conflictTarget: err.conflictTarget.slice(0, 240) } : {}),
           },
         }
       }
@@ -1951,7 +1966,7 @@ function startDesktopShell() {
       // Coalesce back-to-back OS wake signals (e.g. macOS/Windows firing `resume` followed immediately by `unlock-screen`).
       if (now - lastSystemWakeAt < 500) return
       lastSystemWakeAt = now
-      try { setup.wakeConnections?.() } catch { /* ignore */ }
+      try { setup.wakeConnections?.({ force: true, closeSse: false, reason: 'wake' }) } catch { /* ignore */ }
       try { appUpdater?.maybeCheckOnActivity?.({ reason: 'wake' }) } catch { /* ignore */ }
       if (win && !win.isDestroyed()) {
         try { win.webContents.send('aa:system-resume') } catch { /* ignore */ }

@@ -3253,10 +3253,6 @@ export const OrcaTranscript = memo(function OrcaTranscript({
           toast(t(msgKey))
           return
         }
-        if (scheme === 'worktree' && uiContrib.disabledPluginIds.has('community.orca-git')) {
-          toast(t('plugins.linkScheme.unavailable', { scheme: 'worktree://' }))
-          return
-        }
         toast(t('plugins.linkScheme.unavailable', { scheme: `${scheme}://` }))
       },
     })

@@ -1,6 +1,6 @@
 {
   "name": "@anywhereai/plugin-template",
-  "version": "0.2.0-dev.2",
+  "version": "0.2.0-dev.3",
   "description": "Official starter template plugin for AnywhereAI v0.2.0 (`@anywhereai/plugin-sdk@^1.0.0` + `@anywhereai/plugin-test-kit`).",
   "private": true,
   "license": "Apache-2.0",
@@ -27,7 +27,7 @@
     "@anywhereai/plugin-sdk": "^1.0.0"
   },
   "devDependencies": {
-    "@anywhereai/plugin-test-kit": "0.2.0-dev.2",
+    "@anywhereai/plugin-test-kit": "0.2.0-dev.3",
     "@types/node": "24.19.2",
     "typescript": "5.9.3"
   }

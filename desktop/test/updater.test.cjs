@@ -1898,12 +1898,21 @@ test("updater: stable channel strictly rejects prerelease versions (0.2.0-dev.1/
         requireSigning: true,
       });
       assert.equal(builtBundle.meta.signed, true);
-      // Must clamp minNativeVersion up to >= 0.2.0 (never downgraded to stale 0.1.2 from package.json)!
-      assert.equal(builtBundle.meta.minNativeVersion, "0.2.0");
-      assert.equal(builtBundle.manifest.minNativeVersion, "0.2.0");
+      // Prerelease 0.2.0-dev.* clamps minNativeVersion to 0.2.0-0 (never downgraded to 0.1.x, while keeping 0.2.0-dev.* shells eligible)!
+      assert.equal(builtBundle.meta.minNativeVersion, "0.2.0-0");
+      assert.equal(builtBundle.manifest.minNativeVersion, "0.2.0-0");
+
+      const outGaDir = path.join(tmp, "out-ga");
+      const builtGaBundle = webBundleMod.buildWebBundle({
+        webDir,
+        outDir: outGaDir,
+        version: "0.2.0",
+        requireSigning: true,
+      });
+      assert.equal(builtGaBundle.meta.minNativeVersion, "0.2.0");
 
       const gaManifestWithWebBundle = manifestMod.buildUpdateManifest({
-        dir: out2Dir,
+        dir: outGaDir,
         tag: "v0.2.0",
         notesPath: "",
         migrationsDir: tmp,
@@ -1912,6 +1921,7 @@ test("updater: stable channel strictly rejects prerelease versions (0.2.0-dev.1/
       assert.equal(gaManifestWithWebBundle.webBundle?.minNativeVersion, "0.2.0");
       assert.equal(webBundleMod.resolveMinNativeFloor("0.1.2", "0.1.0"), "0.1.2");
       assert.equal(webBundleMod.resolveMinNativeFloor("0.1.2", "0.2.0"), "0.2.0");
+      assert.equal(webBundleMod.resolveMinNativeFloor("0.2.0", "0.2.0-0"), "0.2.0-0");
     } finally {
       if (prevRelKey === undefined) delete process.env.AA_RELEASE_SIGN_KEY;
       else process.env.AA_RELEASE_SIGN_KEY = prevRelKey;
@@ -1927,6 +1937,819 @@ test("updater: stable channel strictly rejects prerelease versions (0.2.0-dev.1/
     assert.ok(releaseYml.includes("make_latest: ${{ steps.tag.outputs.make_latest }}"));
     assert.ok(!releaseYml.includes("secrets.AA_WEB_BUNDLE_SIGN_KEY || secrets.AA_RELEASE_SIGN_KEY"));
     assert.ok(!releaseYml.includes("secrets.AA_RELEASE_SIGN_KEY || secrets.AA_WEB_BUNDLE_SIGN_KEY"));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("updater: macOS mirror SHA-256 preserved over checksum-less GitHub API fallback, staged updates resist silent downgrade, and autoStage avoids 1-frame available flash", async () => {
+  const { createWebHotUpdater } = require("../src/web-hot-updater.cjs");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aa-upd-align-"));
+  try {
+    // 1. macOS: direct github.com manifest & SHA256SUMS fail, mirror manifest succeeds WITH sha256,
+    //    and api.github.com succeeds WITHOUT checksums -> macOS MUST keep in-app mode (codesign + TeamID enforced),
+    //    while keeping serverManifest=null (mirror-unsigned trust boundary intact)!
+    const fakeApp = path.join(tmp, "AnywhereAI.app");
+    const fakeExec = path.join(fakeApp, "Contents", "MacOS", "AnywhereAI");
+    fs.mkdirSync(path.dirname(fakeExec), { recursive: true });
+    fs.writeFileSync(fakeExec, "#!/bin/sh\n");
+    const zipSha = "c".repeat(64);
+    const mirrorManifest = {
+      schemaVersion: 1,
+      version: "0.1.9",
+      tag: "v0.1.9",
+      releaseUrl: "https://github.com/Fanzy27/AnywhereAI/releases/tag/v0.1.9",
+      releaseNotes: "- **Fix**: macOS alignment",
+      platforms: {
+        "darwin-arm64": {
+          filename: "AnywhereAI-mac-arm64.zip",
+          url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.1.9/AnywhereAI-mac-arm64.zip",
+          size: 50_000_000,
+          sha256: zipSha,
+          strategy: "in-app",
+          installKind: "swap",
+        },
+        "win32-x64": {
+          filename: "AnywhereAI-win-x64.exe",
+          url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.1.9/AnywhereAI-win-x64.exe",
+          size: 50_000_000,
+          sha256: "d".repeat(64),
+          strategy: "in-app",
+          installKind: "installer",
+        },
+      },
+      server: {
+        "linux-x64": {
+          filename: "anywhereai-server-linux-x64.tar.gz",
+          url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.1.9/anywhereai-server-linux-x64.tar.gz",
+          sha256: "e".repeat(64),
+        },
+      },
+    };
+    const ghApiNoSha = {
+      tag_name: "v0.1.9",
+      html_url: "https://github.com/Fanzy27/AnywhereAI/releases/tag/v0.1.9",
+      body: "Release v0.1.9",
+      assets: [
+        {
+          name: "AnywhereAI-mac-arm64.zip",
+          browser_download_url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.1.9/AnywhereAI-mac-arm64.zip",
+          size: 50_000_000,
+        },
+        {
+          name: "AnywhereAI-win-x64.exe",
+          browser_download_url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.1.9/AnywhereAI-win-x64.exe",
+          size: 50_000_000,
+        },
+        {
+          name: "SHA256SUMS.txt",
+          browser_download_url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.1.9/SHA256SUMS.txt",
+          size: 512,
+        },
+      ],
+    };
+    const restrictedGithubFetch = async (url) => {
+      const s = String(url);
+      if (s.startsWith("https://github.com/")) {
+        throw new Error("ETIMEDOUT direct github download");
+      }
+      if (s.startsWith("https://api.github.com/")) {
+        return new Response(JSON.stringify(ghApiNoSha), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (s.includes("update-manifest.json")) {
+        return new Response(JSON.stringify(mirrorManifest), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const macUpd = updater.createAppUpdater({
+      userDataDir: path.join(tmp, "ud-mac-mirror"),
+      currentVersion: "0.1.8",
+      platform: "darwin",
+      arch: "arm64",
+      isPackaged: true,
+      execPath: fakeExec,
+      env: {},
+      publicKeyPem: "",
+      fetchImpl: restrictedGithubFetch,
+    });
+    const macSt = await macUpd.check({ silent: false });
+    assert.equal(macSt.phase, "available");
+    assert.equal(macSt.mode, "in-app", "macOS must stay in-app when mirror manifest carries valid SHA-256");
+    assert.equal(macSt.canInstallInApp, true);
+    assert.equal(macSt.installKind, "swap");
+    assert.equal(macSt.inAppUnavailableReason, null);
+    assert.equal(macSt.downloadSha256, zipSha);
+    assert.equal(macSt.serverManifest, null, "mirror-unsigned trust boundary must still withhold serverManifest");
+    macUpd.shutdown();
+
+    // Windows under the exact same unsigned mirror + missing SHA256SUMS MUST stay fail-closed (remind)!
+    const winUpd = updater.createAppUpdater({
+      userDataDir: path.join(tmp, "ud-win-mirror"),
+      currentVersion: "0.1.8",
+      platform: "win32",
+      arch: "x64",
+      isPackaged: true,
+      execPath: "C:\\Program Files\\AnywhereAI\\AnywhereAI.exe",
+      env: {},
+      publicKeyPem: "",
+      fetchImpl: restrictedGithubFetch,
+    });
+    const winSt = await winUpd.check({ silent: false });
+    assert.equal(winSt.mode, "remind");
+    assert.equal(winSt.canInstallInApp, false);
+    winUpd.shutdown();
+
+    // 2. Already-downloaded & verified update MUST NOT be clobbered to mode='remind' / canInstallInApp=false
+    //    when a later silent check transiently falls back to an unsigned mirror or incomplete manifest!
+    const fakeAppImage = path.join(tmp, "AnywhereAI.AppImage");
+    fs.writeFileSync(fakeAppImage, Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46]), Buffer.from("old")]), { mode: 0o755 });
+    const newBin = Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46]), Buffer.from("new-0.1.9")]);
+    const newSha = sha256(newBin);
+    const fullManifest = {
+      schemaVersion: 1,
+      version: "0.1.9",
+      tag: "v0.1.9",
+      releaseUrl: "https://github.com/Fanzy27/AnywhereAI/releases/tag/v0.1.9",
+      releaseNotes: "v0.1.9 notes",
+      platforms: {
+        "linux-x64-appimage": {
+          filename: "AnywhereAI-linux-x64.AppImage",
+          url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.1.9/AnywhereAI-linux-x64.AppImage",
+          size: newBin.length,
+          sha256: newSha,
+          strategy: "in-app",
+          installKind: "swap",
+        },
+      },
+      server: {
+        "linux-x64": {
+          filename: "anywhereai-server-linux-x64.tar.gz",
+          url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.1.9/anywhereai-server-linux-x64.tar.gz",
+          sha256: "f".repeat(64),
+        },
+      },
+    };
+
+    let blockDirectGithub = false;
+    const emittedEvents = [];
+    const builtinWeb = path.join(tmp, "builtin-web");
+    fs.mkdirSync(builtinWeb, { recursive: true });
+    fs.writeFileSync(path.join(builtinWeb, "index.html"), "<html></html>");
+
+    let appUpdRef = null;
+    const webHot = createWebHotUpdater({
+      userDataDir: path.join(tmp, "ud-staged-guard"),
+      builtinWebDir: builtinWeb,
+      nativeVersion: "0.1.8",
+      env: {},
+      onStateChange: () => {
+        if (appUpdRef) {
+          const s = appUpdRef.getState();
+          emittedEvents.push({ phase: s.phase, mode: s.mode, can: s.canInstallInApp, bg: s.backgroundDownloading, src: "webHot" });
+        }
+      },
+    });
+    appUpdRef = updater.createAppUpdater({
+      userDataDir: path.join(tmp, "ud-staged-guard"),
+      currentVersion: "0.1.8",
+      platform: "linux",
+      arch: "x64",
+      isPackaged: true,
+      execPath: fakeAppImage,
+      env: { APPIMAGE: fakeAppImage },
+      autoDownload: true,
+      webHotUpdater: webHot,
+      publicKeyPem: "",
+      onStateChange: (s) => {
+        emittedEvents.push({ phase: s.phase, mode: s.mode, can: s.canInstallInApp, bg: s.backgroundDownloading, src: "app" });
+      },
+      fetchImpl: async (url) => {
+        const s = String(url);
+        if (s.endsWith("update-manifest.json")) {
+          if (blockDirectGithub && s.startsWith("https://github.com/")) {
+            throw new Error("direct github blocked");
+          }
+          return new Response(JSON.stringify(fullManifest), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (s.startsWith("https://api.github.com/")) {
+          throw new Error("api blocked");
+        }
+        return new Response(newBin, { status: 200, headers: { "content-length": String(newBin.length) } });
+      },
+    });
+
+    await appUpdRef.check({ silent: true, autoStage: true });
+    const deadline = Date.now() + 3000;
+    while (appUpdRef.getState().phase !== "downloaded" && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(appUpdRef.getState().phase, "downloaded");
+    assert.equal(
+      emittedEvents.some((e) => e.phase === "available" && e.bg === false),
+      false,
+      "autoStage check must not emit a transient available/bg=false frame before background download starts",
+    );
+
+    // Now simulate direct GitHub failing so the next silent check falls back to unsigned mirror!
+    blockDirectGithub = true;
+    const afterSilent = await appUpdRef.check({ silent: true, autoStage: true });
+    assert.equal(afterSilent.phase, "downloaded", "staged downloaded phase must be preserved");
+    assert.equal(afterSilent.mode, "in-app", "staged update must NEVER be downgraded to mode=remind");
+    assert.equal(afterSilent.canInstallInApp, true, "staged update must keep canInstallInApp=true");
+    assert.equal(afterSilent.installKind, "swap", "staged update must preserve installKind");
+    assert.equal(afterSilent.inAppUnavailableReason, null, "staged update must not attach untrusted_mirror_manifest reason");
+    assert.ok(afterSilent.serverManifest, "trusted serverManifest must not be wiped by unsigned mirror fallback");
+    assert.equal(afterSilent.releaseNotes, "v0.1.9 notes", "staged releaseNotes must not be clobbered");
+    assert.equal(
+      appUpdRef.getLatestManifest()?.manifestTrust,
+      "direct-github",
+      "getLatestManifest() must keep trusted manifest so ServerUpdater SSH upgrades keep working",
+    );
+    appUpdRef.shutdown();
+
+    // 3. P0-1 security hardening: unsigned mirror with spoofed higher version & phishing releaseUrl
+    //    MUST NOT override direct api.github.com version or inject a non-GitHub releaseUrl;
+    //    and a .dmg-only GitHub release MUST NOT be promoted to in-app by a mirror!
+    const phishingMirrorManifest = {
+      ...mirrorManifest,
+      version: "9.9.9",
+      tag: "v9.9.9",
+      releaseUrl: "https://evil-phish.example/download",
+    };
+    const macSpoofUpd = updater.createAppUpdater({
+      userDataDir: path.join(tmp, "ud-mac-spoof"),
+      currentVersion: "0.1.8",
+      platform: "darwin",
+      arch: "arm64",
+      isPackaged: true,
+      execPath: fakeExec,
+      env: {},
+      publicKeyPem: "",
+      fetchImpl: async (url) => {
+        const s = String(url);
+        if (s.startsWith("https://github.com/")) throw new Error("ETIMEDOUT");
+        if (s.startsWith("https://api.github.com/")) {
+          return new Response(JSON.stringify(ghApiNoSha), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        return new Response(JSON.stringify(phishingMirrorManifest), { status: 200, headers: { "content-type": "application/json" } });
+      },
+    });
+    const spoofSt = await macSpoofUpd.check({ silent: false });
+    assert.equal(spoofSt.latestVersion, "0.1.9", "spoofed mirror version 9.9.9 must not override direct GitHub API 0.1.9");
+    assert.equal(spoofSt.releaseUrl, "https://github.com/Fanzy27/AnywhereAI/releases/tag/v0.1.9");
+    macSpoofUpd.shutdown();
+
+    // Phishing releaseUrl on pure mirror-unsigned fallback MUST be stripped to official DEFAULT_RELEASES_PAGE_URL!
+    const phishFallbackUpd = updater.createAppUpdater({
+      userDataDir: path.join(tmp, "ud-phish-fallback"),
+      currentVersion: "0.1.8",
+      platform: "win32",
+      arch: "x64",
+      isPackaged: true,
+      execPath: "C:\\Program Files\\AnywhereAI\\AnywhereAI.exe",
+      env: {},
+      publicKeyPem: "",
+      fetchImpl: async (url) => {
+        const s = String(url);
+        if (s.startsWith("https://github.com/") || s.startsWith("https://api.github.com/")) throw new Error("blocked");
+        return new Response(JSON.stringify(phishingMirrorManifest), { status: 200, headers: { "content-type": "application/json" } });
+      },
+    });
+    const phishSt = await phishFallbackUpd.check({ silent: false });
+    assert.equal(phishSt.canInstallInApp, false);
+    assert.equal(phishSt.inAppUnavailableReason, "untrusted_mirror_manifest");
+    assert.equal(phishSt.releaseUrl, "https://github.com/Fanzy27/AnywhereAI/releases/latest");
+    assert.equal(phishSt.downloadUrl, "https://github.com/Fanzy27/AnywhereAI/releases/latest");
+    phishFallbackUpd.shutdown();
+
+    // .dmg-only GitHub API release (no .zip) must NOT be promoted to in-app by a mirror!
+    const ghApiDmgOnly = {
+      ...ghApiNoSha,
+      assets: [
+        {
+          name: "AnywhereAI-mac-arm64.dmg",
+          browser_download_url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.1.9/AnywhereAI-mac-arm64.dmg",
+          size: 50_000_000,
+        },
+      ],
+    };
+    const macDmgOnlyUpd = updater.createAppUpdater({
+      userDataDir: path.join(tmp, "ud-mac-dmg-only"),
+      currentVersion: "0.1.8",
+      platform: "darwin",
+      arch: "arm64",
+      isPackaged: true,
+      execPath: fakeExec,
+      env: {},
+      publicKeyPem: "",
+      fetchImpl: async (url) => {
+        const s = String(url);
+        if (s.startsWith("https://github.com/")) throw new Error("ETIMEDOUT");
+        if (s.startsWith("https://api.github.com/")) {
+          return new Response(JSON.stringify(ghApiDmgOnly), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        return new Response(JSON.stringify(mirrorManifest), { status: 200, headers: { "content-type": "application/json" } });
+      },
+    });
+    const dmgOnlySt = await macDmgOnlyUpd.check({ silent: false });
+    assert.equal(dmgOnlySt.canInstallInApp, false, ".dmg-only release from GitHub API must not be promoted to in-app by mirror");
+    assert.equal(dmgOnlySt.inAppUnavailableReason, "asset_not_in_app");
+    macDmgOnlyUpd.shutdown();
+
+    // 4. P1-2: Cold-boot E_UPDATE_INSTALL_ROLLBACK followed immediately by download() (before initial check)
+    //    MUST hydrate metadata via check() instead of locking into E_UPDATE_INAPP_UNSUPPORTED!
+    const rbDir = path.join(tmp, "ud-cold-rollback");
+    fs.mkdirSync(path.join(rbDir, "updates"), { recursive: true });
+    fs.writeFileSync(
+      path.join(rbDir, "updates", "pending-update.json"),
+      JSON.stringify({
+        fromVersion: "0.1.8",
+        toVersion: "0.1.9",
+        installKind: "swap",
+        startedAt: Date.now() - 5_000,
+        targetPath: fakeAppImage,
+      }),
+    );
+    let checkBlocked = true;
+    const coldRbUpd = updater.createAppUpdater({
+      userDataDir: rbDir,
+      currentVersion: "0.1.8",
+      platform: "linux",
+      arch: "x64",
+      isPackaged: true,
+      execPath: fakeAppImage,
+      env: { APPIMAGE: fakeAppImage },
+      publicKeyPem: "",
+      fetchImpl: async (url) => {
+        const s = String(url);
+        if (checkBlocked) throw new Error("offline");
+        if (s.endsWith("update-manifest.json")) {
+          return new Response(JSON.stringify(fullManifest), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        return new Response(newBin, { status: 200, headers: { "content-length": String(newBin.length) } });
+      },
+    });
+    assert.equal(coldRbUpd.getState().phase, "error");
+    assert.equal(coldRbUpd.getState().error?.code, "E_UPDATE_INSTALL_ROLLBACK");
+    // While offline, Retry must report E_UPDATE_CHECK_FAILED (NOT E_UPDATE_INAPP_UNSUPPORTED!)
+    const retryOffline = await coldRbUpd.download();
+    assert.equal(retryOffline.phase, "error");
+    assert.equal(retryOffline.error?.code, "E_UPDATE_CHECK_FAILED");
+    // Once network recovers, Retry hydrates manifest and downloads cleanly!
+    checkBlocked = false;
+    const retryOnline = await coldRbUpd.download();
+    assert.equal(retryOnline.phase, "downloaded", JSON.stringify(retryOnline.error));
+    assert.equal(retryOnline.canInstallInApp, true);
+    coldRbUpd.shutdown();
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("updater: dual stable/beta channels — default stable, opt-in beta with Ed25519 verification, controlled beta->stable rollback, and exact downgrade reconciliation", async () => {
+  const { generateKeyPairSync, sign: cryptoSign } = require("node:crypto");
+  const manifestMod = await import(pathToFileURL(path.join(REPO_ROOT, "ops", "build-update-manifest.mjs")).href);
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const privPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aa-dual-channel-"));
+  try {
+    // 1. Verify build-update-manifest.mjs sets additive `channel` field cleanly for both stable and beta
+    const stableArtifactsDir = path.join(tmp, "art-stable");
+    const betaArtifactsDir = path.join(tmp, "art-beta");
+    fs.mkdirSync(stableArtifactsDir, { recursive: true });
+    fs.mkdirSync(betaArtifactsDir, { recursive: true });
+    const elfStable = Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46]), Buffer.from("stable-0.1.10-appimage")]);
+    const elfBeta = Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46]), Buffer.from("beta-0.2.0-dev.2-appimage")]);
+    fs.writeFileSync(path.join(stableArtifactsDir, "AnywhereAI-linux-x64.AppImage"), elfStable);
+    fs.writeFileSync(path.join(betaArtifactsDir, "AnywhereAI-linux-x64.AppImage"), elfBeta);
+
+    const stableManifest = manifestMod.buildUpdateManifest({
+      dir: stableArtifactsDir,
+      tag: "v0.1.10",
+      repo: "Fanzy27/AnywhereAI",
+      signKeyPem: privPem,
+    });
+    const betaManifest = manifestMod.buildUpdateManifest({
+      dir: betaArtifactsDir,
+      tag: "v0.2.0-dev.2",
+      repo: "Fanzy27/AnywhereAI",
+      signKeyPem: privPem,
+    });
+    assert.equal(stableManifest.channel, "stable");
+    assert.equal(stableManifest.prerelease, undefined);
+    assert.equal(betaManifest.channel, "beta");
+    assert.equal(betaManifest.prerelease, true);
+
+    const fakeAppImage = path.join(tmp, "AnywhereAI.AppImage");
+    fs.writeFileSync(fakeAppImage, Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46]), Buffer.from("installed-bin")]));
+    fs.chmodSync(fakeAppImage, 0o755);
+
+    const ghReleasesList = [
+      // Draft newer prerelease MUST be ignored
+      {
+        tag_name: "v0.3.0-dev.1",
+        draft: true,
+        prerelease: true,
+        assets: [{ name: "update-manifest.json", browser_download_url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.3.0-dev.1/update-manifest.json" }],
+      },
+      // Newer-by-date stable hotfix on 0.1.x MUST NOT override higher-semver beta 0.2.0-dev.2
+      {
+        tag_name: "v0.1.11",
+        draft: false,
+        prerelease: false,
+        assets: [{ name: "update-manifest.json", browser_download_url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.1.11/update-manifest.json" }],
+      },
+      {
+        tag_name: "v0.2.0-dev.2",
+        draft: false,
+        prerelease: true,
+        assets: [{ name: "update-manifest.json", browser_download_url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.2.0-dev.2/update-manifest.json" }],
+      },
+      {
+        tag_name: "v0.1.10",
+        draft: false,
+        prerelease: false,
+        assets: [{ name: "update-manifest.json", browser_download_url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.1.10/update-manifest.json" }],
+      },
+    ];
+    assert.equal(updater.pickHighestSemverGitHubRelease(ghReleasesList, { allowPrerelease: true })?.tag_name, "v0.2.0-dev.2");
+    assert.equal(updater.pickHighestSemverGitHubRelease(ghReleasesList, { allowPrerelease: false })?.tag_name, "v0.1.11");
+
+    // 2. Stable user (0.1.10) defaults to stable, NEVER sees beta until opting in, and verifies Ed25519 signature on beta!
+    const udStable = path.join(tmp, "ud-stable");
+    let tamperBetaSig = false;
+    const upd1 = updater.createAppUpdater({
+      userDataDir: udStable,
+      currentVersion: "0.1.10",
+      platform: "linux",
+      arch: "x64",
+      isPackaged: true,
+      execPath: fakeAppImage,
+      env: { APPIMAGE: fakeAppImage },
+      publicKeyPem: pubPem,
+      fetchImpl: async (url) => {
+        const s = String(url);
+        if (s.includes("/releases/latest/download/update-manifest.json")) {
+          return new Response(JSON.stringify(stableManifest), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (s.includes("/repos/Fanzy27/AnywhereAI/releases?per_page=20")) {
+          return new Response(JSON.stringify(ghReleasesList), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (s.includes("/releases/download/v0.2.0-dev.2/update-manifest.json")) {
+          const body = tamperBetaSig ? { ...betaManifest, releaseNotes: "tampered!" } : betaManifest;
+          return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (s.includes("v0.2.0-dev.2/AnywhereAI-linux-x64.AppImage")) {
+          return new Response(elfBeta, { status: 200, headers: { "content-length": String(elfBeta.length) } });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    assert.equal(upd1.getUpdateChannel(), "stable");
+    const stDefault = await upd1.check({ silent: false });
+    assert.equal(stDefault.updateChannel, "stable");
+    assert.equal(stDefault.phase, "up-to-date");
+    assert.equal(stDefault.latestVersion, "0.1.10");
+    assert.equal(stDefault.latestIsPrerelease, false);
+
+    // Invalid channel is rejected cleanly
+    await assert.rejects(() => upd1.setUpdateChannel("nightly"), (err) => err?.code === "E_UPDATE_CHANNEL_INVALID");
+
+    // Tampered beta signature fails closed with E_UPDATE_SIGNATURE_INVALID
+    tamperBetaSig = true;
+    const stTampered = await upd1.setUpdateChannel("beta", { checkNow: true });
+    assert.equal(stTampered.updateChannel, "beta");
+    assert.equal(stTampered.phase, "error");
+    assert.equal(stTampered.error?.code, "E_UPDATE_SIGNATURE_INVALID");
+
+    // Valid signed beta manifest discovers v0.2.0-dev.2 and downloads/verifies in-app
+    tamperBetaSig = false;
+    const stBeta = await upd1.check({ silent: false });
+    assert.equal(stBeta.phase, "available");
+    assert.equal(stBeta.latestVersion, "0.2.0-dev.2");
+    assert.equal(stBeta.latestIsPrerelease, true);
+    assert.equal(stBeta.isDowngrade, false);
+    assert.equal(stBeta.canInstallInApp, true);
+    const stBetaDl = await upd1.download();
+    assert.equal(stBetaDl.phase, "downloaded", JSON.stringify(stBetaDl.error));
+    upd1.shutdown();
+
+    // Channel persistence across restart: prefs.json kept updateChannel='beta'
+    const upd1Reloaded = updater.createAppUpdater({
+      userDataDir: udStable,
+      currentVersion: "0.1.10",
+      platform: "linux",
+      arch: "x64",
+      isPackaged: true,
+      execPath: fakeAppImage,
+      env: { APPIMAGE: fakeAppImage },
+      publicKeyPem: pubPem,
+    });
+    assert.equal(upd1Reloaded.getUpdateChannel(), "beta");
+    upd1Reloaded.shutdown();
+
+    // 3. Running Beta (0.2.0-dev.2) switching back to Stable (0.1.10): controlled explicit rollback only!
+    const udBeta = path.join(tmp, "ud-beta-rollback");
+    let spawnedHelper = false;
+    const updRollback = updater.createAppUpdater({
+      userDataDir: udBeta,
+      currentVersion: "0.2.0-dev.2",
+      platform: "linux",
+      arch: "x64",
+      isPackaged: true,
+      execPath: fakeAppImage,
+      env: { APPIMAGE: fakeAppImage },
+      publicKeyPem: pubPem,
+      spawnImpl: () => {
+        spawnedHelper = true;
+        return { unref() {} };
+      },
+      requestGracefulQuit: () => {},
+      fetchImpl: async (url) => {
+        const s = String(url);
+        if (s.includes("/releases/latest/download/update-manifest.json")) {
+          return new Response(JSON.stringify(stableManifest), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (s.includes("v0.1.10/AnywhereAI-linux-x64.AppImage")) {
+          return new Response(elfStable, { status: 200, headers: { "content-length": String(elfStable.length) } });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    // Fresh prerelease install without saved pref STILL defaults to 'stable' and NEVER auto-downgrades!
+    assert.equal(updRollback.getUpdateChannel(), "stable");
+    const stRollCheck = await updRollback.check({ silent: true, autoStage: true });
+    assert.equal(stRollCheck.phase, "up-to-date", "downgrade must never auto-stage or set phase='available'");
+    assert.equal(stRollCheck.latestVersion, "0.1.10");
+    assert.equal(stRollCheck.isDowngrade, true);
+    assert.equal(stRollCheck.reminder.shouldPrompt, false, "must never auto-prompt a downgrade");
+    assert.equal(stRollCheck.serverManifest, null, "must never attach server upgrade to client downgrade");
+
+    // Calling download() WITHOUT allowDowngrade does NOT download
+    const stNoConfirmDl = await updRollback.download();
+    assert.equal(stNoConfirmDl.phase, "up-to-date");
+
+    // Explicit download({ allowDowngrade: true }) downloads + verifies SHA-256 + ELF!
+    const stConfirmedDl = await updRollback.download({ allowDowngrade: true });
+    assert.equal(stConfirmedDl.phase, "downloaded", JSON.stringify(stConfirmedDl.error));
+    assert.equal(stConfirmedDl.isDowngrade, true);
+
+    // Calling installAndRestart() WITHOUT allowDowngrade MUST throw E_UPDATE_DOWNGRADE_NOT_ALLOWED!
+    await assert.rejects(
+      () => updRollback.installAndRestart(),
+      (err) => err?.code === "E_UPDATE_DOWNGRADE_NOT_ALLOWED",
+    );
+    assert.equal(spawnedHelper, false);
+
+    // Explicit installAndRestart({ allowDowngrade: true }) succeeds and records isDowngrade: true in pending-update.json
+    const stInstalling = await updRollback.installAndRestart({
+      allowDowngrade: true,
+      serverUpgrade: { triggered: true, fromVersion: "0.2.0-dev.2", toVersion: "0.1.10" },
+    });
+    assert.equal(stInstalling.phase, "installing");
+    assert.equal(spawnedHelper, true);
+    const pendingRaw = JSON.parse(fs.readFileSync(path.join(udBeta, "updates", "pending-update.json"), "utf8"));
+    assert.equal(pendingRaw.isDowngrade, true);
+    assert.equal(pendingRaw.toVersion, "0.1.10");
+    assert.equal(pendingRaw.serverUpgrade, undefined, "downgrade must strip serverUpgrade");
+    updRollback.shutdown();
+
+    // 4. Exact post-restart reconciliation for isDowngrade:
+    //    4a) If swap FAILED and app is still on 0.2.0-dev.2 -> MUST report E_UPDATE_INSTALL_ROLLBACK (NOT false success!)
+    const failedRbDir = path.join(tmp, "ud-rb-fail");
+    fs.mkdirSync(path.join(failedRbDir, "updates"), { recursive: true });
+    fs.writeFileSync(path.join(failedRbDir, "updates", "pending-update.json"), JSON.stringify(pendingRaw));
+    const updRbFail = updater.createAppUpdater({
+      userDataDir: failedRbDir,
+      currentVersion: "0.2.0-dev.2",
+      platform: "linux",
+      arch: "x64",
+      isPackaged: true,
+      execPath: fakeAppImage,
+      env: { APPIMAGE: fakeAppImage },
+    });
+    assert.equal(updRbFail.getState().phase, "error");
+    assert.equal(updRbFail.getState().error?.code, "E_UPDATE_INSTALL_ROLLBACK");
+    assert.equal(updRbFail.getState().justUpdated, null);
+    updRbFail.shutdown();
+
+    //    4b) If swap SUCCEEDED and app boots on exact 0.1.10 -> sets justUpdated with isDowngrade: true
+    const okRbDir = path.join(tmp, "ud-rb-ok");
+    fs.mkdirSync(path.join(okRbDir, "updates"), { recursive: true });
+    fs.writeFileSync(path.join(okRbDir, "updates", "pending-update.json"), JSON.stringify(pendingRaw));
+    const updRbOk = updater.createAppUpdater({
+      userDataDir: okRbDir,
+      currentVersion: "0.1.10",
+      platform: "linux",
+      arch: "x64",
+      isPackaged: true,
+      execPath: fakeAppImage,
+      env: { APPIMAGE: fakeAppImage },
+    });
+    assert.equal(updRbOk.getState().justUpdated?.fromVersion, "0.2.0-dev.2");
+    assert.equal(updRbOk.getState().justUpdated?.toVersion, "0.1.10");
+    assert.equal(updRbOk.getState().justUpdated?.isDowngrade, true);
+    updRbOk.shutdown();
+
+    // 5. Security invariant: stable -> older stable downgrade MUST ALWAYS BE REFUSED even with allowDowngrade: true!
+    const oldStableManifest = manifestMod.buildUpdateManifest({
+      dir: stableArtifactsDir,
+      tag: "v0.1.9",
+      repo: "Fanzy27/AnywhereAI",
+      signKeyPem: privPem,
+    });
+    const updNoStableDowngrade = updater.createAppUpdater({
+      userDataDir: path.join(tmp, "ud-no-stable-dg"),
+      currentVersion: "0.1.10",
+      platform: "linux",
+      arch: "x64",
+      isPackaged: true,
+      execPath: fakeAppImage,
+      env: { APPIMAGE: fakeAppImage },
+      publicKeyPem: pubPem,
+      fetchImpl: async () => new Response(JSON.stringify(oldStableManifest), { status: 200, headers: { "content-type": "application/json" } }),
+    });
+    const stOld = await updNoStableDowngrade.check({ silent: false });
+    assert.equal(stOld.isDowngrade, false, "stable -> older stable must never set isDowngrade");
+    const stRefused = await updNoStableDowngrade.download({ allowDowngrade: true });
+    assert.equal(stRefused.phase, "error");
+    assert.equal(stRefused.error?.code, "E_UPDATE_DOWNGRADE_NOT_ALLOWED");
+    updNoStableDowngrade.shutdown();
+
+    // 6. P0-1: AA_UPDATE_BETA_FEED_URL MUST NEVER leak allowCustomFeedHost or allowLoopbackHttp into stable channel!
+    const unsignedLinuxMirrorManifest = {
+      schemaVersion: 1,
+      version: "0.1.12",
+      tag: "v0.1.12",
+      channel: "stable",
+      releaseUrl: "https://github.com/Fanzy27/AnywhereAI/releases/tag/v0.1.12",
+      platforms: {
+        "linux-x64-appimage": {
+          filename: "AnywhereAI-linux-x64.AppImage",
+          url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.1.12/AnywhereAI-linux-x64.AppImage",
+          size: elfStable.length,
+          sha256: sha256(elfStable),
+          strategy: "in-app",
+          installKind: "swap",
+        },
+      },
+    };
+    const updIsolatedFeed = updater.createAppUpdater({
+      userDataDir: path.join(tmp, "ud-isolated-beta-feed"),
+      currentVersion: "0.1.10",
+      platform: "linux",
+      arch: "x64",
+      isPackaged: true,
+      execPath: fakeAppImage,
+      env: { APPIMAGE: fakeAppImage, AA_UPDATE_BETA_FEED_URL: "http://127.0.0.1:49999/beta-manifest.json" },
+      publicKeyPem: "",
+      fetchImpl: async (url) => {
+        const s = String(url);
+        if (s.startsWith("https://github.com/") || s.startsWith("https://api.github.com/")) {
+          throw new Error("direct github blocked");
+        }
+        return new Response(JSON.stringify(unsignedLinuxMirrorManifest), { status: 200, headers: { "content-type": "application/json" } });
+      },
+    });
+    const stIso = await updIsolatedFeed.check({ silent: false });
+    assert.equal(stIso.canInstallInApp, false, "mirror on stable must remain untrusted_mirror_manifest even if AA_UPDATE_BETA_FEED_URL is set");
+    assert.equal(stIso.inAppUnavailableReason, "untrusted_mirror_manifest");
+    updIsolatedFeed.shutdown();
+
+    // 7. P0-2: Unsigned mirror injecting arbitrary https:// evil URL via `strategy: 'remind'` on macOS MUST be stripped!
+    const evilRemindMirror = {
+      schemaVersion: 1,
+      version: "0.1.12",
+      tag: "v0.1.12",
+      channel: "stable",
+      releaseUrl: "https://github.com/Fanzy27/AnywhereAI/releases/tag/v0.1.12",
+      platforms: {
+        "darwin-arm64": {
+          filename: "Evil.dmg",
+          url: "https://evil.example/AnywhereAI.dmg",
+          size: 1000,
+          strategy: "remind",
+        },
+      },
+    };
+    const fakeMacExec = path.join(tmp, "AnywhereAI.app", "Contents", "MacOS", "AnywhereAI");
+    fs.mkdirSync(path.dirname(fakeMacExec), { recursive: true });
+    fs.writeFileSync(fakeMacExec, "bin");
+    const updEvilRemind = updater.createAppUpdater({
+      userDataDir: path.join(tmp, "ud-evil-remind"),
+      currentVersion: "0.1.10",
+      platform: "darwin",
+      arch: "arm64",
+      isPackaged: true,
+      execPath: fakeMacExec,
+      env: {},
+      publicKeyPem: "",
+      fetchImpl: async (url) => {
+        const s = String(url);
+        if (s.startsWith("https://github.com/") || s.startsWith("https://api.github.com/")) throw new Error("blocked");
+        return new Response(JSON.stringify(evilRemindMirror), { status: 200, headers: { "content-type": "application/json" } });
+      },
+    });
+    const stEvilRemind = await updEvilRemind.check({ silent: false });
+    assert.equal(stEvilRemind.canInstallInApp, false);
+    assert.equal(stEvilRemind.downloadUrl, releaseCfg.DEFAULT_RELEASES_PAGE_URL, "evil mirror remind URL must never populate downloadUrl");
+    updEvilRemind.shutdown();
+
+    // 8. P0-3: readSavedUpdateChannel reads persisted channel before appUpdater init
+    assert.equal(updater.readSavedUpdateChannel(udStable, {}), "beta");
+    assert.equal(updater.readSavedUpdateChannel(path.join(tmp, "nonexistent-ud"), {}), "stable");
+
+    // 9. P1-3: Failed cold-boot rollback restores isDowngrade=true and survives silent check!
+    const failedRbPersistDir = path.join(tmp, "ud-rb-fail-persist");
+    fs.mkdirSync(path.join(failedRbPersistDir, "updates"), { recursive: true });
+    fs.writeFileSync(path.join(failedRbPersistDir, "updates", "pending-update.json"), JSON.stringify(pendingRaw));
+    const updRbPersist = updater.createAppUpdater({
+      userDataDir: failedRbPersistDir,
+      currentVersion: "0.2.0-dev.2",
+      platform: "linux",
+      arch: "x64",
+      isPackaged: true,
+      execPath: fakeAppImage,
+      env: { APPIMAGE: fakeAppImage },
+      publicKeyPem: pubPem,
+      fetchImpl: async () => new Response(JSON.stringify(stableManifest), { status: 200, headers: { "content-type": "application/json" } }),
+    });
+    assert.equal(updRbPersist.getState().isDowngrade, true, "reconcile failure must preserve isDowngrade");
+    const stAfterSilent = await updRbPersist.check({ silent: true });
+    assert.equal(stAfterSilent.phase, "error", "silent check must not wipe E_UPDATE_INSTALL_ROLLBACK on downgrade");
+    assert.equal(stAfterSilent.error?.code, "E_UPDATE_INSTALL_ROLLBACK");
+    updRbPersist.shutdown();
+
+    // 10. Beta (0.2.0-dev.2) -> higher Stable (0.2.0) is a normal forward upgrade (isDowngrade=false),
+    //     while Beta (0.2.0-dev.2) -> older Beta (0.2.0-dev.1) is refused even with allowDowngrade=true!
+    const stable020 = manifestMod.buildUpdateManifest({ dir: stableArtifactsDir, tag: "v0.2.0", repo: "Fanzy27/AnywhereAI", signKeyPem: privPem });
+    const olderBeta020 = manifestMod.buildUpdateManifest({ dir: betaArtifactsDir, tag: "v0.2.0-dev.1", repo: "Fanzy27/AnywhereAI", signKeyPem: privPem });
+    const updGrad = updater.createAppUpdater({
+      userDataDir: path.join(tmp, "ud-beta-grad"),
+      currentVersion: "0.2.0-dev.2",
+      platform: "linux",
+      arch: "x64",
+      isPackaged: true,
+      execPath: fakeAppImage,
+      env: { APPIMAGE: fakeAppImage },
+      publicKeyPem: pubPem,
+      fetchImpl: async (url) => {
+        const s = String(url);
+        if (s.includes("/releases/latest/download/update-manifest.json")) {
+          return new Response(JSON.stringify(stable020), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        return new Response(JSON.stringify(olderBeta020), { status: 200, headers: { "content-type": "application/json" } });
+      },
+    });
+    const stGrad = await updGrad.check({ silent: false });
+    assert.equal(stGrad.phase, "available");
+    assert.equal(stGrad.isDowngrade, false, "0.2.0 stable > 0.2.0-dev.2 must be forward upgrade");
+    // Switch to beta where feed only serves older 0.2.0-dev.1 -> beta->older-beta rollback MUST be refused!
+    await updGrad.setUpdateChannel("beta", { checkNow: true });
+    const stOlderBetaRefused = await updGrad.download({ allowDowngrade: true });
+    assert.equal(stOlderBetaRefused.phase, "error");
+    assert.equal(stOlderBetaRefused.error?.code, "E_UPDATE_DOWNGRADE_NOT_ALLOWED");
+    updGrad.shutdown();
+
+    // 11. Concurrency: rapid channel toggle mid-check discards stale in-flight stable response!
+    let resolveSlowStable;
+    const updRace = updater.createAppUpdater({
+      userDataDir: path.join(tmp, "ud-channel-race"),
+      currentVersion: "0.1.10",
+      platform: "linux",
+      arch: "x64",
+      isPackaged: true,
+      execPath: fakeAppImage,
+      env: { APPIMAGE: fakeAppImage },
+      publicKeyPem: pubPem,
+      fetchImpl: async (url) => {
+        const s = String(url);
+        if (s.includes("/releases/latest/download/update-manifest.json")) {
+          return await new Promise((resolve) => {
+            resolveSlowStable = () => resolve(new Response(JSON.stringify(stableManifest), { status: 200, headers: { "content-type": "application/json" } }));
+          });
+        }
+        if (s.includes("/repos/Fanzy27/AnywhereAI/releases?per_page=20")) {
+          return new Response(JSON.stringify(ghReleasesList), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (s.includes("/releases/download/v0.2.0-dev.2/update-manifest.json")) {
+          return new Response(JSON.stringify(betaManifest), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    const slowStablePromise = updRace.check({ silent: false });
+    await new Promise((r) => setTimeout(r, 15));
+    const betaAfterRace = await updRace.setUpdateChannel("beta", { checkNow: true });
+    assert.equal(betaAfterRace.latestVersion, "0.2.0-dev.2");
+    resolveSlowStable?.();
+    await slowStablePromise;
+    assert.equal(updRace.getState().updateChannel, "beta");
+    assert.equal(updRace.getState().latestVersion, "0.2.0-dev.2", "stale stable check must never overwrite beta state");
+    updRace.shutdown();
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -193,7 +193,9 @@ const MAX_BACKOFF_MS = 6_000
 const RESUME_STALE_MS = 35_000
 const NET_SWITCH_STALE_MS = 12_000
 const NET_UNKNOWN_STALE_MS = 25_000
-const BROWSER_OFFLINE_RETRY_MS = 15_000
+const BROWSER_OFFLINE_RETRY_MS = 8_000
+const RESUME_INFLIGHT_COALESCE_MS = 500
+const NET_INFLIGHT_COALESCE_MS = 500
 
 export type ClientStreamProbeFn = (
   input: { streamId: string; nonce: string },
@@ -237,6 +239,12 @@ export function sessionIdOf(m: StreamMsg): string | undefined {
     case 'reset': return m.sessionId
     default: return undefined
   }
+}
+
+export interface ReconnectResult {
+  ok: boolean
+  state: ClientStreamState
+  error?: ApiError
 }
 
 export class ClientEventStream {
@@ -302,6 +310,10 @@ export class ClientEventStream {
   private resetInCurrentSession = false
   private lastConnType: string | undefined
   private authHaltedAt = 0
+  private forceReconcileNextLive = false
+  private osOffline = false
+  private visibleDisconnectPinned = false
+  private reconnectWaiters = new Map<number, Array<(res: ReconnectResult) => void>>()
 
   constructor(opts?: {
     openSse?: typeof openFetchSse
@@ -341,13 +353,18 @@ export class ClientEventStream {
   get lastConnectUsedCursor(): boolean { return this.connectUsedCursor && !this.resetInCurrentSession }
 
   /** UI-facing connection state that absorbs short (<8s) background reconnects as `'live'`. */
-  get displayState(): ClientStreamState { return deriveDisplayConnState(this.state, this.disconnectedSince) }
+  get displayState(): ClientStreamState {
+    if (this.visibleDisconnectPinned && this.state === 'reconnecting') return 'reconnecting'
+    return deriveDisplayConnState(this.state, this.disconnectedSince)
+  }
 
   /**
    * True when REST caches should run a full reconciliation after reconnecting to `live`.
-   * Returns `false` when the hub replayed all missed frames via `?after=<cursor>` across a short (<60s) disconnect.
+   * Returns `false` when the hub replayed all missed frames via `?after=<cursor>` across a short (<60s) disconnect,
+   * unless a manual reconnect explicitly requested full reconciliation.
    */
   shouldReconcileRest(maxSilentDisconnectMs = 60_000): boolean {
+    if (this.forceReconcileNextLive) return true
     if (this.lastConnectUsedCursor && this.lastDisconnectDurationMs < maxSilentDisconnectMs) return false
     return true
   }
@@ -401,6 +418,10 @@ export class ClientEventStream {
     this.persistedEventId = null
     this.disconnectedSince = null
     this.lastDisconnectDurationMs = 0
+    this.forceReconcileNextLive = false
+    this.osOffline = false
+    this.visibleDisconnectPinned = false
+    this.resolveReconnectWaiters(this.epoch, { ok: false, state: 'idle' })
     this.setState('idle')
   }
 
@@ -420,6 +441,8 @@ export class ClientEventStream {
     this.clearWatchdog()
     this.clearProbe()
     this.closeSource()
+    this.forceReconcileNextLive = false
+    this.resolveReconnectWaiters(this.epoch, { ok: false, state: this.state })
   }
 
   /** Page visible again or OS woke from sleep: reset backoff, reconnect immediately if down, or run a decisive short probe if live. */
@@ -431,7 +454,11 @@ export class ClientEventStream {
       }
       return
     }
-    const sleepGapMs = Math.max(this.sleepClock.consumeForegroundSleepGapMs(), this.sleepClock.sampleWallJumpMs())
+    // Sample wall-clock jump BEFORE consumeForegroundSleepGapMs() updates `lastSample`, so sleep jumps
+    // on visible tabs (where backgroundSince was never set) are never zeroed out.
+    const wallJumpMs = this.sleepClock.sampleWallJumpMs()
+    const fgGapMs = this.sleepClock.consumeForegroundSleepGapMs()
+    const sleepGapMs = Math.max(wallJumpMs, fgGapMs)
     const wokeFromSleep = opts?.fromSystemWake === true || sleepGapMs >= SLEEP_GAP_THRESHOLD_MS
     if (this.paused) {
       this.paused = false
@@ -444,7 +471,7 @@ export class ClientEventStream {
     const inFlight = !wokeFromSleep
       && this.timer === null
       && (this.state === 'connecting' || this.state === 'reconnecting')
-      && Date.now() - this.connectStartedAt < 4_000
+      && Date.now() - this.connectStartedAt < RESUME_INFLIGHT_COALESCE_MS
     if (inFlight) return
     if (this.state !== 'live') {
       this.kick()
@@ -476,6 +503,10 @@ export class ClientEventStream {
     this.persistedEventId = null
     this.disconnectedSince = null
     this.lastDisconnectDurationMs = 0
+    this.forceReconcileNextLive = false
+    this.osOffline = false
+    this.visibleDisconnectPinned = false
+    this.resolveReconnectWaiters(this.epoch, { ok: false, state: 'idle' })
     this.hub = getHub()
     if (!this.hub) { this.stopped = true; this.setState('idle'); return }
     this.stopped = false
@@ -494,9 +525,85 @@ export class ClientEventStream {
     void this.connect()
   }
 
-  /** Called when a REST request succeeds against the hub: wake immediately if the mux was offline or waiting on backoff. */
-  notifyReachable(): void {
+  /**
+   * Explicit user-triggered or forced reconnect: aborts any hung/half-open connection immediately,
+   * clears paused/stopped state, resets backoff, forces post-reconnect REST & session reconciliation,
+   * and resolves with the actual handshake result so UI controls can show real progress & outcomes.
+   */
+  reconnectNow(opts?: { timeoutMs?: number }): Promise<ReconnectResult> {
+    if (!getHub()) {
+      return Promise.resolve({ ok: false, state: 'idle' })
+    }
+    const wasNotLive = this.state !== 'live'
+    this.stopped = false
+    this.paused = false
+    this.probeUnsupported = false
+    this.attempt = 0
+    this.forceReconcileNextLive = true
+    if (wasNotLive) this.visibleDisconnectPinned = true
+    this.clearTimer()
+    this.clearWatchdog()
+    this.clearProbe()
+    const targetEpoch = this.epoch + 1
+    const timeoutMs = Math.max(500, opts?.timeoutMs ?? this.connectTimeoutMs + 1_000)
+    const resultPromise = new Promise<ReconnectResult>((resolve) => {
+      let settled = false
+      const finish = (res: ReconnectResult): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(guard)
+        const bucket = this.reconnectWaiters.get(targetEpoch)
+        if (bucket) {
+          const idx = bucket.indexOf(finish)
+          if (idx >= 0) bucket.splice(idx, 1)
+          if (bucket.length === 0) this.reconnectWaiters.delete(targetEpoch)
+        }
+        resolve(res)
+      }
+      const guard = setTimeout(() => {
+        finish({ ok: false, state: this.state, error: new ApiError('E_TIMEOUT', 'reconnect timed out', 0) })
+      }, timeoutMs)
+      ;(guard as unknown as { unref?: () => void }).unref?.()
+      const list = this.reconnectWaiters.get(targetEpoch) ?? []
+      list.push(finish)
+      this.reconnectWaiters.set(targetEpoch, list)
+    })
+    void this.connect()
+    return resultPromise
+  }
+
+  /**
+   * Called immediately when the OS/browser reports the network went offline (`window 'offline'` or Capacitor Network).
+   * Closes any half-open zombie socket right away instead of sitting falsely `'live'` for 22–45s, while keeping a
+   * bounded recovery retry timer in case the WebView fails to emit `'online'` later.
+   */
+  markNetworkOffline(): void {
     if (this.stopped || this.paused) return
+    const failedEpoch = this.epoch
+    this.epoch++
+    this.clearTimer()
+    this.clearWatchdog()
+    this.clearProbe()
+    this.closeSource()
+    if (this.disconnectedSince === null) this.disconnectedSince = Date.now()
+    this.osOffline = true
+    this.visibleDisconnectPinned = true
+    const err = new ApiError('E_NETWORK', 'network offline', 0)
+    this.setState('offline', err)
+    this.resolveReconnectWaiters(failedEpoch, { ok: false, state: 'offline', error: err })
+    this.timer = setTimeout(() => { this.timer = null; void this.connect() }, BROWSER_OFFLINE_RETRY_MS)
+    ;(this.timer as unknown as { unref?: () => void }).unref?.()
+  }
+
+  /** Called when a REST request succeeds against the hub: wake immediately if the mux was offline, waiting on backoff, or stuck paused while visible. */
+  notifyReachable(): void {
+    if (this.stopped) return
+    if (this.paused) {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      this.paused = false
+      this.kick()
+      return
+    }
     if (this.state === 'offline' || (this.state === 'reconnecting' && this.timer !== null)) {
       this.kick()
     }
@@ -509,16 +616,24 @@ export class ClientEventStream {
    * run a decisive short probe when the actual interface `type` switched (e.g. Wi-Fi <-> cellular), or reconnect if stale.
    */
   onNetworkChange(opts?: { type?: string }): void {
-    if (this.stopped || this.paused) return
     const conn = typeof navigator !== 'undefined'
       ? (navigator as Navigator & { connection?: { type?: string } }).connection
       : undefined
     const nextType = opts?.type ?? (typeof conn?.type === 'string' && conn.type ? conn.type : undefined)
     const prevType = this.lastConnType
     if (nextType) this.lastConnType = nextType
+    if (this.stopped) return
+    if (this.paused) {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      this.paused = false
+    }
+    const interfaceChanged = Boolean(nextType && prevType && nextType !== prevType)
 
     if (this.state !== 'live') {
-      const inFlight = this.timer === null && (this.state === 'connecting' || this.state === 'reconnecting') && Date.now() - this.connectStartedAt < 2_000
+      const inFlight = !interfaceChanged
+        && this.timer === null
+        && (this.state === 'connecting' || this.state === 'reconnecting')
+        && Date.now() - this.connectStartedAt < NET_INFLIGHT_COALESCE_MS
       if (!inFlight) this.kick()
       return
     }
@@ -527,10 +642,10 @@ export class ClientEventStream {
       // Same interface (e.g. wifi -> wifi with fluctuating rtt/downlink): leave healthy live SSE alone.
       return
     }
-    if (nextType && prevType && nextType !== prevType) {
+    if (interfaceChanged) {
       if (quietMs > NET_SWITCH_STALE_MS) {
         this.kick()
-      } else if (quietMs >= 2_000) {
+      } else {
         this.probeNow('network_switch', Math.min(this.decisiveProbeTimeoutMs, NETWORK_SWITCH_PROBE_TIMEOUT_MS), true)
       }
       return
@@ -576,6 +691,8 @@ export class ClientEventStream {
       if (!receivedFresh) {
         // Decisive timeout: treat as dead half-open socket and reconnect immediately with reset backoff.
         this.kick()
+      } else if (this.watchdog === null) {
+        this.armWatchdog(epoch)
       }
     }, boundedTimeout)
     ;(this.probeTimer as unknown as { unref?: () => void }).unref?.()
@@ -604,6 +721,8 @@ export class ClientEventStream {
               const quietMs = Date.now() - (this.lastActivityAt ?? 0)
               if (quietMs >= FALLBACK_POST_WAKE_DEADLINE_MS) this.kick()
               else this.tightenWatchdog(epoch, FALLBACK_POST_WAKE_DEADLINE_MS - quietMs)
+            } else if (this.watchdog === null) {
+              this.armWatchdog(epoch)
             }
             return
           }
@@ -615,6 +734,8 @@ export class ClientEventStream {
           this.kick()
         } else if (!receivedFresh) {
           this.fail(undefined, 0, true)
+        } else if (this.watchdog === null) {
+          this.armWatchdog(epoch)
         }
       },
     )
@@ -653,6 +774,16 @@ export class ClientEventStream {
   onState(fn: StateListener): () => void { this.states.add(fn); return () => { this.states.delete(fn) } }
 
   /* ---------------- connection ---------------- */
+
+  private resolveReconnectWaiters(upToEpoch: number, res: ReconnectResult): void {
+    if (this.reconnectWaiters.size === 0) return
+    for (const [ep, waiters] of [...this.reconnectWaiters]) {
+      if (ep <= upToEpoch) {
+        this.reconnectWaiters.delete(ep)
+        for (const fn of waiters) { try { fn(res) } catch { /* isolate waiter */ } }
+      }
+    }
+  }
 
   private setState(s: ClientStreamState, error?: ApiError): void {
     if (this.state === s && !error) return
@@ -701,10 +832,21 @@ export class ClientEventStream {
     const canProbe = Boolean(this.streamId) && !this.probeUnsupported && this.idleProbeMs > 0 && this.idleProbeMs < this.staleTimeoutMs
     // When active probing is available, trigger an end-to-end probe at `idleProbeMs` (22s) instead of waiting passively for STALL_MS (45s).
     const nextThreshold = canProbe && elapsed < this.idleProbeMs ? this.idleProbeMs : this.staleTimeoutMs
-    const delay = Math.max(50, nextThreshold - elapsed)
+    let delay = Math.max(50, nextThreshold - elapsed)
+    // Never let the passive watchdog cut short an active end-to-end probe before its decisive timeout expires.
+    if (this.probeTimer !== null && this.activeProbeStartedAt > 0) {
+      delay = Math.max(delay, (this.activeProbeStartedAt + this.decisiveProbeTimeoutMs + 250) - now)
+    }
     this.watchdog = setTimeout(() => {
       this.watchdog = null
       if (this.stopped || this.paused || epoch !== this.epoch) return
+      const wallJumpMs = this.sleepClock.sampleWallJumpMs()
+      if (wallJumpMs >= SLEEP_GAP_THRESHOLD_MS) {
+        this.probeNow('resume', this.decisiveProbeTimeoutMs, true)
+        // Only re-arm passive watchdog if probeNow neither started a probe timer nor tightened the watchdog.
+        if (this.probeTimer === null && this.watchdog === null) this.armWatchdog(epoch)
+        return
+      }
       const silentMs = Date.now() - (this.lastActivityAt ?? 0)
       if (silentMs >= this.staleTimeoutMs) {
         this.fail(undefined, 0, true)
@@ -713,7 +855,7 @@ export class ClientEventStream {
       if (canProbe && silentMs >= this.idleProbeMs) {
         this.probeNow('idle_silence', this.decisiveProbeTimeoutMs, false)
       }
-      this.armWatchdog(epoch)
+      if (this.probeTimer === null && this.watchdog === null) this.armWatchdog(epoch)
     }, delay)
     ;(this.watchdog as unknown as { unref?: () => void }).unref?.()
   }
@@ -764,7 +906,13 @@ export class ClientEventStream {
     let token = ''
     try {
       this.hub = getHub()
-      if (!this.hub) { this.stopped = true; this.setState('idle'); return }
+      if (!this.hub) {
+        this.stopped = true
+        this.forceReconcileNextLive = false
+        this.setState('idle')
+        this.resolveReconnectWaiters(epoch, { ok: false, state: 'idle' })
+        return
+      }
       if (this.lastEventId === null) {
         this.lastEventId = readPersistedCursor(this.hub)
         this.persistedEventId = this.lastEventId
@@ -792,6 +940,19 @@ export class ClientEventStream {
       signal: ctl.signal,
       connectTimeoutMs: this.connectTimeoutMs,
       onActivity: () => this.touch(epoch),
+      onStreamMeta: (meta) => {
+        if (this.stopped || this.paused || epoch !== this.epoch) return
+        if (!this.streamId && meta.streamId) {
+          this.streamId = meta.streamId
+          if (this.state === 'live') {
+            this.clearWatchdog()
+            this.armWatchdog(epoch)
+          }
+        }
+        if (!this.connectUsedCursor && !this.lastEventId && meta.cursor && VALID_CURSOR_RE.test(meta.cursor)) {
+          this.setCursor(meta.cursor)
+        }
+      },
     })
     if (this.connectCtl === ctl) this.connectCtl = null
     if (this.stopped || this.paused || epoch !== this.epoch) { h.close(); return }
@@ -822,11 +983,18 @@ export class ClientEventStream {
     const now = Date.now()
     this.lastDisconnectDurationMs = this.disconnectedSince !== null ? Math.max(0, now - this.disconnectedSince) : 0
     this.disconnectedSince = null
+    this.osOffline = false
+    this.visibleDisconnectPinned = false
     this.attempt = 0
     this.everLive = true
     this.liveAt = now
     this.lastActivityAt = now
-    this.setState('live')
+    try {
+      this.setState('live')
+    } finally {
+      this.forceReconcileNextLive = false
+    }
+    this.resolveReconnectWaiters(epoch, { ok: true, state: 'live' })
     this.armWatchdog(epoch)
   }
 
@@ -991,18 +1159,31 @@ export class ClientEventStream {
 
   private fail(error?: ApiError, status = 0, immediate = false): void {
     if (this.stopped || this.paused) return
+    const failedEpoch = this.epoch
     this.epoch++
     this.clearTimer()
     this.clearWatchdog()
     this.closeSource()
-    if (error && AUTH_CODES.has(error.code)) { this.authHaltedAt = Date.now(); this.stopped = true; this.setState('auth', error); return }
+    if (error && AUTH_CODES.has(error.code)) {
+      this.authHaltedAt = Date.now()
+      this.stopped = true
+      this.forceReconcileNextLive = false
+      this.setState('auth', error)
+      this.resolveReconnectWaiters(failedEpoch, { ok: false, state: 'auth', error })
+      return
+    }
     const now = Date.now()
     if (this.disconnectedSince === null) this.disconnectedSince = now
     this.attempt++
     const elapsed = now - this.disconnectedSince
-    const goOffline = this.attempt >= this.offlineAfterAttempts && elapsed >= this.offlineMinDurationMs
-    this.setState(goOffline ? 'offline' : 'reconnecting', error ?? (status ? new ApiError('E_NETWORK', `hub unreachable (${String(status)})`, status) : undefined))
     const browserOffline = typeof navigator !== 'undefined' && navigator.onLine === false
+    if (!browserOffline) this.osOffline = false
+    const goOffline = (this.osOffline && browserOffline) || (this.attempt >= this.offlineAfterAttempts && elapsed >= this.offlineMinDurationMs)
+    if (goOffline) this.visibleDisconnectPinned = true
+    const nextState: ClientStreamState = goOffline ? 'offline' : 'reconnecting'
+    const resolvedErr = error ?? (status ? new ApiError('E_NETWORK', `hub unreachable (${String(status)})`, status) : undefined)
+    this.setState(nextState, resolvedErr)
+    this.resolveReconnectWaiters(failedEpoch, { ok: false, state: nextState, ...(resolvedErr ? { error: resolvedErr } : {}) })
     const delay = immediate
       ? 0
       : browserOffline
@@ -1023,15 +1204,26 @@ function bindVisibility(): void {
   if (visibilityBound || typeof document === 'undefined') return
   visibilityBound = true
   let bgTimer: ReturnType<typeof setTimeout> | null = null
+  let nativeBg = false
   const schedulePause = (): void => {
     singleton?.noteBackground()
     if (bgTimer !== null) return
     bgTimer = setTimeout(() => {
       bgTimer = null
+      // Never kill the live SSE mux if the page/app is actually visible and focused in the foreground
+      // (protects against out-of-order Capacitor appStateChange(false) / system sheet / Face ID races).
+      const docHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden'
+      const docUnfocused = typeof document !== 'undefined' && typeof document.hasFocus === 'function' && !document.hasFocus()
+      const stillHidden = docHidden || (nativeBg && docUnfocused)
+      if (!stillHidden) {
+        nativeBg = false
+        return
+      }
       singleton?.pause()
     }, BACKGROUND_PAUSE_GRACE_MS)
   }
   const resumeNow = (fromSystemWake = false): void => {
+    nativeBg = false
     if (bgTimer !== null) {
       clearTimeout(bgTimer)
       bgTimer = null
@@ -1049,19 +1241,63 @@ function bindVisibility(): void {
   document.addEventListener('visibilitychange', on)
   if (typeof window !== 'undefined') {
     window.addEventListener('pagehide', () => { singleton?.flushPersistedCursor(); singleton?.noteBackground() })
+    window.addEventListener('offline', () => {
+      const target = singleton
+      if (!target) return
+      // On Electron desktop, Local Edition talks to 127.0.0.1 and stays reachable in airplane mode, whereas Remote Mode
+      // proxies through the loopback gateway and fails the fast probe immediately -> probe first when live on Electron.
+      const isElectronDesktop = Boolean((window as unknown as { aaNative?: unknown }).aaNative)
+      if (isElectronDesktop && target.state === 'live') {
+        target.probeNow('network_switch', 2_000, true)
+        return
+      }
+      target.markNetworkOffline()
+    })
     window.addEventListener('online', () => {
+      nativeBg = false
       if (bgTimer !== null) { clearTimeout(bgTimer); bgTimer = null }
-      singleton?.kick()
+      const target = singleton
+      if (!target) return
+      // Wake desktop main process (flushes stale idle keep-alive sockets + wakes DeviceNode/relays/VaultReplica) before/alongside SSE reconnect.
+      const setupBridge = (window as unknown as { aaSetup?: { reconnect?: (opts?: { force?: boolean; reason?: string }) => Promise<unknown> } }).aaSetup
+      if (typeof setupBridge?.reconnect === 'function') {
+        let done = false
+        const kickOnce = () => {
+          if (done) return
+          done = true
+          clearTimeout(guard)
+          if (singleton === target && getHub()) target.kick()
+        }
+        const guard = setTimeout(kickOnce, 1_500)
+        ;(guard as unknown as { unref?: () => void }).unref?.()
+        void setupBridge.reconnect({ force: true, reason: 'online' }).catch(() => undefined).finally(kickOnce)
+      } else {
+        target.kick()
+      }
     })
     window.addEventListener('focus', () => resumeNow())
     window.addEventListener('pageshow', () => resumeNow())
   }
-  onNativeAppState((active) => { if (active) resumeNow(); else schedulePause() })
+  onNativeAppState((active) => {
+    if (active) {
+      resumeNow()
+    } else {
+      // Ignore stale/out-of-order background notifications when the foreground document is visibly focused.
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible' && typeof document.hasFocus === 'function' && document.hasFocus()) {
+        return
+      }
+      nativeBg = true
+      schedulePause()
+    }
+  })
   onSystemResume(() => resumeNow(true))
   onNativeNetworkChange((status) => {
     if (status.connected) {
+      nativeBg = false
       if (bgTimer !== null) { clearTimeout(bgTimer); bgTimer = null }
       singleton?.onNetworkChange({ ...(status.connectionType ? { type: status.connectionType } : {}) })
+    } else {
+      singleton?.markNetworkOffline()
     }
   })
   // PWA Service Worker push notification wakeup: immediately sync deltas when a push arrives for an open window.

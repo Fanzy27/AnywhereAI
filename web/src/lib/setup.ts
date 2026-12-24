@@ -526,12 +526,89 @@ export interface ServerProvisionResult {
     tunnelUrl?: string
   }
 }
+export type PersonalServerMode = 'tailscale' | 'custom_tunnel' | 'lan'
+export type TailscaleHttpsPort = 443 | 8443
+export type TailscaleProbeState =
+  | 'not_installed'
+  | 'needs_login'
+  | 'stopped'
+  | 'https_off'
+  | 'ready'
+  | 'running'
+  | 'serve_auth_required'
+  | 'port_conflict'
+  | 'error'
+export interface TailscaleProbeResult {
+  state: TailscaleProbeState
+  installed: boolean
+  binaryPath?: string
+  version?: string
+  backendState?: string
+  dnsName?: string
+  tailnetName?: string
+  httpsEnabled: boolean
+  certDomains: string[]
+  httpsPort?: TailscaleHttpsPort
+  publicUrl?: string
+  activeProxyTarget?: string
+  portDrifted?: boolean
+  conflictPort?: number
+  conflictTarget?: string
+  derpRegion?: string
+  derpSlow?: boolean
+  latencyMs?: number
+  authUrl?: string
+  errorCode?: string
+  errorDetail?: string
+}
+export interface LanInterfaceInfo {
+  name: string
+  address: string
+  family: 'IPv4'
+  recommended?: boolean
+}
+export interface CustomTunnelVerifyResult {
+  ok: boolean
+  url?: string
+  host?: string
+  latencyMs?: number
+  resolvedIps?: string[]
+  code?: string
+  detail?: string
+}
+export interface PersonalServerStatus {
+  enabled: boolean
+  active: boolean
+  paused?: boolean
+  mode: PersonalServerMode
+  gatewayPort: number
+  publicUrl?: string
+  allowedHost?: string
+  tailscaleHttpsPort: TailscaleHttpsPort
+  customUrl?: string
+  lanIp?: string
+  lanPort?: number
+  lanConfirmed?: boolean
+  preventSleep: boolean
+  preventSleepActive: boolean
+  autoRestore: boolean
+  derpRegion?: string
+  derpSlow?: boolean
+  errorCode?: string
+  errorDetail?: string
+  authUrl?: string
+  conflictPort?: number
+  conflictTarget?: string
+  tailscale?: TailscaleProbeResult
+  updatedAt?: number
+}
 export interface SetupStatus {
   mode?: 'local' | 'remote'
   hub?: HubConfig
   deviceId?: string
-  /** Public hub URL (remote mode target); absent in browser/local mode. */
+  /** Public hub URL (remote mode target, or active Personal Server external URL in local mode). */
   serverUrl?: string
+  personalServer?: PersonalServerStatus
   managedServer?: ManagedServerInfo
   pendingMigration?: MigrationInspectionResult | null
   agents?: ScanAgent[]
@@ -539,12 +616,22 @@ export interface SetupStatus {
   sshHosts?: SshHostEntry[]
   model?: { protocol: string; wireApi?: string; url: string; model: string; models?: string[]; modelCapabilities?: ModelCapabilitiesMap; configured: boolean }
 }
-export interface SetupErrorDetail { message: string; code?: string; phase?: string; detail?: string }
+export interface SetupErrorDetail {
+  message: string
+  code?: string
+  phase?: string
+  detail?: string
+  authUrl?: string
+  conflictPort?: number
+  conflictTarget?: string
+}
 export type SetupResult<T> = { ok: true; value: T } | { ok: false; error: SetupErrorDetail }
 export interface SetupBridge {
   status(): Promise<SetupResult<SetupStatus>>
   /** Fully disconnect desktop from current local/remote server (stops node/core & clears saved hub credentials while preserving saved Model API). */
   disconnect?(): Promise<SetupResult<{ disconnected: true }>>
+  /** Flush dead upstream keep-alive/SSE sockets in the desktop gateway and immediately wake DeviceNode, SSH relays, and VaultReplica. */
+  reconnect?(input?: { force?: boolean; closeSse?: boolean; reason?: string }): Promise<SetupResult<{ ok: boolean; mode?: string | null }>>
   startLocal(): Promise<SetupResult<{ hub: HubConfig; deviceId?: string }>>
   connectRemote(input: { url: string; clientToken: string; pairingCode?: string; allowInsecureHttp?: boolean; modelPolicy?: ModelMigrationPolicy }): Promise<SetupResult<{ hub: HubConfig; deviceId?: string }>>
   scanAgents(): Promise<SetupResult<ScanAgent[]>>
@@ -596,6 +683,31 @@ export interface SetupBridge {
   pickSshKeyFile?(): Promise<SetupResult<{ canceled: boolean; path?: string }>>
   /** 订阅服务器安装实时进度事件。 */
   onProvisionProgress?(cb: (event: ServerProvisionProgress) => void): () => void
+  /** 查询「个人电脑作为服务器（手机远程连接）」状态。 */
+  personalServerStatus?(): Promise<SetupResult<PersonalServerStatus>>
+  /** 探测本机 Tailscale 安装、登录、MagicDNS/HTTPS 证书与 Serve 映射状态。 */
+  personalServerProbeTailscale?(input?: { httpsPort?: TailscaleHttpsPort }): Promise<SetupResult<TailscaleProbeResult>>
+  /** 开启个人电脑远程访问（tailscale / custom_tunnel / lan）。 */
+  personalServerEnable?(input: {
+    mode: PersonalServerMode
+    httpsPort?: TailscaleHttpsPort
+    customUrl?: string
+    lanIp?: string
+    lanPort?: number
+    confirmed?: boolean
+    preventSleep?: boolean
+    autoRestore?: boolean
+  }): Promise<SetupResult<PersonalServerStatus>>
+  /** 停用个人电脑远程访问（清空外部白名单、关闭 LAN 监听、移除自有 Tailscale Serve 端口并释放防休眠）。 */
+  personalServerDisable?(): Promise<SetupResult<PersonalServerStatus>>
+  /** 校验自定义域名 / 隧道端到端连通性与网关归属指纹（含 DNS SSRF 防护）。 */
+  personalServerVerifyTunnel?(input: { url: string }): Promise<SetupResult<CustomTunnelVerifyResult>>
+  /** 列出本机可用于局域网直连的私有 IPv4 网卡。 */
+  personalServerListLanInterfaces?(): Promise<SetupResult<LanInterfaceInfo[]>>
+  /** 更新防休眠（Electron prevent-app-suspension）与重启自动恢复偏好。 */
+  personalServerSetPrefs?(input: { preventSleep?: boolean; autoRestore?: boolean }): Promise<SetupResult<PersonalServerStatus>>
+  /** 订阅本机远程访问状态变更。 */
+  onPersonalServerChanged?(cb: (status: PersonalServerStatus) => void): () => void
 }
 export interface RemoteBridge {
   list(): Promise<SetupResult<SshRelayStatus[]>>
@@ -613,11 +725,17 @@ export class SetupActionError extends Error {
   code: string
   phase?: string
   detail?: string
+  authUrl?: string
+  conflictPort?: number
+  conflictTarget?: string
   constructor(err: SetupErrorDetail) {
     super(err.code ?? err.message ?? 'E_SETUP_FAILED')
     this.code = err.code ?? 'E_SETUP_FAILED'
     this.phase = err.phase
     this.detail = err.detail
+    this.authUrl = err.authUrl
+    this.conflictPort = err.conflictPort
+    this.conflictTarget = err.conflictTarget
   }
 }
 export async function setupValue<T>(p: Promise<SetupResult<T>>): Promise<T> {

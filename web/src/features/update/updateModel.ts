@@ -17,6 +17,12 @@ export type UpdatePhase =
 
 export type UpdateMode = 'in-app' | 'remind'
 export type UpdateInstallKind = 'swap' | 'installer' | 'apk' | null
+export type UpdateChannel = 'stable' | 'beta'
+
+export function normalizeUpdateChannel(raw: unknown): UpdateChannel {
+  const s = String(raw ?? '').trim().toLowerCase()
+  return s === 'beta' || s === 'prerelease' ? 'beta' : 'stable'
+}
 
 export type WebHotUpdatePhase =
   | 'idle'
@@ -68,6 +74,7 @@ export interface JustUpdatedNotice {
   fromVersion: string
   toVersion: string
   completedAt: number
+  isDowngrade?: boolean
   serverUpgrade?: {
     triggered: boolean
     fromVersion: string | null
@@ -104,6 +111,7 @@ export interface ServerReleaseManifest {
 export interface UpdaterState {
   phase: UpdatePhase
   currentVersion: string
+  updateChannel?: UpdateChannel
   platform: string
   arch: string
   platformKey: string
@@ -116,6 +124,8 @@ export interface UpdaterState {
   needsInstallPermission?: boolean
   mirrorPrefix?: string
   latestVersion: string | null
+  latestIsPrerelease?: boolean
+  isDowngrade?: boolean
   tag: string | null
   publishedAt: string | null
   releaseNotes: string
@@ -176,6 +186,7 @@ export type ServerSelfUpgradePhase = 'idle' | 'staging' | 'staged' | 'applying' 
 
 export interface ServerSelfUpgradeInfo {
   supported: boolean
+  updateChannel?: UpdateChannel
   phase: ServerSelfUpgradePhase
   currentVersion: string
   targetVersion: string | null
@@ -298,9 +309,10 @@ export type UpdaterIpcResult<T> =
 export interface ElectronUpdaterBridge {
   getState(): Promise<UpdaterIpcResult<UpdaterState>>
   check(opts?: { silent?: boolean; mirrorPrefix?: string }): Promise<UpdaterIpcResult<UpdaterState>>
-  download(opts?: { mirrorPrefix?: string }): Promise<UpdaterIpcResult<UpdaterState>>
+  download(opts?: { mirrorPrefix?: string; allowDowngrade?: boolean }): Promise<UpdaterIpcResult<UpdaterState>>
   cancelDownload(): Promise<UpdaterIpcResult<UpdaterState>>
   installAndRestart(opts?: {
+    allowDowngrade?: boolean
     serverUpgrade?: {
       triggered: boolean
       fromVersion?: string | null
@@ -309,6 +321,7 @@ export interface ElectronUpdaterBridge {
   }): Promise<UpdaterIpcResult<UpdaterState>>
   setMirrorPrefix?(mirrorPrefix: string): Promise<UpdaterIpcResult<UpdaterState>>
   setAutoDownload?(enabled: boolean): Promise<UpdaterIpcResult<UpdaterState>>
+  setChannel?(opts: { channel: UpdateChannel; checkNow?: boolean }): Promise<UpdaterIpcResult<UpdaterState>>
   applyWebHotUpdate?(opts?: { mirrorPrefix?: string; deferReload?: boolean }): Promise<UpdaterIpcResult<UpdaterState>>
   reloadWebBundle?(): Promise<UpdaterIpcResult<UpdaterState>>
   cancelWebHotUpdate?(): Promise<UpdaterIpcResult<UpdaterState>>
@@ -337,8 +350,10 @@ declare global {
 
 export const GITHUB_REPO = 'Fanzy27/AnywhereAI'
 export const DEFAULT_RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases/latest`
+export const DEFAULT_RELEASES_LIST_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases`
 export const DEFAULT_MANIFEST_URL = `https://github.com/${GITHUB_REPO}/releases/latest/download/update-manifest.json`
 export const DEFAULT_GH_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`
+export const DEFAULT_GH_RELEASES_LIST_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=20`
 export const DEFAULT_MIRROR_FALLBACKS = ['https://ghfast.top/', 'https://gh-proxy.com/'] as const
 export const DEFAULT_SERVER_UPGRADE_CMD = `curl -fsSL https://github.com/${GITHUB_REPO}/releases/latest/download/upgrade-server.sh | sudo bash`
 
@@ -406,11 +421,51 @@ export function compareSemver(aRaw: string | null | undefined, bRaw: string | nu
   return 0
 }
 
-export function isNewerVersion(candidate: string | null | undefined, current: string | null | undefined): boolean {
+export function isPrereleaseVersion(raw: string | null | undefined): boolean {
+  const parsed = parseSemver(raw)
+  return Boolean(parsed && parsed.prerelease.length > 0)
+}
+
+export function isNewerVersion(
+  candidate: string | null | undefined,
+  current: string | null | undefined,
+  opts?: { allowPrerelease?: boolean },
+): boolean {
   const c = parseSemver(candidate)
   const cur = parseSemver(current)
   if (!c || !cur) return false
+  // Fail closed: prereleases require explicit opt-in (`allowPrerelease: true`).
+  if (opts?.allowPrerelease !== true && c.prerelease.length > 0) return false
   return compareSemver(c.raw, cur.raw) > 0
+}
+
+export function pickHighestSemverGitHubRelease(
+  rawList: unknown,
+  opts?: { allowPrerelease?: boolean },
+): Record<string, unknown> | null {
+  if (!Array.isArray(rawList)) return null
+  const allowPre = opts?.allowPrerelease === true
+  const valid: Array<{ rel: Record<string, unknown>; ver: string; hasAssets: boolean }> = []
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const rec = item as Record<string, unknown>
+    if (rec.draft === true) continue
+    const tag = typeof rec.tag_name === 'string' ? rec.tag_name.trim() : ''
+    const parsed = parseSemver(tag)
+    if (!parsed) continue
+    const isPre = rec.prerelease === true || parsed.prerelease.length > 0
+    if (!allowPre && isPre) continue
+    const assets = Array.isArray(rec.assets) ? rec.assets : []
+    valid.push({ rel: rec, ver: parsed.raw, hasAssets: assets.length > 0 })
+  }
+  if (valid.length === 0) return null
+  const withAssets = valid.filter((e) => e.hasAssets)
+  const pool = withAssets.length > 0 ? withAssets : valid
+  let best = pool[0]!
+  for (let i = 1; i < pool.length; i++) {
+    if (compareSemver(pool[i]!.ver, best.ver) > 0) best = pool[i]!
+  }
+  return best.rel
 }
 
 export function isSafeHttpsUrl(rawUrl: unknown): boolean {
@@ -442,13 +497,14 @@ export function evaluateReminderCadence(
   latestVersion: string | null | undefined,
   currentVersion: string | null | undefined,
   nowMs = Date.now(),
+  opts?: { allowPrerelease?: boolean },
 ): ReminderState {
   const skippedVersion = typeof prefs?.skippedVersion === 'string' && prefs.skippedVersion ? prefs.skippedVersion : null
   const snoozeUntil = typeof prefs?.snoozeUntil === 'number' && Number.isFinite(prefs.snoozeUntil) ? prefs.snoozeUntil : 0
   const snoozeCount = typeof prefs?.snoozeCount === 'number' && Number.isFinite(prefs.snoozeCount) ? Math.max(0, Math.floor(prefs.snoozeCount)) : 0
   const lastSnoozedVersion = typeof prefs?.lastSnoozedVersion === 'string' && prefs.lastSnoozedVersion ? prefs.lastSnoozedVersion : null
 
-  if (!latestVersion || !isNewerVersion(latestVersion, currentVersion)) {
+  if (!latestVersion || !isNewerVersion(latestVersion, currentVersion, { allowPrerelease: opts?.allowPrerelease === true })) {
     return { skippedVersion, snoozeUntil: 0, snoozeCount: 0, shouldPrompt: false, isSkipped: false }
   }
   const parsedSkipped = skippedVersion ? parseSemver(skippedVersion) : null
@@ -491,6 +547,8 @@ export function nextSnoozePrefs(
 export interface NormalizedClientRelease {
   version: string
   tag: string
+  channel: UpdateChannel
+  isPrerelease: boolean
   publishedAt: string | null
   releaseNotes: string
   releaseUrl: string
@@ -511,18 +569,75 @@ export function extractReleaseNotes(markdown: string, maxChars = 8_000): string 
   return trimmed.length > maxChars ? `${trimmed.slice(0, maxChars).trimEnd()}\n…` : trimmed
 }
 
-export function normalizeClientRelease(raw: unknown, platformKey: string): NormalizedClientRelease | null {
+export function isAllowedReleasePageUrl(rawUrl: unknown): boolean {
+  if (!isSafeHttpsUrl(rawUrl)) return false
+  try {
+    const parsed = new URL(String(rawUrl).trim())
+    if (parsed.hostname.toLowerCase() !== 'github.com') return false
+    const basePath = `/${GITHUB_REPO.toLowerCase()}/releases`
+    const p = parsed.pathname.toLowerCase()
+    return p === basePath || p.startsWith(`${basePath}/`)
+  } catch {
+    return false
+  }
+}
+
+export function isAllowedReleaseAssetUrl(rawUrl: unknown): boolean {
+  if (!isSafeHttpsUrl(rawUrl)) return false
+  try {
+    const parsed = new URL(String(rawUrl).trim())
+    const h = parsed.hostname.toLowerCase()
+    if (h === 'github.com') {
+      return parsed.pathname.toLowerCase().startsWith(`/${GITHUB_REPO.toLowerCase()}/releases/`)
+    }
+    return h === 'objects.githubusercontent.com' || h === 'release-assets.githubusercontent.com'
+  } catch {
+    return false
+  }
+}
+
+export function isAllowedIosRemindUrl(rawUrl: unknown): boolean {
+  if (isAllowedReleaseAssetUrl(rawUrl) || isAllowedReleasePageUrl(rawUrl)) return true
+  if (!isSafeHttpsUrl(rawUrl)) return false
+  try {
+    const parsed = new URL(String(rawUrl).trim())
+    const h = parsed.hostname.toLowerCase()
+    return parsed.protocol === 'https:' && (h === 'testflight.apple.com' || h === 'apps.apple.com')
+  } catch {
+    return false
+  }
+}
+
+export function normalizeClientRelease(
+  raw: unknown,
+  platformKey: string,
+  opts?: { allowPrerelease?: boolean },
+): NormalizedClientRelease | null {
   if (!raw || typeof raw !== 'object') return null
   const obj = raw as Record<string, unknown>
+  const allowPre = opts?.allowPrerelease === true
 
   // Format 1: update-manifest.json
   if (obj.schemaVersion === 1 && typeof obj.version === 'string' && obj.platforms && typeof obj.platforms === 'object' && !Array.isArray(obj.platforms)) {
     const parsed = parseSemver(obj.version)
     if (!parsed) return null
+    const tag = typeof obj.tag === 'string' && obj.tag ? obj.tag : `v${parsed.raw}`
+    const rawCh = typeof obj.channel === 'string' ? obj.channel.trim().toLowerCase() : ''
+    const isPre = Boolean(
+      obj.prerelease === true
+      || rawCh === 'beta'
+      || rawCh === 'prerelease'
+      || parsed.prerelease.length > 0
+      || isPrereleaseVersion(tag),
+    )
+    if (!allowPre && isPre) return null
     const platforms = obj.platforms as Record<string, Record<string, unknown> | undefined>
     const asset = platforms[platformKey]
-    const releaseUrl = isSafeHttpsUrl(obj.releaseUrl) ? String(obj.releaseUrl).trim() : DEFAULT_RELEASES_PAGE_URL
-    const downloadUrl = isSafeHttpsUrl(asset?.url) ? String(asset?.url).trim() : releaseUrl
+    const releaseUrl = isAllowedReleasePageUrl(obj.releaseUrl) ? String(obj.releaseUrl).trim() : DEFAULT_RELEASES_PAGE_URL
+    const assetUrlAllowed = platformKey === 'ios'
+      ? isAllowedIosRemindUrl(asset?.url)
+      : (isAllowedReleaseAssetUrl(asset?.url) || isAllowedReleasePageUrl(asset?.url))
+    const downloadUrl = assetUrlAllowed ? String(asset?.url).trim() : releaseUrl
     const sha256 = typeof asset?.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(asset.sha256)
       ? asset.sha256.toLowerCase()
       : null
@@ -532,7 +647,9 @@ export function normalizeClientRelease(raw: unknown, platformKey: string): Norma
       rawKind === 'swap' || rawKind === 'installer' || rawKind === 'apk' ? rawKind : null
     return {
       version: parsed.raw,
-      tag: typeof obj.tag === 'string' && obj.tag ? obj.tag : `v${parsed.raw}`,
+      tag,
+      channel: isPre ? 'beta' : 'stable',
+      isPrerelease: isPre,
       publishedAt: typeof obj.publishedAt === 'string' ? obj.publishedAt : null,
       releaseNotes: extractReleaseNotes(typeof obj.releaseNotes === 'string' ? obj.releaseNotes : ''),
       releaseUrl,
@@ -549,7 +666,9 @@ export function normalizeClientRelease(raw: unknown, platformKey: string): Norma
   if (typeof obj.tag_name === 'string' && Array.isArray(obj.assets)) {
     const parsed = parseSemver(obj.tag_name)
     if (!parsed) return null
-    const releaseUrl = isSafeHttpsUrl(obj.html_url) ? String(obj.html_url).trim() : DEFAULT_RELEASES_PAGE_URL
+    const isPre = Boolean(obj.prerelease === true || parsed.prerelease.length > 0)
+    if (!allowPre && (isPre || obj.draft === true)) return null
+    const releaseUrl = isAllowedReleasePageUrl(obj.html_url) ? String(obj.html_url).trim() : DEFAULT_RELEASES_PAGE_URL
     const assets = obj.assets as Array<{ name?: string; browser_download_url?: string; size?: number }>
     const wantedName =
       platformKey === 'android'
@@ -559,10 +678,14 @@ export function normalizeClientRelease(raw: unknown, platformKey: string): Norma
           : platformKey === 'linux-x64-deb'
             ? 'AnywhereAI-linux-x64.deb'
             : null
-    const matched = wantedName ? assets.find((a) => a?.name === wantedName && isSafeHttpsUrl(a.browser_download_url)) : undefined
+    const matched = wantedName
+      ? assets.find((a) => a?.name === wantedName && isAllowedReleaseAssetUrl(a.browser_download_url))
+      : undefined
     return {
       version: parsed.raw,
       tag: obj.tag_name,
+      channel: isPre ? 'beta' : 'stable',
+      isPrerelease: isPre,
       publishedAt: typeof obj.published_at === 'string' ? obj.published_at : null,
       releaseNotes: extractReleaseNotes(typeof obj.body === 'string' ? obj.body : ''),
       releaseUrl,
@@ -921,24 +1044,30 @@ export function isSelfUpgradeDoneForTarget(
 export function isRemoteServerOutdated(
   server: RemoteServerUpdateSummary | null | undefined,
   latestReleaseVersion?: string | null,
+  opts?: { allowPrerelease?: boolean },
 ): boolean {
   if (!server || server.mode !== 'remote' || !server.connected) return false
-  const target = server.latestVersion || latestReleaseVersion || null
+  // When caller explicitly passes `null` (e.g. filtered out by channel gate), do NOT fall back to unfiltered `server.latestVersion`.
+  const target = latestReleaseVersion !== undefined ? latestReleaseVersion : (server.latestVersion || null)
   const current = resolveEffectiveServerVersion(server)
   if (!target || !current) return false
-  return isNewerVersion(target, current)
+  const allowPre = opts?.allowPrerelease ?? Boolean(server.selfUpgrade?.supported && normalizeUpdateChannel(server.selfUpgrade.updateChannel) === 'beta')
+  return isNewerVersion(target, current, { allowPrerelease: allowPre })
 }
 
 export function shouldOfferLinkedServerUpgrade(
   server: RemoteServerUpdateSummary | null | undefined,
   latestReleaseVersion?: string | null,
+  opts?: { allowPrerelease?: boolean },
 ): boolean {
   if (!server || server.mode !== 'remote' || !server.connected) return false
-  const target = server.latestVersion || latestReleaseVersion || null
+  const target = latestReleaseVersion !== undefined ? latestReleaseVersion : (server.latestVersion || null)
   if (!target || !parseSemver(target)) return false
+  const allowPre = opts?.allowPrerelease ?? Boolean(server.selfUpgrade?.supported && normalizeUpdateChannel(server.selfUpgrade.updateChannel) === 'beta')
+  if (!allowPre && isPrereleaseVersion(target)) return false
   const effectiveCurrent = resolveEffectiveServerVersion(server)
   if (effectiveCurrent) {
-    return isNewerVersion(target, effectiveCurrent)
+    return isNewerVersion(target, effectiveCurrent, { allowPrerelease: allowPre })
   }
   // Connected remote server did not report a semver version (e.g. older server release): still offer linked SSH upgrade
   // unless we already confirmed it's done in this session.
@@ -976,36 +1105,47 @@ export function deriveCombinedUpdateStatus(
   st: Pick<UpdaterState, 'phase' | 'latestVersion' | 'currentVersion' | 'webHotUpdate'> & {
     canInstallInApp?: boolean
     serverManifest?: UpdaterState['serverManifest']
+    updateChannel?: UpdateChannel
+    isDowngrade?: boolean
   },
   server?: RemoteServerUpdateSummary | null,
 ): CombinedUpdateStatus {
+  const allowPre = normalizeUpdateChannel(st.updateChannel) === 'beta'
+  const isDowngrade = Boolean(st.isDowngrade)
   const webHot = st.webHotUpdate || null
   const webOnlySatisfied = Boolean(
-    webHot?.webOnly &&
+    !isDowngrade &&
+      webHot?.webOnly &&
       st.latestVersion &&
       webHot.activeWebVersion &&
       parseSemver(webHot.activeWebVersion) &&
       compareSemver(webHot.activeWebVersion, st.latestVersion) >= 0,
   )
-  const nativeHasNewer = !webOnlySatisfied && Boolean(st.latestVersion && isNewerVersion(st.latestVersion, st.currentVersion))
-  const hotAvailable = Boolean(webHot?.available)
-  const hotStaged = webHot?.phase === 'staged' || Boolean(webHot?.pendingReload)
-  const hotBusy = webHot?.phase === 'downloading' || webHot?.phase === 'verifying' || webHot?.phase === 'applying'
+  const nativeHasNewer = !isDowngrade && !webOnlySatisfied && Boolean(st.latestVersion && isNewerVersion(st.latestVersion, st.currentVersion, { allowPrerelease: allowPre }))
+  const hotAvailable = !isDowngrade && Boolean(webHot?.available && (allowPre || !isPrereleaseVersion(webHot.availableVersion)))
+  const hotStaged = !isDowngrade && (webHot?.phase === 'staged' || Boolean(webHot?.pendingReload)) && (allowPre || !isPrereleaseVersion(webHot?.stagedVersion))
+  const hotBusy = !isDowngrade && (webHot?.phase === 'downloading' || webHot?.phase === 'verifying' || webHot?.phase === 'applying')
   // Avoid competing dual-CTA UX: prefer Web Hot-Update ONLY for web-only releases or when full in-app swap is unavailable.
-  const preferHotPath = Boolean((hotAvailable || hotStaged || hotBusy) && (webHot?.webOnly === true || st.canInstallInApp === false))
+  const preferHotPath = !isDowngrade && Boolean((hotAvailable || hotStaged || hotBusy) && (webHot?.webOnly === true || st.canInstallInApp === false))
   const clientReady = st.phase === 'downloaded' || (preferHotPath && hotStaged)
 
   const isRemoteConnected = Boolean(server?.mode === 'remote' && server?.connected)
-  const latestServerVersion = server?.latestVersion || st.serverManifest?.version || st.latestVersion || null
+  // Remote server upgrades obey the SERVER's own update channel (defaults to stable), NOT the client's Beta toggle,
+  // so a Beta client connected to a Stable remote server never enters a stuck "Update server" loop or pushes irreversible Beta migrations!
+  const serverAllowPre = Boolean(server?.selfUpgrade?.supported && normalizeUpdateChannel(server.selfUpgrade.updateChannel) === 'beta')
+  const rawLatestServerVersion = server?.latestVersion || st.serverManifest?.version || st.latestVersion || null
+  const latestServerVersion = isDowngrade
+    ? null
+    : (rawLatestServerVersion && (serverAllowPre || !isPrereleaseVersion(rawLatestServerVersion)) ? rawLatestServerVersion : null)
   const effectiveServerVersion = resolveEffectiveServerVersion(server)
-  const serverOutdated = isRemoteServerOutdated(server, latestServerVersion)
+  const serverOutdated = !isDowngrade && isRemoteServerOutdated(server, latestServerVersion, { allowPrerelease: serverAllowPre })
   const serverUpToDate = Boolean(
     isRemoteConnected &&
       latestServerVersion &&
       effectiveServerVersion &&
-      !isNewerVersion(latestServerVersion, effectiveServerVersion),
+      !isNewerVersion(latestServerVersion, effectiveServerVersion, { allowPrerelease: serverAllowPre }),
   )
-  const serverOfferLinked = shouldOfferLinkedServerUpgrade(server, latestServerVersion)
+  const serverOfferLinked = !isDowngrade && Boolean(latestServerVersion) && shouldOfferLinkedServerUpgrade(server, latestServerVersion, { allowPrerelease: serverAllowPre })
   const autoPhase = isRemoteConnected ? (server?.autoState?.phase ?? 'idle') : 'idle'
   const selfUpg = isRemoteConnected ? (server?.selfUpgrade ?? null) : null
   const serverSelfUpgradeSupported = Boolean(selfUpg?.supported)
@@ -1015,7 +1155,7 @@ export function deriveCombinedUpdateStatus(
       selfUpg?.stagedVersion &&
       parseSemver(selfUpg.stagedVersion) &&
       (!latestServerVersion || compareSemver(selfUpg.stagedVersion, latestServerVersion) >= 0) &&
-      (!effectiveServerVersion || isNewerVersion(selfUpg.stagedVersion, effectiveServerVersion)),
+      (!effectiveServerVersion || isNewerVersion(selfUpg.stagedVersion, effectiveServerVersion, { allowPrerelease: serverAllowPre })),
   )
   const stagingTarget = selfUpg?.targetVersion || latestServerVersion || null
   const serverStaging = Boolean(
@@ -1031,7 +1171,7 @@ export function deriveCombinedUpdateStatus(
   const serverError = isRemoteConnected && (autoPhase === 'error' || serverSelfError)
   const serverNeedsAction = isRemoteConnected && (autoPhase === 'needs_auth' || autoPhase === 'needs_force' || serverError)
   const serverDone = isRemoteConnected && autoPhase === 'done' && !serverOutdated && !serverApplying
-  const serverOnlyUpdate = !nativeHasNewer && !hotAvailable && !hotStaged && !hotBusy && (serverOutdated || serverBusy || serverNeedsAction)
+  const serverOnlyUpdate = !isDowngrade && !nativeHasNewer && !hotAvailable && !hotStaged && !hotBusy && (serverOutdated || serverBusy || serverNeedsAction)
 
   return {
     webOnlySatisfied,
@@ -1067,9 +1207,13 @@ export function hasVisibleUpdateBadge(
   st: Pick<UpdaterState, 'phase' | 'latestVersion' | 'currentVersion' | 'webHotUpdate'> & {
     backgroundDownloading?: boolean
     serverManifest?: UpdaterState['serverManifest']
+    error?: UpdaterState['error']
+    updateChannel?: UpdateChannel
+    isDowngrade?: boolean
   },
   server?: RemoteServerUpdateSummary | null,
 ): boolean {
+  const allowPre = normalizeUpdateChannel(st.updateChannel) === 'beta'
   const isSilentBg = Boolean(st.backgroundDownloading) && (st.phase === 'downloading' || st.phase === 'verifying')
   if (!isSilentBg && (st.phase === 'downloading' || st.phase === 'verifying' || st.phase === 'downloaded' || st.phase === 'installing')) {
     return true
@@ -1077,27 +1221,33 @@ export function hasVisibleUpdateBadge(
   const webHot = st.webHotUpdate || null
   const isSilentHotBg = Boolean(webHot?.backgroundDownloading) && (webHot?.phase === 'downloading' || webHot?.phase === 'verifying')
   if (
-    (!isSilentBg && !isSilentHotBg && webHot?.available) ||
-    (!isSilentHotBg && (webHot?.phase === 'downloading' || webHot?.phase === 'verifying')) ||
-    webHot?.phase === 'staged' ||
-    webHot?.phase === 'applying' ||
-    webHot?.pendingReload
+    !st.isDowngrade && (
+      (!isSilentBg && !isSilentHotBg && webHot?.available && (allowPre || !isPrereleaseVersion(webHot.availableVersion))) ||
+      (!isSilentHotBg && (webHot?.phase === 'downloading' || webHot?.phase === 'verifying')) ||
+      (webHot?.phase === 'staged' && (allowPre || !isPrereleaseVersion(webHot.stagedVersion))) ||
+      webHot?.phase === 'applying' ||
+      (webHot?.pendingReload && (allowPre || !isPrereleaseVersion(webHot.stagedVersion)))
+    )
   ) {
     return true
   }
   const webOnlySatisfied = Boolean(
-    webHot?.webOnly &&
+    !st.isDowngrade &&
+      webHot?.webOnly &&
       st.latestVersion &&
       webHot.activeWebVersion &&
       parseSemver(webHot.activeWebVersion) &&
       compareSemver(webHot.activeWebVersion, st.latestVersion) >= 0,
   )
-  if (!webOnlySatisfied && (st.phase === 'available' || st.phase === 'error')) {
-    if (Boolean(st.latestVersion && isNewerVersion(st.latestVersion, st.currentVersion))) {
+  if (st.phase === 'error' && (isUpdateVerificationErrorCode(st.error?.code) || st.error?.code === 'E_UPDATE_INSTALL_ROLLBACK')) {
+    return true
+  }
+  if (!st.isDowngrade && !webOnlySatisfied && (st.phase === 'available' || st.phase === 'error')) {
+    if (Boolean(st.latestVersion && isNewerVersion(st.latestVersion, st.currentVersion, { allowPrerelease: allowPre }))) {
       return true
     }
   }
-  if (server && server.mode === 'remote' && server.connected) {
+  if (!st.isDowngrade && server && server.mode === 'remote' && server.connected) {
     const autoPhase = server.autoState?.phase ?? 'idle'
     if (
       autoPhase === 'inspecting' ||
@@ -1108,8 +1258,10 @@ export function hasVisibleUpdateBadge(
     ) {
       return true
     }
-    const latestServerVer = server.latestVersion || st.serverManifest?.version || st.latestVersion || null
-    const srvOutdated = isRemoteServerOutdated(server, latestServerVer)
+    const serverAllowPre = Boolean(server.selfUpgrade?.supported && normalizeUpdateChannel(server.selfUpgrade.updateChannel) === 'beta')
+    const rawLatestServerVer = server.latestVersion || st.serverManifest?.version || st.latestVersion || null
+    const latestServerVer = rawLatestServerVer && (serverAllowPre || !isPrereleaseVersion(rawLatestServerVer)) ? rawLatestServerVer : null
+    const srvOutdated = isRemoteServerOutdated(server, latestServerVer, { allowPrerelease: serverAllowPre })
     const srvApplying = isSelfUpgradeApplyingActive(server, latestServerVer)
     if (
       server.selfUpgrade?.supported &&
@@ -1122,4 +1274,388 @@ export function hasVisibleUpdateBadge(
     }
   }
   return false
+}
+
+const UPDATE_VERIFICATION_ERROR_CODES = new Set([
+  'E_UPDATE_SIGNATURE_INVALID',
+  'E_UPDATE_TEAM_MISMATCH',
+  'E_UPDATE_CHECKSUM_MISMATCH',
+  'E_UPDATE_BUNDLE_ID_MISMATCH',
+  'E_UPDATE_VERSION_MISMATCH',
+  'E_UPDATE_BUNDLE_INVALID',
+  'E_UPDATE_BUNDLE_MISSING',
+])
+
+const RELEASE_PAGE_PREFERRED_REASONS = new Set([
+  'untrusted_mirror_manifest',
+  'missing_checksum',
+  'asset_missing',
+  'unsupported_platform',
+  'permission_denied',
+  'app_translocated',
+  'read_only_volume',
+  'unpackaged',
+  'web',
+])
+
+export function isUpdateVerificationErrorCode(code: string | null | undefined): boolean {
+  return typeof code === 'string' && UPDATE_VERIFICATION_ERROR_CODES.has(code)
+}
+
+/**
+ * Errors where in-app installation is unsupported or failed cryptographic/bundle verification,
+ * so the primary CTA should degrade to opening the official release page / manual download.
+ */
+export function isUpdateManualFallbackErrorCode(code: string | null | undefined): boolean {
+  return code === 'E_UPDATE_INAPP_UNSUPPORTED' || isUpdateVerificationErrorCode(code)
+}
+
+export interface ManualExternalTarget {
+  actionKind: 'open_download' | 'open_releases'
+  actionLabelKey: string
+  preferReleasePage: boolean
+}
+
+export function resolveManualExternalTarget(
+  st: Pick<UpdaterState, 'downloadUrl' | 'releaseUrl' | 'inAppUnavailableReason' | 'error'>,
+  platform: string,
+): ManualExternalTarget {
+  if (isUpdateVerificationErrorCode(st.error?.code)) {
+    return {
+      actionKind: 'open_releases',
+      actionLabelKey: 'update.action.openReleases',
+      preferReleasePage: true,
+    }
+  }
+  if (platform === 'ios') {
+    return {
+      actionKind: 'open_download',
+      actionLabelKey: 'update.action.openTestFlight',
+      preferReleasePage: false,
+    }
+  }
+  if (platform === 'android') {
+    return {
+      actionKind: 'open_download',
+      actionLabelKey: 'update.action.downloadApk',
+      preferReleasePage: false,
+    }
+  }
+  const downloadUrl = typeof st.downloadUrl === 'string' ? st.downloadUrl.trim() : ''
+  const releaseUrl = (typeof st.releaseUrl === 'string' && st.releaseUrl.trim()) || DEFAULT_RELEASES_PAGE_URL
+  const reasonPrefersReleasePage =
+    typeof st.inAppUnavailableReason === 'string' && RELEASE_PAGE_PREFERRED_REASONS.has(st.inAppUnavailableReason)
+  if (reasonPrefersReleasePage || !downloadUrl || downloadUrl === releaseUrl || !isSafeHttpsUrl(downloadUrl)) {
+    return {
+      actionKind: 'open_releases',
+      actionLabelKey: 'update.action.openReleases',
+      preferReleasePage: true,
+    }
+  }
+  return {
+    actionKind: 'open_download',
+    actionLabelKey: 'update.action.openDownload',
+    preferReleasePage: false,
+  }
+}
+
+export type UpdateReminderActionKind =
+  | 'restart_now'
+  | 'launch_installer'
+  | 'install_apk'
+  | 'grant_install_perm'
+  | 'hot_reload'
+  | 'download_and_restart'
+  | 'wait_tasks'
+  | 'verify_ssh'
+  | 'open_download'
+  | 'open_releases'
+
+export interface UpdateReminderPresentation {
+  visible: boolean
+  mode: 'ready' | 'in-app-download' | 'hot-reload' | 'manual'
+  actionKind: UpdateReminderActionKind
+  titleKey: string
+  subtitleKey: string
+  actionLabelKey: string
+  targetVersion: string
+  isExternal: boolean
+  preferReleasePage: boolean
+  isPrerelease: boolean
+}
+
+export interface DeriveUpdateReminderInput {
+  state: UpdaterState
+  serverSummary?: RemoteServerUpdateSummary | null
+  platform: string
+  isElectron: boolean
+  badgeVisible: boolean
+  hasActiveTasks: boolean
+  waitForIdle: boolean
+  bannerDismissedThisSession: boolean
+  popoverOpen: boolean
+  serverModalOpen: boolean
+  externalOverlayOpen: boolean
+}
+
+const HIDDEN_REMINDER: UpdateReminderPresentation = {
+  visible: false,
+  mode: 'manual',
+  actionKind: 'open_releases',
+  titleKey: 'update.remind.bannerTitle',
+  subtitleKey: 'update.remind.bannerSub',
+  actionLabelKey: 'update.action.openReleases',
+  targetVersion: '',
+  isExternal: true,
+  preferReleasePage: true,
+  isPrerelease: false,
+}
+
+/**
+ * Single pure state-machine resolver for the pushed update popup (`update-paced-reminder`).
+ * Strictly aligns the popup's primary action & copy with the actual in-app capability:
+ * 1. Verified & staged (`phase === 'downloaded'`) -> direct restart / installer / APK / wait-idle / SSH.
+ * 2. Verified/available lightweight UI hot-update (`preferHotPath`) -> direct reload / hot-apply.
+ * 3. In-app download supported (`canInstallInApp && phase === 'available'`) -> direct download & restart.
+ * 4. Only when in-app update is genuinely unavailable -> degrade to manual download / release page.
+ */
+export function deriveUpdateReminderPresentation(input: DeriveUpdateReminderInput): UpdateReminderPresentation {
+  const {
+    state,
+    serverSummary,
+    platform,
+    isElectron,
+    badgeVisible,
+    hasActiveTasks,
+    waitForIdle,
+    bannerDismissedThisSession,
+    popoverOpen,
+    serverModalOpen,
+    externalOverlayOpen,
+  } = input
+
+  const allowPre = normalizeUpdateChannel(state.updateChannel) === 'beta'
+  if (
+    !badgeVisible
+    || state.isDowngrade === true
+    || (!allowPre && (state.latestIsPrerelease === true || isPrereleaseVersion(state.latestVersion)))
+    || bannerDismissedThisSession
+    || popoverOpen
+    || serverModalOpen
+    || externalOverlayOpen
+    || waitForIdle
+    || state.reminder?.shouldPrompt !== true
+  ) {
+    return HIDDEN_REMINDER
+  }
+
+  const combined = deriveCombinedUpdateStatus(state, serverSummary)
+  const isRemoteConnected = Boolean(serverSummary?.mode === 'remote' && serverSummary?.connected)
+  const isWebPwa = !isElectron && (state.platform === 'web' || state.inAppUnavailableReason === 'web')
+  const isWebServerSelfUpgrade = Boolean(
+    isWebPwa
+    && isRemoteConnected
+    && combined.serverSelfUpgradeSupported
+    && (combined.serverOutdated || combined.serverOfferLinked)
+    && !combined.serverDone,
+  )
+
+  if (
+    combined.serverOnlyUpdate
+    || isWebServerSelfUpgrade
+    || state.phase === 'downloading'
+    || state.phase === 'verifying'
+    || state.phase === 'installing'
+    || state.phase === 'checking'
+    || state.phase === 'error'
+    || state.webHotUpdate?.phase === 'error'
+    || combined.hotBusy
+    || combined.serverBusy
+    || combined.restartBlockedByServer
+  ) {
+    return HIDDEN_REMINDER
+  }
+
+  const serverLinkedNeeded = Boolean(isRemoteConnected && (combined.serverOfferLinked || combined.serverOutdated) && !combined.serverDone)
+  const legacyNeedsSsh = Boolean(isElectron && serverLinkedNeeded && !combined.canAutoUpgradeServer && !combined.serverBusy)
+  const isWindowsInstaller = state.installKind === 'installer'
+  const isAndroidApk = state.installKind === 'apk'
+  const webHot = state.webHotUpdate || null
+
+  const isPreTarget = (ver: string) => Boolean(state.latestIsPrerelease || isPrereleaseVersion(ver))
+
+  // 1. Verified native update already downloaded & staged -> direct update & restart (NEVER degrade to release page!)
+  if (state.phase === 'downloaded') {
+    const targetVersion = state.latestVersion ?? combined.latestServerVersion ?? state.currentVersion
+    const isPrerelease = isPreTarget(targetVersion)
+    if (isAndroidApk && state.needsInstallPermission) {
+      return {
+        visible: true,
+        mode: 'ready',
+        actionKind: 'grant_install_perm',
+        titleKey: 'update.remind.readyTitle',
+        subtitleKey: 'update.remind.readyAndroidPermSub',
+        actionLabelKey: 'update.action.grantInstallPerm',
+        targetVersion,
+        isExternal: false,
+        preferReleasePage: false,
+        isPrerelease,
+      }
+    }
+    if (hasActiveTasks && !isAndroidApk && !legacyNeedsSsh) {
+      return {
+        visible: true,
+        mode: 'ready',
+        actionKind: 'wait_tasks',
+        titleKey: 'update.remind.readyTitle',
+        subtitleKey: 'update.remind.readyTasksSub',
+        actionLabelKey: 'update.action.waitTasksUpgrade',
+        targetVersion,
+        isExternal: false,
+        preferReleasePage: false,
+        isPrerelease,
+      }
+    }
+    if (legacyNeedsSsh) {
+      return {
+        visible: true,
+        mode: 'ready',
+        actionKind: 'verify_ssh',
+        titleKey: 'update.remind.readyTitle',
+        subtitleKey: 'update.remind.readySub',
+        actionLabelKey: 'update.action.verifySshAndUpgrade',
+        targetVersion,
+        isExternal: false,
+        preferReleasePage: false,
+        isPrerelease,
+      }
+    }
+    if (isWindowsInstaller) {
+      return {
+        visible: true,
+        mode: 'ready',
+        actionKind: 'launch_installer',
+        titleKey: 'update.remind.readyTitle',
+        subtitleKey: 'update.remind.readyInstallerSub',
+        actionLabelKey: 'update.action.launchInstaller',
+        targetVersion,
+        isExternal: false,
+        preferReleasePage: false,
+        isPrerelease,
+      }
+    }
+    if (isAndroidApk) {
+      return {
+        visible: true,
+        mode: 'ready',
+        actionKind: 'install_apk',
+        titleKey: 'update.remind.readyTitle',
+        subtitleKey: 'update.remind.readyApkSub',
+        actionLabelKey: 'update.action.installApk',
+        targetVersion,
+        isExternal: false,
+        preferReleasePage: false,
+        isPrerelease,
+      }
+    }
+    return {
+      visible: true,
+      mode: 'ready',
+      actionKind: 'restart_now',
+      titleKey: 'update.remind.readyTitle',
+      subtitleKey: serverLinkedNeeded && combined.canAutoUpgradeServer ? 'update.remind.readyBothSub' : 'update.remind.readySub',
+      actionLabelKey: serverLinkedNeeded ? 'update.action.restartWithServer' : 'update.action.restartNow',
+      targetVersion,
+      isExternal: false,
+      preferReleasePage: false,
+      isPrerelease,
+    }
+  }
+
+  // 2. Lightweight UI hot-update preferred & ready/available -> reload/apply in-app!
+  if (combined.preferHotPath && (combined.hotStaged || combined.hotAvailable) && !webHot?.backgroundDownloading) {
+    const targetVersion = webHot?.stagedVersion ?? webHot?.availableVersion ?? state.latestVersion ?? state.currentVersion
+    const isPrerelease = isPreTarget(targetVersion)
+    if (combined.hotStaged && hasActiveTasks && !legacyNeedsSsh) {
+      return {
+        visible: true,
+        mode: 'hot-reload',
+        actionKind: 'wait_tasks',
+        titleKey: 'update.remind.readyTitle',
+        subtitleKey: 'update.remind.readyTasksSub',
+        actionLabelKey: 'update.action.waitTasksUpgrade',
+        targetVersion,
+        isExternal: false,
+        preferReleasePage: false,
+        isPrerelease,
+      }
+    }
+    if (legacyNeedsSsh) {
+      return {
+        visible: true,
+        mode: 'hot-reload',
+        actionKind: 'verify_ssh',
+        titleKey: combined.hotStaged ? 'update.remind.readyTitle' : 'update.remind.bannerTitle',
+        subtitleKey: combined.hotStaged ? 'update.remind.hotReadySub' : 'update.remind.hotAvailableSub',
+        actionLabelKey: 'update.action.verifySshAndUpgrade',
+        targetVersion,
+        isExternal: false,
+        preferReleasePage: false,
+        isPrerelease,
+      }
+    }
+    return {
+      visible: true,
+      mode: 'hot-reload',
+      actionKind: 'hot_reload',
+      titleKey: combined.hotStaged ? 'update.remind.readyTitle' : 'update.remind.bannerTitle',
+      subtitleKey: combined.hotStaged ? 'update.remind.hotReadySub' : 'update.remind.hotAvailableSub',
+      actionLabelKey: serverLinkedNeeded ? 'update.action.reloadWithServer' : 'update.action.reloadNow',
+      targetVersion,
+      isExternal: false,
+      preferReleasePage: false,
+      isPrerelease,
+    }
+  }
+
+  // 3. In-app download & restart supported (e.g. autoDownload off or bg download paused/canceled) -> download & chain restart!
+  if (state.canInstallInApp && state.phase === 'available' && !state.backgroundDownloading) {
+    const targetVersion = state.latestVersion ?? state.currentVersion
+    const isPrerelease = isPreTarget(targetVersion)
+    return {
+      visible: true,
+      mode: 'in-app-download',
+      actionKind: 'download_and_restart',
+      titleKey: 'update.remind.bannerTitle',
+      subtitleKey: 'update.remind.inAppDownloadSub',
+      actionLabelKey: serverLinkedNeeded && combined.canAutoUpgradeServer
+        ? 'update.action.downloadWithServer'
+        : 'update.action.downloadInstall',
+      targetVersion,
+      isExternal: false,
+      preferReleasePage: false,
+      isPrerelease,
+    }
+  }
+
+  // 4. Genuine manual-only fallback (in-app update truly unsupported) -> degrade to release page / direct download
+  if (!state.canInstallInApp && state.phase === 'available') {
+    const targetVersion = state.latestVersion ?? state.currentVersion
+    const isPrerelease = isPreTarget(targetVersion)
+    const manual = resolveManualExternalTarget(state, platform)
+    return {
+      visible: true,
+      mode: 'manual',
+      actionKind: manual.actionKind,
+      titleKey: 'update.remind.bannerTitle',
+      subtitleKey: 'update.remind.manualSub',
+      actionLabelKey: manual.actionLabelKey,
+      targetVersion,
+      isExternal: true,
+      preferReleasePage: manual.preferReleasePage,
+      isPrerelease,
+    }
+  }
+
+  return HIDDEN_REMINDER
 }

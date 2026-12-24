@@ -129,6 +129,42 @@ try {
   if (existsSync(join(platform, 'skills'))) {
     cpSync(join(platform, 'skills'), join(stage, 'skills'), { recursive: true })
   }
+  const assertNoSymlinksInPluginDir = (dir) => {
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, ent.name)
+      if (ent.isSymbolicLink()) {
+        throw new Error(`Refusing to bundle symlink inside flagship plugin: ${full}`)
+      }
+      if (ent.isDirectory()) assertNoSymlinksInPluginDir(full)
+    }
+  }
+  for (const pluginName of ['community-orca-git', 'community-literature']) {
+    const srcPlugin = join(platform, 'plugins', pluginName)
+    if (!existsSync(srcPlugin) || lstatSync(srcPlugin).isSymbolicLink()) {
+      throw new Error(`Missing or symlinked flagship plugin directory: plugins/${pluginName}`)
+    }
+    const destPlugin = join(stage, 'plugins', pluginName)
+    mkdirSync(destPlugin, { recursive: true })
+    for (const entry of ['manifest.json', 'sidecar.mjs', 'web-dist']) {
+      const srcEntry = join(srcPlugin, entry)
+      if (!existsSync(srcEntry)) {
+        throw new Error(`Missing required flagship plugin asset: plugins/${pluginName}/${entry}`)
+      }
+      const st = lstatSync(srcEntry)
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refusing to bundle symlinked flagship plugin asset: plugins/${pluginName}/${entry}`)
+      }
+      if (entry === 'web-dist') {
+        if (!st.isDirectory()) {
+          throw new Error(`Flagship plugin asset plugins/${pluginName}/web-dist must be a directory`)
+        }
+        assertNoSymlinksInPluginDir(srcEntry)
+      } else if (!st.isFile() || st.size === 0) {
+        throw new Error(`Flagship plugin asset plugins/${pluginName}/${entry} must be a non-empty regular file`)
+      }
+      cpSync(srcEntry, join(destPlugin, entry), { recursive: true })
+    }
+  }
 
   const opsDest = join(stage, 'ops')
   mkdirSync(opsDest, { recursive: true })

@@ -12,7 +12,7 @@ test('plugin-template manifest.json matches definePlugin().toManifestJson() and 
   const onDisk = JSON.parse(readFileSync(join(PKG_ROOT, 'manifest.json'), 'utf8'))
   assert.deepEqual(onDisk, starterBookmarksPlugin.manifest)
   assert.equal(starterBookmarksPlugin.manifest.pluginApiVersion, '1.0')
-  assert.equal(starterBookmarksPlugin.manifest.engines?.anywhereai, '>=0.2.0')
+  assert.equal(starterBookmarksPlugin.manifest.engines?.anywhereai, '>=0.2.0-0')
   assert.equal(starterBookmarksPlugin.manifest.distribution?.builtin, false)
 })
 

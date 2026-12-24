@@ -46,11 +46,12 @@ export const SIDECAR_CRASH_WINDOW_MS = 5 * 60_000
 export const SIDECAR_MAX_CRASHES_IN_WINDOW = 3
 export const SIDECAR_DEFAULT_RPC_TIMEOUT_MS = 15_000
 export const SIDECAR_GRACEFUL_SHUTDOWN_MS = 1_500
-export const SIDECAR_MAX_STDIO_LINE_BYTES = 4 * 1024 * 1024
+export const SIDECAR_MAX_STDIO_LINE_BYTES = 8 * 1024 * 1024
 export const SIDECAR_MAX_MIGRATION_RESPONSE_BYTES = MAX_PLUGIN_MIGRATION_BYTES + 256 * 1024
 export const SIDECAR_MAX_READY_URL_BUF_BYTES = 64 * 1024
 export const SIDECAR_MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024
 const SIDECAR_MAX_STDERR_LINE_CHARS = 1_024
+const SIDECAR_MAX_HOST_BLOB_RPC_BYTES = 5 * 1024 * 1024
 
 const SAFE_BASE_ENV_KEYS = new Set([
   'PATH',
@@ -158,10 +159,49 @@ interface RunningSidecar {
   stopping: boolean
   spawnErrored: boolean
   ready: boolean
+  lastActivityAt: number
   stdoutBuf: string
   stderrTail: string[]
   nextRpcId: number
   pending: Map<number, PendingRpc>
+}
+
+export interface SidecarHostBridge {
+  listActiveCapabilities?: () => string[]
+  invokeCapability?: (
+    callerPluginId: string,
+    capabilityId: string,
+    method: string,
+    payload: unknown,
+    ctx?: Partial<VerifiedCapabilityCallContext>,
+  ) => Promise<unknown>
+  pushSnapshot?: (input: {
+    pluginId: string
+    providerId: string
+    scopeKey: string
+    contentText: string
+    taintLevel?: 'trusted_metadata' | 'user_local' | 'external_untrusted'
+  }) => Promise<unknown>
+  workspaces?: {
+    listAllocations(pluginId: string, filter?: Record<string, unknown>): Promise<unknown[]>
+    getSessionBinding(pluginId: string, sessionId: string): Promise<unknown | null>
+    allocate(pluginId: string, input: Record<string, unknown>): Promise<unknown>
+    release(pluginId: string, input: Record<string, unknown>): Promise<unknown>
+    callDeviceVerb(
+      pluginId: string,
+      deviceId: string,
+      params: Record<string, unknown>,
+      opts?: { projectId?: string | null },
+    ): Promise<unknown>
+  }
+  aiAssist?: (
+    pluginId: string,
+    input: { systemPrompt: string; userPrompt: string; maxTokens?: number; sessionId?: string },
+  ) => Promise<{ configured: boolean; text?: string; model?: string }>
+  sendNotification?: (
+    pluginId: string,
+    input: { title: string; body?: string; severity?: 'info' | 'warn' | 'alert'; deepLink?: string; category?: string },
+  ) => Promise<{ ok: true; id?: number }>
 }
 
 export interface SidecarHostDeps {
@@ -169,6 +209,7 @@ export interface SidecarHostDeps {
   storage: PluginStorageService
   getPlugin: (pluginId: string) => InstalledPluginRecord | undefined
   isDeviceOnline?: (deviceId: string) => boolean
+  hostBridge?: SidecarHostBridge
   log?: Log | undefined
   now?: () => number
   fetchFn?: typeof fetch
@@ -244,6 +285,7 @@ export function buildSanitizedSidecarEnv(opts: {
   env['AA_PLUGIN_ID'] = opts.pluginId
   env['AA_PLUGIN_SLUG'] = opts.slug
   env['AA_PLUGIN_DATA_DIR'] = safeDataDir
+  env['AA_PLUGIN_HOST_BRIDGE'] = '1'
   if (safeSqlitePath) {
     env['AA_PLUGIN_SQLITE_PATH'] = safeSqlitePath
   }
@@ -262,6 +304,32 @@ export function buildSanitizedSidecarEnv(opts: {
   }
 
   return env
+}
+
+/**
+ * Resolve the executable and runtime env overrides for a local sidecar command.
+ * When a plugin specifies `command: "node"` (or `"node.exe"`), always run it with the current
+ * Core process's own Node/Electron runtime (`process.execPath`), setting `ELECTRON_RUN_AS_NODE=1`
+ * inside Electron. This works reliably both in packaged Electron Desktop (where macOS GUI `PATH`
+ * lacks Homebrew `node`) AND on Linux VPS deployments (where `install-server.sh` installs private
+ * Node 24 at `/opt/anywhereai/runtime/current-bin/node` outside systemd's default `PATH`).
+ */
+export function resolveSidecarSpawnCommand(
+  command: string,
+  env: Record<string, string>,
+  runtime: { execPath?: string; isElectron?: boolean } = {
+    execPath: process.execPath,
+    isElectron: typeof process.versions.electron === 'string' && process.versions.electron.length > 0,
+  },
+): { command: string; env: Record<string, string> } {
+  const norm = command.trim().toLowerCase()
+  if ((norm === 'node' || norm === 'node.exe') && runtime.execPath) {
+    return {
+      command: runtime.execPath,
+      env: runtime.isElectron ? { ...env, ELECTRON_RUN_AS_NODE: '1' } : env,
+    }
+  }
+  return { command, env }
 }
 
 /**
@@ -379,6 +447,7 @@ export class SidecarHostManager {
   private readonly crashWindowMs: number
   private readonly maxCrashesInWindow: number
   private readonly onSuspended: SidecarHostDeps['onSuspended']
+  hostBridge: SidecarHostBridge | undefined
   beforeReadyCheck: ((pluginId: string, targetDeviceId: string | null) => Promise<void> | void) | undefined
 
   private readonly running = new Map<string, RunningSidecar>()
@@ -392,6 +461,7 @@ export class SidecarHostManager {
     this.storage = deps.storage
     this.getPlugin = deps.getPlugin
     this.isDeviceOnline = deps.isDeviceOnline ?? (() => false)
+    this.hostBridge = deps.hostBridge
     this.log = deps.log
     this.now = deps.now ?? Date.now
     this.customFetchFn = deps.fetchFn
@@ -864,6 +934,7 @@ export class SidecarHostManager {
           stopping: false,
           spawnErrored: false,
           ready: false,
+          lastActivityAt: this.now(),
           stdoutBuf: '',
           stderrTail: [],
           nextRpcId: 1,
@@ -934,10 +1005,12 @@ export class SidecarHostManager {
         throw new ProtocolError('E_PLUGIN_HOST_OFFLINE', `sidecar "${pluginId}" start was cancelled`)
       }
 
-      const child = spawn(coreRt.command, args, {
+      const spawnSpec = resolveSidecarSpawnCommand(coreRt.command, env)
+      const child = spawn(spawnSpec.command, args, {
         cwd,
-        env,
+        env: spawnSpec.env,
         stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
       })
 
       const entry: RunningSidecar = {
@@ -949,6 +1022,7 @@ export class SidecarHostManager {
         stopping: false,
         spawnErrored: false,
         ready: false,
+        lastActivityAt: this.now(),
         stdoutBuf: '',
         stderrTail: [],
         nextRpcId: 1,
@@ -1050,6 +1124,8 @@ export class SidecarHostManager {
               await this.sendStdioJsonRpc(entry, 'initialize', {
                 protocolVersion: '2025-11-25',
                 clientInfo: { name: 'anywhereai-core', version: '0.2.0' },
+                config: plugin.config,
+                activeCapabilities: this.hostBridge?.listActiveCapabilities?.() ?? [],
               })
               await this.sendStdioJsonRpc(entry, 'ping', {})
             })(),
@@ -1154,6 +1230,14 @@ export class SidecarHostManager {
     } catch {
       return
     }
+    entry.lastActivityAt = this.now()
+
+    // Bidirectional Host RPC: sidecar initiated a `host.*` JSON-RPC request back into Core.
+    if (typeof msg['method'] === 'string') {
+      void this.handleReverseHostRpc(entry, msg)
+      return
+    }
+
     const id = typeof msg['id'] === 'number' ? msg['id'] : null
     if (id === null) return
     const pending = entry.pending.get(id)
@@ -1168,6 +1252,319 @@ export class SidecarHostManager {
       }))
     } else {
       pending.resolve(msg['result'])
+    }
+  }
+
+  private writeStdioFrame(entry: RunningSidecar, frame: Record<string, unknown>): void {
+    if (!entry.child || entry.child.exitCode !== null || entry.child.killed || !entry.child.stdin.writable) {
+      return
+    }
+    try {
+      entry.child.stdin.write(`${JSON.stringify(frame)}\n`)
+    } catch {
+      /* ignore closed pipe */
+    }
+  }
+
+  private async handleReverseHostRpc(entry: RunningSidecar, msg: Record<string, unknown>): Promise<void> {
+    const id = msg['id']
+    const method = String(msg['method'] ?? '')
+    const params = (msg['params'] && typeof msg['params'] === 'object' && !Array.isArray(msg['params'])
+      ? (msg['params'] as Record<string, unknown>)
+      : {})
+
+    const reply = (result?: unknown, error?: { code: number; message: string }) => {
+      if (id === undefined) return // notification
+      this.writeStdioFrame(entry, error
+        ? { jsonrpc: '2.0', id, error }
+        : { jsonrpc: '2.0', id, result })
+    }
+
+    const plugin = this.getPlugin(entry.pluginId)
+    if (!plugin || !plugin.installed || !plugin.enabled) {
+      reply(undefined, { code: -32003, message: `plugin "${entry.pluginId}" is disabled or uninstalled` })
+      return
+    }
+    const perms = plugin.manifest.permissions ?? []
+    const hasPerm = (p: string): boolean => perms.some((perm) => perm === p)
+
+    try {
+      switch (method) {
+        case 'host.storage.kv.get': {
+          const key = String(params['key'] ?? '')
+          const row = await this.storage.kvGet(entry.pluginId, key)
+          reply({ found: Boolean(row), value: row?.value ?? null, ...(row ? { sensitivity: row.sensitivity } : {}) })
+          return
+        }
+        case 'host.storage.kv.set': {
+          const key = String(params['key'] ?? '')
+          const sensitivity: 'public' | 'private' | 'sealed' =
+            params['sensitivity'] === 'private'
+              ? 'private'
+              : (params['sensitivity'] === 'sealed' || params['sensitivity'] === 'sensitive')
+                ? 'sealed'
+                : 'public'
+          await this.storage.kvSet(entry.pluginId, key, params['value'], { sensitivity })
+          reply({ ok: true })
+          return
+        }
+        case 'host.storage.kv.delete': {
+          const key = String(params['key'] ?? '')
+          const deleted = await this.storage.kvDelete(entry.pluginId, key)
+          reply({ deleted })
+          return
+        }
+        case 'host.storage.kv.list': {
+          const prefix = typeof params['prefix'] === 'string' ? params['prefix'] : undefined
+          const limit = typeof params['limit'] === 'number' ? params['limit'] : undefined
+          const rows = await this.storage.kvList(entry.pluginId, {
+            ...(prefix !== undefined ? { prefix } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          })
+          reply({ items: rows.map((r) => ({ key: r.key, value: r.value, sensitivity: r.sensitivity })) })
+          return
+        }
+        case 'host.storage.collections.get': {
+          const collection = String(params['collection'] ?? '')
+          const docId = String(params['docId'] ?? '')
+          const row = await this.storage.collectionGet(entry.pluginId, collection, docId)
+          reply({ doc: row?.doc ?? null })
+          return
+        }
+        case 'host.storage.collections.put': {
+          const collection = String(params['collection'] ?? '')
+          const docId = String(params['docId'] ?? '')
+          const doc = params['doc'] && typeof params['doc'] === 'object' && !Array.isArray(params['doc'])
+            ? (params['doc'] as Record<string, unknown>)
+            : null
+          if (!doc) throw new ProtocolError('E_VALIDATION', 'collection doc must be a plain object')
+          const sensitivity: 'public' | 'private' | 'sealed' =
+            params['sensitivity'] === 'private'
+              ? 'private'
+              : (params['sensitivity'] === 'sealed' || params['sensitivity'] === 'sensitive')
+                ? 'sealed'
+                : 'public'
+          await this.storage.collectionPut(entry.pluginId, collection, docId, doc, { sensitivity })
+          reply({ ok: true })
+          return
+        }
+        case 'host.storage.collections.delete': {
+          const collection = String(params['collection'] ?? '')
+          const docId = String(params['docId'] ?? '')
+          const deleted = await this.storage.collectionDelete(entry.pluginId, collection, docId)
+          reply({ deleted })
+          return
+        }
+        case 'host.storage.collections.query': {
+          const collection = String(params['collection'] ?? '')
+          const filter = params['filter'] && typeof params['filter'] === 'object' && !Array.isArray(params['filter'])
+            ? (params['filter'] as Record<string, unknown>)
+            : undefined
+          const limit = typeof params['limit'] === 'number' ? params['limit'] : undefined
+          const offset = typeof params['offset'] === 'number' ? params['offset'] : undefined
+          const rows = await this.storage.collectionQuery(entry.pluginId, collection, {
+            ...(filter ? { filter } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+            ...(offset !== undefined ? { offset } : {}),
+          })
+          reply({ items: rows.map((r) => ({ docId: r.docId, doc: r.doc, sensitivity: r.sensitivity, updatedAt: r.updatedAt })) })
+          return
+        }
+        case 'host.storage.blobs.put': {
+          const dataBase64 = typeof params['dataBase64'] === 'string' ? params['dataBase64'] : ''
+          if (!dataBase64) throw new ProtocolError('E_VALIDATION', 'dataBase64 is required')
+          const buf = Buffer.from(dataBase64, 'base64')
+          if (buf.byteLength > SIDECAR_MAX_HOST_BLOB_RPC_BYTES) {
+            throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `host.storage.blobs.put exceeds ${SIDECAR_MAX_HOST_BLOB_RPC_BYTES} bytes over stdio RPC`)
+          }
+          const mimeType = typeof params['mimeType'] === 'string' ? params['mimeType'] : 'application/octet-stream'
+          const blobId = typeof params['blobId'] === 'string' ? params['blobId'] : undefined
+          const sensitivity: 'public' | 'private' | 'sealed' =
+            params['sensitivity'] === 'private'
+              ? 'private'
+              : (params['sensitivity'] === 'sealed' || params['sensitivity'] === 'sensitive')
+                ? 'sealed'
+                : 'public'
+          const meta = await this.storage.blobPut(entry.pluginId, buf, mimeType, {
+            ...(blobId ? { blobId } : {}),
+            sensitivity,
+          })
+          reply({ blobId: meta.blobId, sizeBytes: meta.sizeBytes, sha256: meta.sha256 })
+          return
+        }
+        case 'host.storage.blobs.get': {
+          const blobId = String(params['blobId'] ?? '')
+          const hit = await this.storage.blobGet(entry.pluginId, blobId)
+          if (!hit) {
+            reply({ found: false })
+            return
+          }
+          if (hit.data.byteLength > SIDECAR_MAX_HOST_BLOB_RPC_BYTES) {
+            throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `blob "${blobId}" exceeds stdio Host RPC transfer limit; stream via HTTP /blobs/:blobId`)
+          }
+          reply({
+            found: true,
+            dataBase64: hit.data.toString('base64'),
+            mimeType: hit.meta.mimeType,
+            sizeBytes: hit.data.byteLength,
+          })
+          return
+        }
+        case 'host.storage.blobs.delete': {
+          const blobId = String(params['blobId'] ?? '')
+          const deleted = await this.storage.blobDelete(entry.pluginId, blobId)
+          reply({ deleted })
+          return
+        }
+        case 'host.capabilities.has': {
+          const capabilityId = String(params['capabilityId'] ?? '')
+          const active = this.hostBridge?.listActiveCapabilities?.() ?? []
+          reply({ available: active.includes(capabilityId) })
+          return
+        }
+        case 'host.capabilities.invoke': {
+          if (!this.hostBridge?.invokeCapability) {
+            throw new ProtocolError('E_UNSUPPORTED_METHOD', 'capability bridge is not wired on this Hub')
+          }
+          const capabilityId = String(params['capabilityId'] ?? '')
+          const capMethod = String(params['method'] ?? '')
+          const rawCtx = params['_verifiedContext'] && typeof params['_verifiedContext'] === 'object' && !Array.isArray(params['_verifiedContext'])
+            ? (params['_verifiedContext'] as Partial<VerifiedCapabilityCallContext>)
+            : undefined
+          // Never allow a sidecar to spoof callerActor — always stamp `plugin:<pluginId>`.
+          const res = await this.hostBridge.invokeCapability(entry.pluginId, capabilityId, capMethod, params['payload'], {
+            callerActor: `plugin:${entry.pluginId}`,
+            ...(rawCtx?.sessionId ? { sessionId: rawCtx.sessionId } : {}),
+            ...(rawCtx?.sessionPrivacy ? { sessionPrivacy: rawCtx.sessionPrivacy } : {}),
+          })
+          reply(res)
+          return
+        }
+        case 'host.snapshots.push': {
+          if (!this.hostBridge?.pushSnapshot) {
+            throw new ProtocolError('E_UNSUPPORTED_METHOD', 'snapshot bridge is not wired on this Hub')
+          }
+          const providerId = String(params['providerId'] ?? '').trim()
+          const scopeKey = String(params['scopeKey'] ?? '').trim()
+          const contentText = typeof params['contentText'] === 'string' ? params['contentText'] : ''
+          if (!providerId || !scopeKey) {
+            throw new ProtocolError('E_VALIDATION', 'providerId and scopeKey are required')
+          }
+          const taintLevel = params['taintLevel'] === 'external_untrusted' ? 'external_untrusted' : 'user_local'
+          const res = await this.hostBridge.pushSnapshot({
+            pluginId: entry.pluginId,
+            providerId,
+            scopeKey,
+            contentText,
+            taintLevel,
+          })
+          reply(res ?? { ok: true })
+          return
+        }
+        case 'host.workspaces.listAllocations': {
+          if (!this.hostBridge?.workspaces) {
+            throw new ProtocolError('E_UNSUPPORTED_METHOD', 'workspace bridge is not wired on this Hub')
+          }
+          const allocations = await this.hostBridge.workspaces.listAllocations(entry.pluginId, params)
+          reply({ allocations })
+          return
+        }
+        case 'host.workspaces.getSessionBinding': {
+          if (!this.hostBridge?.workspaces) {
+            throw new ProtocolError('E_UNSUPPORTED_METHOD', 'workspace bridge is not wired on this Hub')
+          }
+          const sessionId = String(params['sessionId'] ?? '').trim()
+          if (!sessionId) throw new ProtocolError('E_VALIDATION', 'sessionId is required')
+          const binding = await this.hostBridge.workspaces.getSessionBinding(entry.pluginId, sessionId)
+          reply(binding)
+          return
+        }
+        case 'host.workspaces.allocate': {
+          if (!hasPerm('workspace:allocate')) {
+            throw new ProtocolError('E_FORBIDDEN', `plugin "${entry.pluginId}" lacks permission "workspace:allocate"`)
+          }
+          if (!this.hostBridge?.workspaces) {
+            throw new ProtocolError('E_UNSUPPORTED_METHOD', 'workspace bridge is not wired on this Hub')
+          }
+          const out = await this.hostBridge.workspaces.allocate(entry.pluginId, params)
+          reply(out)
+          return
+        }
+        case 'host.workspaces.release': {
+          if (!hasPerm('workspace:allocate')) {
+            throw new ProtocolError('E_FORBIDDEN', `plugin "${entry.pluginId}" lacks permission "workspace:allocate"`)
+          }
+          if (!this.hostBridge?.workspaces) {
+            throw new ProtocolError('E_UNSUPPORTED_METHOD', 'workspace bridge is not wired on this Hub')
+          }
+          const out = await this.hostBridge.workspaces.release(entry.pluginId, params)
+          reply(out)
+          return
+        }
+        case 'host.device.callVerb': {
+          if (!this.hostBridge?.workspaces) {
+            throw new ProtocolError('E_UNSUPPORTED_METHOD', 'device verb bridge is not wired on this Hub')
+          }
+          const deviceId = String(params['deviceId'] ?? '').trim()
+          const verbParams = params['params'] && typeof params['params'] === 'object' && !Array.isArray(params['params'])
+            ? (params['params'] as Record<string, unknown>)
+            : null
+          if (!deviceId || !verbParams || typeof verbParams['verb'] !== 'string') {
+            throw new ProtocolError('E_VALIDATION', 'deviceId and params.verb are required')
+          }
+          const projectId = typeof params['projectId'] === 'string' ? params['projectId'] : null
+          const out = await this.hostBridge.workspaces.callDeviceVerb(entry.pluginId, deviceId, verbParams, { projectId })
+          reply(out)
+          return
+        }
+        case 'host.ai.assist': {
+          if (!this.hostBridge?.aiAssist) {
+            reply({ configured: false })
+            return
+          }
+          const systemPrompt = typeof params['systemPrompt'] === 'string' ? params['systemPrompt'] : ''
+          const userPrompt = typeof params['userPrompt'] === 'string' ? params['userPrompt'] : ''
+          if (!userPrompt.trim()) throw new ProtocolError('E_VALIDATION', 'userPrompt is required')
+          const out = await this.hostBridge.aiAssist(entry.pluginId, {
+            systemPrompt: systemPrompt.slice(0, 8_000),
+            userPrompt: userPrompt.slice(0, 16_000),
+            ...(typeof params['maxTokens'] === 'number' ? { maxTokens: Math.max(32, Math.min(4_096, Math.trunc(params['maxTokens']))) } : {}),
+            ...(typeof params['sessionId'] === 'string' ? { sessionId: params['sessionId'] } : {}),
+          })
+          reply(out)
+          return
+        }
+        case 'host.notifications.send': {
+          if (!hasPerm('notifications:send')) {
+            throw new ProtocolError('E_FORBIDDEN', `plugin "${entry.pluginId}" lacks permission "notifications:send"`)
+          }
+          if (!this.hostBridge?.sendNotification) {
+            throw new ProtocolError('E_UNSUPPORTED_METHOD', 'notification bridge is not wired on this Hub')
+          }
+          const title = typeof params['title'] === 'string' ? params['title'].trim().slice(0, 200) : ''
+          if (!title) throw new ProtocolError('E_VALIDATION', 'notification title is required')
+          const severity = params['severity'] === 'warn' || params['severity'] === 'alert' ? params['severity'] : 'info'
+          const out = await this.hostBridge.sendNotification(entry.pluginId, {
+            title,
+            ...(typeof params['body'] === 'string' ? { body: params['body'].slice(0, 1_000) } : {}),
+            severity,
+            ...(typeof params['deepLink'] === 'string' ? { deepLink: params['deepLink'].slice(0, 300) } : {}),
+            ...(typeof params['category'] === 'string' ? { category: params['category'].slice(0, 64) } : {}),
+          })
+          reply(out)
+          return
+        }
+        default:
+          reply(undefined, { code: -32601, message: `Unknown host RPC method: ${method}` })
+      }
+    } catch (err) {
+      const code = err instanceof ProtocolError
+        ? (err.code === 'E_FORBIDDEN' ? -32003 : err.code === 'E_VALIDATION' ? -32602 : -32000)
+        : -32000
+      reply(undefined, {
+        code,
+        message: err instanceof Error ? err.message : String(err),
+      })
     }
   }
 
@@ -1341,15 +1738,21 @@ export class SidecarHostManager {
     if (!entry || !entry.ready) {
       throw new ProtocolError('E_PLUGIN_HOST_OFFLINE', `sidecar "${pluginId}" is unavailable`)
     }
+    const verifiedCtx = {
+      callerActor: ctx.callerActor,
+      ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
+      ...(ctx.sessionPrivacy ? { sessionPrivacy: ctx.sessionPrivacy } : {}),
+      ...(ctx.taintLevel ? { taintLevel: ctx.taintLevel } : {}),
+      ...(ctx.humanDecisionId ? { humanDecisionId: ctx.humanDecisionId } : {}),
+      ...(ctx.boundScope ? { boundScope: ctx.boundScope } : {}),
+    }
     const params = {
       name: toolName,
       arguments: args,
-      _meta: {
-        callerActor: ctx.callerActor,
-        ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
-        ...(ctx.sessionPrivacy ? { sessionPrivacy: ctx.sessionPrivacy } : {}),
-      },
+      _verifiedContext: verifiedCtx,
+      _meta: verifiedCtx,
     }
+    entry.lastActivityAt = this.now()
     const res = entry.transport === 'stdio'
       ? await this.sendStdioJsonRpc(entry, 'tools/call', params)
       : await this.sendHttpJsonRpc(entry, 'tools/call', params)
@@ -1358,6 +1761,48 @@ export class SidecarHostManager {
       return res as Record<string, unknown>
     }
     return { ok: true, result: res }
+  }
+
+  /** Forward plugin lifecycle events (`enable` / `disable`) to a running sidecar (fail-open if unsupported). */
+  async notifyLifecycle(pluginId: string, event: 'enable' | 'disable'): Promise<void> {
+    const entry = this.running.get(pluginId)
+    if (!entry || !entry.ready) return
+    try {
+      const method = event === 'enable' ? 'lifecycle.enable' : 'lifecycle.disable'
+      if (entry.transport === 'stdio') await this.sendStdioJsonRpc(entry, method, {})
+      else await this.sendHttpJsonRpc(entry, method, {})
+    } catch {
+      /* fail-open: sidecar may not implement optional lifecycle hooks */
+    }
+  }
+
+  /** Forward live plugin config updates to a running sidecar (fail-open if unsupported). */
+  async notifyConfigUpdated(
+    pluginId: string,
+    config: Record<string, unknown>,
+    patch: Record<string, unknown>,
+  ): Promise<void> {
+    const entry = this.running.get(pluginId)
+    if (!entry || !entry.ready) return
+    try {
+      const payload = { config, patch }
+      if (entry.transport === 'stdio') await this.sendStdioJsonRpc(entry, 'lifecycle.configUpdated', payload)
+      else await this.sendHttpJsonRpc(entry, 'lifecycle.configUpdated', payload)
+    } catch {
+      /* fail-open: sidecar may not implement lifecycle.configUpdated */
+    }
+  }
+
+  /** Broadcast updated active capability list to all running ready stdio sidecars so `ctx.capabilities.has()` stays fresh. */
+  broadcastCapabilitiesUpdated(activeCapabilities: string[]): void {
+    for (const entry of this.running.values()) {
+      if (!entry.ready || entry.transport !== 'stdio') continue
+      this.writeStdioFrame(entry, {
+        jsonrpc: '2.0',
+        method: 'lifecycle.capabilitiesUpdated',
+        params: { activeCapabilities },
+      })
+    }
   }
 
   /** Invoke an arbitrary JSON-RPC method on a plugin's sidecar (e.g. SDUI data endpoint, migration, or action handler). */

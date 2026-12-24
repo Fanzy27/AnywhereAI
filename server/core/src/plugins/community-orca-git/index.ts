@@ -18,6 +18,7 @@ import {
   type DeviceVerbResultOf,
 } from '@anywhereai/protocol'
 import type { Hub } from '../../hub/hub.ts'
+import { resolveFeaturedPluginDir } from '../../kernel/plugins/registry.ts'
 import type { InstalledPluginRecord, PluginManifest } from '../../kernel/plugins/types.ts'
 
 export const ORCA_GIT_PLUGIN_ID = 'community.orca-git' as const
@@ -25,12 +26,11 @@ export const ORCA_GIT_PLUGIN_SLUG = 'orcagit' as const
 export const ORCA_GIT_VERSION = '1.0.0' as const
 export const ORCA_GIT_REVIEWER_TEMPLATE_ID = `${ORCA_GIT_PLUGIN_ID}:reviewer` as const
 
-/** Resolve the repo-checked-in `plugins/community-orca-git` directory. */
+/** Resolve the bundled `plugins/community-orca-git` directory across monorepo, server bundle, and Desktop runtime layouts. */
 export function resolveOrcaGitPluginDir(): string {
   const here = fileURLToPath(new URL('.', import.meta.url))
-  // Works from both `server/core/src/plugins/community-orca-git` and `server/core/dist/plugins/community-orca-git`
-  const candidate = resolve(here, '../../../../../plugins/community-orca-git')
-  if (existsSync(resolve(candidate, 'manifest.json'))) return candidate
+  const { resolvedDir } = resolveFeaturedPluginDir('community-orca-git', { moduleDir: resolve(here, '../..') })
+  if (resolvedDir) return resolvedDir
   return resolve(process.cwd(), 'plugins/community-orca-git')
 }
 

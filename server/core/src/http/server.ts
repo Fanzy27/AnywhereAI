@@ -19,7 +19,7 @@ import { terminalRoutes } from './terminals.ts'
 import {
   ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, ATTACHMENT_LIMITS, ATTACHMENT_RETENTION_LIMITS, MESSAGE_MENTION_LIMIT, MessageMentionRefSchema, DeliverWhenSchema, DeliveryModeSchema, AskModeSchema, deliveryCapabilitiesOf, PairParamsSchema, TokenScopeSchema, DEFAULT_TOKEN_SCOPE, LongText, InputAttachmentSchema, InputOriginSchema, BotCreateParamsSchema, TaskStateSchema, SessionPrivacySchema,
   AgentScanParamsSchema, AgentSetEnabledParamsSchema,
-  FILE_CHUNK_DEFAULT_BYTES, FILE_CHUNK_MAX_BYTES, FILE_RAW_MAX_BYTES, FILE_DOWNLOAD_MAX_BYTES, fileMimeTypeForPath,
+  FILE_CHUNK_DEFAULT_BYTES, FILE_CHUNK_MAX_BYTES, FILE_RAW_MAX_BYTES, FILE_DOWNLOAD_MAX_BYTES, fileMimeTypeForPath, normalizePairingPublicUrl,
   type AgentCapabilities, type ErrorObject, type JsonValue, type ResultOf, type StreamMsg,
 } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
@@ -221,9 +221,11 @@ export interface ServerDeps { hub: Hub; log: Log; cfg: Config; tokenize?: Tokeni
   /** monitor worker (information-source extraction); the analysis endpoints answer E_ANALYSIS_UNAVAILABLE when absent */
   monitor?: ExtractionWorker | undefined; /** platform task store (proposals); derived from `chief` when absent */ tasks?: TaskService | undefined;
   embedder?: EmbeddingClient | undefined; projects?: ProjectsService | undefined; speech?: HubSpeechService | undefined;
+  /** Optional runtime override for pairing serverUrl (used by Desktop Personal Server hot-toggle without restarting Core/PG). */
+  getRuntimePublicUrl?: (() => string | undefined) | undefined;
   completeAssistantPrompt?: ((input: { systemPrompt: string; userPrompt: string; maxTokens?: number }) => Promise<{ configured: boolean; text?: string | undefined; model?: string | undefined }>) | undefined }
 
-export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, chief, monitor, tasks, embedder, projects, speech, completeAssistantPrompt }: ServerDeps): Promise<FastifyInstance> {
+export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, chief, monitor, tasks, embedder, projects, speech, getRuntimePublicUrl, completeAssistantPrompt }: ServerDeps): Promise<FastifyInstance> {
   const nowFn = chiefNow ?? Date.now
   const app: FastifyInstance = Fastify({ loggerInstance: log as unknown as FastifyBaseLogger, ...(process.env.AA_HTTP_REQUEST_LOG !== '1' ? { logController: new LogController({ disableRequestLogging: true }) } : {}), trustProxy: cfg.AA_TRUST_PROXY, bodyLimit: 2_097_152, keepAliveTimeout: 65_000, requestTimeout: 0, forceCloseConnections: true, requestIdHeader: false, genReqId: () => newId('req').slice(0, 20) })
   await app.register(fastifyWebsocket, { options: { maxPayload: cfg.AA_MAX_FRAME_BYTES * 2 } })
@@ -458,12 +460,21 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
     rest.hit(req.ip)
     const p = await clientAuth(req)
     await maybeRecordClientVersion(p, req)
-    const refresh = (req.query as Record<string, string | undefined> | undefined)?.['refresh'] === '1'
+    const query = req.query as Record<string, string | undefined> | undefined
+    const refresh = query?.['refresh'] === '1'
+    const rawChannel = typeof query?.['channel'] === 'string' ? query['channel'].trim().toLowerCase() : ''
+    if (rawChannel && rawChannel !== 'stable' && rawChannel !== 'beta' && rawChannel !== 'prerelease') {
+      throw new ProtocolError('E_VALIDATION', 'Invalid update channel (expected stable or beta)')
+    }
     try {
-      const { manifest, cached, fetchedAt, trust } = await updateManifestProxy.getManifest({ refresh })
+      const { manifest, cached, fetchedAt, trust, channel } = await updateManifestProxy.getManifest({
+        refresh,
+        ...(rawChannel ? { channel: rawChannel } : {}),
+      })
       reply.header('x-aa-manifest-cached', cached ? '1' : '0')
       reply.header('x-aa-manifest-fetched-at', String(fetchedAt))
       reply.header('x-aa-manifest-trust', trust)
+      reply.header('x-aa-manifest-channel', channel)
       return manifest
     } catch (err) {
       throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', err instanceof Error ? err.message : 'Unable to fetch update manifest')
@@ -553,7 +564,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
     reply.header('access-control-allow-origin', '*')
     reply.header('access-control-allow-methods', 'GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS')
     reply.header('access-control-allow-headers', 'authorization,content-type,accept,last-event-id,range,if-none-match,x-attachment-name,x-attachment-kind,x-session-id,x-aa-session-id,x-asset-path,x-doc-path,x-asset-name,x-watcher-token,x-aa-app-version')
-    reply.header('access-control-expose-headers', 'accept-ranges,content-disposition,content-length,content-range,etag,x-content-sha256,x-file-size,x-file-mtime,x-file-path,x-aa-manifest-cached,x-aa-manifest-fetched-at,x-aa-manifest-trust')
+    reply.header('access-control-expose-headers', 'accept-ranges,content-disposition,content-length,content-range,etag,x-content-sha256,x-file-size,x-file-mtime,x-file-path,x-aa-manifest-cached,x-aa-manifest-fetched-at,x-aa-manifest-trust,x-aa-manifest-channel')
     reply.header('access-control-max-age', '600')
   })
   // Explicit OPTIONS routes: Fastify runs request hooks only after a route matches, so the wildcard hook above
@@ -591,19 +602,26 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
   })
 
   const isNonLoopbackOrigin = (raw: string | undefined): string | undefined => {
+    const strict = normalizePairingPublicUrl(raw)
+    if (strict) return strict
     const s = (raw ?? '').trim()
-    if (!s) return undefined
+    if (!s || s.includes('\\')) return undefined
     try {
       const u = new URL(s)
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return undefined
-      const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '')
-      if (!host || host === 'localhost' || host === '::1' || host === '0.0.0.0' || host.startsWith('127.')) return undefined
-      return (u.origin + u.pathname).replace(/\/+$/, '')
+      if (u.username || u.password || u.search || u.hash) return undefined
+      // Reuse strict origin validation so mapped/expanded IPv6, ::, 0.0.0.0/8, 169.254/16, localhost., and non-canonical IPv4 are always blocked.
+      const safeOrigin = normalizePairingPublicUrl(u.origin)
+      if (!safeOrigin) return undefined
+      const cleanPath = u.pathname.replace(/\/+$/, '')
+      return cleanPath ? `${safeOrigin}${cleanPath}` : safeOrigin
     } catch {
       return undefined
     }
   }
   const resolvePairingServerUrl = (req: FastifyRequest): string | undefined => {
+    const runtimeOverride = isNonLoopbackOrigin(getRuntimePublicUrl?.())
+    if (runtimeOverride) return runtimeOverride
     const configured = isNonLoopbackOrigin(cfg.AA_PUBLIC_URL) ?? isNonLoopbackOrigin(cfg.AA_ADVERTISE_URL)
     if (configured) return configured
     const rawProto = cfg.AA_TRUST_PROXY ? String(req.headers['x-forwarded-proto'] ?? '').split(',')[0]?.trim() : ''
@@ -1167,6 +1185,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
             ...(reg.permissionModeId ? { permissionModeId: reg.permissionModeId } : {}),
             ...(reg.executionStance ? { executionStance: reg.executionStance } : {}),
             ...(reg.projectId ? { projectId: reg.projectId } : {}),
+            ...(reg.templateId ? { templateId: reg.templateId } : {}),
             ...(reg.runtimeHealth ? { runtimeHealth: reg.runtimeHealth } : {}),
             ...(reg.circuitBreaker ? { circuitBreaker: reg.circuitBreaker } : {}),
             ...(reg.followChiefConfig !== undefined ? { followChiefConfig: reg.followChiefConfig } : {}),
@@ -1250,6 +1269,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
         ...(reg.executionStance ? { executionStance: reg.executionStance } : {}),
         defaultPermission: reg.permissionMode ?? 'full',
         ...(reg.projectId ? { projectId: reg.projectId } : {}),
+        ...(reg.templateId ? { templateId: reg.templateId } : {}),
         ...(reg.runtimeHealth ? { runtimeHealth: reg.runtimeHealth } : {}),
         ...(reg.circuitBreaker ? { circuitBreaker: reg.circuitBreaker } : {}),
         ...(reg.followChiefConfig !== undefined ? { followChiefConfig: reg.followChiefConfig } : {}),
@@ -2419,7 +2439,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       ...(initialCursor !== undefined ? { 'x-sse-cursor': String(initialCursor) } : {}),
       'access-control-expose-headers': initialCursor !== undefined ? 'x-sse-cursor, x-sse-stream-id' : 'x-sse-stream-id',
     })
-    raw.write(': ok\n\n')
+    raw.write(`: ok\n: stream-id ${streamId}${initialCursor !== undefined ? `\n: cursor ${initialCursor}` : ''}\n\n`)
     const maxBacklog = Math.max(262_144, cfg.AA_STREAM_MAX_BACKLOG)
     const maxQueuedFrames = 2_000
     const maxQueuedBytes = Math.max(4_194_304, maxBacklog * 4)

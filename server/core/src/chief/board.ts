@@ -7,6 +7,7 @@
 import { createHash } from 'node:crypto'
 import { BUILTIN_MONITOR_AGENT_ID, BUILTIN_REPORTER_AGENT_ID, LIMITS, isBuiltinWorkerBotName } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
+import { queryActivePluginsMap } from '../kernel/plugins/manager.ts'
 import { truncateText } from '../digest/summarize.ts'
 import { effectiveSessionIdentitySql, sessionNotChiefSql } from '../bots/session-identity.ts'
 
@@ -94,10 +95,10 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
       LIMIT 100`)).rows
   const tasks = (await db.query<{ id: string; title: string; state: string; session_ids: string[] | null; proposal_id: string | null }>(
     `SELECT id, title, state, session_ids, proposal_id FROM tasks WHERE state NOT IN ('done','cancelled','failed') ORDER BY updated_at DESC, id LIMIT 30`)).rows
-  const inboxRow = (await db.query<{ enabled: boolean; data_state: string }>(
-    `SELECT enabled, data_state FROM installed_plugins WHERE plugin_id = 'anywhere.inbox' LIMIT 1`,
-  ).catch(() => ({ rows: [] as Array<{ enabled: boolean; data_state: string }> }))).rows[0]
-  const inboxActive = !inboxRow || (inboxRow.enabled === true && inboxRow.data_state === 'active')
+  const pluginFlags = await queryActivePluginsMap(db, ['anywhere.inbox', 'anywhere.sources', 'anywhere.docs'])
+  const inboxActive = pluginFlags.get('anywhere.inbox') ?? true
+  const sourcesActive = pluginFlags.get('anywhere.sources') ?? true
+  const docsActive = pluginFlags.get('anywhere.docs') ?? true
   const pendingCards = inboxActive
     ? (await db.query<{
         id: string; card_kind: string | null; turn_state: string | null; title: string | null; session_id: string | null; linked_todos: unknown; owner_agent_id: string | null
@@ -175,13 +176,6 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
   if (notices.length > 0) head.push(`notices(${String(notices.length)}): ${notices.map((n) => `${n.from_agent}/${n.kind} ${truncateText(n.subject, 40)}${n.text ? ': ' + truncateText(n.text, 80) : ''}`).join('; ')}`)
   if (o.markRead === true && notices.length > 0) await db.query(`UPDATE chief_notices SET read_at=$1 WHERE id = ANY($2::text[])`, [now, notices.map((n) => n.id)])
   // Extraction pipeline: candidates waiting for Anywhere's decision, and proposals stuck before/after dispatch.
-  const sourcesAndDocsRows = (await db.query<{ plugin_id: string; enabled: boolean; data_state: string }>(
-    `SELECT plugin_id, enabled, data_state FROM installed_plugins WHERE plugin_id IN ('anywhere.sources', 'anywhere.docs')`,
-  ).catch(() => ({ rows: [] as Array<{ plugin_id: string; enabled: boolean; data_state: string }> }))).rows
-  const sourcesRow = sourcesAndDocsRows.find((r) => r.plugin_id === 'anywhere.sources')
-  const docsRow = sourcesAndDocsRows.find((r) => r.plugin_id === 'anywhere.docs')
-  const sourcesActive = !sourcesRow || (sourcesRow.enabled === true && sourcesRow.data_state === 'active')
-  const docsActive = !docsRow || (docsRow.enabled === true && docsRow.data_state === 'active')
   const candidates = sourcesActive
     ? (await db.query<{ id: string; title: string; kind: string }>(
         `SELECT id, title, kind FROM candidates WHERE status='pending' ORDER BY created_at, id LIMIT 5`)).rows

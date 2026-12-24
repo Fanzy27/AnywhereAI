@@ -6,7 +6,7 @@
   <title>Literature Reader</title>
   <style>
     :root { color-scheme: light dark; font-family: system-ui, -apple-system, sans-serif; }
-    body { margin: 0; padding: 14px; background: Canvas; color: CanvasText; font-size: 13px; line-height: 1.55; }
+    body { margin: 0; padding: 14px; background: var(--bg, Canvas); color: var(--fg, CanvasText); font-size: 13px; line-height: 1.55; }
     .head { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding-bottom: 10px; border-bottom: 1px solid color-mix(in srgb, CanvasText 14%, transparent); }
     .title { font-weight: 600; font-size: 14px; }
     .meta { font-size: 12px; opacity: 0.72; }
@@ -133,9 +133,32 @@
         }
       }
 
+      function applyTheme(tp) {
+        if (!tp || typeof tp !== 'object') return
+        if (tp.theme === 'dark' || tp.theme === 'light') {
+          document.documentElement.dataset.theme = tp.theme
+          document.documentElement.style.colorScheme = tp.theme
+        }
+        if (tp.tokens && typeof tp.tokens === 'object') {
+          for (const [k, v] of Object.entries(tp.tokens)) {
+            if (k.startsWith('--') && typeof v === 'string') document.documentElement.style.setProperty(k, v)
+          }
+        }
+      }
+
       function handleBridgeMessage(msg) {
         if (!msg || typeof msg !== 'object' || msg.channel !== 'aa-plugin-bridge/1') return
         if (!initialized || msg.token !== channelToken) return
+        if (msg.type === 'themeChanged' && msg.payload) {
+          applyTheme(msg.payload)
+          return
+        }
+        if (msg.type === 'contextChanged' && msg.payload) {
+          if (typeof msg.payload.resourceId === 'string' && msg.payload.resourceId.trim() && msg.payload.resourceId.trim() !== currentPaperId) {
+            void loadPaper(msg.payload.resourceId.trim(), 1, null)
+          }
+          return
+        }
         if (msg.type === 'response' && msg.id && pending.has(msg.id)) {
           const entry = pending.get(msg.id)
           pending.delete(msg.id)
@@ -204,6 +227,7 @@
           }
           postHost({ type: 'ready' })
           const p = msg.payload || {}
+          applyTheme(p)
           if (p.resourceId) void loadPaper(String(p.resourceId), 1, null)
           return
         }

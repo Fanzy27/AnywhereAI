@@ -186,7 +186,7 @@ html { touch-action: manipulation; }
 }
 :root[data-chrome="overlay"] .app-phone > .topstrip.desktop-phone-chrome { background: var(--bg); }
 .app-phone.has-desktop-chrome > .main { top: var(--strip-h, 38px); }
-.app-phone.has-desktop-chrome > .global-conn-bar { margin-top: var(--strip-h, 38px); }
+.app-phone.has-desktop-chrome > .global-conn-bar { top: calc(var(--strip-h, 38px) + var(--ph-bar, 44px)); margin-top: 0; }
 .app-phone > .phone-bar.is-scrolled { background: var(--ph-frost); -webkit-backdrop-filter: blur(12px) saturate(140%); backdrop-filter: blur(12px) saturate(140%); border-bottom-color: var(--ph-hair); }
 .phone-bar-side { display: flex; align-items: center; gap: 0; min-width: 0; height: var(--ph-bar); }
 .phone-bar-side.is-end { justify-content: flex-end; }

@@ -103,6 +103,17 @@ async function makeValidStage(arch = "x64", parentDir = null, { realElf = false 
   makePkg(nm, "@deepseek-ai/node-addon-system");
   makePkg(nm, "sharp");
   makePkg(nm, "@vscode/ripgrep");
+
+  for (const [pluginName, expectedId] of [
+    ["community-orca-git", "community.orca-git"],
+    ["community-literature", "community.literature"],
+  ]) {
+    const pDir = path.join(stage, "plugins", pluginName);
+    fs.mkdirSync(path.join(pDir, "web-dist"), { recursive: true });
+    fs.writeFileSync(path.join(pDir, "manifest.json"), JSON.stringify({ id: expectedId }));
+    fs.writeFileSync(path.join(pDir, "sidecar.mjs"), "export {};\n");
+    fs.writeFileSync(path.join(pDir, "web-dist", "index.html"), "<html></html>\n");
+  }
   return { base, stage, nm };
 }
 
@@ -272,4 +283,64 @@ test("build-server-bundle.mjs restores execute bits for embedded-postgres binari
   assert.ok(fs.existsSync(`${res.tarball}.sha256`));
   const shaLine = fs.readFileSync(`${res.tarball}.sha256`, "utf8").trim();
   assert.ok(shaLine.startsWith(`${res.sha256}  anywhereai-server-linux-x64.tar.gz`));
+
+  // Confirm both flagship featured community plugins are bundled inside the server tarball
+  const listing = execFileSync("tar", ["-tzf", res.tarball], { encoding: "utf8" });
+  for (const expected of [
+    "plugins/community-orca-git/manifest.json",
+    "plugins/community-orca-git/sidecar.mjs",
+    "plugins/community-orca-git/web-dist/worktree-diff.html",
+    "plugins/community-literature/manifest.json",
+    "plugins/community-literature/sidecar.mjs",
+    "plugins/community-literature/web-dist/paper-reader.html",
+  ]) {
+    assert.ok(listing.includes(expected), `server tarball missing ${expected}`);
+  }
+});
+
+test("verifyServerBundleIntegrity fails when bundled flagship featured plugins are missing, empty web-dist, or contain symlinks", async (t) => {
+  const { verifyServerBundleIntegrity } = await loadVerifier();
+  const { base, stage } = await makeValidStage("x64", null, { realElf: true });
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+  const manifestPath = path.join(stage, "plugins", "community-orca-git", "manifest.json");
+  const origManifest = fs.readFileSync(manifestPath, "utf8");
+  fs.rmSync(manifestPath);
+  assert.throws(
+    () => verifyServerBundleIntegrity(stage, "x64"),
+    /missing bundled featured plugin asset: plugins\/community-orca-git\/manifest\.json/,
+  );
+  fs.writeFileSync(manifestPath, origManifest);
+
+  const htmlPath = path.join(stage, "plugins", "community-literature", "web-dist", "index.html");
+  fs.rmSync(htmlPath);
+  assert.throws(
+    () => verifyServerBundleIntegrity(stage, "x64"),
+    /missing or empty bundled featured plugin web-dist HTML assets: plugins\/community-literature\/web-dist/,
+  );
+  fs.writeFileSync(htmlPath, "<html></html>\n");
+
+  const symPath = path.join(stage, "plugins", "community-literature", "evil-link");
+  fs.symlinkSync("manifest.json", symPath);
+  assert.throws(
+    () => verifyServerBundleIntegrity(stage, "x64"),
+    /forbidden symlink inside bundled featured plugin/,
+  );
+});
+
+test("ops/build-release.mjs stages both flagship community plugins", async (t) => {
+  const releaseScript = path.join(REPO_ROOT, "ops", "build-release.mjs");
+  const outRoot = execFileSync(process.execPath, [releaseScript], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
+  t.after(() => fs.rmSync(outRoot, { recursive: true, force: true }));
+
+  for (const rel of [
+    "plugins/community-orca-git/manifest.json",
+    "plugins/community-orca-git/sidecar.mjs",
+    "plugins/community-orca-git/web-dist/worktree-diff.html",
+    "plugins/community-literature/manifest.json",
+    "plugins/community-literature/sidecar.mjs",
+    "plugins/community-literature/web-dist/paper-reader.html",
+  ]) {
+    assert.equal(fs.existsSync(path.join(outRoot, rel)), true, `build-release missing ${rel}`);
+  }
 });

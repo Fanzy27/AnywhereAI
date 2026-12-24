@@ -10,7 +10,8 @@ import type { HubClient } from '../../lib/api/client'
 import type { DocSearchMode } from '../../lib/api/docBackend'
 import { cleanBotDutyText, collectProjectBotIds, findLatestAgentSession, isBot, isBuiltinWorkerBot, isProjectBotAgent } from '../chat/botUi'
 import { sessionTitle } from '../chat/sessionTitle'
-import { hasActiveTodayWidgets, isPluginEnabled } from '../../kernel/uiRegistry'
+import { getUiContributionsSnapshot, hasActiveTodayWidgets, isPluginEnabled, pluginNavParamOf } from '../../kernel/uiRegistry'
+import { resolvePluginText } from '../../lib/api/plugins'
 
 export type CommandGroup = 'nav' | 'action' | 'settings' | 'bot' | 'project' | 'session' | 'doc' | 'task' | 'todo' | 'event' | 'source'
 
@@ -667,6 +668,21 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
         title: t('cmd.goto', { page: label }),
         score: sc,
         exec: { kind: 'nav', page: def.page },
+      })
+    }
+    const uiSnap = getUiContributionsSnapshot()
+    for (const pnav of uiSnap.pluginNavItems) {
+      const label = resolvePluginText(pnav.label, input.lang) || pnav.id
+      const aliases = [pnav.pluginId, pnav.slug, pnav.id, resolvePluginText(pnav.label, input.lang === 'zh' ? 'en' : 'zh')]
+      const sc = scoreMatch(ql, [label, ...aliases])
+      if (ql && sc === 0) continue
+      navItems.push({
+        id: `nav:plugin:${pnav.pluginId}:${pnav.id}`,
+        group: 'nav',
+        title: t('cmd.goto', { page: label }),
+        subtitle: pnav.pluginId,
+        score: sc,
+        exec: { kind: 'nav', page: 'p', param: pluginNavParamOf(pnav) },
       })
     }
     navItems.sort((a, b) => b.score - a.score)

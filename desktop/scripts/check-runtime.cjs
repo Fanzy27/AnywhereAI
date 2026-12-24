@@ -24,6 +24,11 @@ const REQUIRED_RUNTIME_PACKAGES = Object.freeze([
   "node-pty",
 ]);
 
+const FEATURED_PLUGIN_DIRS = Object.freeze([
+  "community-orca-git",
+  "community-literature",
+]);
+
 function digestFile(filePath) {
   return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
 }
@@ -154,6 +159,65 @@ async function verifyDesktopRuntime(context, opts = {}) {
     ["agents/runtime", path.join(repoRoot, "agents", "runtime"), path.join(runtimeDir, "packages", "agents", "runtime")],
   ]) {
     assertDirTreeFresh(label, repoSub, rtSub);
+  }
+
+  // Guard flagship community showcase plugins shipped inside desktop/runtime/plugins/ so they stay visible in Marketplace Discover.
+  const findAnySymlinks = (dir, rootDir = dir, found = []) => {
+    if (!fs.existsSync(dir)) return found;
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isSymbolicLink()) {
+        found.push(path.relative(rootDir, full).replace(/\\/g, "/"));
+      } else if (ent.isDirectory()) {
+        findAnySymlinks(full, rootDir, found);
+      }
+    }
+    return found;
+  };
+  if (fs.existsSync(path.join(repoRoot, "plugins"))) {
+    const rtPluginsRoot = path.join(runtimeDir, "plugins");
+    const pluginSymlinks = findAnySymlinks(rtPluginsRoot);
+    if (pluginSymlinks.length > 0) {
+      throw new Error(
+        `Desktop runtime plugins/ contains forbidden symlink(s): ${pluginSymlinks.slice(0, 5).join(", ")}`,
+      );
+    }
+    for (const pluginName of FEATURED_PLUGIN_DIRS) {
+      const repoPluginDir = path.join(repoRoot, "plugins", pluginName);
+      const rtPluginDir = path.join(rtPluginsRoot, pluginName);
+      for (const fileName of ["manifest.json", "sidecar.mjs"]) {
+        const repoFile = path.join(repoPluginDir, fileName);
+        if (!fs.existsSync(repoFile)) {
+          throw new Error(`Repository is missing required flagship plugin asset: plugins/${pluginName}/${fileName}`);
+        }
+        const rtFile = path.join(rtPluginDir, fileName);
+        if (!fs.existsSync(rtFile) || !fs.lstatSync(rtFile).isFile()) {
+          throw new Error(
+            `Desktop runtime is missing plugins/${pluginName}/${fileName}. Run \`node desktop/scripts/runtime.mjs\` before packaging.`,
+          );
+        }
+        if (digestFile(repoFile) !== digestFile(rtFile)) {
+          throw new Error(
+            `Desktop runtime is stale (plugins/${pluginName}/${fileName}). Run \`node desktop/scripts/runtime.mjs\` before packaging.`,
+          );
+        }
+      }
+      const repoWebDist = path.join(repoPluginDir, "web-dist");
+      const rtWebDist = path.join(rtPluginDir, "web-dist");
+      if (!fs.existsSync(repoWebDist) || !fs.lstatSync(repoWebDist).isDirectory()) {
+        throw new Error(`Repository is missing required flagship plugin web-dist directory: plugins/${pluginName}/web-dist`);
+      }
+      assertDirTreeFresh(`plugins/${pluginName}/web-dist`, repoWebDist, rtWebDist);
+      const repoWebFiles = collectRuntimeFiles(repoWebDist);
+      const rtWebFiles = collectRuntimeFiles(rtWebDist);
+      for (const rel of rtWebFiles.keys()) {
+        if (!repoWebFiles.has(rel)) {
+          throw new Error(
+            `Desktop runtime has stale extra file plugins/${pluginName}/web-dist/${rel}. Run \`node desktop/scripts/runtime.mjs\` before packaging.`,
+          );
+        }
+      }
+    }
   }
 
   // Reject dangling symlinks inside desktop/runtime/node_modules (breaks macOS codesign / module loading).

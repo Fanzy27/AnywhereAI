@@ -40,7 +40,7 @@
       "version": "1.0.0",
       "pluginApiVersion": "1.0",
       "engines": {
-        "anywhereai": ">=0.2.0",
+        "anywhereai": ">=0.2.0-0",
         "protocolFeatures": ["plugins.v1", "bot.templates.v1", "device.verbs.git.v1"]
       },
       "assetUrl": "https://github.com/Fanzy27/anywhereai-plugin-orca-git/releases/download/v1.0.0/orcagit-1.0.0.aaplug",

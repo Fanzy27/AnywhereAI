@@ -30,7 +30,7 @@ test('scaffoldPlugin generates valid v1.0 plugins for all 4 template kinds', () 
       }
       const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')) as PluginManifest
       assert.equal(manifest.pluginApiVersion, '1.0')
-      assert.equal(manifest.engines?.anywhereai, '>=0.2.0')
+      assert.equal(manifest.engines?.anywhereai, '>=0.2.0-0')
       assert.equal(manifest.distribution?.builtin, false)
       const val = validatePluginManifest(manifest, { trustTier: 'community_local' })
       assert.equal(val.ok, true)

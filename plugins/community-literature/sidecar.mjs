@@ -9,53 +9,136 @@ import { createInterface } from 'node:readline'
 
 const PLUGIN_ID = 'community.literature'
 const PLUGIN_VERSION = '2.0.0'
+const HOST_BRIDGE = process.env['AA_PLUGIN_HOST_BRIDGE'] === '1'
 
-const papers = new Map([
-  [
-    'chord-2025',
-    {
-      id: 'chord-2025',
-      title: 'On-Policy RL Meets Off-Policy Experts: Harmonizing Supervised Fine-Tuning and Reinforcement Learning via Dynamic Weighting',
-      authors: 'Wenhao Zhang, Yuexiang Xie, Yuchang Sun, Yanxi Chen, Guoyin Wang, Yaliang Li, Bolin Ding, Jingren Zhou',
-      year: '2025',
-      venue: 'arXiv 2025',
-      arxiv: '2508.11408',
-      folder: 'RL & Post-Training',
-      pageCount: 4,
-      blobId: null,
-      abstract: 'We propose CHORD (Controlling Harmonization of Off-policy and On-policy RL via Dynamic Weighting), unifying off-policy SFT and on-policy RL via holistic step-level weighting (CHORD-μ) and granular token-level weighting (CHORD-φ = p_t(1 - p_t)).',
-      pages: {
-        1: 'Post-training of Large Language Models typically relies on Supervised Fine-Tuning (SFT) over off-policy expert demonstrations and on-policy RL such as PPO or GRPO.',
-        2: 'Rather than executing SFT and RL as disjoint sequential phases, CHORD embeds off-policy SFT directly inside the on-policy RL loop via a dynamic coefficient μ: L_CHORD = (1 - μ) L_RL + μ L_SFT.',
-        3: 'At the token level, CHORD-φ modulates each off-policy expert token gradient by φ(y_t*, π_θ) = p_t · (1 - p_t), concentrating learning capacity on uncertain decision boundaries.',
-        4: 'Across mathematical reasoning and complex alignment benchmarks, CHORD consistently outperforms sequential SFT -> RL pipelines and static multi-task mixing.',
-      },
+const SEED_PAPERS = [
+  {
+    id: 'chord-2025',
+    title: 'On-Policy RL Meets Off-Policy Experts: Harmonizing Supervised Fine-Tuning and Reinforcement Learning via Dynamic Weighting',
+    authors: 'Wenhao Zhang, Yuexiang Xie, Yuchang Sun, Yanxi Chen, Guoyin Wang, Yaliang Li, Bolin Ding, Jingren Zhou',
+    year: '2025',
+    venue: 'arXiv 2025',
+    arxiv: '2508.11408',
+    folder: 'RL & Post-Training',
+    pageCount: 4,
+    blobId: null,
+    abstract: 'We propose CHORD (Controlling Harmonization of Off-policy and On-policy RL via Dynamic Weighting), unifying off-policy SFT and on-policy RL via holistic step-level weighting (CHORD-μ) and granular token-level weighting (CHORD-φ = p_t(1 - p_t)).',
+    pages: {
+      1: 'Post-training of Large Language Models typically relies on Supervised Fine-Tuning (SFT) over off-policy expert demonstrations and on-policy RL such as PPO or GRPO.',
+      2: 'Rather than executing SFT and RL as disjoint sequential phases, CHORD embeds off-policy SFT directly inside the on-policy RL loop via a dynamic coefficient μ: L_CHORD = (1 - μ) L_RL + μ L_SFT.',
+      3: 'At the token level, CHORD-φ modulates each off-policy expert token gradient by φ(y_t*, π_θ) = p_t · (1 - p_t), concentrating learning capacity on uncertain decision boundaries.',
+      4: 'Across mathematical reasoning and complex alignment benchmarks, CHORD consistently outperforms sequential SFT -> RL pipelines and static multi-task mixing.',
     },
-  ],
-  [
-    'attention-is-all-you-need',
-    {
-      id: 'attention-is-all-you-need',
-      title: 'Attention Is All You Need',
-      authors: 'Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit et al.',
-      year: '2017',
-      venue: 'NeurIPS 2017',
-      arxiv: '1706.03762',
-      folder: 'Attention',
-      pageCount: 15,
-      blobId: null,
-      abstract: 'We propose a new simple network architecture, the Transformer, based solely on attention mechanisms, dispensing with recurrence and convolutions entirely.',
-      pages: {
-        1: 'The dominant sequence transduction models are based on complex recurrent or convolutional neural networks.',
-        3: 'Scaled Dot-Product Attention computes dot products of the query with all keys, divides each by sqrt(d_k), and applies a softmax function.',
-      },
+  },
+  {
+    id: 'attention-is-all-you-need',
+    title: 'Attention Is All You Need',
+    authors: 'Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit et al.',
+    year: '2017',
+    venue: 'NeurIPS 2017',
+    arxiv: '1706.03762',
+    folder: 'Attention',
+    pageCount: 15,
+    blobId: null,
+    abstract: 'We propose a new simple network architecture, the Transformer, based solely on attention mechanisms, dispensing with recurrence and convolutions entirely.',
+    pages: {
+      1: 'The dominant sequence transduction models are based on complex recurrent or convolutional neural networks.',
+      3: 'Scaled Dot-Product Attention computes dot products of the query with all keys, divides each by sqrt(d_k), and applies a softmax function.',
     },
-  ],
-])
+  },
+]
+
+const papers = new Map(SEED_PAPERS.map((p) => [p.id, { ...p }]))
 const annotations = []
+
+let hostSeq = 0
+let hydratedFromHost = false
+const pendingHostRpc = new Map()
 
 function writeJson(obj) {
   process.stdout.write(JSON.stringify(obj) + '\n')
+}
+
+function callHost(method, params = {}, timeoutMs = 20000) {
+  if (!HOST_BRIDGE) {
+    return Promise.reject(new Error(`Host RPC bridge inactive (${method})`))
+  }
+  const id = `host_${++hostSeq}`
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pendingHostRpc.delete(id)
+      reject(new Error(`Host RPC "${method}" timed out`))
+    }, timeoutMs)
+    if (typeof timer.unref === 'function') timer.unref()
+    pendingHostRpc.set(id, { resolve, reject, timer })
+    writeJson({ jsonrpc: '2.0', id, method, params })
+  })
+}
+
+async function ensureHydratedFromHost() {
+  if (!HOST_BRIDGE || hydratedFromHost) return
+  hydratedFromHost = true
+  try {
+    const [paperRes, annRes] = await Promise.all([
+      callHost('host.storage.collections.query', { collection: 'papers', limit: 500 }),
+      callHost('host.storage.collections.query', { collection: 'annotations', limit: 500 }),
+    ])
+    const storedPapers = Array.isArray(paperRes?.items) ? paperRes.items : []
+    if (storedPapers.length > 0) {
+      papers.clear()
+      for (const item of storedPapers) {
+        if (item?.doc && typeof item.doc.id === 'string') {
+          papers.set(item.doc.id, item.doc)
+        }
+      }
+    } else {
+      // First-time seed into durable Core storage
+      for (const p of SEED_PAPERS) {
+        await callHost('host.storage.collections.put', { collection: 'papers', docId: p.id, doc: p, sensitivity: 'public' }).catch(() => {})
+      }
+    }
+    const storedAnns = Array.isArray(annRes?.items) ? annRes.items : []
+    annotations.length = 0
+    for (const item of storedAnns) {
+      if (item?.doc && typeof item.doc.id === 'string') annotations.push(item.doc)
+    }
+    annotations.sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0))
+  } catch {
+    // Keep in-memory state if Host RPC storage unavailable
+  }
+}
+
+async function persistPaper(paper) {
+  papers.set(paper.id, paper)
+  if (!HOST_BRIDGE) return
+  await callHost('host.storage.collections.put', { collection: 'papers', docId: paper.id, doc: paper, sensitivity: 'public' }).catch(() => {})
+}
+
+async function deletePersistedPaper(paperId) {
+  papers.delete(paperId)
+  if (HOST_BRIDGE) {
+    await callHost('host.storage.collections.delete', { collection: 'papers', docId: paperId }).catch(() => {})
+  }
+  for (let i = annotations.length - 1; i >= 0; i--) {
+    if (annotations[i].paperId === paperId) {
+      const removed = annotations.splice(i, 1)[0]
+      if (HOST_BRIDGE && removed?.id) {
+        await callHost('host.storage.collections.delete', { collection: 'annotations', docId: removed.id }).catch(() => {})
+      }
+    }
+  }
+}
+
+async function persistAnnotation(ann) {
+  annotations.push(ann)
+  if (annotations.length > 500) annotations.splice(0, annotations.length - 500)
+  if (!HOST_BRIDGE) return
+  await callHost('host.storage.collections.put', { collection: 'annotations', docId: ann.id, doc: ann, sensitivity: 'public' }).catch(() => {})
+}
+
+async function deletePersistedAnnotation(annId) {
+  if (!HOST_BRIDGE) return
+  await callHost('host.storage.collections.delete', { collection: 'annotations', docId: annId }).catch(() => {})
 }
 
 function decodeSegment(raw) {
@@ -309,8 +392,11 @@ async function resolveExternalIdentifier(rawInput) {
   }
 }
 
-function handleToolsCall(params) {
-  const ctx = (params?._verifiedContext && typeof params._verifiedContext === 'object') ? params._verifiedContext : {}
+async function handleToolsCall(params) {
+  await ensureHydratedFromHost()
+  const ctx = (params?._verifiedContext && typeof params._verifiedContext === 'object')
+    ? params._verifiedContext
+    : (params?._meta && typeof params._meta === 'object' ? params._meta : {})
   if (ctx.sessionPrivacy === 'sensitive') {
     return { ok: false, code: 'E_FORBIDDEN', message: 'community.literature is blocked in sensitive sessions' }
   }
@@ -384,8 +470,7 @@ function handleToolsCall(params) {
         ...(rect ? { rect } : {}),
         createdAt: Date.now(),
       }
-      annotations.push(ann)
-      if (annotations.length > 500) annotations.splice(0, annotations.length - 500)
+      await persistAnnotation(ann)
       return { ok: true, annotation: ann }
     }
     case 'extract_citation': {
@@ -442,7 +527,10 @@ function handleToolsCall(params) {
 }
 
 async function handleHttp(params) {
-  const ctx = (params?._verifiedContext && typeof params._verifiedContext === 'object') ? params._verifiedContext : {}
+  await ensureHydratedFromHost()
+  const ctx = (params?._verifiedContext && typeof params._verifiedContext === 'object')
+    ? params._verifiedContext
+    : (params?._meta && typeof params._meta === 'object' ? params._meta : {})
   if (ctx.sessionPrivacy === 'sensitive') {
     return { ok: false, code: 'E_FORBIDDEN', message: 'community.literature is blocked in sensitive sessions' }
   }
@@ -479,7 +567,7 @@ async function handleHttp(params) {
       abstract: typeof body.abstract === 'string' ? body.abstract.slice(0, 8000) : '',
       pages: (body.pages && typeof body.pages === 'object' && !Array.isArray(body.pages)) ? body.pages : {},
     }
-    papers.set(id, rec)
+    await persistPaper(rec)
     return { ok: true, paper: rec }
   }
   const mPaper = /^papers\/([^/]+)$/.exec(path)
@@ -498,13 +586,11 @@ async function handleHttp(params) {
       if (typeof body.folder === 'string' && body.folder.trim()) paper.folder = body.folder.trim().slice(0, 120)
       if (typeof body.title === 'string' && body.title.trim()) paper.title = body.title.trim().slice(0, 500)
       if (typeof body.abstract === 'string') paper.abstract = body.abstract.slice(0, 8000)
+      await persistPaper(paper)
       return { ok: true, paper }
     }
     if (method === 'DELETE') {
-      papers.delete(paperId)
-      for (let i = annotations.length - 1; i >= 0; i--) {
-        if (annotations[i].paperId === paperId) annotations.splice(i, 1)
-      }
+      await deletePersistedPaper(paperId)
       return { ok: true, deleted: paperId }
     }
   }
@@ -522,6 +608,7 @@ async function handleHttp(params) {
     const idx = annotations.findIndex((a) => a.paperId === paperId && a.id === annId)
     if (idx < 0) return { ok: false, code: 'E_NOT_FOUND', message: 'annotation not found' }
     annotations.splice(idx, 1)
+    await deletePersistedAnnotation(annId)
     return { ok: true, deleted: annId }
   }
   const mPreview = /^papers\/([^/]+)\/preview$/.exec(path)
@@ -535,7 +622,8 @@ async function handleHttp(params) {
   return { ok: false, code: 'E_NOT_FOUND', message: `unhandled route ${method} /${path}` }
 }
 
-function handleMigrationExport() {
+async function handleMigrationExport() {
+  await ensureHydratedFromHost()
   const list = [...papers.values()].map((p) => ({ ...p }))
   return {
     payload: {
@@ -549,7 +637,8 @@ function handleMigrationExport() {
   }
 }
 
-function handleMigrationImport(params) {
+async function handleMigrationImport(params) {
+  await ensureHydratedFromHost()
   const mode = params?.mode === 'replace' ? 'replace' : 'merge'
   const dryRun = params?.dryRun === true
   const payload = (params?.payload && typeof params.payload === 'object' && !Array.isArray(params.payload)) ? params.payload : {}
@@ -561,14 +650,16 @@ function handleMigrationImport(params) {
     : []
   if (!dryRun) {
     if (mode === 'replace') {
+      for (const oldId of [...papers.keys()]) await deletePersistedPaper(oldId)
+      for (const oldAnn of [...annotations]) await deletePersistedAnnotation(oldAnn.id)
       papers.clear()
       annotations.length = 0
     }
-    for (const p of inPapers) papers.set(p.id, { ...p })
+    for (const p of inPapers) await persistPaper({ ...p })
     const annById = new Map(annotations.map((a) => [a.id, a]))
     for (const a of inAnns) annById.set(a.id, { ...a })
     annotations.length = 0
-    for (const a of [...annById.values()].slice(-500)) annotations.push(a)
+    for (const a of [...annById.values()].slice(-500)) await persistAnnotation(a)
   }
   return {
     imported: {
@@ -578,7 +669,8 @@ function handleMigrationImport(params) {
   }
 }
 
-function handleMigrationFullResync() {
+async function handleMigrationFullResync() {
+  await ensureHydratedFromHost()
   return {
     ok: true,
     resynced: {
@@ -589,25 +681,51 @@ function handleMigrationFullResync() {
 }
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
+rl.on('close', () => {
+  for (const [key, entry] of pendingHostRpc.entries()) {
+    clearTimeout(entry.timer)
+    entry.reject(new Error('stdin closed'))
+    pendingHostRpc.delete(key)
+  }
+})
 rl.on('line', (raw) => {
   const line = raw.trim()
   if (!line) return
   let msg
   try { msg = JSON.parse(line) } catch { return }
+  if (typeof msg?.method !== 'string' && msg?.id !== undefined && msg?.id !== null) {
+    const key = String(msg.id)
+    const waiter = pendingHostRpc.get(key)
+    if (waiter) {
+      pendingHostRpc.delete(key)
+      clearTimeout(waiter.timer)
+      if (msg.error) waiter.reject(new Error(msg.error.message || 'Host RPC error'))
+      else waiter.resolve(msg.result)
+    }
+    return
+  }
   const id = msg?.id
-  if (id === undefined || id === null) return
   const method = String(msg?.method ?? '')
+  if (method === 'lifecycle.capabilitiesUpdated') {
+    if (id !== undefined && id !== null) writeJson({ jsonrpc: '2.0', id, result: { ok: true } })
+    return
+  }
+  if (id === undefined || id === null) return
   Promise.resolve()
     .then(async () => {
       switch (method) {
         case 'initialize':
           return {
             protocolVersion: '2025-11-25',
-            capabilities: { tools: { listChanged: false } },
+            capabilities: { tools: { listChanged: false }, hostBridge: HOST_BRIDGE },
             serverInfo: { name: PLUGIN_ID, version: PLUGIN_VERSION },
           }
         case 'ping':
           return { ok: true, pluginId: PLUGIN_ID, version: PLUGIN_VERSION }
+        case 'lifecycle.enable':
+        case 'lifecycle.disable':
+        case 'lifecycle.configUpdated':
+          return { ok: true }
         case 'tools/list':
           return {
             tools: [
@@ -619,15 +737,15 @@ rl.on('line', (raw) => {
             ],
           }
         case 'tools/call':
-          return handleToolsCall(msg.params)
+          return await handleToolsCall(msg.params)
         case 'http.handle':
           return await handleHttp(msg.params)
         case 'migration.export':
-          return handleMigrationExport()
+          return await handleMigrationExport()
         case 'migration.import':
-          return handleMigrationImport(msg.params)
+          return await handleMigrationImport(msg.params)
         case 'migration.fullResync':
-          return handleMigrationFullResync()
+          return await handleMigrationFullResync()
         default:
           throw Object.assign(new Error(`Method not found: ${method}`), { rpcCode: -32601 })
       }

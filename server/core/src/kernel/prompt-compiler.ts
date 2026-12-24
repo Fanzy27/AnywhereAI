@@ -115,6 +115,8 @@ export interface CompilePromptInput {
     trustTier: PluginTrustTier
     contribution: PluginPromptContribution
   }> | undefined
+  /** Pre-resolved dynamic prompt texts for `builderMethod` prompts keyed by `${pluginId}:${promptId}`. */
+  dynamicPromptTexts?: ReadonlyMap<string, string> | undefined
   plugins?: PluginManager | undefined
 }
 
@@ -353,9 +355,14 @@ export function compilePrompt(input: CompilePromptInput): CompiledPromptResult {
       sessionPrivacy: privacy,
     })
     if (!matched) continue
-    if (!item.contribution.template) continue
+    const dynText = input.dynamicPromptTexts?.get(`${item.pluginId}:${item.contribution.id}`)
+    const rawTemplate = dynText !== undefined && dynText.trim()
+      ? dynText
+      : item.contribution.template
+        ? resolveLocalizedText(item.contribution.template, lang)
+        : ''
+    if (!rawTemplate) continue
 
-    const rawTemplate = resolveLocalizedText(item.contribution.template, lang)
     const expanded = expandToolTemplates(rawTemplate, {
       ownerSlug: item.slug,
       epoch: input.epoch,
@@ -523,4 +530,84 @@ export function compilePrompt(input: CompilePromptInput): CompiledPromptResult {
     perPluginTokens,
     skippedPrivacyPluginIds: [...skippedPrivacySet],
   }
+}
+
+/**
+ * Async wrapper around `compilePrompt` that also resolves dynamic `builderMethod` prompts
+ * from enabled sidecar plugins (with strict privacy gating and a fail-open per-builder timeout).
+ */
+export async function compilePromptAsync(
+  input: CompilePromptInput & { sessionId?: string | undefined; builderTimeoutMs?: number | undefined },
+): Promise<CompiledPromptResult> {
+  const plugins = input.plugins
+  const sidecars = plugins?.sidecars
+  if (!plugins || !sidecars) {
+    return compilePrompt(input)
+  }
+
+  const lang = input.lang ?? 'zh'
+  const privacy = input.sessionPrivacy ?? 'normal'
+  const scopes = new Set<PluginInjectionScope>(
+    input.scopes && input.scopes.length > 0 ? input.scopes : ['steward_bots', 'workspace_sessions', 'all_user_sessions'],
+  )
+  const workspaceHints = input.workspaceHints ? new Set(input.workspaceHints) : undefined
+  const timeoutMs = Math.max(200, Math.min(input.builderTimeoutMs ?? 2_000, 10_000))
+  const allContribs = [
+    ...plugins.listActivePromptContributions(),
+    ...(input.extraContributions ?? []),
+  ]
+  const dynamicEntries = allContribs.filter((item) => {
+    if (!item.contribution.builderMethod) return false
+    if (privacy === 'sensitive' && item.trustTier !== 'official') return false
+    if (input.sessionOverrides?.get(item.pluginId) === false) return false
+    const matched = input.sessionOverrides?.get(item.pluginId) === true || promptMatchesTarget(item.contribution, {
+      scopes,
+      botTemplateId: input.botTemplateId,
+      workspaceHints,
+      hasCapability: (cap) => plugins.capabilities.has(cap),
+      sessionPrivacy: privacy,
+    })
+    return matched
+  })
+
+  if (dynamicEntries.length === 0) {
+    return compilePrompt(input)
+  }
+
+  const dynamicPromptTexts = new Map<string, string>(input.dynamicPromptTexts ? [...input.dynamicPromptTexts.entries()] : [])
+  await Promise.all(
+    dynamicEntries.map(async (item) => {
+      const builderMethod = item.contribution.builderMethod!
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        const res = await Promise.race([
+          sidecars.callMethod(item.pluginId, 'prompt.build', {
+            promptId: item.contribution.id,
+            method: builderMethod,
+            lang,
+            ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+            ...(input.botTemplateId !== undefined ? { botTemplateId: input.botTemplateId } : {}),
+          }),
+          new Promise<null>((resolve) => {
+            timer = setTimeout(() => resolve(null), timeoutMs)
+            timer.unref?.()
+          }),
+        ])
+        const text = typeof res === 'string'
+          ? res
+          : (res && typeof res === 'object' && typeof (res as { text?: unknown }).text === 'string'
+              ? (res as { text: string }).text
+              : '')
+        if (text.trim()) {
+          dynamicPromptTexts.set(`${item.pluginId}:${item.contribution.id}`, text.trim())
+        }
+      } catch {
+        /* fail-open: fallback to static template if defined, or skip */
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+      }
+    }),
+  )
+
+  return compilePrompt({ ...input, dynamicPromptTexts })
 }

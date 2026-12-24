@@ -37,7 +37,9 @@ const RESUME_MS = 35_000
 const NET_SWITCH_STALE_MS = 12_000
 const NET_UNKNOWN_STALE_MS = 25_000
 const MAX_BACKOFF_MS = 6_000
-const BROWSER_OFFLINE_RETRY_MS = 15_000
+const BROWSER_OFFLINE_RETRY_MS = 8_000
+const RESUME_INFLIGHT_COALESCE_MS = 500
+const NET_INFLIGHT_COALESCE_MS = 500
 function parseChange(value: unknown): LibraryChange {
   if (!value || typeof value !== 'object') throw Error('E_DOCUMENT_EVENT')
   const c = value as LibraryChange
@@ -74,6 +76,14 @@ export class DocumentStream {
   private lastConnType: string | undefined
   private readonly sleepClock: SleepClock
   private readonly onOnline = (): void => { this.kick(true) }
+  private readonly onOffline = (): void => {
+    const isElectronDesktop = typeof window !== 'undefined' && Boolean((window as unknown as { aaNative?: unknown }).aaNative)
+    if (isElectronDesktop && this.live) {
+      this.probeNow('network_switch', 2_000, true)
+      return
+    }
+    this.markNetworkOffline()
+  }
   private readonly onVisible = (): void => {
     if (typeof document === 'undefined') return
     if (document.visibilityState === 'hidden') this.sleepClock.markBackground()
@@ -81,9 +91,11 @@ export class DocumentStream {
   }
   private resumeFromForeground(fromSystemWake: boolean): void {
     if (this.stopped) return
-    const sleepGapMs = Math.max(this.sleepClock.consumeForegroundSleepGapMs(), this.sleepClock.sampleWallJumpMs())
+    const wallJumpMs = this.sleepClock.sampleWallJumpMs()
+    const fgGapMs = this.sleepClock.consumeForegroundSleepGapMs()
+    const sleepGapMs = Math.max(wallJumpMs, fgGapMs)
     const wokeFromSleep = fromSystemWake || sleepGapMs >= SLEEP_GAP_THRESHOLD_MS
-    const inFlight = !wokeFromSleep && !this.live && !this.timer && Date.now() - this.connectStartedAt < 4_000
+    const inFlight = !wokeFromSleep && !this.live && !this.timer && Date.now() - this.connectStartedAt < RESUME_INFLIGHT_COALESCE_MS
     if (inFlight) return
     if (!this.live) { this.kick(true); return }
     const quietMs = Date.now() - this.lastActivityAt
@@ -93,24 +105,25 @@ export class DocumentStream {
     }
   }
   private handleNetworkTransition(explicitType?: string): void {
-    if (this.stopped) return
     const conn = typeof navigator !== 'undefined'
       ? (navigator as Navigator & { connection?: { type?: string } }).connection
       : undefined
     const nextType = explicitType ?? (typeof conn?.type === 'string' && conn.type ? conn.type : undefined)
     const prevType = this.lastConnType
     if (nextType) this.lastConnType = nextType
+    if (this.stopped) return
+    const interfaceChanged = Boolean(nextType && prevType && nextType !== prevType)
     if (!this.live) {
-      const inFlight = !this.timer && Date.now() - this.connectStartedAt < 2_000
+      const inFlight = !interfaceChanged && !this.timer && Date.now() - this.connectStartedAt < NET_INFLIGHT_COALESCE_MS
       if (!inFlight) this.kick(true)
       return
     }
     const quietMs = Date.now() - this.lastActivityAt
     if (nextType && prevType && nextType === prevType) return
-    if (nextType && prevType && nextType !== prevType) {
+    if (interfaceChanged) {
       if (quietMs > NET_SWITCH_STALE_MS) {
         this.kick(true)
-      } else if (quietMs >= 2_000) {
+      } else {
         this.probeNow('network_switch', Math.min(this.o.decisiveProbeTimeoutMs ?? DECISIVE_PROBE_TIMEOUT_MS, NETWORK_SWITCH_PROBE_TIMEOUT_MS), true)
       }
       return
@@ -135,7 +148,10 @@ export class DocumentStream {
     this.sleepClock.reset()
     const conn = typeof navigator !== 'undefined' ? (navigator as Navigator & { connection?: EventTarget & { type?: string } }).connection : undefined
     if (typeof conn?.type === 'string' && conn.type) this.lastConnType = conn.type
-    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('online', this.onOnline)
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('online', this.onOnline)
+      window.addEventListener('offline', this.onOffline)
+    }
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.onVisible)
     this.offAppState = onNativeAppState((active) => {
       if (active) this.resumeFromForeground(false)
@@ -144,6 +160,7 @@ export class DocumentStream {
     this.offSystemResume = onSystemResume(() => { this.resumeFromForeground(true) })
     this.offNativeNet = onNativeNetworkChange((status) => {
       if (status.connected) this.handleNetworkTransition(status.connectionType)
+      else this.markNetworkOffline()
     })
     if (conn && typeof conn.addEventListener === 'function') conn.addEventListener('change', this.onNetChange)
     void this.connect()
@@ -196,6 +213,7 @@ export class DocumentStream {
       const fresh = this.lastActivityAt >= this.activeProbeStartedAt
       this.clearProbe()
       if (!fresh) this.kick(true)
+      else if (!this.watchdog) this.armWatchdog(gen)
     }, boundedTimeout)
     ;(this.probeTimer as unknown as { unref?: () => void }).unref?.()
     void this.o.client.post<{ delivered?: boolean }>('/api/v1/docs/stream/probe', { streamId, nonce }, { timeoutMs: boundedTimeout, signal: ctl.signal }).then(
@@ -219,6 +237,8 @@ export class DocumentStream {
             const quietMs = Date.now() - this.lastActivityAt
             if (quietMs >= FALLBACK_POST_WAKE_DEADLINE_MS) this.kick(true)
             else this.tightenWatchdog(gen, FALLBACK_POST_WAKE_DEADLINE_MS - quietMs)
+          } else if (!this.watchdog) {
+            this.armWatchdog(gen)
           }
           return
         }
@@ -226,14 +246,31 @@ export class DocumentStream {
         this.clearProbe()
         if (!fresh && reason !== 'idle_silence') this.kick(true)
         else if (!fresh) this.reconnect(true)
+        else if (!this.watchdog) this.armWatchdog(gen)
       },
     )
+  }
+  markNetworkOffline(): void {
+    if (this.stopped) return
+    this.generation++
+    this.live = false
+    this.streamId = undefined
+    this.clearWatchdog()
+    this.clearProbe()
+    this.abortConnect()
+    if (this.timer) { clearTimeout(this.timer); this.timer = undefined }
+    this.source?.close()
+    this.source = undefined
+    this.o.onError?.()
+    this.timer = setTimeout(() => { this.timer = undefined; if (!this.stopped) void this.connect() }, BROWSER_OFFLINE_RETRY_MS)
+    ;(this.timer as unknown as { unref?: () => void }).unref?.()
   }
   kick(force = false): void {
     if (this.stopped) return
     const fresh = this.live && Date.now() - this.lastActivityAt < RESUME_MS
     if (!force && fresh) return
     this.attempt = 0
+    this.probeUnsupported = false
     if (this.timer) { clearTimeout(this.timer); this.timer = undefined }
     this.clearWatchdog()
     this.clearProbe()
@@ -270,10 +307,18 @@ export class DocumentStream {
     const canProbe = Boolean(this.streamId) && !this.probeUnsupported && idleProbeMs > 0 && idleProbeMs < ms
     const elapsed = Date.now() - this.lastActivityAt
     const nextThreshold = canProbe && elapsed < idleProbeMs ? idleProbeMs : ms
-    const delay = Math.max(50, nextThreshold - elapsed)
+    let delay = Math.max(50, nextThreshold - elapsed)
+    if (this.probeTimer && this.activeProbeStartedAt > 0) {
+      delay = Math.max(delay, (this.activeProbeStartedAt + (this.o.decisiveProbeTimeoutMs ?? DECISIVE_PROBE_TIMEOUT_MS) + 250) - Date.now())
+    }
     this.watchdog = setTimeout(() => {
       this.watchdog = undefined
       if (this.stopped || gen !== this.generation) return
+      if (this.sleepClock.sampleWallJumpMs() >= SLEEP_GAP_THRESHOLD_MS) {
+        this.probeNow('resume', this.o.decisiveProbeTimeoutMs ?? DECISIVE_PROBE_TIMEOUT_MS, true)
+        if (!this.probeTimer && !this.watchdog) this.armWatchdog(gen)
+        return
+      }
       const silentMs = Date.now() - this.lastActivityAt
       if (silentMs >= ms) {
         this.reconnect(true)
@@ -282,7 +327,7 @@ export class DocumentStream {
       if (canProbe && silentMs >= idleProbeMs) {
         this.probeNow('idle_silence', this.o.decisiveProbeTimeoutMs ?? DECISIVE_PROBE_TIMEOUT_MS, false)
       }
-      this.armWatchdog(gen)
+      if (!this.probeTimer && !this.watchdog) this.armWatchdog(gen)
     }, delay)
     ;(this.watchdog as unknown as { unref?: () => void }).unref?.()
   }
@@ -315,7 +360,7 @@ export class DocumentStream {
     const ctl = new AbortController()
     this.connectCtl = ctl
     try {
-      const ticket = await this.o.client.post<{ ticket: string }>('/api/v1/docs/sync-ticket', {}, { signal: ctl.signal })
+      const ticket = await this.o.client.post<{ ticket: string }>('/api/v1/docs/sync-ticket', {}, { signal: ctl.signal, timeoutMs: this.o.connectTimeoutMs ?? 12_000 })
       if (this.stopped || gen !== this.generation) return
       const url = this.o.client.urlOf('/api/v1/docs/stream', { ticket: ticket.ticket, after: this.cursor })
       const source = this.o.source
@@ -436,7 +481,10 @@ export class DocumentStream {
     this.offAppState?.(); this.offAppState = undefined
     this.offSystemResume?.(); this.offSystemResume = undefined
     this.offNativeNet?.(); this.offNativeNet = undefined
-    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') window.removeEventListener('online', this.onOnline)
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('online', this.onOnline)
+      window.removeEventListener('offline', this.onOffline)
+    }
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', this.onVisible)
     const conn = typeof navigator !== 'undefined' ? (navigator as Navigator & { connection?: EventTarget }).connection : undefined
     if (conn && typeof conn.removeEventListener === 'function') conn.removeEventListener('change', this.onNetChange)

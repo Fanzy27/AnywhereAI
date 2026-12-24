@@ -14,6 +14,7 @@
 import { botDirSegment } from '@anywhereai/protocol'
 import type { BotRegistryRecord, BotSwitchHandoffMode, SessionEvent } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
+import { queryActivePluginsMap } from '../kernel/plugins/manager.ts'
 import { commit, type DocDeps } from '../docs/commit.ts'
 import type { Hub } from '../hub/hub.ts'
 import type { SessionRow } from '../store/rows.ts'
@@ -672,13 +673,9 @@ export async function buildPostRebindHandoffSnapshot(
     if (legacyReboundAt <= 0) return undefined
   }
 
-  const pluginRows = (await db.query<{ plugin_id: string; enabled: boolean; data_state: string }>(
-    `SELECT plugin_id, enabled, data_state FROM installed_plugins WHERE plugin_id IN ('anywhere.inbox', 'anywhere.docs')`,
-  ).catch(() => ({ rows: [] as Array<{ plugin_id: string; enabled: boolean; data_state: string }> }))).rows
-  const inboxRow = pluginRows.find((r) => r.plugin_id === 'anywhere.inbox')
-  const docsRow = pluginRows.find((r) => r.plugin_id === 'anywhere.docs')
-  const inboxActive = !inboxRow || (inboxRow.enabled === true && inboxRow.data_state === 'active')
-  const docsActive = !docsRow || (docsRow.enabled === true && docsRow.data_state === 'active')
+  const pluginFlags = await queryActivePluginsMap(db, ['anywhere.inbox', 'anywhere.docs'])
+  const inboxActive = pluginFlags.get('anywhere.inbox') ?? true
+  const docsActive = pluginFlags.get('anywhere.docs') ?? true
 
   const [turns, accRes, taskRes] = await Promise.all([
     extractRecentConversationTurns(db, sessionId, { maxDigests: 6, maxTailEvents: 200, maxCombined: 6 }),

@@ -7,10 +7,16 @@
  *    compressed archive <= 50 MiB, decompression ratio <= 100:1 on > 1 MiB payloads.
  *  - UTF-8 byte-length USTAR/PAX headers (`PaxHeaders/entry-<idx>`), canonical `realpathSync`
  *    self-exclusion (prevents macOS `/tmp` -> `/private/tmp` self-packing), deterministic mtime=0.
+ *  - Self-contained runtime dependency vendoring: automatically inspects compiled `.js`/`.mjs`/`.cjs`
+ *    files for bare npm imports and vendors minimal runtime files (regular JS/JSON only; zero symlinks,
+ *    zero `.map`/`.d.ts`/`src/`/`test/`) under `node_modules/<pkg>/` so extracted `.aaplug` sidecars
+ *    run out-of-the-box in isolated Core directories without `NODE_PATH` or network access.
  */
 import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { isBuiltin } from 'node:module'
 import { dirname, join, posix, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { gzipSync } from 'node:zlib'
 import { ProtocolError } from '@anywhereai/protocol'
 
@@ -22,6 +28,27 @@ export const MAX_PACK_DECOMPRESSION_RATIO = 100
 const RATIO_CHECK_MIN_BYTES = 1 * 1024 * 1024
 const BIDI_OR_CONTROL_RE = /[\x00-\x1f\x7f\\\u200e\u200f\u202a-\u202e\u2066-\u2069]/
 
+const VENDOR_SKIP_DIRS = new Set([
+  '.git',
+  '.github',
+  '.vscode',
+  '.bin',
+  'node_modules',
+  'src',
+  'test',
+  'tests',
+  '__tests__',
+  'docs',
+  'doc',
+  'examples',
+  'example',
+  'benchmarks',
+  'coverage',
+])
+
+const BARE_SPECIFIER_RE =
+  /(?:(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]|(?:import|require)\s*\(\s*['"]([^'"]+)['"]\s*\))/g
+
 export interface PackResult {
   outPath: string
   archiveSha256: string
@@ -29,6 +56,7 @@ export interface PackResult {
   fileCount: number
   totalBytes: number
   archiveBytes: number
+  vendoredPackages?: string[] | undefined
   sumsPath?: string | undefined
 }
 
@@ -78,6 +106,65 @@ export function normalizeSafeRelPath(rawPath: string): string {
     throw new ProtocolError('E_VALIDATION', `archive entry path exceeds 512 characters: "${normalized.slice(0, 64)}"`)
   }
   return normalized
+}
+
+function extractBarePackageName(specifier: string): string | null {
+  const s = specifier.trim()
+  if (!s || s.startsWith('.') || s.startsWith('/') || s.startsWith('#') || s.startsWith('node:') || s.includes(':')) {
+    return null
+  }
+  if (isBuiltin(s)) return null
+  if (s.startsWith('@')) {
+    const parts = s.split('/')
+    if (parts.length < 2 || !parts[0] || !parts[1]) return null
+    return `${parts[0]}/${parts[1]}`
+  }
+  return s.split('/')[0] || null
+}
+
+function scanBarePackagesFromJs(sourceText: string): Set<string> {
+  const found = new Set<string>()
+  BARE_SPECIFIER_RE.lastIndex = 0
+  let m: RegExpExecArray | null
+  while ((m = BARE_SPECIFIER_RE.exec(sourceText)) !== null) {
+    const raw = m[1] ?? m[2]
+    if (!raw) continue
+    const pkg = extractBarePackageName(raw)
+    if (pkg) found.add(pkg)
+  }
+  return found
+}
+
+function findInstalledPackageDir(pkgName: string, searchRoots: readonly string[]): string | null {
+  const pkgParts = pkgName.split('/')
+  for (const base of searchRoots) {
+    let cur = resolve(base)
+    while (true) {
+      const candidate = join(cur, 'node_modules', ...pkgParts)
+      if (existsSync(join(candidate, 'package.json'))) {
+        try {
+          return realpathSync(candidate)
+        } catch {
+          return candidate
+        }
+      }
+      const parent = dirname(cur)
+      if (parent === cur) break
+      cur = parent
+    }
+  }
+  return null
+}
+
+function shouldIncludeVendoredFile(relPath: string, fileName: string): boolean {
+  if (fileName === 'package.json') return true
+  if (fileName.endsWith('.d.ts') || fileName.endsWith('.d.mts') || fileName.endsWith('.d.cts')) return false
+  if (fileName.endsWith('.map') || fileName.endsWith('.ts') || fileName.endsWith('.tsx')) return false
+  if (fileName.startsWith('tsconfig') && fileName.endsWith('.json')) return false
+  if (fileName.endsWith('.js') || fileName.endsWith('.mjs') || fileName.endsWith('.cjs')) return true
+  // Keep runtime JSON data files (excluding hidden/config files)
+  if (fileName.endsWith('.json') && !fileName.startsWith('.') && !relPath.startsWith('.')) return true
+  return false
 }
 
 function writeTarOctal(buf: Buffer, offset: number, length: number, value: number): void {
@@ -163,7 +250,11 @@ function encodePaxPathHeader(entryPath: string, seqIndex: number): Buffer[] {
 export function packDeterministicArchive(
   sourceDir: string,
   outPath: string,
-  opts: { sumsPath?: string | undefined; excludeDirs?: readonly string[] | undefined } = {},
+  opts: {
+    sumsPath?: string | undefined
+    excludeDirs?: readonly string[] | undefined
+    vendorRuntimeDeps?: boolean | undefined
+  } = {},
 ): PackResult {
   const absRoot = realpathSync(resolve(sourceDir))
   const absOut = resolve(outPath)
@@ -174,6 +265,35 @@ export function packDeterministicArchive(
   const seenFolded = new Set<string>()
   const seenDirs = new Set<string>()
   let totalBytes = 0
+
+  const addCollectedFile = (relPosix: string, data: Buffer, mode: number): void => {
+    const safePath = normalizeSafeRelPath(relPosix)
+    const folded = foldCasePath(safePath)
+    if (seenFolded.has(folded) || seenDirs.has(folded)) {
+      throw new ProtocolError('E_FORBIDDEN', `case/Unicode or file-directory collision during pack: "${safePath}"`)
+    }
+    // Register ancestor directories so later files cannot collide with them
+    const parts = safePath.split('/')
+    for (let i = 1; i < parts.length; i++) {
+      const dirFolded = foldCasePath(parts.slice(0, i).join('/'))
+      if (seenFolded.has(dirFolded)) {
+        throw new ProtocolError('E_FORBIDDEN', `case/Unicode or file-directory collision during pack: "${safePath}"`)
+      }
+      seenDirs.add(dirFolded)
+    }
+    seenFolded.add(folded)
+    if (data.byteLength > MAX_PACK_SINGLE_FILE_BYTES) {
+      throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `file "${safePath}" exceeds single-file limit of ${MAX_PACK_SINGLE_FILE_BYTES} bytes`)
+    }
+    totalBytes += data.byteLength
+    if (totalBytes > MAX_PACK_BYTES) {
+      throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `plugin contents exceed ${MAX_PACK_BYTES} bytes`)
+    }
+    if (collected.length >= MAX_PACK_FILES) {
+      throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `plugin contents exceed ${MAX_PACK_FILES} files`)
+    }
+    collected.push({ path: safePath, data, mode })
+  }
 
   const walk = (dir: string, relPrefix: string): void => {
     for (const name of readdirSync(dir).sort()) {
@@ -199,29 +319,79 @@ export function packDeterministicArchive(
         seenDirs.add(foldCasePath(safeDir))
         walk(full, relPosix)
       } else if (lst.isFile()) {
-        const safePath = normalizeSafeRelPath(relPosix)
-        const folded = foldCasePath(safePath)
-        if (seenFolded.has(folded) || seenDirs.has(folded)) {
-          throw new ProtocolError('E_FORBIDDEN', `case/Unicode or file-directory collision during pack: "${safePath}"`)
-        }
-        seenFolded.add(folded)
-        const data = readFileSync(full)
-        if (data.byteLength > MAX_PACK_SINGLE_FILE_BYTES) {
-          throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `file "${safePath}" exceeds single-file limit of ${MAX_PACK_SINGLE_FILE_BYTES} bytes`)
-        }
-        totalBytes += data.byteLength
-        if (totalBytes > MAX_PACK_BYTES) {
-          throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `plugin contents exceed ${MAX_PACK_BYTES} bytes`)
-        }
-        if (collected.length >= MAX_PACK_FILES) {
-          throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `plugin contents exceed ${MAX_PACK_FILES} files`)
-        }
-        collected.push({ path: safePath, data, mode: (lst.mode & 0o111) !== 0 ? 0o755 : 0o644 })
+        addCollectedFile(relPosix, readFileSync(full), (lst.mode & 0o111) !== 0 ? 0o755 : 0o644)
       }
     }
   }
 
   walk(absRoot, '')
+
+  // Auto-vendor minimal runtime npm dependencies referenced by compiled JS/MJS/CJS entrypoints
+  // so extracted `.aaplug` sidecars run out-of-the-box without external `NODE_PATH`.
+  const vendoredPackages: string[] = []
+  if (opts.vendorRuntimeDeps !== false) {
+    const cliPackageRoot = dirname(fileURLToPath(import.meta.url))
+    const searchRoots = [absRoot, cliPackageRoot]
+    const queue: string[] = []
+    const queued = new Set<string>()
+    for (const item of collected) {
+      if (item.path.endsWith('.js') || item.path.endsWith('.mjs') || item.path.endsWith('.cjs')) {
+        for (const pkg of scanBarePackagesFromJs(item.data.toString('utf8'))) {
+          if (!queued.has(pkg)) {
+            queued.add(pkg)
+            queue.push(pkg)
+          }
+        }
+      }
+    }
+
+    const walkVendorPkg = (pkgDir: string, archivePrefix: string, relInside: string): void => {
+      for (const name of readdirSync(pkgDir).sort()) {
+        if (VENDOR_SKIP_DIRS.has(name) || name === '.DS_Store') continue
+        const full = join(pkgDir, name)
+        const lst = lstatSync(full)
+        if (lst.isSymbolicLink()) continue // never pack symlinks into .aaplug
+        const nextInside = relInside ? `${relInside}/${name}` : name
+        const nextArchive = `${archivePrefix}/${name}`
+        if (lst.isDirectory()) {
+          walkVendorPkg(full, nextArchive, nextInside)
+        } else if (lst.isFile() && shouldIncludeVendoredFile(nextInside, name)) {
+          const data = readFileSync(full)
+          addCollectedFile(nextArchive, data, 0o644)
+          if (name.endsWith('.js') || name.endsWith('.mjs') || name.endsWith('.cjs')) {
+            for (const dep of scanBarePackagesFromJs(data.toString('utf8'))) {
+              if (!queued.has(dep)) {
+                queued.add(dep)
+                queue.push(dep)
+              }
+            }
+          }
+        }
+      }
+    }
+
+    while (queue.length > 0) {
+      const pkgName = queue.shift()!
+      const pkgRealDir = findInstalledPackageDir(pkgName, searchRoots)
+      if (!pkgRealDir) continue
+      vendoredPackages.push(pkgName)
+      const pkgJsonPath = join(pkgRealDir, 'package.json')
+      try {
+        const pkgJson = JSON.parse(readFileSync(pkgJsonPath, 'utf8')) as { dependencies?: Record<string, unknown> }
+        if (pkgJson.dependencies && typeof pkgJson.dependencies === 'object') {
+          for (const depName of Object.keys(pkgJson.dependencies)) {
+            if (!queued.has(depName)) {
+              queued.add(depName)
+              queue.push(depName)
+            }
+          }
+        }
+      } catch { /* ignore malformed dependency package.json */ }
+      walkVendorPkg(pkgRealDir, `node_modules/${pkgName}`, '')
+    }
+    vendoredPackages.sort()
+  }
+
   collected.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
   const manifestEntry = collected.find((e) => e.path === 'manifest.json')
   if (!manifestEntry) {
@@ -277,6 +447,7 @@ export function packDeterministicArchive(
     fileCount: collected.length,
     totalBytes,
     archiveBytes: gz.byteLength,
+    ...(vendoredPackages.length > 0 ? { vendoredPackages } : {}),
     ...(sumsPath ? { sumsPath } : {}),
   }
 }

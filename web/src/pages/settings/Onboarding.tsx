@@ -70,6 +70,7 @@ import { isSameHubConfig } from '../../lib/migrationHydrate'
 import { MigrationConflictModal } from '../../features/devices/MigrationConflictModal'
 import { useDesktopRemoteMigration } from '../../features/devices/useDesktopRemoteMigration'
 import { ServerSetupGuide } from './ServerSetupGuide'
+import { PersonalServerPanel } from './PersonalServerPanel'
 import { ModelApiForm } from './ModelConfiguration'
 import { QuickApiModal } from './QuickApiModal'
 import { SetupAgentModal } from './SetupAgentModal'
@@ -93,7 +94,7 @@ const INSTALL_ONE_LINER = 'curl -fsSL https://github.com/Fanzy27/AnywhereAI/rele
 
 export type OnboardingScenario = 'install' | 'connect' | 'local'
 type ConnectMethod = 'code' | 'manual'
-type ActiveSheet = null | 'look' | 'deploy' | 'deploy-ssh' | 'cli' | 'connect' | 'local' | 'guide'
+type ActiveSheet = null | 'look' | 'deploy' | 'deploy-ssh' | 'cli' | 'connect' | 'local' | 'personal-server' | 'guide'
 type SetupStepId = 'model' | 'agents' | 'look' | 'workspace'
 
 const errorCode = (e: unknown) => isApiError(e) ? e.code : e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_SETUP_FAILED'
@@ -339,7 +340,7 @@ export default function Onboarding({
           setModelSummary(list.length > 1 ? `${status.model.model} (+${list.length - 1})` : status.model.model)
           setModelSaved(true)
         }
-        if (status.serverUrl && !isLoopbackUrl(status.serverUrl)) {
+        if (status.mode === 'remote' && status.serverUrl && !isLoopbackUrl(status.serverUrl)) {
           setRemoteServerUrl(status.serverUrl)
           setServerUrl(status.serverUrl)
         }
@@ -1451,6 +1452,16 @@ export default function Onboarding({
               type="button"
               className="model-min-link"
               disabled={busy}
+              data-testid="onb-personal-server-link"
+              onClick={() => { setError(''); setSheet('personal-server') }}
+            >
+              {t('personalServer.entry.onboardingLink')}
+            </button>
+            <span className="onb-min-foot-dot" aria-hidden>·</span>
+            <button
+              type="button"
+              className="model-min-link"
+              disabled={busy}
               onClick={() => { setError(''); setSheet('connect') }}
             >
               {t('first.minimal.connectLink')}
@@ -1790,9 +1801,28 @@ export default function Onboarding({
             <button
               type="button"
               className="onb-option-card is-featured"
+              data-testid="onb-deploy-personal-server-card"
+              onClick={() => { setError(''); setSheet('personal-server') }}
+            >
+              <span className="onb-option-icon is-accent" aria-hidden><Laptop size={18} /></span>
+              <div className="stack gap-1 grow">
+                <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                  <strong>{t('personalServer.card.title')}</strong>
+                  <Pill tone="ok">{t('personalServer.card.badge')}</Pill>
+                </div>
+                <span className="settings-hint">{t('personalServer.card.sub')}</span>
+              </div>
+              <ArrowRight size={16} className="faint" aria-hidden />
+            </button>
+          )}
+
+          {desktop && (
+            <button
+              type="button"
+              className="onb-option-card"
               onClick={() => launchAiAssistant('install-remote', 'deploy')}
             >
-              <span className="onb-option-icon is-accent" aria-hidden><MessageSquare size={18} /></span>
+              <span className="onb-option-icon" aria-hidden><MessageSquare size={18} /></span>
               <div className="stack gap-1 grow">
                 <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
                   <strong>{t('first.deploy.agent.title')}</strong>
@@ -1834,6 +1864,28 @@ export default function Onboarding({
 
           <p className="settings-hint" style={{ margin: '4px 0 0' }}>{t('first.deploy.compatNote')}</p>
         </div>
+      </Overlay>
+
+      {/* ================= OVERLAY: USE THIS COMPUTER AS SERVER (MOBILE REMOTE ACCESS) ================= */}
+      <Overlay
+        open={sheet === 'personal-server'}
+        onClose={() => setSheet(null)}
+        title={t('personalServer.entry.overlayTitle')}
+        wide
+      >
+        <PersonalServerPanel
+          compact
+          localReady={mode === 'local' && localBootState === 'ready'}
+          ensureLocalMode={async () => {
+            if (mode === 'local' && localBootState === 'ready') return true
+            if (autoLocalPromiseRef.current) {
+              await autoLocalPromiseRef.current
+              return true
+            }
+            await startAutoLocal()
+            return true
+          }}
+        />
       </Overlay>
 
       {/* ================= OVERLAY: GUIDED STEP-BY-STEP SSH INSTALLER ================= */}

@@ -3,8 +3,10 @@
 const path = require("node:path"),
   fs = require("node:fs"),
   http = require("node:http"),
-  https = require("node:https");
-const { randomBytes, createHash, createCipheriv, createDecipheriv } = require("node:crypto"),
+  https = require("node:https"),
+  net = require("node:net"),
+  tls = require("node:tls");
+const { randomBytes, createHash, createCipheriv, createDecipheriv, timingSafeEqual } = require("node:crypto"),
   { pathToFileURL } = require("node:url");
 const { nodeDist, loadNodePackage } = require("./dsh-host.cjs");
 const { createCoreProcess } = require("./core-process.cjs");
@@ -40,6 +42,22 @@ const {
   applyMigrationLegacyFallback,
   syncOmittedAssets,
 } = require('./migration.cjs');
+const {
+  isPrivateLanIpv4,
+  isPrivateClientRemoteIp,
+  validateCustomTunnelUrl,
+  normalizeHostHeader,
+  normalizeTailscaleHttpsPort,
+  normalizeLanPort,
+  probeTailscale,
+  enableTailscaleServe,
+  disableTailscaleServe,
+  computeGatewayProbeProof,
+  verifyCustomTunnel,
+  listLanInterfaces,
+  createSleepGuard,
+} = require('./personal-server.cjs');
+const { createLocalFsGateway, hasProxyForwardingHeaders } = require('./local-fs-gateway.cjs');
 function resolveDefaultMachineFingerprint() {
   if (
     process.env.AA_SHELL_DATA ||
@@ -181,7 +199,7 @@ function normalizeModelCapabilities(raw, allowedModels) {
   return out;
 }
 
-function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager, hasManager, dev = false, devUrl, devOrigin, onProvisionProgress, onMigrationProgress, onPendingMigrationChanged, onVaultSyncState, onSecretsChanged, onAgentsUpdated, onLocalCoreReady, onLocalCoreState, machineFingerprint, agentScanTtlMs = 60_000, shutdownStepTimeoutMs = 2_500, scanAgentsImpl, utilityProcess, diagnostics }) {
+function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager, hasManager, dev = false, devUrl, devOrigin, onProvisionProgress, onMigrationProgress, onPendingMigrationChanged, onVaultSyncState, onSecretsChanged, onAgentsUpdated, onLocalCoreReady, onLocalCoreState, onPersonalServerChanged, powerSaveBlocker, personalServerHooks, machineFingerprint, agentScanTtlMs = 60_000, shutdownStepTimeoutMs = 2_500, scanAgentsImpl, utilityProcess, diagnostics }) {
   const resolveWebDir = () => {
     try {
       const candidate = typeof getWebDir === "function" ? getWebDir() : null;
@@ -260,6 +278,103 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
     shutdownPromise = null,
     disposed = false,
     lastVaultSyncState = { state: "stopped", documents: 0, conflicts: 0, conflictPaths: [] };
+  // Personal Computer as Server (Mobile Remote Access) runtime state — strictly isolated to local mode.
+  const CAPACITOR_MOBILE_ORIGINS = new Set(["capacitor://localhost", "https://localhost"]);
+  const CHALLENGE_HEX_RE = /^[0-9a-f]{32}$/i;
+  const EXTERNAL_PAIR_RATE_WINDOW_MS = 60_000;
+  const allowedExternalHosts = new Set();
+  const allowedExternalOrigins = new Set();
+  const activeExternalSockets = new Set();
+  const activeUpgradeSockets = new Set();
+  const externalPairHits = new Map();
+  const psHooks = personalServerHooks || {};
+  const externalPairRateMax = Number.isInteger(psHooks.externalPairRateMax) && psHooks.externalPairRateMax > 0
+    ? psHooks.externalPairRateMax
+    : 20;
+  const sleepGuard = createSleepGuard(powerSaveBlocker);
+  const localFsGateway = createLocalFsGateway({
+    getAuthTokens: () => {
+      try { load(); } catch { /* ignore */ }
+      const out = [];
+      if (typeof data.clientToken === "string" && data.clientToken) out.push(data.clientToken);
+      if (data.mode === "local" && typeof data.adminToken === "string" && data.adminToken) out.push(data.adminToken);
+      return out;
+    },
+    resolveDirectDevice: async (deviceId) => {
+      if (disposed || !deviceId) return null;
+      try { load(); } catch { /* ignore */ }
+      const localId = typeof data.device?.deviceId === "string" ? data.device.deviceId.trim() : "";
+      if (localId && localId === deviceId && (typeof hasManager !== "function" || hasManager())) {
+        try {
+          const mgr = await getManager();
+          const directNode = typeof mgr?.getDirectNode === "function" ? mgr.getDirectNode(deviceId) : undefined;
+          if (directNode) return { kind: "local", node: directNode };
+        } catch { /* fall through to Hub */ }
+      }
+      if (relayManager && typeof relayManager.getDirectNode === "function") {
+        const relayNode = relayManager.getDirectNode(deviceId);
+        if (relayNode) return { kind: "ssh-relay", node: relayNode };
+      }
+      return null;
+    },
+  });
+  let lanGateway = null;
+  let lanGatewayHost = null;
+  let pendingTunnelVerify = null;
+  let verifiedTunnelRecord = null;
+  let personalServerEpoch = 0;
+  let personalServerOpQueue = Promise.resolve();
+  const serializePersonalServerOp = (fn) => {
+    const next = personalServerOpQueue.then(fn, fn);
+    personalServerOpQueue = next.catch(() => undefined);
+    return next;
+  };
+  const checkExternalPairRateLimit = (req, isLan) => {
+    const now = Date.now();
+    let sourceKey = String(req.socket?.remoteAddress || "unknown").trim().toLowerCase();
+    if (!isLan && (sourceKey === "127.0.0.1" || sourceKey === "::1" || sourceKey === "::ffff:127.0.0.1")) {
+      const cfIp = typeof req.headers["cf-connecting-ip"] === "string" ? req.headers["cf-connecting-ip"].trim() : "";
+      const realIp = typeof req.headers["x-real-ip"] === "string" ? req.headers["x-real-ip"].trim() : "";
+      const xff = typeof req.headers["x-forwarded-for"] === "string" ? req.headers["x-forwarded-for"].split(",")[0]?.trim() : "";
+      const hint = (cfIp || realIp || xff).slice(0, 64).toLowerCase();
+      sourceKey = hint ? `ext:${hint}` : `ext-host:${normalizeHostHeader(req.headers.host) || "unknown"}`;
+    }
+    if (externalPairHits.size >= 1024 && !externalPairHits.has(sourceKey)) {
+      for (const [k, arr] of externalPairHits) {
+        const fresh = arr.filter((t) => now - t < EXTERNAL_PAIR_RATE_WINDOW_MS);
+        if (fresh.length === 0) externalPairHits.delete(k);
+        else externalPairHits.set(k, fresh);
+      }
+      if (externalPairHits.size >= 1024) {
+        const oldestKey = externalPairHits.keys().next().value;
+        if (oldestKey !== undefined) externalPairHits.delete(oldestKey);
+      }
+    }
+    const prev = externalPairHits.get(sourceKey) || [];
+    const recent = prev.filter((t) => now - t < EXTERNAL_PAIR_RATE_WINDOW_MS);
+    if (recent.length >= externalPairRateMax) {
+      externalPairHits.set(sourceKey, recent);
+      return false;
+    }
+    recent.push(now);
+    externalPairHits.set(sourceKey, recent);
+    return true;
+  };
+  let personalServerRuntime = {
+    active: false,
+    paused: false,
+    publicUrl: undefined,
+    allowedHost: undefined,
+    derpRegion: undefined,
+    derpSlow: false,
+    errorCode: undefined,
+    errorDetail: undefined,
+    authUrl: undefined,
+    conflictPort: undefined,
+    conflictTarget: undefined,
+    tailscale: undefined,
+    updatedAt: 0,
+  };
   const pendingSwitches = new Map();
   const PENDING_SWITCH_TTL_MS = 15 * 60_000;
   const pendingBotNames = new Set();
@@ -278,8 +393,48 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       return { switched: false };
     }
   }
-  const restHttpAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 15_000, maxSockets: 32, maxFreeSockets: 16 });
-  const restHttpsAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 15_000, maxSockets: 32, maxFreeSockets: 16 });
+  const createRestHttpAgent = () => new http.Agent({ keepAlive: true, keepAliveMsecs: 15_000, maxSockets: 32, maxFreeSockets: 16 });
+  const createRestHttpsAgent = () => new https.Agent({ keepAlive: true, keepAliveMsecs: 15_000, maxSockets: 32, maxFreeSockets: 16 });
+  let restHttpAgent = createRestHttpAgent();
+  let restHttpsAgent = createRestHttpsAgent();
+  const loopbackProxySseRequests = new Set();
+  const externalProxySseRequests = new Set();
+  const destroyAgentFreeSockets = (ag) => {
+    if (!ag || !ag.freeSockets) return;
+    for (const list of Object.values(ag.freeSockets)) {
+      if (!Array.isArray(list)) continue;
+      for (const sock of [...list]) {
+        try { sock.destroy(); } catch { /* ignore */ }
+      }
+    }
+  };
+  const flushUpstreamConnections = ({ destroyAllAgents = false, closeLoopbackSse = false, closeExternalSse = false } = {}) => {
+    if (destroyAllAgents) {
+      const oldHttp = restHttpAgent;
+      const oldHttps = restHttpsAgent;
+      restHttpAgent = createRestHttpAgent();
+      restHttpsAgent = createRestHttpsAgent();
+      try { oldHttp.destroy(); } catch { /* ignore */ }
+      try { oldHttps.destroy(); } catch { /* ignore */ }
+    } else {
+      // Only destroy idle pooled sockets so active in-flight HTTP writes, uploads, /ask calls,
+      // and concurrent Personal Server mobile requests are never aborted while new requests dial fresh sockets.
+      destroyAgentFreeSockets(restHttpAgent);
+      destroyAgentFreeSockets(restHttpsAgent);
+    }
+    if (closeLoopbackSse) {
+      for (const reqProxy of [...loopbackProxySseRequests]) {
+        try { reqProxy.destroy(new Error("E_RECONNECT_FLUSH")); } catch { /* ignore */ }
+      }
+      loopbackProxySseRequests.clear();
+    }
+    if (closeExternalSse) {
+      for (const reqProxy of [...externalProxySseRequests]) {
+        try { reqProxy.destroy(new Error("E_RECONNECT_FLUSH")); } catch { /* ignore */ }
+      }
+      externalProxySseRequests.clear();
+    }
+  };
   const available = () => {
     try {
       return safeStorage.isEncryptionAvailable() &&
@@ -568,48 +723,189 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
     client: { kind, version: app.getVersion() },
   });
   const wsUrl = (base) => base.replace(/^http/, "ws") + "/api/v1/link";
-  async function startGateway() {
-    if (gateway && origin) return origin;
-    if (gatewayStarting) return gatewayStarting;
-    gatewayStarting = (async () => {
-      const srv = http.createServer((req, res) => {
-      if (req.headers.host !== new URL(origin).host) {
-        res.writeHead(403);
-        res.end();
+  const getGatewayPort = () => {
+    try {
+      const addr = gateway?.address?.();
+      return addr && typeof addr === "object" && typeof addr.port === "number" ? addr.port : 0;
+    } catch {
+      return 0;
+    }
+  };
+  const trackExternalSocket = (sock) => {
+    if (!sock || activeExternalSockets.has(sock)) return;
+    activeExternalSockets.add(sock);
+    sock.once("close", () => {
+      activeExternalSockets.delete(sock);
+    });
+  };
+  const destroyActiveExternalSockets = () => {
+    for (const sock of [...activeExternalSockets]) {
+      try { sock.destroy(); } catch { /* ignore */ }
+    }
+    activeExternalSockets.clear();
+  };
+  const trackUpgradeSocket = (sock) => {
+    if (!sock || activeUpgradeSockets.has(sock)) return;
+    activeUpgradeSockets.add(sock);
+    sock.once("close", () => {
+      activeUpgradeSockets.delete(sock);
+    });
+  };
+  const destroyActiveUpgradeSockets = () => {
+    for (const sock of [...activeUpgradeSockets]) {
+      try { sock.destroy(); } catch { /* ignore */ }
+    }
+    activeUpgradeSockets.clear();
+  };
+  const normalizeHeaderSingleLine = (v) => {
+    if (typeof v !== "string") return null;
+    if (/[\r\n\0]/.test(v)) return null;
+    return v;
+  };
+  const createGatewayRequestHandler = ({
+    getLoopbackHost,
+    isLanListener = false,
+    lanBindHost = null,
+  }) => (req, res) => {
+    if (isLanListener && !isPrivateClientRemoteIp(req.socket?.remoteAddress)) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
+    const reqHost = normalizeHostHeader(req.headers.host);
+    const reqHostNoDefaultHttps = reqHost && reqHost.endsWith(":443") ? reqHost.slice(0, -4) : null;
+    const loopbackHost = getLoopbackHost();
+    const isLoopbackReq = Boolean(!isLanListener && loopbackHost && reqHost === loopbackHost);
+    const isLanReq = Boolean(isLanListener && lanBindHost && reqHost === lanBindHost);
+    const isLocalMode = data.mode === "local";
+    const matchedExternalHost = !isLanListener && isLocalMode && reqHost
+      ? (allowedExternalHosts.has(reqHost)
+          ? reqHost
+          : (reqHostNoDefaultHttps && allowedExternalHosts.has(reqHostNoDefaultHttps) ? reqHostNoDefaultHttps : null))
+      : null;
+    const isExternalHttpsReq = Boolean(matchedExternalHost);
+    const pendingMatchesHost = Boolean(
+      pendingTunnelVerify &&
+      (reqHost === pendingTunnelVerify.host || (reqHostNoDefaultHttps && reqHostNoDefaultHttps === pendingTunnelVerify.host)),
+    );
+
+    // Ephemeral tunnel ownership probe: strictly exact `GET/HEAD /healthz` (no query/dot-segments) for the exact
+    // host being verified, gated by constant-time UTF-8 byte comparison and consumed immediately on match.
+    if (
+      !isLanListener &&
+      isLocalMode &&
+      pendingTunnelVerify &&
+      Date.now() < pendingTunnelVerify.expiresAt &&
+      pendingMatchesHost &&
+      (req.method === "GET" || req.method === "HEAD") &&
+      req.url === "/healthz"
+    ) {
+      const rawChallenge = typeof req.headers["x-aa-tunnel-challenge"] === "string"
+        ? req.headers["x-aa-tunnel-challenge"].trim()
+        : "";
+      const expectedChallenge = pendingTunnelVerify.challenge;
+      let challengeMatches = false;
+      if (CHALLENGE_HEX_RE.test(rawChallenge) && typeof expectedChallenge === "string") {
+        const rawBuf = Buffer.from(rawChallenge.toLowerCase(), "utf8");
+        const expBuf = Buffer.from(expectedChallenge.toLowerCase(), "utf8");
+        if (rawBuf.length === expBuf.length) {
+          challengeMatches = timingSafeEqual(rawBuf, expBuf);
+        }
+      }
+      if (challengeMatches) {
+        const probeSecret = pendingTunnelVerify.secret;
+        const probeChallenge = pendingTunnelVerify.challenge;
+        pendingTunnelVerify = null;
+        const proof = computeGatewayProbeProof(probeSecret, probeChallenge);
+        res.writeHead(200, {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "x-aa-gateway-proof": proof,
+        });
+        res.end(req.method === "HEAD" ? undefined : JSON.stringify({ ok: true }));
         return;
       }
-      let u;
-      try {
-        u = new URL(req.url, origin);
-      } catch {
-        res.writeHead(400);
-        res.end();
-        return;
-      }
-      if (u.pathname.startsWith("/api/") || u.pathname === "/healthz") {
-        if (!target) {
-          res.writeHead(503, { "retry-after": "1" });
+    }
+
+    if (!isLoopbackReq && !isExternalHttpsReq && !isLanReq) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
+    if (isExternalHttpsReq || isLanReq) {
+      trackExternalSocket(req.socket);
+    }
+
+    const reqBaseOrigin = isLanReq
+      ? `http://${lanBindHost}`
+      : isExternalHttpsReq
+        ? `https://${matchedExternalHost}`
+        : origin;
+
+    let u;
+    try {
+      u = new URL(req.url, reqBaseOrigin);
+    } catch {
+      res.writeHead(400);
+      res.end();
+      return;
+    }
+
+    if (u.pathname.startsWith("/api/") || u.pathname === "/healthz") {
+      const reqOrigin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+      if (reqOrigin) {
+        let originAllowed = false;
+        if (isLoopbackReq) {
+          originAllowed = reqOrigin === origin || Boolean(allowedDevOrigin && reqOrigin === allowedDevOrigin);
+        } else if (isExternalHttpsReq) {
+          originAllowed = allowedExternalOrigins.has(reqOrigin) || CAPACITOR_MOBILE_ORIGINS.has(reqOrigin);
+        } else if (isLanReq) {
+          originAllowed = reqOrigin === `http://${lanBindHost}`;
+        }
+        if (!originAllowed) {
+          res.writeHead(403);
           res.end();
           return;
         }
-        const reqOrigin = req.headers.origin;
-        if (
-          reqOrigin &&
-          reqOrigin !== origin &&
-          !(allowedDevOrigin && reqOrigin === allowedDevOrigin)
-        ) {
-          res.writeHead(403);
-          res.end();
+      }
+      // Independent per-source-IP rate limit on external/LAN unauthenticated pairing routes so remote brute-force
+      // cannot exhaust local Core's shared 127.0.0.1 rate-limit/lockout bucket.
+      if (
+        (isExternalHttpsReq || isLanReq) &&
+        req.method === "POST" &&
+        (u.pathname === "/api/v1/pair" || u.pathname === "/api/v1/join")
+      ) {
+        if (!checkExternalPairRateLimit(req, isLanReq)) {
+          res.writeHead(429, { "content-type": "application/json", "retry-after": "60" });
+          res.end(JSON.stringify({ error: { code: "E_RATE_LIMITED", message: "Too many pairing attempts from this address" } }));
+          return;
+        }
+      }
+      if (!target) {
+        res.writeHead(503, { "retry-after": "1" });
+        res.end();
+        return;
+      }
+      const forwardToUpstream = (bufferedBody) => {
+        if (req.aborted || (req.destroyed && !req.complete) || res.destroyed || res.writableEnded) {
+          return;
+        }
+        if (!target) {
+          if (!res.headersSent) {
+            res.writeHead(503, { "retry-after": "1" });
+            res.end();
+          }
           return;
         }
         const dst = new URL(target + u.pathname + u.search),
           mod = dst.protocol === "https:" ? https : http;
         const isSse =
-          String(req.headers.accept ?? "").includes("text/event-stream") ||
-          u.pathname.endsWith("/stream") ||
-          u.pathname === "/api/v1/stream" ||
-          u.pathname === "/api/v1/client/events" ||
-          u.pathname === "/api/v1/chief/events";
+          req.method === "GET" &&
+          (String(req.headers.accept ?? "").includes("text/event-stream") ||
+            u.pathname.endsWith("/stream") ||
+            u.pathname === "/api/v1/stream" ||
+            u.pathname === "/api/v1/client/events" ||
+            u.pathname === "/api/v1/chief/events");
         const isLargeTransfer =
           u.pathname.startsWith("/api/v1/attachments") ||
           /^\/api\/v1\/plugins\/[^/]+\/blobs\//.test(u.pathname) ||
@@ -623,6 +919,22 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
         delete headers.origin;
         delete headers.cookie;
         delete headers.referer;
+        delete headers["x-forwarded-host"];
+        delete headers["x-forwarded-proto"];
+        delete headers["x-forwarded-for"];
+        delete headers["x-real-ip"];
+        delete headers.forwarded;
+        if (bufferedBody !== undefined) {
+          delete headers["transfer-encoding"];
+          headers["content-length"] = String(bufferedBody.length);
+        }
+        if (isExternalHttpsReq) {
+          headers["x-forwarded-proto"] = "https";
+          headers["x-forwarded-host"] = matchedExternalHost;
+        } else if (isLanReq) {
+          headers["x-forwarded-proto"] = "http";
+          headers["x-forwarded-host"] = reqHost;
+        }
         if (isSse || isLargeTransfer) {
           if (isSse) delete headers["accept-encoding"];
           req.socket?.setTimeout?.(0);
@@ -631,6 +943,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
         }
         const agent = isSse ? false : (dst.protocol === "https:" ? restHttpsAgent : restHttpAgent);
         const proxy = mod.request(dst, { method: req.method, headers, agent }, (r) => {
+          if (isSse) proxy.setTimeout(0);
           res.writeHead(r.statusCode, r.headers);
           if (isSse) res.flushHeaders?.();
           r.on("aborted", () => { if (!res.writableEnded) res.destroy(); });
@@ -638,11 +951,20 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
           r.on("close", () => { if (!r.complete && !res.writableEnded) res.destroy(); });
           r.pipe(res);
         });
+        if (isSse) {
+          const sseBucket = isLoopbackReq ? loopbackProxySseRequests : externalProxySseRequests;
+          sseBucket.add(proxy);
+          const untrackSse = () => { sseBucket.delete(proxy); };
+          proxy.once("close", untrackSse);
+          proxy.once("error", untrackSse);
+        }
         proxy.on("socket", (sock) => {
           sock.setNoDelay?.(true);
           sock.setKeepAlive?.(true, 15_000);
         });
-        if (isSse || isLargeTransfer || isLongRest) {
+        if (isSse) {
+          proxy.setTimeout(12_000, () => { proxy.destroy(new Error("E_UPSTREAM_TIMEOUT")); });
+        } else if (isLargeTransfer || isLongRest) {
           proxy.setTimeout(0);
         } else {
           proxy.setTimeout(60_000, () => { proxy.destroy(new Error("E_UPSTREAM_TIMEOUT")); });
@@ -659,69 +981,292 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
         res.on("close", () => {
           if (!res.writableEnded) proxy.destroy();
         });
-        req.pipe(proxy);
+        if (bufferedBody !== undefined) {
+          proxy.end(bufferedBody);
+        } else if (req.complete && req.readableEnded) {
+          proxy.end();
+        } else {
+          req.pipe(proxy);
+        }
+      };
+      if (isLoopbackReq && !hasProxyForwardingHeaders(req.headers) && localFsGateway.isCandidate(req.method, u.pathname)) {
+        void localFsGateway.tryHandle(req, res, u).then((handled) => {
+          if (req.aborted || (req.destroyed && !req.complete) || res.destroyed || res.writableEnded) return;
+          if (!handled?.handled) forwardToUpstream(handled?.bufferedBody);
+        }).catch(() => {
+          if (!res.headersSent) {
+            res.writeHead(500, { "content-type": "application/json; charset=utf-8" });
+            res.end(JSON.stringify({ error: { code: "E_INTERNAL", message: "local direct file request failed" } }));
+          } else if (!res.writableEnded) {
+            res.destroy();
+          }
+        });
         return;
       }
-      if (req.method !== "GET" && req.method !== "HEAD") {
-        res.writeHead(405);
+      forwardToUpstream(undefined);
+      return;
+    }
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.writeHead(405);
+      res.end();
+      return;
+    }
+    const activeWebDir = resolveWebDir();
+    let dest;
+    try {
+      dest = path.resolve(
+        activeWebDir,
+        "." +
+          decodeURIComponent(u.pathname === "/" ? "/index.html" : u.pathname),
+      );
+    } catch {
+      res.writeHead(400);
+      res.end();
+      return;
+    }
+    if (dest.includes("\0")) {
+      res.writeHead(400);
+      res.end();
+      return;
+    }
+    if (!dest.startsWith(activeWebDir + path.sep)) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
+    fs.readFile(dest, (err, b) => {
+      if (err) {
+        res.writeHead(404);
         res.end();
         return;
       }
-      const activeWebDir = resolveWebDir();
-      let dest;
+      const type =
+        {
+          ".html": "text/html",
+          ".js": "text/javascript",
+          ".mjs": "text/javascript",
+          ".css": "text/css",
+          ".svg": "image/svg+xml",
+          ".png": "image/png",
+          ".jpg": "image/jpeg",
+          ".jpeg": "image/jpeg",
+          ".webp": "image/webp",
+          ".woff": "font/woff",
+          ".woff2": "font/woff2",
+          ".ttf": "font/ttf",
+          ".wasm": "application/wasm",
+          ".json": "application/json",
+          ".webmanifest": "application/manifest+json",
+        }[path.extname(dest).toLowerCase()] ?? "application/octet-stream";
+      res.writeHead(200, {
+        "content-type": type,
+        "cache-control": "no-store",
+        "Content-Security-Policy": isHtmlSandboxUrl(u.pathname) ? HTML_SANDBOX_CSP : UI_CSP,
+      });
+      res.end(b);
+    });
+  };
+  const attachUpgradeProxy = (srv, { getLoopbackHost, isLanListener = false, lanBindHost = null }) => {
+    const rejectUpgrade = (socket, statusLine) => {
       try {
-        dest = path.resolve(
-          activeWebDir,
-          "." +
-            decodeURIComponent(u.pathname === "/" ? "/index.html" : u.pathname),
-        );
-      } catch {
-        res.writeHead(400);
-        res.end();
+        socket.write(`HTTP/1.1 ${statusLine}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+      } catch { /* ignore */ }
+      try { socket.destroy(); } catch { /* ignore */ }
+    };
+    srv.on("upgrade", (req, socket, head) => {
+      if (isLanListener && !isPrivateClientRemoteIp(socket?.remoteAddress)) {
+        rejectUpgrade(socket, "403 Forbidden");
         return;
       }
-      if (dest.includes("\0")) {
-        res.writeHead(400);
-        res.end();
+      if (req.method !== "GET" || typeof req.url !== "string" || /[\r\n\0]/.test(req.url)) {
+        rejectUpgrade(socket, "400 Bad Request");
         return;
       }
-      if (!dest.startsWith(activeWebDir + path.sep)) {
-        res.writeHead(403);
-        res.end();
+      const reqHost = normalizeHostHeader(req.headers.host);
+      const reqHostNoDefaultHttps = reqHost && reqHost.endsWith(":443") ? reqHost.slice(0, -4) : null;
+      const loopbackHost = getLoopbackHost();
+      const isLoopbackReq = Boolean(!isLanListener && loopbackHost && reqHost === loopbackHost);
+      const isLanReq = Boolean(isLanListener && lanBindHost && reqHost === lanBindHost);
+      const isLocalMode = data.mode === "local";
+      const matchedExternalHost = !isLanListener && isLocalMode && reqHost
+        ? (allowedExternalHosts.has(reqHost)
+            ? reqHost
+            : (reqHostNoDefaultHttps && allowedExternalHosts.has(reqHostNoDefaultHttps) ? reqHostNoDefaultHttps : null))
+        : null;
+      const isExternalHttpsReq = Boolean(matchedExternalHost);
+      if (!isLoopbackReq && !isExternalHttpsReq && !isLanReq) {
+        rejectUpgrade(socket, "403 Forbidden");
         return;
       }
-      fs.readFile(dest, (err, b) => {
-        if (err) {
-          res.writeHead(404);
-          res.end();
+      const reqOrigin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+      if (reqOrigin) {
+        let originAllowed = false;
+        if (isLoopbackReq) {
+          originAllowed = reqOrigin === origin || Boolean(allowedDevOrigin && reqOrigin === allowedDevOrigin);
+        } else if (isExternalHttpsReq) {
+          originAllowed = allowedExternalOrigins.has(reqOrigin) || CAPACITOR_MOBILE_ORIGINS.has(reqOrigin);
+        } else if (isLanReq) {
+          originAllowed = reqOrigin === `http://${lanBindHost}`;
+        }
+        if (!originAllowed) {
+          rejectUpgrade(socket, "403 Forbidden");
           return;
         }
-        const type =
-          {
-            ".html": "text/html",
-            ".js": "text/javascript",
-            ".mjs": "text/javascript",
-            ".css": "text/css",
-            ".svg": "image/svg+xml",
-            ".png": "image/png",
-            ".jpg": "image/jpeg",
-            ".jpeg": "image/jpeg",
-            ".webp": "image/webp",
-            ".woff": "font/woff",
-            ".woff2": "font/woff2",
-            ".ttf": "font/ttf",
-            ".wasm": "application/wasm",
-            ".json": "application/json",
-            ".webmanifest": "application/manifest+json",
-          }[path.extname(dest).toLowerCase()] ?? "application/octet-stream";
-        res.writeHead(200, {
-          "content-type": type,
-          "cache-control": "no-store",
-          "Content-Security-Policy": isHtmlSandboxUrl(u.pathname) ? HTML_SANDBOX_CSP : UI_CSP,
-        });
-        res.end(b);
+      }
+      const baseOrigin = isLanReq ? `http://${lanBindHost}` : isExternalHttpsReq ? `https://${matchedExternalHost}` : origin;
+      let u;
+      try {
+        u = new URL(req.url, baseOrigin);
+      } catch {
+        rejectUpgrade(socket, "400 Bad Request");
+        return;
+      }
+      // Strictly allow ONLY the authenticated device link WebSocket endpoint.
+      if (u.pathname !== "/api/v1/link") {
+        rejectUpgrade(socket, "403 Forbidden");
+        return;
+      }
+      if (!target) {
+        rejectUpgrade(socket, "503 Service Unavailable");
+        return;
+      }
+      let dst;
+      try {
+        dst = new URL(target + u.pathname + u.search);
+      } catch {
+        rejectUpgrade(socket, "502 Bad Gateway");
+        return;
+      }
+      // Pause client socket until upstream completes HTTP 101 handshake so pre-handshake frames are never lost.
+      socket.pause();
+      trackUpgradeSocket(socket);
+      if (isExternalHttpsReq || isLanReq) {
+        trackExternalSocket(socket);
+      }
+      const isTlsUpstream = dst.protocol === "https:";
+      const upstreamPort = Number(dst.port || (isTlsUpstream ? 443 : 80));
+      const upstream = isTlsUpstream
+        ? tls.connect({ host: dst.hostname, port: upstreamPort, servername: dst.hostname })
+        : net.connect({ host: dst.hostname, port: upstreamPort });
+      trackUpgradeSocket(upstream);
+      if (isExternalHttpsReq || isLanReq) {
+        trackExternalSocket(upstream);
+      }
+
+      let handshakeDone = false;
+      let headerBuf = Buffer.alloc(0);
+      const MAX_UPGRADE_HEADER_BYTES = 16_384;
+      const closeBoth = () => {
+        try { if (!socket.destroyed) socket.destroy(); } catch { /* ignore */ }
+        try { if (!upstream.destroyed) upstream.destroy(); } catch { /* ignore */ }
+      };
+      const handshakeTimeoutMs = Number.isInteger(psHooks.upgradeHandshakeTimeoutMs) && psHooks.upgradeHandshakeTimeoutMs > 0
+        ? psHooks.upgradeHandshakeTimeoutMs
+        : 10_000;
+      const handshakeTimer = setTimeout(() => {
+        if (!handshakeDone) {
+          if (!socket.destroyed) rejectUpgrade(socket, "504 Gateway Timeout");
+          closeBoth();
+        }
+      }, handshakeTimeoutMs);
+      handshakeTimer.unref?.();
+
+      socket.on("error", () => {
+        clearTimeout(handshakeTimer);
+        closeBoth();
+      });
+      upstream.on("error", () => {
+        clearTimeout(handshakeTimer);
+        if (!handshakeDone && !socket.destroyed) rejectUpgrade(socket, "502 Bad Gateway");
+        closeBoth();
+      });
+      socket.on("close", () => {
+        clearTimeout(handshakeTimer);
+        if (!upstream.destroyed) upstream.destroy();
+      });
+      upstream.on("close", () => {
+        clearTimeout(handshakeTimer);
+        if (!handshakeDone && !socket.destroyed) rejectUpgrade(socket, "502 Bad Gateway");
+        else if (!socket.destroyed) socket.destroy();
+      });
+
+      const onUpstreamHandshakeData = (chunk) => {
+        if (handshakeDone) return;
+        headerBuf = headerBuf.length === 0 ? Buffer.from(chunk) : Buffer.concat([headerBuf, chunk]);
+        const sepIdx = headerBuf.indexOf("\r\n\r\n");
+        if (sepIdx === -1) {
+          if (headerBuf.length > MAX_UPGRADE_HEADER_BYTES) {
+            clearTimeout(handshakeTimer);
+            upstream.removeListener("data", onUpstreamHandshakeData);
+            if (!socket.destroyed) rejectUpgrade(socket, "502 Bad Gateway");
+            closeBoth();
+          }
+          return;
+        }
+        handshakeDone = true;
+        clearTimeout(handshakeTimer);
+        upstream.removeListener("data", onUpstreamHandshakeData);
+        if (socket.destroyed) {
+          upstream.destroy();
+          return;
+        }
+        const statusLine = headerBuf.subarray(0, Math.min(sepIdx, 64)).toString("ascii");
+        socket.write(headerBuf);
+        headerBuf = Buffer.alloc(0);
+        if (/^HTTP\/1\.1 101\b/.test(statusLine)) {
+          upstream.pipe(socket);
+          socket.pipe(upstream);
+          socket.resume();
+        } else {
+          socket.end();
+          upstream.destroy();
+        }
+      };
+
+      upstream.once(isTlsUpstream ? "secureConnect" : "connect", () => {
+        if (socket.destroyed) {
+          clearTimeout(handshakeTimer);
+          upstream.destroy();
+          return;
+        }
+        socket.setNoDelay?.(true);
+        upstream.setNoDelay?.(true);
+        upstream.on("data", onUpstreamHandshakeData);
+        const allowHeaders = [
+          "upgrade",
+          "connection",
+          "sec-websocket-key",
+          "sec-websocket-version",
+          "sec-websocket-protocol",
+          "sec-websocket-extensions",
+          "authorization",
+          "user-agent",
+        ];
+        const lines = [`GET ${dst.pathname}${dst.search} HTTP/1.1`, `Host: ${dst.host}`];
+        for (const hName of allowHeaders) {
+          const val = normalizeHeaderSingleLine(req.headers[hName]);
+          if (val !== null) lines.push(`${hName}: ${val}`);
+        }
+        if (isExternalHttpsReq) {
+          lines.push("x-forwarded-proto: https");
+          lines.push(`x-forwarded-host: ${matchedExternalHost}`);
+        } else if (isLanReq) {
+          lines.push("x-forwarded-proto: http");
+          lines.push(`x-forwarded-host: ${reqHost}`);
+        }
+        lines.push("", "");
+        upstream.write(lines.join("\r\n"));
+        if (head && head.length > 0) upstream.write(head);
       });
     });
+  };
+  async function startGateway() {
+    if (gateway && origin) return origin;
+    if (gatewayStarting) return gatewayStarting;
+    gatewayStarting = (async () => {
+      const getLoopbackHost = () => (origin ? new URL(origin).host.toLowerCase() : null);
+      const srv = http.createServer(createGatewayRequestHandler({ getLoopbackHost, isLanListener: false }));
+      attachUpgradeProxy(srv, { getLoopbackHost, isLanListener: false });
       srv.requestTimeout = 0;
       srv.keepAliveTimeout = 65_000;
       srv.headersTimeout = 70_000;
@@ -731,7 +1276,8 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       const preferredPorts =
         process.env.AA_SHELL_DATA ||
         process.env.AA_ALLOW_MULTI_INSTANCE === "1" ||
-        process.env.NODE_ENV === "test"
+        process.env.NODE_ENV === "test" ||
+        Boolean(process.env.NODE_TEST_CONTEXT)
           ? [0]
           : [47921, 47922, 47923, 47924, 47925, 0];
       try {
@@ -778,6 +1324,914 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       gatewayStarting = undefined;
     });
     return gatewayStarting;
+  }
+  async function syncCorePublicUrl(publicUrl) {
+    const clean = typeof publicUrl === "string" && publicUrl.trim() ? publicUrl.trim() : null;
+    try {
+      if (core && typeof core.setPublicUrl === "function") {
+        await core.setPublicUrl(clean);
+      } else if (coreProcess?.running?.()) {
+        await coreProcess.setPublicUrl(clean);
+      }
+    } catch { /* best-effort when core is shutting down */ }
+  }
+  async function closeHttpServerBounded(srv) {
+    if (!srv) return;
+    try { srv.closeAllConnections?.(); } catch { /* ignore */ }
+    await withTimeout(new Promise((resolve) => {
+      try { srv.close(() => resolve()); } catch { resolve(); }
+    }), 1_000);
+  }
+  async function stopLanListener() {
+    const srv = lanGateway;
+    lanGateway = null;
+    lanGatewayHost = null;
+    await closeHttpServerBounded(srv);
+  }
+  async function bindLanListenerServer(lanIp, lanPort, { replaceSameEndpoint = true } = {}) {
+    if (!isPrivateLanIpv4(lanIp)) {
+      throw makeSetupError("E_VALIDATION", "LAN listener requires a valid private RFC1918 IPv4 address");
+    }
+    const port = normalizeLanPort(lanPort);
+    const gwPort = getGatewayPort();
+    if (gwPort && port === gwPort) {
+      throw makeSetupError("E_VALIDATION", "LAN listener port must differ from the local loopback gateway port");
+    }
+    const bindHost = `${lanIp}:${port}`;
+    if (replaceSameEndpoint && lanGateway && lanGatewayHost === bindHost) {
+      await stopLanListener();
+    }
+    const srv = http.createServer(
+      createGatewayRequestHandler({
+        getLoopbackHost: () => null,
+        isLanListener: true,
+        lanBindHost: bindHost,
+      }),
+    );
+    attachUpgradeProxy(srv, {
+      getLoopbackHost: () => null,
+      isLanListener: true,
+      lanBindHost: bindHost,
+    });
+    srv.requestTimeout = 0;
+    srv.keepAliveTimeout = 65_000;
+    srv.headersTimeout = 70_000;
+    try {
+      await new Promise((resolve, reject) => {
+        const onError = (err) => {
+          srv.removeListener("listening", onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          srv.removeListener("error", onError);
+          resolve();
+        };
+        srv.once("error", onError);
+        srv.once("listening", onListening);
+        srv.listen(port, lanIp);
+      });
+    } catch (err) {
+      try { srv.close(); } catch { /* ignore */ }
+      throw makeSetupError("E_LAN_BIND_FAILED", err instanceof Error ? err.message : String(err));
+    }
+    if (disposed || data.mode !== "local") {
+      await closeHttpServerBounded(srv);
+      return null;
+    }
+    const actualPort = srv.address()?.port || port;
+    const actualHost = `${lanIp}:${actualPort}`;
+    return { srv, lanIp, lanPort: actualPort, host: actualHost, url: `http://${actualHost}` };
+  }
+  async function startLanListener(lanIp, lanPort) {
+    const bound = await bindLanListenerServer(lanIp, lanPort, { replaceSameEndpoint: true });
+    if (!bound) return null;
+    const prevSrv = lanGateway;
+    lanGateway = bound.srv;
+    lanGatewayHost = bound.host;
+    if (prevSrv && prevSrv !== bound.srv) {
+      await closeHttpServerBounded(prevSrv);
+    }
+    return { lanIp: bound.lanIp, lanPort: bound.lanPort, host: bound.host, url: bound.url };
+  }
+  function getPersonalServerConfig() {
+    const saved = data.personalServer && typeof data.personalServer === "object" ? data.personalServer : {};
+    return {
+      enabled: Boolean(saved.enabled),
+      mode: saved.mode === "custom_tunnel" || saved.mode === "lan" ? saved.mode : "tailscale",
+      tailscaleHttpsPort: normalizeTailscaleHttpsPort(saved.tailscaleHttpsPort),
+      ...(typeof saved.customUrl === "string" && saved.customUrl ? { customUrl: saved.customUrl } : {}),
+      ...(typeof saved.lanIp === "string" && saved.lanIp ? { lanIp: saved.lanIp } : {}),
+      lanPort: normalizeLanPort(saved.lanPort),
+      lanConfirmed: Boolean(saved.lanConfirmed),
+      preventSleep: Boolean(saved.preventSleep),
+      autoRestore: saved.autoRestore !== false,
+      ...(typeof saved.lastGatewayPort === "number" ? { lastGatewayPort: saved.lastGatewayPort } : {}),
+    };
+  }
+  function buildPersonalServerStatus() {
+    const cfg = getPersonalServerConfig();
+    const isLocal = data.mode === "local";
+    const active = Boolean(isLocal && personalServerRuntime.active && personalServerRuntime.publicUrl);
+    return {
+      enabled: Boolean(isLocal && cfg.enabled),
+      active,
+      paused: Boolean(isLocal && cfg.enabled && !active && personalServerRuntime.paused),
+      mode: cfg.mode,
+      gatewayPort: getGatewayPort(),
+      ...(active && personalServerRuntime.publicUrl ? { publicUrl: personalServerRuntime.publicUrl } : {}),
+      ...(active && personalServerRuntime.allowedHost ? { allowedHost: personalServerRuntime.allowedHost } : {}),
+      tailscaleHttpsPort: cfg.tailscaleHttpsPort,
+      ...(cfg.customUrl ? { customUrl: cfg.customUrl } : {}),
+      ...(cfg.lanIp ? { lanIp: cfg.lanIp } : {}),
+      lanPort: cfg.lanPort,
+      lanConfirmed: cfg.lanConfirmed,
+      preventSleep: cfg.preventSleep,
+      preventSleepActive: sleepGuard.isActive(),
+      autoRestore: cfg.autoRestore,
+      ...(personalServerRuntime.derpRegion ? { derpRegion: personalServerRuntime.derpRegion } : {}),
+      ...(personalServerRuntime.derpSlow ? { derpSlow: true } : {}),
+      ...(personalServerRuntime.errorCode ? { errorCode: personalServerRuntime.errorCode } : {}),
+      ...(personalServerRuntime.errorDetail ? { errorDetail: personalServerRuntime.errorDetail } : {}),
+      ...(personalServerRuntime.authUrl ? { authUrl: personalServerRuntime.authUrl } : {}),
+      ...(personalServerRuntime.conflictPort ? { conflictPort: personalServerRuntime.conflictPort } : {}),
+      ...(personalServerRuntime.conflictTarget ? { conflictTarget: personalServerRuntime.conflictTarget } : {}),
+      ...(personalServerRuntime.tailscale ? { tailscale: personalServerRuntime.tailscale } : {}),
+      updatedAt: personalServerRuntime.updatedAt || Date.now(),
+    };
+  }
+  function emitPersonalServerChanged() {
+    try {
+      onPersonalServerChanged?.(buildPersonalServerStatus());
+    } catch { /* best effort */ }
+  }
+  async function deactivatePersonalServerRuntimeInner({ disableTailscale = false, clearSavedEnabled = false } = {}) {
+    const prevCfg = getPersonalServerConfig();
+    const gwPort = getGatewayPort();
+    allowedExternalHosts.clear();
+    allowedExternalOrigins.clear();
+    pendingTunnelVerify = null;
+    verifiedTunnelRecord = null;
+    externalPairHits.clear();
+    destroyActiveExternalSockets();
+    await stopLanListener();
+    sleepGuard.setEnabled(false);
+    await syncCorePublicUrl(null);
+    if (disableTailscale && prevCfg.mode === "tailscale" && (prevCfg.enabled || personalServerRuntime.active)) {
+      await disableTailscaleServe(
+        { httpsPort: prevCfg.tailscaleHttpsPort, gatewayPort: gwPort, ownedGatewayPort: prevCfg.lastGatewayPort },
+        psHooks,
+      ).catch(() => undefined);
+    }
+    personalServerRuntime = {
+      active: false,
+      paused: false,
+      publicUrl: undefined,
+      allowedHost: undefined,
+      derpRegion: undefined,
+      derpSlow: false,
+      errorCode: undefined,
+      errorDetail: undefined,
+      authUrl: undefined,
+      conflictPort: undefined,
+      conflictTarget: undefined,
+      tailscale: undefined,
+      updatedAt: Date.now(),
+    };
+    if (clearSavedEnabled && data.personalServer) {
+      data.personalServer = { ...data.personalServer, enabled: false, preventSleep: false };
+      try { save(); } catch { /* ignore */ }
+    }
+    emitPersonalServerChanged();
+  }
+  async function deactivatePersonalServerRuntime(opts = {}) {
+    // Advance epoch immediately so any in-flight enable/reconcile aborts cleanly upon waking from await.
+    personalServerEpoch += 1;
+    return serializePersonalServerOp(() => deactivatePersonalServerRuntimeInner(opts));
+  }
+  async function personalServerStatus() {
+    load();
+    await startGateway();
+    return buildPersonalServerStatus();
+  }
+  async function personalServerProbeTailscale(input = {}) {
+    load();
+    await startGateway();
+    const cfg = getPersonalServerConfig();
+    const httpsPort = normalizeTailscaleHttpsPort(input?.httpsPort ?? cfg.tailscaleHttpsPort);
+    const probe = await probeTailscale(
+      { gatewayPort: getGatewayPort(), httpsPort, ownedGatewayPort: cfg.lastGatewayPort },
+      psHooks,
+    );
+    if (!disposed && data.mode === "local") {
+      personalServerRuntime.tailscale = probe;
+      personalServerRuntime.derpRegion = probe.derpRegion;
+      personalServerRuntime.updatedAt = Date.now();
+      emitPersonalServerChanged();
+    }
+    return probe;
+  }
+  async function personalServerListLanInterfaces() {
+    return listLanInterfaces(psHooks);
+  }
+  async function personalServerVerifyTunnelInner(input = {}) {
+    load();
+    await startGateway();
+    if (disposed || data.mode !== "local") {
+      return { ok: false, code: "E_LOCAL_MODE_REQUIRED", detail: "Personal server tunnel verification is only available in local mode" };
+    }
+    const gwPort = getGatewayPort();
+    const rawUrl = typeof input?.url === "string" ? input.url : "";
+    let probeToken = null;
+    const result = await verifyCustomTunnel(
+      {
+        url: rawUrl,
+        beginProbe: (host) => {
+          const challenge = randomBytes(16).toString("hex");
+          const secret = randomBytes(32).toString("hex");
+          probeToken = { host, challenge, secret, expiresAt: Date.now() + 10_000 };
+          pendingTunnelVerify = probeToken;
+          return { challenge, secret };
+        },
+        endProbe: () => {
+          if (probeToken && pendingTunnelVerify === probeToken) {
+            pendingTunnelVerify = null;
+          }
+          probeToken = null;
+        },
+      },
+      psHooks,
+    );
+    if (!disposed && data.mode === "local" && result.ok && result.url) {
+      verifiedTunnelRecord = { url: result.url, host: result.host, gatewayPort: gwPort, verifiedAt: Date.now() };
+    } else if (!result.ok) {
+      verifiedTunnelRecord = null;
+    }
+    return result;
+  }
+  async function personalServerVerifyTunnel(input = {}) {
+    return serializePersonalServerOp(() => personalServerVerifyTunnelInner(input));
+  }
+  async function personalServerEnable(input = {}) {
+    return serializePersonalServerOp(() => personalServerEnableInner(input));
+  }
+  async function personalServerEnableInner(input = {}) {
+    const opEpoch = ++personalServerEpoch;
+    const isStale = () => disposed || data.mode !== "local" || opEpoch !== personalServerEpoch;
+    load();
+    await startGateway();
+    if (data.mode !== "local") {
+      throw makeSetupError("E_LOCAL_MODE_REQUIRED", "Switch to Local Edition before enabling Personal Server remote access");
+    }
+    if (isStale()) {
+      throw makeSetupError("E_ABORTED", "Personal server operation aborted");
+    }
+    const mode = input?.mode === "custom_tunnel" || input?.mode === "lan" ? input.mode : "tailscale";
+    const prevCfg = getPersonalServerConfig();
+    const prevSavedRaw = data.personalServer ? { ...data.personalServer } : undefined;
+    const prevWasActive = Boolean(personalServerRuntime.active || lanGateway || allowedExternalHosts.size > 0);
+    const gwPort = getGatewayPort();
+    if (!gwPort) throw makeSetupError("E_GATEWAY_NOT_READY", "Local gateway is not listening");
+    const nextPreventSleep = typeof input?.preventSleep === "boolean" ? input.preventSleep : prevCfg.preventSleep;
+    const nextAutoRestore = typeof input?.autoRestore === "boolean" ? input.autoRestore : prevCfg.autoRestore;
+
+    if (mode === "tailscale") {
+      const httpsPort = normalizeTailscaleHttpsPort(input?.httpsPort ?? prevCfg.tailscaleHttpsPort);
+      const switchingTsPort = Boolean(
+        prevCfg.mode === "tailscale" && (prevCfg.enabled || prevWasActive) && prevCfg.tailscaleHttpsPort !== httpsPort,
+      );
+      const alreadyServingSamePort = Boolean(
+        prevCfg.mode === "tailscale" && prevWasActive && prevCfg.tailscaleHttpsPort === httpsPort,
+      );
+      // Validate & enable the new Tailscale Serve port FIRST so failures never tear down an existing working mode/port.
+      let enabledRes;
+      try {
+        enabledRes = await enableTailscaleServe(
+          { gatewayPort: gwPort, httpsPort, ownedGatewayPort: prevCfg.lastGatewayPort },
+          psHooks,
+        );
+      } catch (err) {
+        if (!isStale()) {
+          personalServerRuntime = {
+            ...personalServerRuntime,
+            errorCode: err?.code || "E_TAILSCALE_SERVE_FAILED",
+            errorDetail: err?.detail || err?.message,
+            authUrl: err?.authUrl,
+            conflictPort: err?.conflictPort,
+            conflictTarget: err?.conflictTarget,
+            updatedAt: Date.now(),
+          };
+          emitPersonalServerChanged();
+        }
+        throw err;
+      }
+
+      const rollbackNewTailscale = async () => {
+        if (!alreadyServingSamePort) {
+          await disableTailscaleServe(
+            { httpsPort: enabledRes.httpsPort, gatewayPort: gwPort, ownedGatewayPort: prevCfg.lastGatewayPort },
+            psHooks,
+          ).catch(() => undefined);
+        }
+      };
+
+      if (isStale()) {
+        await rollbackNewTailscale();
+        throw makeSetupError("E_ABORTED", "Personal server operation superseded");
+      }
+
+      data.personalServer = {
+        ...prevCfg,
+        enabled: true,
+        mode: "tailscale",
+        tailscaleHttpsPort: enabledRes.httpsPort,
+        preventSleep: nextPreventSleep,
+        autoRestore: nextAutoRestore,
+        lastGatewayPort: gwPort,
+      };
+      try {
+        save();
+      } catch (saveErr) {
+        if (prevSavedRaw) data.personalServer = prevSavedRaw;
+        else delete data.personalServer;
+        await rollbackNewTailscale();
+        throw saveErr;
+      }
+
+      // New mode is enabled & persisted — now cleanly tear down any previous mode/port.
+      if (prevWasActive || lanGateway) {
+        destroyActiveExternalSockets();
+        await stopLanListener();
+      }
+      if (switchingTsPort) {
+        await disableTailscaleServe(
+          { httpsPort: prevCfg.tailscaleHttpsPort, gatewayPort: gwPort, ownedGatewayPort: prevCfg.lastGatewayPort },
+          psHooks,
+        ).catch(() => undefined);
+      }
+      if (isStale()) {
+        await rollbackNewTailscale();
+        throw makeSetupError("E_ABORTED", "Personal server operation superseded");
+      }
+      allowedExternalHosts.clear();
+      allowedExternalOrigins.clear();
+      pendingTunnelVerify = null;
+      verifiedTunnelRecord = null;
+      allowedExternalHosts.add(enabledRes.allowedHost);
+      allowedExternalOrigins.add(enabledRes.publicUrl);
+      await syncCorePublicUrl(enabledRes.publicUrl);
+      if (isStale()) {
+        allowedExternalHosts.clear();
+        allowedExternalOrigins.clear();
+        sleepGuard.setEnabled(false);
+        await syncCorePublicUrl(null);
+        await rollbackNewTailscale();
+        throw makeSetupError("E_ABORTED", "Personal server operation superseded");
+      }
+      sleepGuard.setEnabled(nextPreventSleep);
+      personalServerRuntime = {
+        active: true,
+        paused: false,
+        publicUrl: enabledRes.publicUrl,
+        allowedHost: enabledRes.allowedHost,
+        derpRegion: enabledRes.derpRegion,
+        derpSlow: false,
+        errorCode: undefined,
+        errorDetail: undefined,
+        authUrl: undefined,
+        conflictPort: undefined,
+        conflictTarget: undefined,
+        tailscale: enabledRes.probe,
+        updatedAt: Date.now(),
+      };
+      emitPersonalServerChanged();
+      return buildPersonalServerStatus();
+    }
+
+    if (mode === "custom_tunnel") {
+      // Validate & verify ownership FIRST before tearing down any existing active mode.
+      const checked = validateCustomTunnelUrl(input?.customUrl ?? input?.url ?? prevCfg.customUrl);
+      if (!checked.ok) {
+        throw makeSetupError(checked.code, checked.reason);
+      }
+      const recentlyVerified = Boolean(
+        verifiedTunnelRecord &&
+        verifiedTunnelRecord.url === checked.url &&
+        verifiedTunnelRecord.gatewayPort === gwPort &&
+        Date.now() - verifiedTunnelRecord.verifiedAt < 5 * 60_000,
+      );
+      if (!recentlyVerified) {
+        const verifyRes = await personalServerVerifyTunnelInner({ url: checked.url });
+        if (!verifyRes.ok) {
+          throw makeSetupError(verifyRes.code || "E_TUNNEL_MISMATCH", verifyRes.detail || "Custom tunnel verification failed");
+        }
+      }
+      if (isStale()) {
+        throw makeSetupError("E_ABORTED", "Personal server operation superseded");
+      }
+
+      data.personalServer = {
+        ...prevCfg,
+        enabled: true,
+        mode: "custom_tunnel",
+        customUrl: checked.url,
+        preventSleep: nextPreventSleep,
+        autoRestore: nextAutoRestore,
+        lastGatewayPort: gwPort,
+      };
+      try {
+        save();
+      } catch (saveErr) {
+        if (prevSavedRaw) data.personalServer = prevSavedRaw;
+        else delete data.personalServer;
+        throw saveErr;
+      }
+
+      // Now cleanly tear down any previous active mode (LAN / Tailscale / prior host sockets).
+      if (prevWasActive || lanGateway) {
+        destroyActiveExternalSockets();
+        await stopLanListener();
+      }
+      if (prevCfg.mode === "tailscale" && (prevCfg.enabled || prevWasActive)) {
+        await disableTailscaleServe(
+          { httpsPort: prevCfg.tailscaleHttpsPort, gatewayPort: gwPort, ownedGatewayPort: prevCfg.lastGatewayPort },
+          psHooks,
+        ).catch(() => undefined);
+      }
+      if (isStale()) {
+        throw makeSetupError("E_ABORTED", "Personal server operation superseded");
+      }
+      allowedExternalHosts.clear();
+      allowedExternalOrigins.clear();
+      pendingTunnelVerify = null;
+      allowedExternalHosts.add(checked.host);
+      allowedExternalOrigins.add(checked.url);
+      await syncCorePublicUrl(checked.url);
+      if (isStale()) {
+        allowedExternalHosts.clear();
+        allowedExternalOrigins.clear();
+        sleepGuard.setEnabled(false);
+        await syncCorePublicUrl(null);
+        throw makeSetupError("E_ABORTED", "Personal server operation superseded");
+      }
+      sleepGuard.setEnabled(nextPreventSleep);
+      personalServerRuntime = {
+        active: true,
+        paused: false,
+        publicUrl: checked.url,
+        allowedHost: checked.host,
+        derpRegion: undefined,
+        derpSlow: false,
+        errorCode: undefined,
+        errorDetail: undefined,
+        authUrl: undefined,
+        conflictPort: undefined,
+        conflictTarget: undefined,
+        tailscale: personalServerRuntime.tailscale,
+        updatedAt: Date.now(),
+      };
+      emitPersonalServerChanged();
+      return buildPersonalServerStatus();
+    }
+
+    // Mode 3: Same-Wi-Fi LAN direct (Issue #25) — validate & bind new listener BEFORE tearing down previous mode.
+    if (input?.confirmed !== true) {
+      throw makeSetupError("E_CONFIRMATION_REQUIRED", "Explicit user security confirmation is required before enabling LAN direct access");
+    }
+    const nics = listLanInterfaces(psHooks);
+    const requestedIp = typeof input?.lanIp === "string" && input.lanIp.trim()
+      ? input.lanIp.trim()
+      : (nics[0]?.address || "");
+    if (!isPrivateLanIpv4(requestedIp) || !nics.some((n) => n.address === requestedIp)) {
+      throw makeSetupError("E_LAN_INTERFACE_UNAVAILABLE", "Selected LAN IPv4 address is not an active private interface on this computer");
+    }
+    const lanPort = normalizeLanPort(input?.lanPort ?? prevCfg.lanPort);
+    const prevLanSrv = lanGateway;
+    const boundLan = await bindLanListenerServer(requestedIp, lanPort, { replaceSameEndpoint: true });
+    if (!boundLan) throw makeSetupError("E_ABORTED", "Setup runtime disposed");
+    if (isStale()) {
+      await closeHttpServerBounded(boundLan.srv);
+      throw makeSetupError("E_ABORTED", "Personal server operation superseded");
+    }
+
+    data.personalServer = {
+      ...prevCfg,
+      enabled: true,
+      mode: "lan",
+      lanIp: boundLan.lanIp,
+      lanPort: boundLan.lanPort,
+      lanConfirmed: true,
+      preventSleep: nextPreventSleep,
+      autoRestore: nextAutoRestore,
+      lastGatewayPort: gwPort,
+    };
+    try {
+      save();
+    } catch (saveErr) {
+      if (prevSavedRaw) data.personalServer = prevSavedRaw;
+      else delete data.personalServer;
+      await closeHttpServerBounded(boundLan.srv);
+      throw saveErr;
+    }
+
+    // Commit new LAN listener and tear down previous mode/listener.
+    destroyActiveExternalSockets();
+    allowedExternalHosts.clear();
+    allowedExternalOrigins.clear();
+    pendingTunnelVerify = null;
+    verifiedTunnelRecord = null;
+    lanGateway = boundLan.srv;
+    lanGatewayHost = boundLan.host;
+    if (prevLanSrv && prevLanSrv !== boundLan.srv) {
+      await closeHttpServerBounded(prevLanSrv);
+    }
+    if (prevCfg.mode === "tailscale" && (prevCfg.enabled || prevWasActive)) {
+      await disableTailscaleServe(
+        { httpsPort: prevCfg.tailscaleHttpsPort, gatewayPort: gwPort, ownedGatewayPort: prevCfg.lastGatewayPort },
+        psHooks,
+      ).catch(() => undefined);
+    }
+    await syncCorePublicUrl(boundLan.url);
+    if (isStale()) {
+      await stopLanListener();
+      sleepGuard.setEnabled(false);
+      await syncCorePublicUrl(null);
+      throw makeSetupError("E_ABORTED", "Personal server operation superseded");
+    }
+    sleepGuard.setEnabled(nextPreventSleep);
+    personalServerRuntime = {
+      active: true,
+      paused: false,
+      publicUrl: boundLan.url,
+      allowedHost: boundLan.host,
+      derpRegion: undefined,
+      derpSlow: false,
+      errorCode: undefined,
+      errorDetail: undefined,
+      authUrl: undefined,
+      conflictPort: undefined,
+      conflictTarget: undefined,
+      tailscale: personalServerRuntime.tailscale,
+      updatedAt: Date.now(),
+    };
+    emitPersonalServerChanged();
+    return buildPersonalServerStatus();
+  }
+  async function personalServerDisable() {
+    personalServerEpoch += 1;
+    return serializePersonalServerOp(async () => {
+      load();
+      await deactivatePersonalServerRuntimeInner({ disableTailscale: true, clearSavedEnabled: true });
+      return buildPersonalServerStatus();
+    });
+  }
+  async function personalServerSetPrefs(input = {}) {
+    return serializePersonalServerOp(async () => {
+      if (disposed) throw makeSetupError("E_ABORTED", "Setup runtime disposed");
+      load();
+      const prevCfg = getPersonalServerConfig();
+      const nextPreventSleep = typeof input?.preventSleep === "boolean" ? input.preventSleep : prevCfg.preventSleep;
+      const nextAutoRestore = typeof input?.autoRestore === "boolean" ? input.autoRestore : prevCfg.autoRestore;
+      data.personalServer = {
+        ...prevCfg,
+        preventSleep: nextPreventSleep,
+        autoRestore: nextAutoRestore,
+      };
+      save();
+      if (data.mode === "local" && personalServerRuntime.active) {
+        sleepGuard.setEnabled(nextPreventSleep);
+      } else if (!nextPreventSleep) {
+        sleepGuard.setEnabled(false);
+      }
+      personalServerRuntime.updatedAt = Date.now();
+      emitPersonalServerChanged();
+      return buildPersonalServerStatus();
+    });
+  }
+  async function recheckPersonalServerLanOnWake() {
+    return serializePersonalServerOp(async () => {
+      if (disposed || data.mode !== "local") return buildPersonalServerStatus();
+      const cfg = getPersonalServerConfig();
+      if (cfg.mode !== "lan" || (!personalServerRuntime.active && !lanGateway)) {
+        return buildPersonalServerStatus();
+      }
+      const nics = listLanInterfaces(psHooks);
+      if (cfg.lanIp && nics.some((n) => n.address === cfg.lanIp)) {
+        return buildPersonalServerStatus();
+      }
+      // Wi-Fi/LAN IP disappeared after OS sleep/wake -> fail closed immediately.
+      destroyActiveExternalSockets();
+      await stopLanListener();
+      sleepGuard.setEnabled(false);
+      await syncCorePublicUrl(null);
+      personalServerRuntime = {
+        ...personalServerRuntime,
+        active: false,
+        paused: true,
+        publicUrl: undefined,
+        allowedHost: undefined,
+        errorCode: "E_LAN_INTERFACE_CHANGED",
+        errorDetail: "Previous LAN IP is no longer active on this computer after wake; confirm and re-enable on a trusted Wi-Fi.",
+        updatedAt: Date.now(),
+      };
+      emitPersonalServerChanged();
+      return buildPersonalServerStatus();
+    });
+  }
+  async function reconcilePersonalServerOnLocalStart() {
+    return serializePersonalServerOp(() => reconcilePersonalServerOnLocalStartInner());
+  }
+  async function reconcilePersonalServerOnLocalStartInner() {
+    const opEpoch = ++personalServerEpoch;
+    const isStale = () => disposed || data.mode !== "local" || opEpoch !== personalServerEpoch;
+    if (isStale()) return;
+    const cfg = getPersonalServerConfig();
+    if (!cfg.enabled) {
+      await syncCorePublicUrl(null);
+      return;
+    }
+    if (cfg.autoRestore === false) {
+      if (personalServerRuntime.active && personalServerRuntime.publicUrl) {
+        await syncCorePublicUrl(personalServerRuntime.publicUrl);
+      } else {
+        await syncCorePublicUrl(null);
+      }
+      return;
+    }
+    const gwPort = getGatewayPort();
+    if (!gwPort) return;
+    try {
+      if (cfg.mode === "tailscale") {
+        const probe = await probeTailscale(
+          { gatewayPort: gwPort, httpsPort: cfg.tailscaleHttpsPort, ownedGatewayPort: cfg.lastGatewayPort },
+          psHooks,
+        );
+        if (isStale()) return;
+        if (probe.state === "running" && probe.publicUrl && probe.dnsName) {
+          const allowedHost = probe.httpsPort === 443 ? probe.dnsName : `${probe.dnsName}:${probe.httpsPort}`;
+          allowedExternalHosts.clear();
+          allowedExternalOrigins.clear();
+          allowedExternalHosts.add(allowedHost);
+          allowedExternalOrigins.add(probe.publicUrl);
+          await syncCorePublicUrl(probe.publicUrl);
+          if (isStale()) {
+            allowedExternalHosts.clear();
+            allowedExternalOrigins.clear();
+            return;
+          }
+          sleepGuard.setEnabled(cfg.preventSleep);
+          personalServerRuntime = {
+            active: true,
+            paused: false,
+            publicUrl: probe.publicUrl,
+            allowedHost,
+            derpRegion: probe.derpRegion,
+            derpSlow: false,
+            errorCode: undefined,
+            errorDetail: undefined,
+            authUrl: undefined,
+            conflictPort: undefined,
+            conflictTarget: undefined,
+            tailscale: probe,
+            updatedAt: Date.now(),
+          };
+          if (cfg.lastGatewayPort !== gwPort) {
+            data.personalServer = { ...cfg, lastGatewayPort: gwPort };
+            try { save(); } catch { /* ignore */ }
+          }
+          emitPersonalServerChanged();
+          return;
+        }
+        if (probe.state === "ready" && probe.portDrifted) {
+          // Gateway port drifted on our AnywhereAI-managed Tailscale rule: attempt safe self-heal, fail-closed on failure.
+          try {
+            const healed = await enableTailscaleServe(
+              { gatewayPort: gwPort, httpsPort: cfg.tailscaleHttpsPort, ownedGatewayPort: cfg.lastGatewayPort },
+              psHooks,
+            );
+            if (isStale()) return;
+            allowedExternalHosts.clear();
+            allowedExternalOrigins.clear();
+            allowedExternalHosts.add(healed.allowedHost);
+            allowedExternalOrigins.add(healed.publicUrl);
+            await syncCorePublicUrl(healed.publicUrl);
+            if (isStale()) {
+              allowedExternalHosts.clear();
+              allowedExternalOrigins.clear();
+              return;
+            }
+            sleepGuard.setEnabled(cfg.preventSleep);
+            data.personalServer = { ...cfg, lastGatewayPort: gwPort };
+            try { save(); } catch { /* ignore */ }
+            personalServerRuntime = {
+              active: true,
+              paused: false,
+              publicUrl: healed.publicUrl,
+              allowedHost: healed.allowedHost,
+              derpRegion: healed.derpRegion,
+              derpSlow: false,
+              errorCode: undefined,
+              errorDetail: undefined,
+              authUrl: undefined,
+              conflictPort: undefined,
+              conflictTarget: undefined,
+              tailscale: healed.probe,
+              updatedAt: Date.now(),
+            };
+            emitPersonalServerChanged();
+            return;
+          } catch (healErr) {
+            if (isStale()) return;
+            allowedExternalHosts.clear();
+            allowedExternalOrigins.clear();
+            sleepGuard.setEnabled(false);
+            await syncCorePublicUrl(null);
+            personalServerRuntime = {
+              active: false,
+              paused: true,
+              publicUrl: undefined,
+              allowedHost: undefined,
+              errorCode: healErr?.code || "E_PORT_DRIFT",
+              errorDetail: healErr?.detail || healErr?.message,
+              authUrl: healErr?.authUrl,
+              conflictPort: healErr?.conflictPort,
+              conflictTarget: healErr?.conflictTarget,
+              tailscale: probe,
+              updatedAt: Date.now(),
+            };
+            emitPersonalServerChanged();
+            return;
+          }
+        }
+        if (isStale()) return;
+        // Fail closed for any non-running Tailscale state (needs_login, stopped, https_off, port_conflict, not_installed, error)
+        allowedExternalHosts.clear();
+        allowedExternalOrigins.clear();
+        sleepGuard.setEnabled(false);
+        await syncCorePublicUrl(null);
+        personalServerRuntime = {
+          active: false,
+          paused: true,
+          publicUrl: undefined,
+          allowedHost: undefined,
+          errorCode: probe.errorCode || `E_TAILSCALE_${String(probe.state || "ERROR").toUpperCase()}`,
+          errorDetail: probe.errorDetail,
+          authUrl: probe.authUrl,
+          conflictPort: probe.conflictPort,
+          conflictTarget: probe.conflictTarget,
+          tailscale: probe,
+          updatedAt: Date.now(),
+        };
+        emitPersonalServerChanged();
+        return;
+      }
+
+      if (cfg.mode === "custom_tunnel") {
+        const checked = validateCustomTunnelUrl(cfg.customUrl);
+        if (!checked.ok) {
+          if (isStale()) return;
+          allowedExternalHosts.clear();
+          allowedExternalOrigins.clear();
+          sleepGuard.setEnabled(false);
+          await syncCorePublicUrl(null);
+          personalServerRuntime = {
+            ...personalServerRuntime,
+            active: false,
+            paused: true,
+            publicUrl: undefined,
+            allowedHost: undefined,
+            errorCode: checked.code,
+            errorDetail: checked.reason,
+            updatedAt: Date.now(),
+          };
+          emitPersonalServerChanged();
+          return;
+        }
+        // If local gateway port drifted since last run, fail closed unless the external tunnel still proves ownership.
+        if (cfg.lastGatewayPort && cfg.lastGatewayPort !== gwPort) {
+          const recheck = await personalServerVerifyTunnelInner({ url: checked.url });
+          if (isStale()) return;
+          if (!recheck.ok) {
+            allowedExternalHosts.clear();
+            allowedExternalOrigins.clear();
+            sleepGuard.setEnabled(false);
+            await syncCorePublicUrl(null);
+            personalServerRuntime = {
+              ...personalServerRuntime,
+              active: false,
+              paused: true,
+              publicUrl: undefined,
+              allowedHost: undefined,
+              errorCode: "E_PORT_DRIFT",
+              errorDetail: `Local gateway port changed from ${cfg.lastGatewayPort} to ${gwPort}; update your tunnel upstream to 127.0.0.1:${gwPort} and re-verify.`,
+              updatedAt: Date.now(),
+            };
+            emitPersonalServerChanged();
+            return;
+          }
+          data.personalServer = { ...cfg, lastGatewayPort: gwPort };
+          try { save(); } catch { /* ignore */ }
+        }
+        if (isStale()) return;
+        allowedExternalHosts.clear();
+        allowedExternalOrigins.clear();
+        allowedExternalHosts.add(checked.host);
+        allowedExternalOrigins.add(checked.url);
+        await syncCorePublicUrl(checked.url);
+        if (isStale()) {
+          allowedExternalHosts.clear();
+          allowedExternalOrigins.clear();
+          return;
+        }
+        sleepGuard.setEnabled(cfg.preventSleep);
+        personalServerRuntime = {
+          active: true,
+          paused: false,
+          publicUrl: checked.url,
+          allowedHost: checked.host,
+          derpRegion: undefined,
+          derpSlow: false,
+          errorCode: undefined,
+          errorDetail: undefined,
+          authUrl: undefined,
+          conflictPort: undefined,
+          conflictTarget: undefined,
+          tailscale: personalServerRuntime.tailscale,
+          updatedAt: Date.now(),
+        };
+        emitPersonalServerChanged();
+        return;
+      }
+
+      if (cfg.mode === "lan") {
+        // Fail closed if user moved to a different Wi-Fi / LAN IP changed (never bind to an unknown network).
+        const nics = listLanInterfaces(psHooks);
+        if (!cfg.lanConfirmed || !cfg.lanIp || !nics.some((n) => n.address === cfg.lanIp)) {
+          await stopLanListener();
+          if (isStale()) return;
+          sleepGuard.setEnabled(false);
+          await syncCorePublicUrl(null);
+          personalServerRuntime = {
+            ...personalServerRuntime,
+            active: false,
+            paused: true,
+            publicUrl: undefined,
+            allowedHost: undefined,
+            errorCode: "E_LAN_INTERFACE_CHANGED",
+            errorDetail: "Previous LAN IP is no longer active on this computer; confirm and re-enable on a trusted Wi-Fi.",
+            updatedAt: Date.now(),
+          };
+          emitPersonalServerChanged();
+          return;
+        }
+        const startedLan = await startLanListener(cfg.lanIp, cfg.lanPort);
+        if (isStale()) {
+          await stopLanListener();
+          return;
+        }
+        if (startedLan) {
+          await syncCorePublicUrl(startedLan.url);
+          if (isStale()) {
+            await stopLanListener();
+            return;
+          }
+          sleepGuard.setEnabled(cfg.preventSleep);
+          personalServerRuntime = {
+            active: true,
+            paused: false,
+            publicUrl: startedLan.url,
+            allowedHost: startedLan.host,
+            derpRegion: undefined,
+            derpSlow: false,
+            errorCode: undefined,
+            errorDetail: undefined,
+            authUrl: undefined,
+            conflictPort: undefined,
+            conflictTarget: undefined,
+            tailscale: personalServerRuntime.tailscale,
+            updatedAt: Date.now(),
+          };
+          emitPersonalServerChanged();
+        }
+      }
+    } catch (err) {
+      if (isStale()) return;
+      allowedExternalHosts.clear();
+      allowedExternalOrigins.clear();
+      await stopLanListener().catch(() => undefined);
+      sleepGuard.setEnabled(false);
+      await syncCorePublicUrl(null);
+      personalServerRuntime = {
+        ...personalServerRuntime,
+        active: false,
+        paused: true,
+        publicUrl: undefined,
+        allowedHost: undefined,
+        errorCode: err?.code || "E_PERSONAL_SERVER_RESTORE_FAILED",
+        errorDetail: err instanceof Error ? err.message : String(err),
+        updatedAt: Date.now(),
+      };
+      emitPersonalServerChanged();
+    }
   }
   /**
    * Minimal fast-path boot (<5ms) so main.cjs can open the BrowserWindow & register Dock activation
@@ -1230,6 +2684,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       const prevTarget = data.target;
       if (data.mode === "remote") {
         // Stop remote manager + SSH relays + VaultReplica BEFORE parking the remote vault replica and starting local Core.
+        localFsGateway.clearTickets();
         await stopRelayManager();
         await stopManager();
         if (disposed) throw new Error("E_ABORTED");
@@ -1421,6 +2876,8 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       await waitOnline(manager);
       await replayCachedMcpSync(manager);
       if (!disposed) {
+        // Non-blocking auto-restore & port-drift check so instant local boot is never delayed.
+        void reconcilePersonalServerOnLocalStart().catch(() => undefined);
         if (prevMode === "remote") {
           await reconnectSshRelaysBounded({ timeoutMs: 10_000 });
         } else {
@@ -1602,6 +3059,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
     } catch { /* non-fatal: DeviceNode also self-heals on open */ }
     await stopRelayManager();
     await stopManager();
+    if (prevMode === "local") {
+      await deactivatePersonalServerRuntime({ disableTailscale: true, clearSavedEnabled: true }).catch(() => undefined);
+    }
     if (core) {
       await core.stop();
       await pg.stop();
@@ -1633,6 +3093,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       }
       save();
       target = url;
+      localFsGateway.clearTickets();
       await revokeSupersededDevices(url, input.clientToken, {
         keepDeviceId: paired?.deviceId || data.device?.deviceId,
         prevDeviceId,
@@ -1653,6 +3114,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       if (switchingServer) {
         credentials.clear();
       }
+      localFsGateway.clearTickets();
       data.mode = "remote";
       data.target = url;
       data.clientToken = input.clientToken;
@@ -1777,6 +3239,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
     } catch { /* non-fatal: DeviceNode also self-heals on open */ }
     await stopRelayManager();
     await stopManager();
+    if (prevMode === "local") {
+      await deactivatePersonalServerRuntime({ disableTailscale: true, clearSavedEnabled: true }).catch(() => undefined);
+    }
     if (core) { await core.stop(); await pg.stop(); core = pg = undefined; }
     if (!sameServerHost(prevTarget, url)) credentials.clear();
     data.mode = "remote";
@@ -1788,6 +3253,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
     }
     save();
     target = url;
+    localFsGateway.clearTickets();
     managerEnv.AA_HUB_URL = wsUrl(url);
     currentAdapters = await adapters();
     await manager.adoptDevice({ hubUrl: wsUrl(url), deviceId: body.deviceId, deviceToken: body.deviceToken });
@@ -2080,6 +3546,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
   }
   async function cutOverToRemoteHub(pending, emitProgress = () => {}) {
     emitProgress("switch", 82, "migration.progress.switch");
+    localFsGateway.clearTickets();
     await startGateway();
     const prevMode = data.mode,
       prevTarget = data.target,
@@ -2090,6 +3557,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
     } catch { /* non-fatal: DeviceNode also self-heals on open */ }
     await stopRelayManager();
     await stopManager();
+    if (prevMode === "local") {
+      await deactivatePersonalServerRuntime({ disableTailscale: true, clearSavedEnabled: true }).catch(() => undefined);
+    }
     if (core) {
       await core.stop();
       await pg.stop();
@@ -2774,10 +4244,16 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       }
       const agents = cachedAgents ? cloneAgentsWithSelection(cachedAgents) : [];
       const agentsScanning = Boolean(agentsScanTask);
+      const personalServer = buildPersonalServerStatus();
+      const resolvedServerUrl =
+        data.mode === "local" && personalServer.active && personalServer.publicUrl
+          ? personalServer.publicUrl
+          : data.target;
       return {
         mode: data.mode,
-        ...(data.target ? { serverUrl: data.target } : {}),
+        ...(resolvedServerUrl ? { serverUrl: resolvedServerUrl } : {}),
         ...(data.device?.deviceId ? { deviceId: data.device.deviceId } : {}),
+        personalServer,
         agents,
         agentsScanning,
         agentsScannedAt: agentsScannedAt || null,
@@ -4054,6 +5530,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       await statusTask.catch(() => undefined);
     }
     load();
+    await deactivatePersonalServerRuntime({ disableTailscale: true, clearSavedEnabled: true }).catch(() => undefined);
     for (const stop of [
       async () => relayManager?.stopAll?.(),
       async () => stopManager(),
@@ -4079,8 +5556,8 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       }
     }
     target = undefined;
-    restHttpAgent.destroy();
-    restHttpsAgent.destroy();
+    localFsGateway.clearTickets();
+    flushUpstreamConnections({ destroyAllAgents: true, closeLoopbackSse: true, closeExternalSse: true });
     delete managerEnv.AA_HUB_URL;
     delete data.mode;
     delete data.target;
@@ -4139,6 +5616,8 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
   let drainingPg = null;
   function forceTerminateChildren() {
     disposed = true;
+    localFsGateway.clearTickets();
+    personalServerEpoch += 1;
     try { offDiagnosticsVerbose?.(); } catch { /* ignore */ }
     inProcessCoreLog = null;
     if (coreRestartTimer) { clearTimeout(coreRestartTimer); coreRestartTimer = undefined; }
@@ -4159,6 +5638,19 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       gateway = undefined;
       origin = undefined;
     }
+    allowedExternalHosts.clear();
+    allowedExternalOrigins.clear();
+    pendingTunnelVerify = null;
+    verifiedTunnelRecord = null;
+    externalPairHits.clear();
+    destroyActiveExternalSockets();
+    destroyActiveUpgradeSockets();
+    if (lanGateway) {
+      try { lanGateway.closeAllConnections?.(); lanGateway.close(); } catch { /* ignore */ }
+      lanGateway = null;
+      lanGatewayHost = null;
+    }
+    sleepGuard.dispose();
     try { restHttpAgent.destroy(); } catch { /* ignore */ }
     try { restHttpsAgent.destroy(); } catch { /* ignore */ }
     for (const p of [pg, drainingPg]) {
@@ -4280,6 +5772,15 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
     deleteCustomAcp,
     getInteropPrefs,
     setInteropPrefs,
+    personalServerStatus,
+    personalServerProbeTailscale,
+    personalServerEnable,
+    personalServerDisable,
+    personalServerVerifyTunnel,
+    personalServerListLanInterfaces,
+    personalServerSetPrefs,
+    reconcilePersonalServerOnLocalStart,
+    recheckPersonalServerLanOnWake,
     discoveryConfig,
     nodeMeta: () => {
       const fp = getMachineFingerprint();
@@ -4314,16 +5815,56 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       const token = hubAuthToken() || "";
       return { mode, canonicalKey, baseUrl, token };
     },
-    wakeConnections: () => {
-      if (disposed) return;
+    wakeConnections: (opts) => {
+      if (disposed) return { ok: false, mode: null };
+      const force = opts?.force === true;
+      const closeSse = opts?.closeSse === true;
+      try { load(); } catch { /* ignore */ }
+      flushUpstreamConnections({ destroyAllAgents: false, closeLoopbackSse: closeSse, closeExternalSse: false });
+      const wakeOpts = force ? { force: true } : undefined;
       if (typeof hasManager !== "function" || hasManager()) {
-        void getManager().then((m) => m?.wake?.()).catch(() => undefined);
+        void getManager().then((m) => m?.wake?.(wakeOpts)).catch(() => undefined);
+      } else if (data.mode === "remote" && data.device) {
+        void getManager().then((m) => m?.start?.()).catch(() => undefined);
       }
       if (relayManager) {
-        try { relayManager.wakeAll?.(); } catch { /* ignore */ }
+        try { relayManager.wakeAll?.(wakeOpts); } catch { /* ignore */ }
       } else if (data.device && fs.existsSync(path.join(dir, "ssh-relays", "ssh-relays.json"))) {
         void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
       }
+      void recheckPersonalServerLanOnWake().catch(() => undefined);
+      return { ok: true, mode: data.mode || null };
+    },
+    reconnect: (input) => {
+      if (disposed) return { ok: false, mode: null };
+      const force = input?.force !== false;
+      const closeSse = input?.closeSse !== false;
+      try { load(); } catch { /* ignore */ }
+      flushUpstreamConnections({ destroyAllAgents: false, closeLoopbackSse: closeSse, closeExternalSse: false });
+      if (data.mode === "local" && coreRestartTimer) {
+        clearTimeout(coreRestartTimer);
+        coreRestartTimer = undefined;
+        coreRestartAttempt = 0;
+        void local().catch(() => onCoreProcessExit({ code: null }));
+      }
+      const wakeOpts = force ? { force: true } : undefined;
+      if (typeof hasManager !== "function" || hasManager()) {
+        void getManager().then((m) => {
+          if (!m) return;
+          const st = m.status?.();
+          if (st?.paired && st?.state === "stopped") return m.start?.();
+          return m.wake?.(wakeOpts);
+        }).catch(() => undefined);
+      } else if (data.mode === "remote" && data.device) {
+        void getManager().then((m) => m?.start?.()).catch(() => undefined);
+      }
+      if (relayManager) {
+        try { relayManager.wakeAll?.(wakeOpts); } catch { /* ignore */ }
+      } else if (data.device && fs.existsSync(path.join(dir, "ssh-relays", "ssh-relays.json"))) {
+        void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
+      }
+      void recheckPersonalServerLanOnWake().catch(() => undefined);
+      return { ok: true, mode: data.mode || null };
     },
     secretStore,
     credentials,
@@ -4374,8 +5915,18 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
           }
         };
 
-        // 1. Cut gateway & pooled HTTP/SSE sockets FIRST so the renderer cannot keep local Core's
-        //    Fastify server pinned open while core.stop() drains.
+        // 1. Cut external access, LAN listener, sleep guard, gateway & pooled HTTP/SSE sockets FIRST so the renderer
+        //    or any external phone/device cannot keep local Core's Fastify server pinned open while core.stop() drains.
+        personalServerEpoch += 1;
+        allowedExternalHosts.clear();
+        allowedExternalOrigins.clear();
+        pendingTunnelVerify = null;
+        verifiedTunnelRecord = null;
+        externalPairHits.clear();
+        destroyActiveExternalSockets();
+        destroyActiveUpgradeSockets();
+        sleepGuard.dispose();
+        await runStep(() => stopLanListener(), 1_000);
         if (gatewayStarting) {
           await withTimeout(gatewayStarting.catch(() => undefined), 500);
         }
@@ -4388,8 +5939,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
             try { g.close(() => r()); } catch { r(); }
           }), 1_000);
         }
-        try { restHttpAgent.destroy(); } catch { /* ignore */ }
-        try { restHttpsAgent.destroy(); } catch { /* ignore */ }
+        flushUpstreamConnections({ destroyAllAgents: true, closeLoopbackSse: true, closeExternalSse: true });
 
         // 2. Stop relays, device manager (only if already created), and DSH child concurrently with bounded waits.
         //    A locked credential store can make manager.stop's final status read fail; still close every owned runtime.

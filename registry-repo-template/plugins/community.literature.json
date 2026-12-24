@@ -40,7 +40,7 @@
       "version": "2.0.0",
       "pluginApiVersion": "1.0",
       "engines": {
-        "anywhereai": ">=0.2.0",
+        "anywhereai": ">=0.2.0-0",
         "protocolFeatures": ["plugins.v1", "bot.templates.v1"]
       },
       "assetUrl": "https://github.com/Fanzy27/anywhereai-plugin-literature/releases/download/v2.0.0/lit-2.0.0.aaplug",

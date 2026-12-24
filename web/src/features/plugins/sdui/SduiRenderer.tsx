@@ -16,6 +16,7 @@ import { useLang } from '../../../lib/i18n'
 import { getHub } from '../../../lib/api/hub'
 import { resolvePluginText, type LocalizedText } from '../../../lib/api/plugins'
 import { cx } from '../../../ui'
+import { PluginIcon } from '../PluginIcon'
 import {
   interpolateSduiString,
   isSafeSduiNavigateRoute,
@@ -416,18 +417,57 @@ function SduiFormNode({
   const [values, setValues] = useState<Record<string, unknown>>(() => {
     const init: Record<string, unknown> = {}
     for (const [key, field] of Object.entries(node.fields)) {
-      init[key] = field.default ?? (field.type === 'boolean' ? false : (field.type === 'number' || field.type === 'integer') ? 0 : '')
+      if (field.type === 'array' || field.type === 'object') {
+        init[key] = field.default !== undefined ? JSON.stringify(field.default, null, 2) : (field.type === 'array' ? '[]' : '{}')
+      } else {
+        init[key] = field.default ?? (field.type === 'boolean' ? false : (field.type === 'number' || field.type === 'integer') ? 0 : '')
+      }
     }
     return init
   })
+  const [formErr, setFormErr] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!onAction || submitting) return
+    setFormErr(null)
+    const parsedValues: Record<string, unknown> = {}
+    for (const [key, field] of Object.entries(node.fields)) {
+      const raw = values[key]
+      if (field.required) {
+        const empty = raw === undefined || raw === null || (typeof raw === 'string' && !raw.trim())
+        if (empty) {
+          setFormErr(lang === 'zh' ? `请填写必填项：${resolvePluginText(field.title, lang)}` : `Required field missing: ${resolvePluginText(field.title, lang)}`)
+          return
+        }
+      }
+      if (field.type === 'array' || field.type === 'object') {
+        if (typeof raw === 'string') {
+          const trimmed = raw.trim()
+          if (!trimmed) {
+            parsedValues[key] = field.type === 'array' ? [] : {}
+          } else {
+            try {
+              const parsed = JSON.parse(trimmed) as unknown
+              if (field.type === 'array' && !Array.isArray(parsed)) throw new Error('expected JSON array')
+              if (field.type === 'object' && (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))) throw new Error('expected JSON object')
+              parsedValues[key] = parsed
+            } catch {
+              setFormErr(lang === 'zh' ? `字段「${resolvePluginText(field.title, lang)}」需要合法 JSON` : `Field "${resolvePluginText(field.title, lang)}" requires valid JSON`)
+              return
+            }
+          }
+        } else {
+          parsedValues[key] = raw
+        }
+      } else {
+        parsedValues[key] = raw
+      }
+    }
     setSubmitting(true)
     try {
-      await onAction(node.submitAction, { data, formValues: values })
+      await onAction(node.submitAction, { data, formValues: parsedValues })
     } finally {
       setSubmitting(false)
     }
@@ -435,15 +475,20 @@ function SduiFormNode({
 
   return (
     <form className="sdui-form" data-sdui-primitive="Form" onSubmit={(e) => void handleSubmit(e)}>
+      {formErr && <div className="sdui-error" role="alert">{formErr}</div>}
       {Object.entries(node.fields).map(([key, field]) => {
         const label = resolvePluginText(field.title, lang)
         const desc = field.description ? resolvePluginText(field.description, lang) : ''
         const val = values[key]
         const widget = field.uiWidget
         const isNumeric = field.type === 'number' || field.type === 'integer'
+        const isJsonField = field.type === 'array' || field.type === 'object'
         return (
           <label key={key} className="sdui-form-field">
-            <span className="sdui-form-label">{label}</span>
+            <span className="sdui-form-label">
+              {label}
+              {field.required && <span aria-hidden> *</span>}
+            </span>
             {desc && <span className="sdui-form-desc">{desc}</span>}
             {field.type === 'boolean' || widget === 'toggle' ? (
               <input
@@ -454,6 +499,7 @@ function SduiFormNode({
             ) : Array.isArray(field.enum) && field.enum.length > 0 ? (
               <select
                 className="sdui-input"
+                required={field.required}
                 value={String(val ?? '')}
                 onChange={(e) => {
                   const matched = field.enum?.find((opt) => String(opt) === e.target.value)
@@ -464,10 +510,11 @@ function SduiFormNode({
                   <option key={String(opt)} value={String(opt)}>{String(opt)}</option>
                 ))}
               </select>
-            ) : widget === 'textarea' ? (
+            ) : widget === 'textarea' || isJsonField ? (
               <textarea
                 className="sdui-textarea"
                 rows={3}
+                required={field.required}
                 value={String(val ?? '')}
                 onChange={(e) => setValues((prev) => ({ ...prev, [key]: e.target.value }))}
               />
@@ -475,6 +522,7 @@ function SduiFormNode({
               <input
                 className="sdui-input"
                 type={field.secret || widget === 'password' ? 'password' : isNumeric ? 'number' : 'text'}
+                required={field.required}
                 step={field.type === 'integer' ? 1 : undefined}
                 min={field.min ?? field.minimum}
                 max={field.max ?? field.maximum}
@@ -533,7 +581,8 @@ function SduiActionButtonNode({
         disabled={busy}
         onClick={() => void trigger()}
       >
-        {confirming ? (lang === 'zh' ? '确认执行' : 'Confirm') : resolvePluginText(node.label, lang)}
+        {node.icon && !confirming && <PluginIcon name={node.icon} size={14} />}
+        <span>{confirming ? (lang === 'zh' ? '确认执行' : 'Confirm') : resolvePluginText(node.label, lang)}</span>
       </button>
       {confirming && confirmText && (
         <span className="sdui-confirm-inline">
@@ -752,6 +801,7 @@ function renderNodeInternal(
     case 'EmptyState':
       return (
         <div key={key} data-sdui-primitive="EmptyState" className="sdui-empty-state">
+          {node.icon && <PluginIcon name={node.icon} size={24} className="sdui-empty-icon" />}
           <div className="sdui-empty-title">{resolvePluginText(node.title, lang)}</div>
           {node.description && <div className="sdui-empty-desc">{resolvePluginText(node.description, lang)}</div>}
           {node.primaryAction && ctx.onAction && (

@@ -329,8 +329,11 @@ function createServerUpdater(deps = {}) {
     hooks = {},
     env = process.env,
   } = deps;
-  const updateChannel = String(deps.updateChannel || env?.AA_UPDATE_CHANNEL || "stable").trim().toLowerCase();
-  const allowPrerelease = deps.allowPrerelease === true || updateChannel === "prerelease" || updateChannel === "beta";
+  // Keep remote SSH server upgrades strictly fail-closed on stable unless the server updater
+  // itself was explicitly configured for prerelease (never silently push a stable remote server
+  // onto irreversible Beta DB migrations just because the Desktop client opted into Beta UI).
+  const fallbackChannel = String(deps.updateChannel || env?.AA_UPDATE_CHANNEL || "stable").trim().toLowerCase();
+  const isAllowPrerelease = () => deps.allowPrerelease === true || fallbackChannel === "prerelease" || fallbackChannel === "beta";
 
   let activeManualAbort = null;
   let activeAutoRun = null; // { id, ctl, promise }
@@ -410,7 +413,7 @@ function createServerUpdater(deps = {}) {
       autoState.phase === "done" &&
       latestVersion &&
       autoState.toVersion &&
-      isNewerVersion(latestVersion, autoState.toVersion, { allowPrerelease }),
+      isNewerVersion(latestVersion, autoState.toVersion, { allowPrerelease: isAllowPrerelease() }),
     );
     if (mode !== "remote" || !connected || serverChanged || newerReleaseArrived) {
       autoState = makeIdleAutoState();
@@ -534,9 +537,9 @@ function createServerUpdater(deps = {}) {
     }
     // Fail closed on stable channel: never push prerelease server builds (e.g. 0.2.0-dev.1) to stable servers.
     if (
-      !allowPrerelease &&
+      !isAllowPrerelease() &&
       manifest &&
-      (manifest.prerelease === true || isPrereleaseVersion(manifest.version) || isPrereleaseVersion(manifest.tag))
+      (manifest.prerelease === true || manifest.channel === "beta" || isPrereleaseVersion(manifest.version) || isPrereleaseVersion(manifest.tag))
     ) {
       return null;
     }
@@ -567,9 +570,10 @@ function createServerUpdater(deps = {}) {
     const currentMigrations = Number(kv.AA_MIGRATION_COUNT || 0) || 0;
     const currentLatestMig = kv.AA_LATEST_MIGRATION || null;
 
+    const allowPre = isAllowPrerelease();
     const manifest = await ensureLatestServerManifest(safeMirror);
     const rawLatestVersion = manifest?.version || null;
-    const latestVersion = rawLatestVersion && (allowPrerelease || !isPrereleaseVersion(rawLatestVersion))
+    const latestVersion = rawLatestVersion && (allowPre || !isPrereleaseVersion(rawLatestVersion))
       ? rawLatestVersion
       : null;
     const serverAsset = latestVersion ? (manifest?.server?.[serverArch] || null) : null;
@@ -577,7 +581,7 @@ function createServerUpdater(deps = {}) {
     const targetLatestMig = latestVersion ? (manifest?.server?.latestMigration || null) : null;
 
     const updateAvailable = Boolean(
-      latestVersion && (!currentVersion || isNewerVersion(latestVersion, currentVersion, { allowPrerelease })),
+      latestVersion && (!currentVersion || isNewerVersion(latestVersion, currentVersion, { allowPrerelease: allowPre })),
     );
     const hasNewMigrations = Boolean(
       (targetMigrationCount !== null && targetMigrationCount > currentMigrations) ||
@@ -715,7 +719,7 @@ function createServerUpdater(deps = {}) {
       const asset = manifest?.server?.[targetArch] || null;
       const bundleUrl = String(input.bundleUrl || asset?.url || "").trim();
       const bundleUrlHasPrereleaseTag = /\/releases\/download\/v?\d+\.\d+\.\d+-[0-9A-Za-z.-]+\//i.test(bundleUrl);
-      if (!allowPrerelease && ((targetVersion && isPrereleaseVersion(targetVersion)) || bundleUrlHasPrereleaseTag)) {
+      if (!isAllowPrerelease() && ((targetVersion && isPrereleaseVersion(targetVersion)) || bundleUrlHasPrereleaseTag)) {
         const err = new Error("E_PRERELEASE_REJECTED");
         err.code = "E_PRERELEASE_REJECTED";
         err.detail = `Refusing prerelease server upgrade (${targetVersion || bundleUrl}) on stable update channel.`;

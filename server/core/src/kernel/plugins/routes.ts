@@ -20,7 +20,7 @@ import {
   type JsonValue,
 } from '@anywhereai/protocol'
 import type { Principal } from '../../auth/service.ts'
-import { compilePrompt } from '../prompt-compiler.ts'
+import { compilePromptAsync } from '../prompt-compiler.ts'
 import { freezeVerifiedContext, sanitizeCapabilityPayload } from './capability-registry.ts'
 import { assertDevDirsWithinAllowedRoots, loadDevPluginsFromDirs } from './dev-loader.ts'
 import type { PluginMcpGateway } from './mcp-gateway.ts'
@@ -484,8 +484,9 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
     }
     const epoch = b.sessionId ? await epochs.getActiveEpoch(b.sessionId) : null
     const overrides = b.sessionId ? await epochs.listSessionOverrides(b.sessionId) : undefined
-    return compilePrompt({
+    return compilePromptAsync({
       lang: b.lang ?? 'zh',
+      sessionId: b.sessionId,
       botIdentityText: b.botIdentityText,
       userOverrideText: b.userOverrideText,
       epoch,
@@ -1246,16 +1247,36 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
             }),
           }
         }
-        const featured = depCatalog.get(body.pluginId)
-        if (featured?.manifest && featured.origin === 'featured') {
+        if (body.sourceId === 'featured-local') {
+          const feat = reg.getFeaturedPlugin(body.pluginId)
+          if (!feat) {
+            throw new ProtocolError('E_NOT_FOUND', `featured plugin "${body.pluginId}" not found`, {
+              pluginId: body.pluginId,
+              sourceId: 'featured-local',
+            })
+          }
           return {
             ok: true,
-            preview: reg.computeInstallImpactPreview(featured.manifest, {
-              trustTier: featured.trustTier,
+            preview: reg.computeInstallImpactPreview(feat.manifest, {
+              trustTier: feat.trustTier,
               origin: 'featured',
-              reviewed: featured.reviewed,
+              reviewed: true,
               depCatalog,
             }),
+          }
+        }
+        if (!body.sourceId) {
+          const featured = depCatalog.get(body.pluginId)
+          if (featured?.manifest && featured.origin === 'featured') {
+            return {
+              ok: true,
+              preview: reg.computeInstallImpactPreview(featured.manifest, {
+                trustTier: featured.trustTier,
+                origin: 'featured',
+                reviewed: featured.reviewed,
+                depCatalog,
+              }),
+            }
           }
         }
         const res = await reg.previewRegistryPlugin({

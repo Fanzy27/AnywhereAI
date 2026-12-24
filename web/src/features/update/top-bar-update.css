@@ -593,3 +593,96 @@
 .aa-upd-advanced summary:hover {
   color: var(--text-2);
 }
+
+/* Dual update channel selector & beta tag */
+.aa-upd-beta-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--r-pill);
+  font-size: 10.5px;
+  font-weight: 560;
+  line-height: 1.45;
+  letter-spacing: 0.01em;
+  background: color-mix(in srgb, var(--terra) 14%, var(--surface-2));
+  border: 1px solid color-mix(in srgb, var(--terra) 34%, transparent);
+  color: var(--terra-ink);
+  flex: none;
+}
+
+.aa-upd-channel-block {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.aa-upd-channel-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.aa-upd-channel-label {
+  font-size: var(--fs-ui);
+  font-weight: 520;
+  color: var(--text);
+}
+
+.aa-upd-channel-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 560px) {
+  .aa-upd-channel-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.aa-upd-channel-opt {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms var(--ease), background-color 140ms var(--ease);
+}
+
+.aa-upd-channel-opt:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+}
+
+.aa-upd-channel-opt.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface-2));
+}
+
+.aa-upd-channel-opt:disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
+}
+
+.aa-upd-channel-opt-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-ui);
+  font-weight: 540;
+  color: var(--text);
+}
+
+.aa-upd-channel-opt-desc {
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  line-height: 1.4;
+}

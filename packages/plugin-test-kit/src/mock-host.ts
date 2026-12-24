@@ -28,17 +28,28 @@ import {
   type DefinedPlugin,
   type PluginRuntimeContext,
   type PluginStorageApi,
+  type PluginWidgetSummaryCard,
   type TaintLevel,
   type VerifiedCallContext,
 } from '@anywhereai/plugin-sdk'
 
 export interface MockPluginAuditEntry {
   ts: number
-  kind: 'tool' | 'route' | 'capability'
+  kind: 'tool' | 'route' | 'capability' | 'job' | 'prompt' | 'context' | 'widget' | 'session_hook'
   pluginId: string
   target: string
   status: string
   sessionPrivacy: 'normal' | 'private' | 'sensitive'
+}
+
+export interface MockNotificationEntry {
+  ts: number
+  pluginId: string
+  title: string
+  body?: string
+  severity: 'info' | 'warn' | 'alert'
+  deepLink?: string
+  category?: string
 }
 
 export interface MockContextSnapshot {
@@ -64,6 +75,7 @@ export interface MockPluginHost {
   register(plugin: DefinedPlugin, opts?: { enabled?: boolean; config?: Record<string, unknown> }): Promise<void>
   enable(pluginId: string): Promise<void>
   disable(pluginId: string): Promise<void>
+  updateConfig(pluginId: string, patch: Record<string, unknown>): Promise<Record<string, unknown>>
   uninstall(pluginId: string, opts?: { mode?: 'keep_data' | 'purge' }): Promise<void>
   isEnabled(pluginId: string): boolean
   listPlugins(): Array<{ pluginId: string; version: string; enabled: boolean; installed: boolean }>
@@ -85,6 +97,26 @@ export interface MockPluginHost {
     payload: TReq,
     ctx?: Partial<VerifiedCallContext>,
   ): Promise<TRes>
+  runScheduledJob(pluginId: string, jobId: string): Promise<unknown>
+  buildPrompt(
+    pluginId: string,
+    promptId: string,
+    opts?: { lang?: 'zh' | 'en'; sessionId?: string; botTemplateId?: string | null },
+  ): Promise<string>
+  pullContext(
+    pluginId: string,
+    providerId: string,
+    opts?: { sessionId?: string; projectId?: string | null },
+  ): Promise<{ contentText: string; taintLevel?: TaintLevel } | null>
+  fetchMobileWidget(
+    pluginId: string,
+    widgetId: string,
+    opts?: { limit?: number; includePrivate?: boolean },
+  ): Promise<PluginWidgetSummaryCard[]>
+  runSessionBeforeOpen(
+    pluginId: string,
+    params: { sessionId: string; deviceId?: string; projectId?: string | null; cwd?: string; options: Record<string, unknown> },
+  ): Promise<Record<string, unknown> | void>
   exportMigration(pluginId: string, opts?: { includeSensitive?: boolean }): Promise<PluginMigrationBundle>
   importMigration(
     pluginId: string,
@@ -95,6 +127,7 @@ export interface MockPluginHost {
   getStorage(pluginId: string): PluginStorageApi
   getAudits(): readonly MockPluginAuditEntry[]
   getSnapshots(scopeKey?: string): readonly MockContextSnapshot[]
+  getNotifications(): readonly MockNotificationEntry[]
   validateSdui: typeof validateSduiViewSpec
   reset(): void
 }
@@ -104,6 +137,7 @@ export function createMockPluginHost(opts: { now?: () => number } = {}): MockPlu
   const plugins = new Map<string, MockPluginState>()
   const audits: MockPluginAuditEntry[] = []
   const snapshots = new Map<string, MockContextSnapshot>()
+  const notifications: MockNotificationEntry[] = []
 
   const hasPermission = (state: MockPluginState, perm: string): boolean =>
     state.plugin.manifest.permissions.some((p) => p === perm)
@@ -244,6 +278,48 @@ export function createMockPluginHost(opts: { now?: () => number } = {}): MockPlu
         })
       },
     },
+    notifications: {
+      async send(input) {
+        if (!hasPermission(state, 'notifications:send')) {
+          throw new ProtocolError('E_FORBIDDEN', `plugin "${state.plugin.manifest.id}" lacks permission notifications:send`)
+        }
+        const entry: MockNotificationEntry = {
+          ts: now(),
+          pluginId: state.plugin.manifest.id,
+          title: input.title,
+          ...(input.body !== undefined ? { body: input.body } : {}),
+          severity: input.severity ?? 'info',
+          ...(input.deepLink !== undefined ? { deepLink: input.deepLink } : {}),
+          ...(input.category !== undefined ? { category: input.category } : {}),
+        }
+        notifications.push(entry)
+        return { ok: true, id: notifications.length }
+      },
+    },
+    ai: {
+      async assist(input) {
+        return { configured: true, text: `[mock-ai] ${input.userPrompt.slice(0, 120)}`, model: 'mock' }
+      },
+    },
+    workspaces: {
+      async listAllocations() { return [] },
+      async getSessionBinding() { return null },
+      async allocate(input) {
+        if (!hasPermission(state, 'workspace:allocate')) {
+          throw new ProtocolError('E_FORBIDDEN', `plugin "${state.plugin.manifest.id}" lacks permission workspace:allocate`)
+        }
+        return { allocationId: `mock_alloc_${now()}`, ...input, status: 'active' }
+      },
+      async release(input) {
+        if (!hasPermission(state, 'workspace:allocate')) {
+          throw new ProtocolError('E_FORBIDDEN', `plugin "${state.plugin.manifest.id}" lacks permission workspace:allocate`)
+        }
+        return { ok: true, allocationId: input.allocationId }
+      },
+      async callDeviceVerb(deviceId, params) {
+        return { ok: true, deviceId, params }
+      },
+    },
   })
 
   const host: MockPluginHost = {
@@ -277,6 +353,16 @@ export function createMockPluginHost(opts: { now?: () => number } = {}): MockPlu
       if (!st) throw new ProtocolError('E_NOT_FOUND', `plugin "${pluginId}" not registered`)
       st.enabled = false
       await st.plugin.onDisable?.(buildCtx(st))
+    },
+
+    async updateConfig(pluginId, patch) {
+      const st = plugins.get(pluginId)
+      if (!st) throw new ProtocolError('E_NOT_FOUND', `plugin "${pluginId}" not registered`)
+      st.config = { ...st.config, ...structuredClone(patch) }
+      if (st.enabled) {
+        await st.plugin.onConfigUpdated?.(structuredClone(st.config), structuredClone(patch), buildCtx(st))
+      }
+      return structuredClone(st.config)
     },
 
     async uninstall(pluginId, uOpts = {}) {
@@ -385,6 +471,104 @@ export function createMockPluginHost(opts: { now?: () => number } = {}): MockPlu
         return res
       }
       throw new ProtocolError('E_NOT_FOUND', `no active provider for capability "${capabilityId}"`)
+    },
+
+    async runScheduledJob(pluginId, jobId) {
+      const st = plugins.get(pluginId)
+      if (!st || !st.installed || !st.enabled) {
+        throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${pluginId}" is disabled`)
+      }
+      const decl = st.plugin.manifest.contributes?.scheduledJobs?.find((j) => j.id === jobId)
+      if (!decl) throw new ProtocolError('E_NOT_FOUND', `scheduled job "${jobId}" not declared on "${pluginId}"`)
+      const handler = st.plugin.jobs[decl.id] ?? st.plugin.jobs[decl.method]
+      if (!handler) throw new ProtocolError('E_NOT_FOUND', `scheduled job handler "${jobId}" missing`)
+      const out = await handler({ jobId: decl.id, method: decl.method }, buildCtx(st))
+      audits.push({ ts: now(), kind: 'job', pluginId, target: decl.id, status: 'ok', sessionPrivacy: 'normal' })
+      return out
+    },
+
+    async buildPrompt(pluginId, promptId, pOpts = {}) {
+      const st = plugins.get(pluginId)
+      if (!st || !st.installed || !st.enabled) {
+        throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${pluginId}" is disabled`)
+      }
+      const decl = st.plugin.manifest.contributes?.prompts?.find((p) => p.id === promptId)
+      if (!decl) throw new ProtocolError('E_NOT_FOUND', `prompt "${promptId}" not declared on "${pluginId}"`)
+      const lang: 'zh' | 'en' = pOpts.lang === 'en' ? 'en' : 'zh'
+      const handler = (decl.builderMethod ? st.plugin.promptBuilders[decl.builderMethod] : undefined) ?? st.plugin.promptBuilders[decl.id]
+      if (!handler) {
+        if (!decl.template) return ''
+        if (typeof decl.template === 'string') return decl.template
+        return decl.template[lang] ?? decl.template.en ?? decl.template.zh ?? ''
+      }
+      const out = await handler(
+        {
+          promptId: decl.id,
+          method: decl.builderMethod ?? decl.id,
+          lang,
+          ...(pOpts.sessionId ? { sessionId: pOpts.sessionId } : {}),
+          ...(pOpts.botTemplateId !== undefined ? { botTemplateId: pOpts.botTemplateId } : {}),
+        },
+        buildCtx(st),
+      )
+      audits.push({ ts: now(), kind: 'prompt', pluginId, target: decl.id, status: 'ok', sessionPrivacy: 'normal' })
+      return typeof out === 'string' ? out : out.text
+    },
+
+    async pullContext(pluginId, providerId, cOpts = {}) {
+      const st = plugins.get(pluginId)
+      if (!st || !st.installed || !st.enabled) {
+        throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${pluginId}" is disabled`)
+      }
+      const decl = st.plugin.manifest.contributes?.contextProviders?.find((c) => c.id === providerId)
+      if (!decl) throw new ProtocolError('E_NOT_FOUND', `context provider "${providerId}" not declared on "${pluginId}"`)
+      const handler = (decl.pullMethod ? st.plugin.contextProviders[decl.pullMethod] : undefined) ?? st.plugin.contextProviders[decl.id]
+      if (!handler) throw new ProtocolError('E_NOT_FOUND', `context provider handler "${providerId}" missing`)
+      const out = await handler(
+        {
+          providerId: decl.id,
+          method: decl.pullMethod ?? decl.id,
+          ...(cOpts.sessionId ? { sessionId: cOpts.sessionId } : {}),
+          ...(cOpts.projectId !== undefined ? { projectId: cOpts.projectId } : {}),
+        },
+        buildCtx(st),
+      )
+      audits.push({ ts: now(), kind: 'context', pluginId, target: decl.id, status: 'ok', sessionPrivacy: 'normal' })
+      if (!out) return null
+      return typeof out === 'string' ? { contentText: out } : out
+    },
+
+    async fetchMobileWidget(pluginId, widgetId, wOpts = {}) {
+      const st = plugins.get(pluginId)
+      if (!st || !st.installed || !st.enabled) {
+        throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${pluginId}" is disabled`)
+      }
+      const decl = st.plugin.manifest.contributes?.ui?.mobileWidgets?.find((w) => w.widgetId === widgetId)
+      if (!decl) throw new ProtocolError('E_NOT_FOUND', `mobile widget "${widgetId}" not declared on "${pluginId}"`)
+      const handler = st.plugin.mobileWidgets[decl.summaryMethod] ?? st.plugin.mobileWidgets[decl.widgetId]
+      if (!handler) throw new ProtocolError('E_NOT_FOUND', `mobile widget handler "${widgetId}" missing`)
+      const out = await handler(
+        {
+          widgetId: decl.widgetId,
+          summaryMethod: decl.summaryMethod,
+          limit: wOpts.limit ?? 5,
+          includePrivate: wOpts.includePrivate === true,
+        },
+        buildCtx(st),
+      )
+      audits.push({ ts: now(), kind: 'widget', pluginId, target: decl.widgetId, status: 'ok', sessionPrivacy: 'normal' })
+      return Array.isArray(out) ? out : out.cards
+    },
+
+    async runSessionBeforeOpen(pluginId, params) {
+      const st = plugins.get(pluginId)
+      if (!st || !st.installed || !st.enabled) {
+        throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${pluginId}" is disabled`)
+      }
+      if (!st.plugin.sessionHooks?.beforeOpen) return undefined
+      const out = await st.plugin.sessionHooks.beforeOpen(params, buildCtx(st))
+      audits.push({ ts: now(), kind: 'session_hook', pluginId, target: 'session.beforeOpen', status: 'ok', sessionPrivacy: 'normal' })
+      return out
     },
 
     async exportMigration(pluginId, mOpts = {}) {
@@ -540,12 +724,17 @@ export function createMockPluginHost(opts: { now?: () => number } = {}): MockPlu
       return scopeKey ? list.filter((s) => s.scopeKey === scopeKey) : list
     },
 
+    getNotifications() {
+      return [...notifications]
+    },
+
     validateSdui: validateSduiViewSpec,
 
     reset() {
       plugins.clear()
       audits.length = 0
       snapshots.clear()
+      notifications.length = 0
     },
   }
 

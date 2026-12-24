@@ -29,8 +29,10 @@ import { SduiPanel } from './sdui/SduiPanel'
 import {
   AA_PLUGIN_SANDBOX_ATTR_DESKTOP,
   AA_PLUGIN_SANDBOX_ATTR_OPAQUE,
+  collectCurrentThemeBridgePayload,
   createWebviewBridgeController,
   injectOpaqueWebviewCsp,
+  inlineRelativeOpaqueWebviewAssets,
   isSafeRelativePluginPath,
 } from './webviewBridge'
 
@@ -170,7 +172,8 @@ export function SandboxedPluginWebview({
       const headers: Record<string, string> = {}
       if (hub.token) headers['Authorization'] = `Bearer ${hub.token}`
       if (sessionId) headers['X-AA-Session-Id'] = sessionId
-      void fetch(`${hub.url.replace(/\/+$/, '')}/api/v1/plugins/${encodeURIComponent(pluginId)}/web/${cleanEntry}`, {
+      const webBase = `${hub.url.replace(/\/+$/, '')}/api/v1/plugins/${encodeURIComponent(pluginId)}/web`
+      void fetch(`${webBase}/${cleanEntry}`, {
         headers,
         redirect: 'error',
       })
@@ -178,9 +181,16 @@ export function SandboxedPluginWebview({
           if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
           return resp.text()
         })
-        .then((html) => {
+        .then((html) =>
+          inlineRelativeOpaqueWebviewAssets(html, cleanEntry, async (relAssetPath) => {
+            const r = await fetch(`${webBase}/${relAssetPath}`, { headers, redirect: 'error' })
+            if (!r.ok) return null
+            return r.text()
+          }),
+        )
+        .then((inlinedHtml) => {
           if (cancelled) return
-          setOpaqueHtml(injectOpaqueWebviewCsp(html))
+          setOpaqueHtml(injectOpaqueWebviewCsp(inlinedHtml))
           setDesktopMount(null)
         })
         .catch((err) => {
@@ -191,6 +201,11 @@ export function SandboxedPluginWebview({
   }, [blockedByPrivacy, disableExternalWebview, pluginId, slug, trustTier, entry, sessionId, sessionPrivacy])
 
   const expectedOrigin = desktopMount ? desktopMount.origin : 'null'
+
+  const onNavigateRef = useRef(onNavigate)
+  onNavigateRef.current = onNavigate
+  const onSelectionRef = useRef(onSelection)
+  onSelectionRef.current = onSelection
 
   const bridge = useMemo(
     () =>
@@ -203,13 +218,13 @@ export function SandboxedPluginWebview({
         sessionId,
         sessionPrivacy,
         getTargetWindow: () => iframeRef.current?.contentWindow ?? null,
-        onNavigate,
-        onSelection,
+        onNavigate: (hashRoute) => onNavigateRef.current?.(hashRoute),
+        onSelection: (ref) => onSelectionRef.current?.(ref),
         onReady: () => {
           setReady(true)
         },
       }),
-    [pluginId, slug, trustTier, expectedOrigin, channelToken, sessionId, sessionPrivacy, onNavigate, onSelection],
+    [pluginId, slug, trustTier, expectedOrigin, channelToken, sessionId, sessionPrivacy],
   )
 
   useEffect(() => {
@@ -237,6 +252,7 @@ export function SandboxedPluginWebview({
     const win = iframeRef.current?.contentWindow
     if (!win) return
     setReady(false)
+    const themePayload = collectCurrentThemeBridgePayload()
     const initMsg = {
       channel: 'aa-plugin-bridge/1' as const,
       token: channelToken,
@@ -245,6 +261,9 @@ export function SandboxedPluginWebview({
         locale: lang,
         pluginId,
         slug,
+        theme: themePayload.theme,
+        ...(themePayload.accent ? { accent: themePayload.accent } : {}),
+        tokens: themePayload.tokens,
         ...(desktopMount ? { nonce: desktopMount.nonce, origin: desktopMount.origin } : {}),
         ...(sessionId ? { sessionId } : {}),
         ...(resourceId ? { resourceId } : {}),
@@ -259,6 +278,36 @@ export function SandboxedPluginWebview({
       win.postMessage(initMsg, targetOrigin)
     }
   }, [blockedByPrivacy, bridge, channelToken, desktopMount, lang, pluginId, resourceId, sessionId, slug])
+
+  useEffect(() => {
+    if (!ready || blockedByPrivacy) return
+    if (typeof document === 'undefined' || !document.documentElement || typeof MutationObserver === 'undefined') return
+    const observer = new MutationObserver(() => {
+      const tp = collectCurrentThemeBridgePayload()
+      bridge.send({
+        channel: 'aa-plugin-bridge/1',
+        token: channelToken,
+        type: 'themeChanged',
+        payload: tp as unknown as Record<string, unknown>,
+      })
+    })
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-accent', 'class'] })
+    return () => observer.disconnect()
+  }, [ready, blockedByPrivacy, bridge, channelToken])
+
+  useEffect(() => {
+    if (!ready || blockedByPrivacy) return
+    bridge.send({
+      channel: 'aa-plugin-bridge/1',
+      token: channelToken,
+      type: 'contextChanged',
+      payload: {
+        locale: lang,
+        ...(sessionId ? { sessionId } : {}),
+        ...(resourceId ? { resourceId } : {}),
+      },
+    })
+  }, [ready, blockedByPrivacy, bridge, channelToken, lang, sessionId, resourceId])
 
   useEffect(() => {
     if (!ready || !revealTarget || blockedByPrivacy) return

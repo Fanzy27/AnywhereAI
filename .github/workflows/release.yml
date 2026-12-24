@@ -676,14 +676,17 @@ jobs:
           if printf '%s' "$TAG" | grep -q '-'; then
             IS_PRERELEASE=true
             MAKE_LATEST=false
+            RELEASE_CHANNEL=beta
           else
             IS_PRERELEASE=false
             MAKE_LATEST=true
+            RELEASE_CHANNEL=stable
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
           echo "make_latest=$MAKE_LATEST" >> "$GITHUB_OUTPUT"
-          echo "Publishing release tag: $TAG (prerelease=$IS_PRERELEASE, make_latest=$MAKE_LATEST)"
+          echo "channel=$RELEASE_CHANNEL" >> "$GITHUB_OUTPUT"
+          echo "Publishing release tag: $TAG (channel=$RELEASE_CHANNEL, prerelease=$IS_PRERELEASE, make_latest=$MAKE_LATEST)"
 
       - name: Download all release artifacts
         uses: actions/download-artifact@v4

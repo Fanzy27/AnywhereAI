@@ -1,8 +1,8 @@
 /** Shared wiring for `main.ts` (production) and `dev.ts`: migrations, admin/setup, hub, HTTP server, maintenance timers, and one `stop()` that undoes all of it. Own work. */
-import { join, resolve } from 'node:path'
+import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { FastifyInstance } from 'fastify'
-import { PROTOCOL_VERSION } from '@anywhereai/protocol'
+import { PROTOCOL_VERSION, normalizePairingPublicUrl } from '@anywhereai/protocol'
 import type { Config } from './config.ts'
 import type { Log } from './util/logger.ts'
 import { Db, runMigrations } from './db/pool.ts'
@@ -56,8 +56,11 @@ import type { BotKvMemoryService } from './kernel/bot-kv-memory.ts'
 import type { ProjectBotBindingService } from './kernel/project-bot-bindings.ts'
 import type { WorkspaceAllocationService } from './kernel/workspace-allocations.ts'
 import {
+  BUNDLED_FEATURED_PLUGINS,
   loadDevPluginsFromDirs,
   loadFeaturedManifestFromDir,
+  PluginSchedulerService,
+  resolveFeaturedPluginDir,
   type PluginManager,
   type PluginMcpGateway,
   type PluginRegistryService,
@@ -73,7 +76,7 @@ import { createAnywhereDailyPlugin } from './plugins/anywhere-daily/index.ts'
 import { createAnywhereDocsPlugin } from './plugins/anywhere-docs/index.ts'
 import { upgradeBotsForPluginManifest } from './bots/template-upgrades.ts'
 
-export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; workLinks: WorkLinkService; outbox: KernelOutboxService; botHandoffs: BotHandoffService; botKvMemory: BotKvMemoryService; projectBotBindings: ProjectBotBindingService; workspaces: WorkspaceAllocationService; plugins: PluginManager; pluginStorage: PluginStorageService; sidecars: SidecarHostManager; pluginRegistry: PluginRegistryService; toolEpochs: ToolEpochService; pluginGateway: PluginMcpGateway; chief: ChiefService; watchers: WatchersService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; analytics: AnalyticsService; mcp: McpRegistryService; mcpOAuth: McpOAuthService; mcpProbe: McpProbeService; mcpRelay: McpRelayService; mcpSync: McpSyncService; projects: ProjectsService; botOrg: BotOrgService; botRegistry: BotRegistryService; botInjection: BotInjectionService; externalBots: ExternalBotService; builtinBotRules: BuiltinBotRulesService; speech: HubSpeechService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; memoryDistiller?: NightlyMemoryDistiller; docEmbedder?: DocEmbedder; stop(): Promise<void> }
+export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; workLinks: WorkLinkService; outbox: KernelOutboxService; botHandoffs: BotHandoffService; botKvMemory: BotKvMemoryService; projectBotBindings: ProjectBotBindingService; workspaces: WorkspaceAllocationService; plugins: PluginManager; pluginStorage: PluginStorageService; sidecars: SidecarHostManager; pluginRegistry: PluginRegistryService; pluginScheduler: PluginSchedulerService; toolEpochs: ToolEpochService; pluginGateway: PluginMcpGateway; chief: ChiefService; watchers: WatchersService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; analytics: AnalyticsService; mcp: McpRegistryService; mcpOAuth: McpOAuthService; mcpProbe: McpProbeService; mcpRelay: McpRelayService; mcpSync: McpSyncService; projects: ProjectsService; botOrg: BotOrgService; botRegistry: BotRegistryService; botInjection: BotInjectionService; externalBots: ExternalBotService; builtinBotRules: BuiltinBotRulesService; speech: HubSpeechService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; memoryDistiller?: NightlyMemoryDistiller; docEmbedder?: DocEmbedder; setPublicUrl(url: string | null): string | null; getPublicUrl(): string | null; stop(): Promise<void> }
 
 /** Print the one-time setup token. Goes to the server log exactly once; nothing else ever logs it. */
 export function printSetupToken(log: Log, raw: string): void {
@@ -169,6 +172,41 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   })
   hub.memoryDistiller = memoryDistiller
   hub.notifications=new Notifications(db,log,opts.chiefNow,push)
+  const pluginLlm = llmFromConfig(cfg, opts.llmFetch)
+  hub.pluginAiAssist = async (_pluginId, input) => {
+    if (!pluginLlm?.configured) return { configured: false }
+    const messages = [
+      ...(input.systemPrompt ? [{ role: 'system' as const, content: input.systemPrompt }] : []),
+      { role: 'user' as const, content: input.userPrompt },
+    ]
+    const out = await pluginLlm.text(messages, {
+      ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+    })
+    return { configured: true, text: out.text, model: out.model }
+  }
+  hub.pluginNotificationSink = async (pluginId, input) => {
+    const priority = input.severity === 'alert' ? 90 : input.severity === 'warn' ? 70 : 40
+    const safeRef = input.deepLink && input.deepLink.startsWith('#/') ? input.deepLink : undefined
+    const id = await hub.notifications!.create({
+      kind: `plugin:${input.category ?? pluginId}`,
+      title: input.title,
+      body: input.body ?? '',
+      ...(safeRef ? { ref: safeRef } : {}),
+      priority,
+    })
+    return { ok: true, id }
+  }
+  const pluginScheduler = new PluginSchedulerService({
+    plugins: hub.plugins,
+    log,
+    ...(opts.chiefNow ? { now: opts.chiefNow } : {}),
+    isQuietHours: async () => {
+      if (!hub.proactivity) return false
+      const s = await hub.proactivity.get().catch(() => null)
+      if (!s) return false
+      return hub.proactivity.evaluateQuiet(s, opts.chiefNow?.() ?? Date.now()).silenced
+    },
+  })
   const reports = new PeriodicReportRunner({ db, hub, cfg, wakes: hub.wakes!, log, ...(hub.proactivity ? { policy: hub.proactivity } : {}), ...(hub.dailyDigest ? { daily: hub.dailyDigest } : {}), ...(opts.chiefNow ? { now: opts.chiefNow } : {}) })
   hub.reports = reports
   const watchers = new WatchersService({
@@ -379,13 +417,24 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   })
   void offPluginFanout
   await hub.plugins.bootstrap()
-  await hub.pluginRegistry.bootstrap()
-  // Register repo-shipped flagship community showcase plugins for Discover (strictly non-builtin community tier)
-  const repoRootDir = resolve(fileURLToPath(new URL('../../../', import.meta.url)))
-  for (const rel of ['plugins/community-orca-git', 'plugins/community-literature']) {
-    const featured = loadFeaturedManifestFromDir(join(repoRootDir, rel))
-    if (featured) hub.pluginRegistry.registerFeaturedPlugin(featured)
+  // Register bundled flagship community showcase plugins BEFORE `pluginRegistry.bootstrap()` so
+  // both Discover and restart/upgrade webAssetsDir & sidecar path self-healing have live paths
+  // across monorepo dev, Linux server bundles (`packages/core/dist`), and packaged Electron Desktop
+  // (`runtime/node_modules/@anywhereai/core/dist`).
+  const coreModuleDir = resolve(fileURLToPath(new URL('.', import.meta.url)))
+  for (const { subdir, expectedId } of BUNDLED_FEATURED_PLUGINS) {
+    const { resolvedDir, searchedPaths } = resolveFeaturedPluginDir(subdir, { moduleDir: coreModuleDir })
+    const featured = resolvedDir ? loadFeaturedManifestFromDir(resolvedDir, { log, expectedId }) : null
+    if (featured) {
+      hub.pluginRegistry.registerFeaturedPlugin(featured)
+    } else {
+      log.warn(
+        { subdir, expectedId, resolvedDir, searchedPaths },
+        'featured flagship community plugin directory not found; plugin will be omitted from offline Marketplace Discover',
+      )
+    }
   }
+  await hub.pluginRegistry.bootstrap()
   // Register archived-data table row count providers for the 5 official built-in plugins
   const countTables = async (tables: readonly string[]): Promise<Record<string, number>> => {
     const out: Record<string, number> = {}
@@ -398,7 +447,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   hub.pluginRegistry.registerBuiltinTableStatsProvider('anywhere.reports', () =>
     countTables(['periodic_report_runs', 'report_worker_sessions', 'daily_digest_settings']))
   hub.pluginRegistry.registerBuiltinTableStatsProvider('anywhere.sources', () =>
-    countTables(['information_sources', 'source_events', 'source_windows', 'task_candidates']))
+    countTables(['information_sources', 'source_events', 'source_windows', 'candidates']))
   hub.pluginRegistry.registerBuiltinTableStatsProvider('anywhere.inbox', () =>
     countTables(['proposals', 'acceptances', 'acceptance_tickets']))
   hub.pluginRegistry.registerBuiltinTableStatsProvider('anywhere.daily', () =>
@@ -432,7 +481,22 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
       log.warn({ err: err instanceof Error ? err.message : String(err) }, 'failed to load dev plugins from AA_PLUGIN_DEV_DIRS')
     })
   }
-  app = await buildServer({ hub, log, cfg, tokenize, docNow: opts.docNow, chiefNow: opts.chiefNow, chief, monitor, tasks: chief.tasks, embedder, projects, speech })
+  pluginScheduler.start()
+  let runtimePublicUrl: string | undefined
+  const setPublicUrl = (rawUrl: string | null): string | null => {
+    if (rawUrl === null || rawUrl === '') {
+      runtimePublicUrl = undefined
+      return null
+    }
+    const normalized = normalizePairingPublicUrl(rawUrl)
+    if (!normalized) {
+      throw new Error('E_INVALID_PUBLIC_URL')
+    }
+    runtimePublicUrl = normalized
+    return runtimePublicUrl
+  }
+  const getPublicUrl = (): string | null => runtimePublicUrl ?? null
+  app = await buildServer({ hub, log, cfg, tokenize, docNow: opts.docNow, chiefNow: opts.chiefNow, chief, monitor, tasks: chief.tasks, embedder, projects, speech, getRuntimePublicUrl: () => runtimePublicUrl })
   coreStarted = true
   proactive.start()
   if (hub.plugins.isEnabled('anywhere.sources')) {
@@ -472,11 +536,12 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
     }
   }
   return {
-    db, auth, store, hub, workLinks: hub.workLinks, outbox: hub.outbox, botHandoffs: hub.botHandoffs, botKvMemory: hub.botKvMemory, projectBotBindings: hub.projectBotBindings, workspaces: hub.workspaces, plugins: hub.plugins, pluginStorage: hub.pluginStorage, sidecars: hub.sidecars, pluginRegistry: hub.pluginRegistry, toolEpochs: hub.toolEpochs, pluginGateway: hub.pluginGateway, chief, watchers, monitor, reports, sources, calendarSync, analytics, mcp, mcpOAuth, mcpProbe, mcpRelay, mcpSync, projects, botOrg, botRegistry, botInjection, externalBots, builtinBotRules, speech, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, memoryDistiller, docEmbedder,
+    db, auth, store, hub, workLinks: hub.workLinks, outbox: hub.outbox, botHandoffs: hub.botHandoffs, botKvMemory: hub.botKvMemory, projectBotBindings: hub.projectBotBindings, workspaces: hub.workspaces, plugins: hub.plugins, pluginStorage: hub.pluginStorage, sidecars: hub.sidecars, pluginRegistry: hub.pluginRegistry, pluginScheduler, toolEpochs: hub.toolEpochs, pluginGateway: hub.pluginGateway, chief, watchers, monitor, reports, sources, calendarSync, analytics, mcp, mcpOAuth, mcpProbe, mcpRelay, mcpSync, projects, botOrg, botRegistry, botInjection, externalBots, builtinBotRules, speech, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, memoryDistiller, docEmbedder, setPublicUrl, getPublicUrl,
     async stop() {
       if (stopped) return
       stopped = true
       speech.stop()
+      pluginScheduler.stop()
       hub.pluginRegistry.stop()
       offMcpOnline()
       offPluginFanout()

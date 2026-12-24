@@ -118,12 +118,18 @@ test("runtime.mjs slimDesktopRuntime preserves client.node.js, strips nested/arc
       assert.equal(fs.statSync(path.join(tmp, rel)).mode & 0o111, 0o111, `expected +x on ${rel}`);
     }
 
-    // 6. copyRuntimePackages copies agents/cordis.patch.yml alongside dist + runtime
+    // 6. copyRuntimePackages copies agents/cordis.patch.yml alongside dist + runtime + flagship featured plugins
     const stage = path.join(tmp, "stage");
     runtimeMod.copyRuntimePackages(REPO_ROOT, stage);
     assert.equal(fs.existsSync(path.join(stage, "packages/agents/cordis.patch.yml")), true);
     assert.equal(fs.existsSync(path.join(stage, "packages/agents/runtime/host.mjs")), true);
     assert.equal(fs.existsSync(path.join(stage, "packages/core/migrations")), true);
+    for (const featured of ["community-orca-git", "community-literature"]) {
+      assert.equal(fs.existsSync(path.join(stage, "plugins", featured, "manifest.json")), true, `missing ${featured}/manifest.json`);
+      assert.equal(fs.existsSync(path.join(stage, "plugins", featured, "sidecar.mjs")), true, `missing ${featured}/sidecar.mjs`);
+      assert.equal(fs.existsSync(path.join(stage, "plugins", featured, "web-dist")), true, `missing ${featured}/web-dist`);
+      assert.equal(fs.existsSync(path.join(stage, "plugins", featured, "index.ts")), false, `${featured}/index.ts should not be staged`);
+    }
     const copiedCorePkg = JSON.parse(fs.readFileSync(path.join(stage, "packages/core/package.json"), "utf8"));
     assert.equal(copiedCorePkg.devDependencies, undefined);
     assert.equal(copiedCorePkg.scripts, undefined);
@@ -210,6 +216,12 @@ test("check-runtime.cjs detects stale non-index dist files, missing core/agents 
       "agents/dist/plugin.js": "export const plugin = 1;\n",
       "agents/runtime/host.mjs": "export const host = 1;\n",
       "agents/cordis.patch.yml": "- insert: []\n",
+      "plugins/community-orca-git/manifest.json": '{"id":"community.orca-git","version":"1.0.0"}\n',
+      "plugins/community-orca-git/sidecar.mjs": "export {};\n",
+      "plugins/community-orca-git/web-dist/worktree-diff.html": "<html></html>\n",
+      "plugins/community-literature/manifest.json": '{"id":"community.literature","version":"2.0.0"}\n',
+      "plugins/community-literature/sidecar.mjs": "export {};\n",
+      "plugins/community-literature/web-dist/paper-reader.html": "<html></html>\n",
     };
     writeTree(repo, sharedFiles);
     writeTree(rt, {
@@ -223,6 +235,12 @@ test("check-runtime.cjs detects stale non-index dist files, missing core/agents 
       "packages/agents/dist/plugin.js": sharedFiles["agents/dist/plugin.js"],
       "packages/agents/runtime/host.mjs": sharedFiles["agents/runtime/host.mjs"],
       "packages/agents/cordis.patch.yml": sharedFiles["agents/cordis.patch.yml"],
+      "plugins/community-orca-git/manifest.json": sharedFiles["plugins/community-orca-git/manifest.json"],
+      "plugins/community-orca-git/sidecar.mjs": sharedFiles["plugins/community-orca-git/sidecar.mjs"],
+      "plugins/community-orca-git/web-dist/worktree-diff.html": sharedFiles["plugins/community-orca-git/web-dist/worktree-diff.html"],
+      "plugins/community-literature/manifest.json": sharedFiles["plugins/community-literature/manifest.json"],
+      "plugins/community-literature/sidecar.mjs": sharedFiles["plugins/community-literature/sidecar.mjs"],
+      "plugins/community-literature/web-dist/paper-reader.html": sharedFiles["plugins/community-literature/web-dist/paper-reader.html"],
       "node_modules/@anywhereai/core/package.json": '{"name":"@anywhereai/core","version":"0.1.0"}',
       "node_modules/@anywhereai/node/package.json": '{"name":"@anywhereai/node","version":"0.1.0"}',
       "node_modules/@anywhereai/docs/package.json": '{"name":"@anywhereai/docs","version":"0.1.0"}',
@@ -298,7 +316,36 @@ test("check-runtime.cjs detects stale non-index dist files, missing core/agents 
     );
     fs.rmSync(broken);
 
-    // 5. Missing agents/cordis.patch.yml -> MUST fail!
+    // 5. Missing, stale, extra web-dist file, or symlinked featured plugin -> MUST fail!
+    fs.rmSync(path.join(rt, "plugins/community-orca-git/manifest.json"));
+    await assert.rejects(
+      () => checkRuntime.verifyDesktopRuntime(ctx, { desktopDir: desktop, repoRoot: repo }),
+      /plugins\/community-orca-git\/manifest\.json/i,
+    );
+    fs.writeFileSync(path.join(rt, "plugins/community-orca-git/manifest.json"), '{"id":"community.orca-git","version":"0.0.0"}\n');
+    await assert.rejects(
+      () => checkRuntime.verifyDesktopRuntime(ctx, { desktopDir: desktop, repoRoot: repo }),
+      /stale.*plugins\/community-orca-git\/manifest\.json/i,
+    );
+    fs.writeFileSync(path.join(rt, "plugins/community-orca-git/manifest.json"), sharedFiles["plugins/community-orca-git/manifest.json"]);
+
+    const extraWebFile = path.join(rt, "plugins/community-orca-git/web-dist/leftover.html");
+    fs.writeFileSync(extraWebFile, "<html>stale</html>\n");
+    await assert.rejects(
+      () => checkRuntime.verifyDesktopRuntime(ctx, { desktopDir: desktop, repoRoot: repo }),
+      /stale extra file.*leftover\.html/i,
+    );
+    fs.rmSync(extraWebFile);
+
+    const pluginLink = path.join(rt, "plugins/community-orca-git/bad-link");
+    fs.symlinkSync("manifest.json", pluginLink);
+    await assert.rejects(
+      () => checkRuntime.verifyDesktopRuntime(ctx, { desktopDir: desktop, repoRoot: repo }),
+      /forbidden symlink/i,
+    );
+    fs.rmSync(pluginLink);
+
+    // 6. Missing agents/cordis.patch.yml -> MUST fail!
     fs.rmSync(path.join(rt, "packages/agents/cordis.patch.yml"));
     await assert.rejects(
       () => checkRuntime.verifyDesktopRuntime(ctx, { desktopDir: desktop, repoRoot: repo }),
@@ -423,6 +470,12 @@ test("verify-package.mjs catches version drift, missing URL scheme, leftover fat
       "Contents/Resources/runtime/packages/core/migrations/0001.sql": "SELECT 1;\n",
       "Contents/Resources/runtime/packages/agents/runtime/host.mjs": "export {};\n",
       "Contents/Resources/runtime/packages/agents/cordis.patch.yml": "- insert: []\n",
+      "Contents/Resources/runtime/plugins/community-orca-git/manifest.json": '{"id":"community.orca-git"}\n',
+      "Contents/Resources/runtime/plugins/community-orca-git/sidecar.mjs": "export {};\n",
+      "Contents/Resources/runtime/plugins/community-orca-git/web-dist/worktree-diff.html": "<html></html>\n",
+      "Contents/Resources/runtime/plugins/community-literature/manifest.json": '{"id":"community.literature"}\n',
+      "Contents/Resources/runtime/plugins/community-literature/sidecar.mjs": "export {};\n",
+      "Contents/Resources/runtime/plugins/community-literature/web-dist/paper-reader.html": "<html></html>\n",
       "Contents/Resources/runtime/node_modules/@anywhereai/core/package.json": '{"name":"@anywhereai/core"}',
       "Contents/Resources/runtime/node_modules/@anywhereai/node/package.json": '{"name":"@anywhereai/node"}',
       "Contents/Resources/runtime/node_modules/@anywhereai/docs/package.json": '{"name":"@anywhereai/docs"}',
@@ -512,6 +565,37 @@ test("verify-package.mjs catches version drift, missing URL scheme, leftover fat
     });
     assert.equal(linkFail.ok, false);
     assert.ok(linkFail.checks.some((c) => !c.ok && /dangling symlink/i.test(c.name)));
+    fs.rmSync(path.join(resDir, "runtime/node_modules/@embedded-postgres/darwin-arm64/native/lib/libbroken.dylib"));
+
+    // 6. Missing flagship featured community plugin -> MUST fail
+    const litManifestPath = path.join(resDir, "runtime/plugins/community-literature/manifest.json");
+    const litManifestOrig = fs.readFileSync(litManifestPath, "utf8");
+    fs.rmSync(litManifestPath);
+    const featFail = verifyMod.verifyMacPackage({
+      distDir: path.join(tmp, "dist"),
+      arch: "arm64",
+      expectedVersion,
+      skipIconutil: true,
+      skipCodesign: true,
+      silent: true,
+    });
+    assert.equal(featFail.ok, false);
+    assert.ok(featFail.checks.some((c) => !c.ok && /featured community plugins/i.test(c.name)));
+    fs.writeFileSync(litManifestPath, litManifestOrig);
+
+    // 7. Empty web-dist directory inside featured plugin -> MUST fail
+    const litHtmlPath = path.join(resDir, "runtime/plugins/community-literature/web-dist/paper-reader.html");
+    fs.rmSync(litHtmlPath);
+    const emptyWebFail = verifyMod.verifyMacPackage({
+      distDir: path.join(tmp, "dist"),
+      arch: "arm64",
+      expectedVersion,
+      skipIconutil: true,
+      skipCodesign: true,
+      silent: true,
+    });
+    assert.equal(emptyWebFail.ok, false);
+    assert.ok(emptyWebFail.checks.some((c) => !c.ok && /web-dist HTML/i.test(c.detail)));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

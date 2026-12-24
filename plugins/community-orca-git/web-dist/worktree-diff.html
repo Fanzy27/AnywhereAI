@@ -6,7 +6,7 @@
   <title>Git &amp; Worktree Diff Viewer</title>
   <style>
     :root { color-scheme: light dark; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-    body { margin: 0; padding: 12px; background: Canvas; color: CanvasText; font-size: 12px; }
+    body { margin: 0; padding: 12px; background: var(--bg, Canvas); color: var(--fg, CanvasText); font-size: 12px; }
     .bar { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding-bottom: 8px; border-bottom: 1px solid color-mix(in srgb, CanvasText 15%, transparent); font-family: system-ui, sans-serif; }
     .diff-lines { margin-top: 10px; border: 1px solid color-mix(in srgb, CanvasText 15%, transparent); border-radius: 6px; overflow: auto; }
     .line { display: flex; gap: 10px; padding: 2px 8px; cursor: pointer; white-space: pre; }
@@ -148,9 +148,33 @@
         }
       }
 
+      function applyTheme(tp) {
+        if (!tp || typeof tp !== 'object') return
+        if (tp.theme === 'dark' || tp.theme === 'light') {
+          document.documentElement.dataset.theme = tp.theme
+          document.documentElement.style.colorScheme = tp.theme
+        }
+        if (tp.tokens && typeof tp.tokens === 'object') {
+          for (const [k, v] of Object.entries(tp.tokens)) {
+            if (k.startsWith('--') && typeof v === 'string') document.documentElement.style.setProperty(k, v)
+          }
+        }
+      }
+
       function handleBridgeMessage(msg) {
         if (!msg || typeof msg !== 'object' || msg.channel !== 'aa-plugin-bridge/1') return
         if (!initialized || msg.token !== channelToken) return
+        if (msg.type === 'themeChanged' && msg.payload) {
+          applyTheme(msg.payload)
+          return
+        }
+        if (msg.type === 'contextChanged' && msg.payload) {
+          if (typeof msg.payload.sessionId === 'string' && msg.payload.sessionId.trim() && msg.payload.sessionId.trim() !== sessionId) {
+            sessionId = msg.payload.sessionId.trim()
+            void loadDiff(null)
+          }
+          return
+        }
         if (msg.type === 'response' && msg.id && pending.has(msg.id)) {
           const entry = pending.get(msg.id)
           pending.delete(msg.id)
@@ -195,6 +219,7 @@
           hostOrigin = ev.origin && ev.origin !== 'null' ? ev.origin : ''
           const p = msg.payload || {}
           sessionId = typeof p.sessionId === 'string' ? p.sessionId.trim() : ''
+          applyTheme(p)
           if (port) {
             bridgePort = port
             bridgePort.onmessage = (portEv) => handleBridgeMessage(portEv.data)

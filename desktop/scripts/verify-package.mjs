@@ -243,6 +243,68 @@ export function verifyMacPackage(opts = {}) {
       existsSync(join(runtimeDir, "packages", "agents", "runtime", "host.mjs")) &&
       existsSync(join(runtimeDir, "packages", "agents", "cordis.patch.yml")),
   );
+  const featuredPluginSpecs = [
+    ["community-orca-git", "community.orca-git"],
+    ["community-literature", "community.literature"],
+  ];
+  const findAnySymlinksInTree = (dir, rootDir = dir, found = []) => {
+    if (!existsSync(dir)) return found;
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, ent.name);
+      if (ent.isSymbolicLink()) found.push(relative(rootDir, full));
+      else if (ent.isDirectory()) findAnySymlinksInTree(full, rootDir, found);
+    }
+    return found;
+  };
+  const hasHtmlFile = (dir) => {
+    if (!existsSync(dir) || !lstatSync(dir).isDirectory()) return false;
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, ent.name);
+      if (ent.isFile() && ent.name.toLowerCase().endsWith(".html")) return true;
+      if (ent.isDirectory() && hasHtmlFile(full)) return true;
+    }
+    return false;
+  };
+  const featuredPluginIssues = [];
+  for (const [name, expectedId] of featuredPluginSpecs) {
+    const pDir = join(runtimeDir, "plugins", name);
+    if (!existsSync(pDir) || lstatSync(pDir).isSymbolicLink() || !lstatSync(pDir).isDirectory()) {
+      featuredPluginIssues.push(`${name}: missing directory`);
+      continue;
+    }
+    const symlinks = findAnySymlinksInTree(pDir);
+    if (symlinks.length > 0) {
+      featuredPluginIssues.push(`${name}: symlink(s) forbidden (${symlinks[0]})`);
+    }
+    const mPath = join(pDir, "manifest.json");
+    if (!existsSync(mPath) || lstatSync(mPath).isSymbolicLink() || !lstatSync(mPath).isFile()) {
+      featuredPluginIssues.push(`${name}: missing manifest.json`);
+    } else {
+      try {
+        const parsed = JSON.parse(readFileSync(mPath, "utf8"));
+        if (parsed?.id !== expectedId) {
+          featuredPluginIssues.push(`${name}: manifest.json id mismatch (${String(parsed?.id)})`);
+        }
+      } catch {
+        featuredPluginIssues.push(`${name}: invalid manifest.json`);
+      }
+    }
+    const sPath = join(pDir, "sidecar.mjs");
+    if (!existsSync(sPath) || lstatSync(sPath).isSymbolicLink() || !lstatSync(sPath).isFile() || statSync(sPath).size === 0) {
+      featuredPluginIssues.push(`${name}: missing/empty sidecar.mjs`);
+    }
+    const wPath = join(pDir, "web-dist");
+    if (!existsSync(wPath) || lstatSync(wPath).isSymbolicLink() || !hasHtmlFile(wPath)) {
+      featuredPluginIssues.push(`${name}: missing/empty web-dist HTML assets`);
+    }
+  }
+  check(
+    "packaged runtime featured community plugins exist (community-orca-git, community-literature)",
+    featuredPluginIssues.length === 0,
+    featuredPluginIssues.length === 0
+      ? `${featuredPluginSpecs.length} featured plugins OK`
+      : featuredPluginIssues.join("; "),
+  );
   const requiredPkgs = [
     "@anywhereai/core",
     "@anywhereai/node",

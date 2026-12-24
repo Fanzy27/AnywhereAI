@@ -15,10 +15,10 @@
         "prerelease": "2.0.0",
         "stable": "2.0.0"
       },
-      "detailSha256": "56224f30836bffbda0ded4aa31b0128d2575d34d858187e3fc4093cfdbe02070",
-      "detailSize": 2014,
+      "detailSha256": "844b9721f65a7c0c81ca05dd56b079346fac52ff0b47a382f0941499a64e6ef4",
+      "detailSize": 2016,
       "engines": {
-        "anywhereai": ">=0.2.0"
+        "anywhereai": ">=0.2.0-0"
       },
       "id": "community.literature",
       "latestVersion": "2.0.0",
@@ -54,10 +54,10 @@
         "prerelease": "1.0.0",
         "stable": "1.0.0"
       },
-      "detailSha256": "d07640bbdd0cf9dde1e155c19c9daa2a87bc28bd61d5cabe13e398421fb829d9",
-      "detailSize": 1995,
+      "detailSha256": "eee074d8689e0ea81a9b22ad829c7476fcf5ef8e75e014733df635f45362fc71",
+      "detailSize": 1997,
       "engines": {
-        "anywhereai": ">=0.2.0"
+        "anywhereai": ">=0.2.0-0"
       },
       "id": "community.orca-git",
       "latestVersion": "1.0.0",

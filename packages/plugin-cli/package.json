@@ -1,6 +1,6 @@
 {
   "name": "@anywhereai/plugin-cli",
-  "version": "0.2.0-dev.2",
+  "version": "0.2.0-dev.3",
   "description": "Official AnywhereAI Plugin CLI (`init`, `validate`, `pack`, `dev`, `sign`) for v0.2.0 plugins.",
   "private": true,
   "license": "Apache-2.0",
@@ -26,9 +26,9 @@
     "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
   },
   "dependencies": {
-    "@anywhereai/create-plugin": "0.2.0-dev.2",
+    "@anywhereai/create-plugin": "0.2.0-dev.3",
     "@anywhereai/plugin-sdk": "^1.0.0",
-    "@anywhereai/protocol": "0.2.0-dev.2"
+    "@anywhereai/protocol": "0.2.0-dev.3"
   },
   "devDependencies": {
     "@types/node": "24.19.2",

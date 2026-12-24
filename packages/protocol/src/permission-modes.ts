@@ -88,11 +88,12 @@ const DSH_CATALOG: EnginePermissionCatalog = {
 const ANTIGRAVITY_CATALOG: EnginePermissionCatalog = {
   engine: 'antigravity',
   displayName: 'Antigravity',
-  // Verified against agy 1.5.19/1.5.20: `accept-edits` asks for every shell command; `auto` asks nothing for safe
-  // commands; `turbo` maps to full access (`--dangerously-skip-permissions` + wire `auto` + platform auto-approve).
+  // Verified against agy 1.5.19/1.5.20/1.6.1: `accept-edits` auto-approves workspace edits while sending commands
+  // to `session/request_permission`; `auto` requires the OS terminal sandbox and account rollout; `turbo` maps to
+  // full access (`--dangerously-skip-permissions` + wire `accept-edits` / fallback `default` + platform auto-approve).
   tierMode: { read: 'default', write: 'auto', full: 'turbo' },
   fullMode: 'client-auto-approve',
-  note: 'Antigravity exposes `default`, `accept-edits`, `auto`, and `plan` over ACP; `turbo` represents full access (launches with --dangerously-skip-permissions + ACP `auto` + platform auto-approving session/request_permission). Question-style interaction_* requests always reach the user.',
+  note: 'Antigravity exposes `default`, `accept-edits`, `auto`, and `plan` over ACP; `turbo` represents full access (launches with --dangerously-skip-permissions + ACP `accept-edits` with fallback to `default` + platform auto-approving session/request_permission, avoiding `auto` mode OS sandbox/rollout failures). Question-style interaction_* requests always reach the user.',
   modes: [
     { id: 'default', label: 'Default', description: 'Ask before edits and commands', tier: 'write' },
     { id: 'accept-edits', label: 'Accept Edits', description: 'Approve file edits; every command still asks', tier: 'write' },

@@ -1042,6 +1042,29 @@ export class SshRelayManager {
   }
 
   /**
+   * Return the active in-process relayed `DeviceNode` for a Hub `deviceId` hosted by this desktop's `SshRelayManager`.
+   * Strictly verifies the relay is active (not disconnected/error/revoked) and bound to the current Hub URL so the
+   * desktop loopback gateway can execute read-only file/directory & workspace operations directly over local `ssh -T`
+   * without round-tripping through a remote Cloud Hub.
+   */
+  getDirectNode(deviceId: string): DeviceNode | undefined {
+    const cleanId = typeof deviceId === 'string' ? deviceId.trim() : ''
+    if (!cleanId) return undefined
+    const profile = this.profiles.find((p) => {
+      if (p.deviceId === cleanId) return true
+      return this.tokenStoreFor(p.id).load()?.deviceId === cleanId
+    })
+    if (!profile) return undefined
+    const act = this.active.get(profile.id)
+    if (!act || act.state === 'error') return undefined
+    const linkState = act.node.link.state()
+    if (linkState === 'idle' || linkState === 'stopped' || linkState === 'revoked') return undefined
+    const currentHubUrl = this.o.getHubUrl()?.trim()
+    if (currentHubUrl && act.hubUrl !== currentHubUrl) return undefined
+    return act.node
+  }
+
+  /**
    * Resolve local direct `ssh -tt` spawn parameters for a Hub `deviceId` hosted by this desktop's `SshRelayManager`.
    * Allows the local Electron desktop renderer to open a zero-hop IPC PTY directly to the remote SSH host
    * instead of round-tripping Renderer -> Cloud Hub HTTP polling -> Device WS -> local `ssh -tt`.
@@ -1054,7 +1077,18 @@ export class SshRelayManager {
       return this.tokenStoreFor(p.id).load()?.deviceId === cleanId
     })
     if (!profile) return undefined
+    const currentHubUrl = this.o.getHubUrl()?.trim()
     const act = this.active.get(profile.id)
+    if (act) {
+      const linkState = act.node.link.state()
+      if (act.state === 'error' || linkState === 'stopped' || linkState === 'revoked') return undefined
+      if (currentHubUrl && act.hubUrl !== currentHubUrl) return undefined
+    } else {
+      if (this.manuallyDisconnected.has(profile.id) || !profile.autoConnect) return undefined
+      const creds = this.tokenStoreFor(profile.id).load()
+      if (!creds || creds.deviceId !== cleanId) return undefined
+      if (currentHubUrl && creds.hubUrl !== currentHubUrl) return undefined
+    }
     const target = act ? act.transport.target : this.toTarget(profile)
     const remoteHome = profile.lastProbe?.home?.trim()
     const cleanHome = remoteHome && remoteHome.startsWith('/') && !/[\r\n\0]/.test(remoteHome) ? remoteHome : undefined
@@ -1088,14 +1122,14 @@ export class SshRelayManager {
   }
 
   /** Wake all active relayed device links after OS sleep/resume and immediately retry any pending auto-connect relays. */
-  wakeAll(): void {
+  wakeAll(opts?: { force?: boolean }): void {
     const currentHubUrl = this.o.getHubUrl()?.trim()
     let hasStaleHub = false
     for (const relay of this.active.values()) {
       if (currentHubUrl && relay.hubUrl !== currentHubUrl) {
         hasStaleHub = true
       } else {
-        relay.node.wake()
+        relay.node.wake(opts)
         relay.transport.wakePersistentProcesses()
       }
     }

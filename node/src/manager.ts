@@ -325,8 +325,8 @@ export function createDeviceManager(o: ManagerOptions) {
       dsh = undefined
       return this.status()
     },
-    /** Wake the active device link after OS sleep/resume. */
-    wake(): void { node?.wake() },
+    /** Wake the active device link and VaultReplica after OS sleep/resume or manual reconnect. */
+    wake(opts?: { force?: boolean }): void { node?.wake(opts); replica?.wake(opts) },
     async dshStart(): Promise<DeviceStatus> {
       if (o.dsh === undefined) throw new Error('DSH host is not installed in this build')
       const l = storage.resolve()
@@ -371,6 +371,20 @@ export function createDeviceManager(o: ManagerOptions) {
       const legacyPath = join(baseStateDir(), 'discovery-baseline.json')
       if (existsSync(legacyPath) && new DiscoveryBaselineStore(legacyPath).resetAgent(agentId)) changed = true
       return changed
+    },
+    /** Return the live local DeviceNode for direct in-process desktop loopback access (strictly matching active deviceId & hub). */
+    getDirectNode(deviceId: string): DeviceNode | undefined {
+      const cleanId = typeof deviceId === 'string' ? deviceId.trim() : ''
+      if (!cleanId || !node || revoked) return undefined
+      const linkState = node.link.state()
+      if (linkState === 'idle' || linkState === 'stopped' || linkState === 'revoked') return undefined
+      const creds = credentials().load()
+      if (!creds || creds.deviceId !== cleanId) return undefined
+      const activeUrl = hubUrl()?.trim()
+      if (activeUrl && creds.hubUrl && hubNamespaceKey(creds.hubUrl) !== hubNamespaceKey(activeUrl)) {
+        return undefined
+      }
+      return node
     },
     vaultSyncStatus(): VaultReplicaStateSummary {
       return replica ? replica.stateSummary() : lastVaultState

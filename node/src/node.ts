@@ -3145,8 +3145,8 @@ export class DeviceNode {
   }
 
   /** Wake the underlying hub WebSocket after OS sleep/resume or network change. */
-  wake(): void {
-    this.link.kick()
+  wake(opts?: { force?: boolean }): void {
+    this.link.kick(opts)
     try { this.o.onWake?.() } catch { /* ignore */ }
   }
 
@@ -4723,48 +4723,12 @@ export class DeviceNode {
       }
       return res
     }) as never)
-    L.handle('node.workspace.list', (() => ({ ...this.workspaceDefaults(), home: this.o.remoteFs ? this.o.homeDir : this.deviceHome() })) as never)
+    L.handle('node.workspace.list', (() => this.listWorkspaces()) as never)
     /**
      * Read-only directory browser over the DEVICE's own filesystem (the device is the authority; the hub never reads
      * local paths). Nothing here has a side effect: it lists, it never creates, adopts or remembers anything.
      */
-    L.handle('node.workspace.browse', (async (p: ParamsOf<'node.workspace.browse'>) => {
-      if (this.o.remoteFs) return this.o.remoteFs.browse(p.path ?? this.o.locations.workspace.path, p.showHidden === true)
-      const isWin = process.platform === 'win32'
-      if (p.path === WORKSPACE_DRIVES_ROOT) {
-        if (!isWin) {
-          throw new ProtocolError('E_VALIDATION', 'an absolute directory path is required', { reason: 'invalid_working_dir', path: p.path } as never)
-        }
-        return {
-          path: WORKSPACE_DRIVES_ROOT,
-          kind: 'drives' as const,
-          drivesRoot: WORKSPACE_DRIVES_ROOT,
-          home: this.deviceHome(),
-          crumbs: [],
-          entries: await listWindowsDrives(),
-        }
-      }
-      let target: string
-      if (p.path === undefined) {
-        this.ensureDefaultWorkspaceDir()
-        try {
-          target = this.browseDir(this.o.locations.workspace.path)
-        } catch {
-          target = this.browseDir(this.deviceHome())
-        }
-      } else {
-        target = this.browseDir(p.path)
-      }
-      const parent = this.workspaceParent(target)
-      return {
-        path: target,
-        ...(isWin ? { drivesRoot: WORKSPACE_DRIVES_ROOT } : {}),
-        home: this.deviceHome(),
-        ...(parent !== undefined ? { parent } : {}),
-        crumbs: this.workspaceCrumbs(target),
-        entries: this.listWorkspaceDirs(target, p.showHidden === true),
-      }
-    }) as never)
+    L.handle('node.workspace.browse', (async (p: ParamsOf<'node.workspace.browse'>) => this.browseWorkspace(p)) as never)
     L.handle('node.agent.catalog', ((p: ParamsOf<'node.agent.catalog'>) => this.agentCatalog(p.agentId)) as never)
     L.handle('node.agent.recheck', ((p: ParamsOf<'node.agent.recheck'>) =>
       this.recheckAgents({ ...(p.agentId !== undefined ? { agentId: p.agentId } : {}), forceCatalogOnUnknown: true })) as never)
@@ -5247,35 +5211,7 @@ export class DeviceNode {
         ...(rawRes.stateDelta !== undefined ? { stateDelta: rawRes.stateDelta } : {}),
       }
     }) as never)
-    L.handle('node.workspace.create', (async (p: ParamsOf<'node.workspace.create'>) => {
-      if (p.name === '.' || p.name === '..' || /[\/\\\0]/.test(p.name)) throw new ProtocolError('E_VALIDATION', 'invalid project name', { reason: 'invalid_project_name' } as never)
-      if (this.o.remoteFs) {
-        const res = await this.o.remoteFs.create(p.name, p.parent)
-        this.rememberWorkspace(res.cwd, this.workspace.permissionMode)
-        return res
-      }
-      // `parent` = the folder the browser is showing: create exactly one level below it, nothing deeper.
-      if (p.parent !== undefined) {
-        const parent = this.browseDir(p.parent)
-        const cwd = real(join(parent, p.name))
-        if (!within(cwd, parent)) throw new ProtocolError('E_FORBIDDEN', 'the folder must be inside its parent directory')
-        if (existsSync(cwd)) {
-          if (!statSync(cwd).isDirectory()) throw new ProtocolError('E_VALIDATION', 'a file with that name already exists', { reason: 'working_dir_not_directory', path: cwd } as never)
-        } else {
-          try { mkdirSync(cwd, { mode: 0o700 }) }
-          catch (err) { throw new ProtocolError('E_FORBIDDEN', err instanceof Error ? err.message : 'cannot create directory') }
-        }
-        this.rememberWorkspace(cwd, this.workspace.permissionMode)
-        return { cwd }
-      }
-      this.ensureDefaultWorkspaceDir()
-      const root = this.sessionCwd(this.o.locations.workspace.path)
-      const cwd = real(join(root, 'projects', p.name))
-      if (!within(cwd, root)) throw new ProtocolError('E_FORBIDDEN', 'project must be inside the device workspace')
-      mkdirSync(cwd, { recursive: true, mode: 0o700 })
-      this.rememberWorkspace(this.sessionCwd(cwd), this.workspace.permissionMode)
-      return { cwd }
-    }) as never)
+    L.handle('node.workspace.create', (async (p: ParamsOf<'node.workspace.create'>) => this.createWorkspace(p)) as never)
     L.handle('node.session.list', ((p: ParamsOf<'node.session.list'>) => {
       const own = [...this.recs.values()].filter((r) => r.meta.agentId === p.agentId && r.meta.state !== 'archived' && (p.cwd === undefined || r.meta.cwd === p.cwd)).map((r) => r.meta)
       const sorted = own.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)).slice(0, p.limit)
@@ -6167,39 +6103,13 @@ export class DeviceNode {
     }) as never)
     // ── read-only file access for the inspector panel (device scopes apply inside the fs tools) ─────────────────
     /** Read one file the panel wants to show (an agent-presented file or a file the owner opened). */
-    L.handle('node.file.read', (async (p: ParamsOf<'node.file.read'>) => {
-      const t = this.tools.get('fs.read')
-      if (t === undefined) throw new ProtocolError('E_AGENT_UNAVAILABLE', 'this device has no file reader')
-      try {
-        const targetPath = this.o.remoteFs ? p.path : resolveDeviceFilePath(p.path, this.deviceHome())
-        const out = await t.run({ path: targetPath, ...(p.maxBytes !== undefined ? { maxBytes: p.maxBytes } : {}) }) as { path: string; text: string; bytes: number; truncated: boolean }
-        return { path: out.path, text: out.text, bytes: out.bytes, truncated: out.truncated }
-      } catch (e) { throw this.subagentFailure(e, 'file read failed') }
-    }) as never)
+    L.handle('node.file.read', (async (p: ParamsOf<'node.file.read'>) => this.readFile(p)) as never)
     /** Stat one file or directory for multi-format previews (PDF, image, media, large text). */
-    L.handle('node.file.stat', (async (p: ParamsOf<'node.file.stat'>) => {
-      try {
-        if (this.o.remoteFs?.statFile) return await this.o.remoteFs.statFile(p.path)
-        return statLocalFile(p.path, this.deviceHome(), this.o.locations)
-      } catch (e) { throw this.subagentFailure(e, 'file stat failed') }
-    }) as never)
+    L.handle('node.file.stat', (async (p: ParamsOf<'node.file.stat'>) => this.statFile(p)) as never)
     /** Read one binary range `[offset, offset+length)` as base64 (Orca chunked preview protocol). */
-    L.handle('node.file.read_chunk', (async (p: ParamsOf<'node.file.read_chunk'>) => {
-      try {
-        if (this.o.remoteFs?.readFileChunk) return await this.o.remoteFs.readFileChunk(p.path, p.offset, p.length)
-        return readLocalFileChunk(p.path, this.deviceHome(), p.offset, p.length, this.o.locations)
-      } catch (e) { throw this.subagentFailure(e, 'file chunk read failed') }
-    }) as never)
+    L.handle('node.file.read_chunk', (async (p: ParamsOf<'node.file.read_chunk'>) => this.readFileChunk(p)) as never)
     /** List one directory the owner is browsing in the inspector. */
-    L.handle('node.file.list', (async (p: ParamsOf<'node.file.list'>) => {
-      const t = this.tools.get('fs.list')
-      if (t === undefined) throw new ProtocolError('E_AGENT_UNAVAILABLE', 'this device has no file lister')
-      try {
-        const targetPath = this.o.remoteFs ? p.path : resolveDeviceFilePath(p.path, this.deviceHome())
-        const out = await t.run({ path: targetPath }) as { path: string; entries: { name: string; kind: 'file' | 'dir' | 'symlink' | 'other'; size?: number; mtimeMs?: number }[]; truncated: boolean }
-        return { path: out.path, entries: out.entries, truncated: out.truncated }
-      } catch (e) { throw this.subagentFailure(e, 'file list failed') }
-    }) as never)
+    L.handle('node.file.list', (async (p: ParamsOf<'node.file.list'>) => this.listFiles(p)) as never)
     /** Reveal one existing file or directory in this device's native OS file manager (Finder / Explorer / File Manager). */
     L.handle('node.file.reveal', (async (p: ParamsOf<'node.file.reveal'>) => {
       if (this.o.remoteFs) {
@@ -6546,6 +6456,115 @@ export class DeviceNode {
       agentCount: Object.keys(filteredAgents).length,
       revision,
     })
+  }
+
+  // ── direct workspace & read-only file access (shared by Hub WS RPC and Desktop local loopback direct path) ─────
+  listWorkspaces(): ResultOf<'node.workspace.list'> {
+    return { ...this.workspaceDefaults(), home: this.o.remoteFs ? this.o.homeDir : this.deviceHome() }
+  }
+
+  async browseWorkspace(p: ParamsOf<'node.workspace.browse'>): Promise<ResultOf<'node.workspace.browse'>> {
+    if (this.o.remoteFs) return this.o.remoteFs.browse(p.path ?? this.o.locations.workspace.path, p.showHidden === true)
+    const isWin = process.platform === 'win32'
+    if (p.path === WORKSPACE_DRIVES_ROOT) {
+      if (!isWin) {
+        throw new ProtocolError('E_VALIDATION', 'an absolute directory path is required', { reason: 'invalid_working_dir', path: p.path } as never)
+      }
+      return {
+        path: WORKSPACE_DRIVES_ROOT,
+        kind: 'drives' as const,
+        drivesRoot: WORKSPACE_DRIVES_ROOT,
+        home: this.deviceHome(),
+        crumbs: [],
+        entries: (await listWindowsDrives()).map((e) => ({ ...e })),
+      }
+    }
+    let target: string
+    if (p.path === undefined) {
+      this.ensureDefaultWorkspaceDir()
+      try {
+        target = this.browseDir(this.o.locations.workspace.path)
+      } catch {
+        target = this.browseDir(this.deviceHome())
+      }
+    } else {
+      target = this.browseDir(p.path)
+    }
+    const parent = this.workspaceParent(target)
+    return {
+      path: target,
+      ...(isWin ? { drivesRoot: WORKSPACE_DRIVES_ROOT } : {}),
+      home: this.deviceHome(),
+      ...(parent !== undefined ? { parent } : {}),
+      crumbs: this.workspaceCrumbs(target),
+      entries: this.listWorkspaceDirs(target, p.showHidden === true),
+    }
+  }
+
+  async createWorkspace(p: ParamsOf<'node.workspace.create'>): Promise<ResultOf<'node.workspace.create'>> {
+    if (p.name === '.' || p.name === '..' || /[\/\\\0]/.test(p.name)) {
+      throw new ProtocolError('E_VALIDATION', 'invalid project name', { reason: 'invalid_project_name' } as never)
+    }
+    if (this.o.remoteFs) {
+      const res = await this.o.remoteFs.create(p.name, p.parent)
+      this.rememberWorkspace(res.cwd, this.workspace.permissionMode)
+      return res
+    }
+    // `parent` = the folder the browser is showing: create exactly one level below it, nothing deeper.
+    if (p.parent !== undefined) {
+      const parent = this.browseDir(p.parent)
+      const cwd = real(join(parent, p.name))
+      if (!within(cwd, parent)) throw new ProtocolError('E_FORBIDDEN', 'the folder must be inside its parent directory')
+      if (existsSync(cwd)) {
+        if (!statSync(cwd).isDirectory()) throw new ProtocolError('E_VALIDATION', 'a file with that name already exists', { reason: 'working_dir_not_directory', path: cwd } as never)
+      } else {
+        try { mkdirSync(cwd, { mode: 0o700 }) }
+        catch (err) { throw new ProtocolError('E_FORBIDDEN', err instanceof Error ? err.message : 'cannot create directory') }
+      }
+      this.rememberWorkspace(cwd, this.workspace.permissionMode)
+      return { cwd }
+    }
+    this.ensureDefaultWorkspaceDir()
+    const root = this.sessionCwd(this.o.locations.workspace.path)
+    const cwd = real(join(root, 'projects', p.name))
+    if (!within(cwd, root)) throw new ProtocolError('E_FORBIDDEN', 'project must be inside the device workspace')
+    mkdirSync(cwd, { recursive: true, mode: 0o700 })
+    this.rememberWorkspace(this.sessionCwd(cwd), this.workspace.permissionMode)
+    return { cwd }
+  }
+
+  async readFile(p: ParamsOf<'node.file.read'>): Promise<ResultOf<'node.file.read'>> {
+    const t = this.tools.get('fs.read')
+    if (t === undefined) throw new ProtocolError('E_AGENT_UNAVAILABLE', 'this device has no file reader')
+    try {
+      const targetPath = this.o.remoteFs ? p.path : resolveDeviceFilePath(p.path, this.deviceHome())
+      const out = await t.run({ path: targetPath, ...(p.maxBytes !== undefined ? { maxBytes: p.maxBytes } : {}) }) as { path: string; text: string; bytes: number; truncated: boolean }
+      return { path: out.path, text: out.text, bytes: out.bytes, truncated: out.truncated }
+    } catch (e) { throw this.subagentFailure(e, 'file read failed') }
+  }
+
+  async statFile(p: ParamsOf<'node.file.stat'>): Promise<ResultOf<'node.file.stat'>> {
+    try {
+      if (this.o.remoteFs?.statFile) return await this.o.remoteFs.statFile(p.path)
+      return statLocalFile(p.path, this.deviceHome(), this.o.locations)
+    } catch (e) { throw this.subagentFailure(e, 'file stat failed') }
+  }
+
+  async readFileChunk(p: ParamsOf<'node.file.read_chunk'>): Promise<ResultOf<'node.file.read_chunk'>> {
+    try {
+      if (this.o.remoteFs?.readFileChunk) return await this.o.remoteFs.readFileChunk(p.path, p.offset, p.length)
+      return readLocalFileChunk(p.path, this.deviceHome(), p.offset, p.length, this.o.locations)
+    } catch (e) { throw this.subagentFailure(e, 'file chunk read failed') }
+  }
+
+  async listFiles(p: ParamsOf<'node.file.list'>): Promise<ResultOf<'node.file.list'>> {
+    const t = this.tools.get('fs.list')
+    if (t === undefined) throw new ProtocolError('E_AGENT_UNAVAILABLE', 'this device has no file lister')
+    try {
+      const targetPath = this.o.remoteFs ? p.path : resolveDeviceFilePath(p.path, this.deviceHome())
+      const out = await t.run({ path: targetPath }) as { path: string; entries: { name: string; kind: 'file' | 'dir' | 'symlink' | 'other'; size?: number; mtimeMs?: number }[]; truncated: boolean }
+      return { path: out.path, entries: out.entries, truncated: out.truncated }
+    } catch (e) { throw this.subagentFailure(e, 'file list failed') }
   }
 
   // ── introspection for tests / desktop ───────────────────────────────────────────────────────────────────────────

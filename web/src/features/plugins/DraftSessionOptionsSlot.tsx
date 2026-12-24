@@ -6,7 +6,6 @@
  * when the contributing plugin is disabled or uninstalled.
  */
 import { useEffect, useMemo } from 'react'
-import { GitBranch, Puzzle } from 'lucide-react'
 import { useLang } from '../../lib/i18n'
 import { resolvePluginText } from '../../lib/api/plugins'
 import {
@@ -14,6 +13,7 @@ import {
   useUiContributions,
   type RegisteredDraftSessionOption,
 } from '../../kernel/uiRegistry'
+import { PluginIcon } from './PluginIcon'
 import './draft-session-options.css'
 
 export type DraftPluginOptionsMap = Record<string, Record<string, unknown>>
@@ -33,7 +33,9 @@ export interface DraftSessionOptionsSlotProps {
 export function mergeDraftSessionOptionDefaults(
   options: readonly RegisteredDraftSessionOption[],
   current: DraftPluginOptionsMap,
+  preservePluginIds?: readonly string[],
 ): DraftPluginOptionsMap {
+  const preserveSet = preservePluginIds && preservePluginIds.length > 0 ? new Set(preservePluginIds) : null
   const allowedFieldsByPlugin = new Map<string, Set<string>>()
   for (const opt of options) {
     let set = allowedFieldsByPlugin.get(opt.pluginId)
@@ -45,6 +47,12 @@ export function mergeDraftSessionOptionDefaults(
   }
   const next: DraftPluginOptionsMap = {}
   for (const [pid, vals] of Object.entries(current)) {
+    if (preserveSet?.has(pid)) {
+      if (vals && typeof vals === 'object' && Object.keys(vals).length > 0) {
+        next[pid] = vals
+      }
+      continue
+    }
     const allowedFields = allowedFieldsByPlugin.get(pid)
     if (!allowedFields) continue
     const clean: Record<string, unknown> = {}
@@ -123,11 +131,11 @@ export function DraftSessionOptionsSlot({
   )
 
   useEffect(() => {
-    const merged = mergeDraftSessionOptionDefaults(matchingOptions, value)
+    const merged = mergeDraftSessionOptionDefaults(matchingOptions, value, excludePluginIds)
     if (JSON.stringify(merged) !== JSON.stringify(value)) {
       onChange(merged)
     }
-  }, [matchingOptions, value, onChange])
+  }, [matchingOptions, value, excludePluginIds, onChange])
 
   if (matchingOptions.length === 0) return null
 
@@ -145,7 +153,6 @@ export function DraftSessionOptionsSlot({
     <div className="draft-plugin-opts" data-testid="draft-session-options">
       {matchingOptions.map((opt) => {
         const vals = value[opt.pluginId] ?? {}
-        const Icon = opt.icon === 'git-fork' || opt.icon === 'git-branch' ? GitBranch : Puzzle
         return (
           <div
             key={`${opt.pluginId}:${opt.id}`}
@@ -154,7 +161,7 @@ export function DraftSessionOptionsSlot({
             data-option-id={opt.id}
           >
             <div className="draft-plugin-opt-head">
-              <Icon size={14} aria-hidden />
+              <PluginIcon name={opt.icon === 'git-fork' ? 'git-branch' : opt.icon} size={14} />
               <span className="draft-plugin-opt-title">{resolvePluginText(opt.label, lang)}</span>
               <span className="draft-plugin-opt-plugin">{opt.pluginId}</span>
             </div>
