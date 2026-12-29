@@ -11,6 +11,38 @@
  *    transferring chunks as `Transferable ArrayBuffer`s
  */
 import { getHub } from '../../../lib/api/hub'
+import { onTransportReset } from '../../../lib/api/transportReset'
+
+const PDF_PROBE_TIMEOUT_MS = 15_000
+const PDF_RANGE_TIMEOUT_MS = 30_000
+const activePdfFetchCtls = new Set<AbortController>()
+
+onTransportReset(() => {
+  for (const ctl of [...activePdfFetchCtls]) {
+    try { ctl.abort() } catch { /* ignore */ }
+  }
+  activePdfFetchCtls.clear()
+})
+
+function createPdfFetchController(timeoutMs: number, externalSignal?: AbortSignal): { ctl: AbortController; cleanup: () => void } {
+  const ctl = new AbortController()
+  activePdfFetchCtls.add(ctl)
+  const onAbort = () => ctl.abort()
+  if (externalSignal) {
+    if (externalSignal.aborted) ctl.abort()
+    else externalSignal.addEventListener('abort', onAbort, { once: true })
+  }
+  const timer = setTimeout(() => ctl.abort(), Math.max(1_000, timeoutMs))
+  ;(timer as unknown as { unref?: () => void }).unref?.()
+  return {
+    ctl,
+    cleanup: () => {
+      clearTimeout(timer)
+      activePdfFetchCtls.delete(ctl)
+      externalSignal?.removeEventListener('abort', onAbort)
+    },
+  }
+}
 
 export const DEFAULT_PDF_RANGE_CHUNK_BYTES = 393_216 // 384 KiB
 export const MAX_PDF_RANGE_CHUNK_BYTES = 4 * 1024 * 1024 // 4 MiB
@@ -199,12 +231,18 @@ export async function probePdfRangeSource(
     headers['Authorization'] = `Bearer ${token}`
   }
   const fetchFn = opts.fetchImpl ?? fetch
-  const resp = await fetchFn(url, {
-    method: 'HEAD',
-    headers,
-    redirect: 'error',
-    signal: opts.signal,
-  })
+  const bounded = createPdfFetchController(PDF_PROBE_TIMEOUT_MS, opts.signal)
+  let resp: Response
+  try {
+    resp = await fetchFn(url, {
+      method: 'HEAD',
+      headers,
+      redirect: 'error',
+      signal: bounded.ctl.signal,
+    })
+  } finally {
+    bounded.cleanup()
+  }
   if (!resp.ok) {
     throw new Error(`PDF range probe failed (HTTP ${resp.status})`)
   }
@@ -265,16 +303,24 @@ export async function fetchPdfByteRange(
     headers['Authorization'] = `Bearer ${token}`
   }
   const fetchFn = opts.fetchImpl ?? fetch
-  const resp = await fetchFn(url, {
-    method: 'GET',
-    headers,
-    redirect: 'error',
-    signal: opts.signal,
-  })
-  if (resp.status !== 206 && resp.status !== 200) {
-    throw new Error(`PDF range request failed (HTTP ${resp.status})`)
+  const bounded = createPdfFetchController(PDF_RANGE_TIMEOUT_MS, opts.signal)
+  let resp: Response
+  let raw: Uint8Array
+  try {
+    resp = await fetchFn(url, {
+      method: 'GET',
+      headers,
+      redirect: 'error',
+      signal: bounded.ctl.signal,
+    })
+    if (resp.status !== 206 && resp.status !== 200) {
+      try { void resp.body?.cancel?.().catch(() => {}) } catch { /* ignore */ }
+      throw new Error(`PDF range request failed (HTTP ${resp.status})`)
+    }
+    raw = new Uint8Array(await resp.arrayBuffer())
+  } finally {
+    bounded.cleanup()
   }
-  const raw = new Uint8Array(await resp.arrayBuffer())
   if (resp.status === 206) {
     const cr = resp.headers.get('content-range') ?? ''
     const crMatch = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(cr.trim())

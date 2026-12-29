@@ -7,7 +7,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { hubClient } from './index'
-import type { HubClient } from './client'
+import { isApiError, type HubClient } from './client'
 import { useHub } from './hub'
 import { clientStream } from './clientStream'
 
@@ -71,8 +71,9 @@ const EMPTY_HITL: KernelHitlPendingState = {
 export async function fetchKernelHitlPending(
   limit = 50,
   client: Pick<HubClient, 'get'> = hubClient,
+  reqOpts?: { retries?: number; priority?: 'high' | 'normal' | 'background' },
 ): Promise<KernelHitlPendingState> {
-  return client.get<KernelHitlPendingState>(`/api/v1/hitl/pending?limit=${Math.min(200, Math.max(1, limit))}`)
+  return client.get<KernelHitlPendingState>(`/api/v1/hitl/pending?limit=${Math.min(200, Math.max(1, limit))}`, reqOpts)
 }
 
 export async function answerKernelHitlRequest(
@@ -129,8 +130,10 @@ export function useKernelHitl(enabled = true) {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const reqSeqRef = useRef(0)
+  const inFlightCountRef = useRef(0)
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (opts?: { background?: boolean }) => {
+    if (opts?.background && inFlightCountRef.current > 0) return
     const seq = ++reqSeqRef.current
     if (!enabled || !hubKey) {
       setData(EMPTY_HITL)
@@ -138,41 +141,62 @@ export function useKernelHitl(enabled = true) {
       setLoading(false)
       return
     }
-    setLoading(true)
+    inFlightCountRef.current += 1
+    if (!opts?.background) setLoading(true)
     try {
-      const res = await fetchKernelHitlPending(50)
+      const res = await fetchKernelHitlPending(
+        50,
+        hubClient,
+        opts?.background ? { retries: 0, priority: 'background' } : undefined,
+      )
       if (seq !== reqSeqRef.current) return
       setData(res)
       setError(null)
     } catch (err) {
       if (seq !== reqSeqRef.current) return
+      if (isApiError(err) && err.code === 'E_ABORTED') return
       setError(err instanceof Error ? err.message : 'Failed to load pending items')
     } finally {
+      inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1)
       if (seq === reqSeqRef.current) setLoading(false)
     }
   }, [enabled, hubKey])
 
   useEffect(() => {
     reqSeqRef.current += 1
+    inFlightCountRef.current = 0
     setData(EMPTY_HITL)
     setError(null)
     if (!enabled || !hubKey) return
     void refresh()
-    const timer = window.setInterval(() => { void refresh() }, 15_000)
     const stream = clientStream()
-    const unsubInbox = stream.subscribeInbox(() => { void refresh() })
-    const unsubReset = stream.subscribeReset(() => { void refresh() })
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      if (stream.state === 'offline' || stream.isRestDegraded) return
+      void refresh({ background: true })
+    }, 15_000)
+    let prevState = stream.state
+    const unsubState = stream.onState((st) => {
+      if (st === 'live' && prevState !== 'live' && stream.shouldReconcileRest()) {
+        void refresh({ background: true })
+      }
+      prevState = st
+    })
+    const unsubInbox = stream.subscribeInbox(() => { void refresh({ background: true }) })
+    const unsubReset = stream.subscribeReset(() => { void refresh({ background: true }) })
     const unsubEvent = stream.subscribe((frame) => {
       if (frame.msg.t === 'event') {
         const ev = frame.msg.event as { type?: unknown } | null | undefined
         if (typeof ev?.type === 'string' && HITL_STREAM_EVENTS.has(ev.type)) {
-          void refresh()
+          void refresh({ background: true })
         }
       }
     })
     return () => {
       reqSeqRef.current += 1
+      inFlightCountRef.current = 0
       window.clearInterval(timer)
+      unsubState()
       unsubInbox()
       unsubReset()
       unsubEvent()

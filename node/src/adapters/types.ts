@@ -367,6 +367,13 @@ export interface AgentAdapterMetadata {
   defaultModes?: readonly AgentModeDecl[] | undefined
 }
 
+export interface TerminalHandoffPreparation {
+  mode: 'fork' | 'resume'
+  command: string
+  forkRef?: string | undefined
+  label?: string | undefined
+}
+
 export interface AgentAdapter {
   /** `claude` | `codex` | `acp` | `oar:<runtime>`. */
   readonly kind: string
@@ -418,6 +425,15 @@ export interface AgentAdapter {
     engineRef: string,
     opts: { sessionId: string; cwd?: string; afterSourceSeq?: number; maxEvents?: number; maxBytes?: number },
   ): Promise<ImportedHistoryBatch | undefined>
+  /**
+   * Prepare a device-side terminal handoff command (e.g. Antigravity `session/fork` + atomic export into
+   * `~/.gemini/antigravity-cli` so `agy --conversation <forkRef>` opens cleanly even while a turn runs).
+   */
+  prepareTerminalHandoff?(opts: {
+    sessionId: string
+    engineRef: string
+    cwd?: string | undefined
+  }): Promise<TerminalHandoffPreparation>
   /** Release everything (processes, timers). */
   dispose(): Promise<void>
 }

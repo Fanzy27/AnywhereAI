@@ -155,6 +155,7 @@ class LiveInboxStore {
   private teardown: (() => void) | null = null
   private inflight: Promise<void> | null = null
   private again = false
+  private againForce = false
   private everLoaded = false
   private pushTimer: number | null = null
   private lastAt = 0
@@ -174,14 +175,21 @@ class LiveInboxStore {
     this.everLoaded = false
     this.set({ data: EMPTY_LIVE_INBOX, loading: true, hydrated: false, hubKey: this.key, error: null })
     void this.load()
+    const stream = clientStream()
     // Poll even when the window is hidden: a pending request is exactly when a reminder must fire (the desktop shell also
     // disables Chromium's background timer throttling for this reason). Coming back to the window refreshes immediately.
-    const poll = window.setInterval(() => { void this.load({ silent: true }) }, INBOX_POLL_MS)
-    const onVisible = () => { if (document.visibilityState !== 'hidden' && Date.now() - this.lastAt > INBOX_POLL_MS) void this.load({ silent: true }) }
+    const poll = window.setInterval(() => {
+      if (stream.state === 'offline' || stream.isRestDegraded) return
+      void this.load({ silent: true, background: true })
+    }, INBOX_POLL_MS)
+    const onVisible = () => {
+      if (document.visibilityState !== 'hidden' && Date.now() - this.lastAt > INBOX_POLL_MS && stream.state !== 'offline' && !stream.isRestDegraded) {
+        void this.load({ silent: true, background: true })
+      }
+    }
     document.addEventListener('visibilitychange', onVisible)
     // The badge must not wait for the 12 s poll: the global mux already carries every session event, so a request being
     // raised/resolved anywhere triggers one immediate (debounced) refetch. Polling stays as a fallback/reconciler.
-    const stream = clientStream()
     let last = stream.state
     const offFrames = stream.subscribe((frame) => {
       const m = frame.msg
@@ -205,25 +213,34 @@ class LiveInboxStore {
 
   private stop(): void {
     this.teardown?.(); this.teardown = null
-    this.inflight = null; this.again = false
+    this.inflight = null; this.again = false; this.againForce = false
     this.everLoaded = false
     if (this.snap.data.length || this.snap.loading || this.snap.hydrated || this.snap.hubKey !== '' || this.snap.error) this.set({ data: EMPTY_LIVE_INBOX, loading: false, hydrated: false, hubKey: '', error: null })
   }
 
   private schedule(delayMs = 120): void {
     if (this.pushTimer !== null) return
-    this.pushTimer = window.setTimeout(() => { this.pushTimer = null; void this.load({ silent: true }) }, delayMs)
+    this.pushTimer = window.setTimeout(() => { this.pushTimer = null; void this.load({ silent: true, background: true }) }, delayMs)
   }
 
-  load = async (opts: { silent?: boolean } = {}): Promise<void> => {
+  load = async (opts: { silent?: boolean; background?: boolean } = {}): Promise<void> => {
     if (this.key === '') return
-    if (this.inflight) { this.again = true; return this.inflight }
+    if (this.inflight) {
+      this.again = true
+      if (!opts.background) this.againForce = true
+      return this.inflight
+    }
     const key = this.key
     if (!opts.silent && !this.everLoaded && !this.snap.loading) this.set({ ...this.snap, loading: true })
+    let succeeded = false
     const run = (async () => {
       try {
-        const r = await hubClient.get<unknown>(`/api/v1/inbox?limit=${INBOX_LIMIT}`)
+        const r = await hubClient.get<unknown>(
+          `/api/v1/inbox?limit=${INBOX_LIMIT}`,
+          opts.background ? { retries: 0, priority: 'background' } : undefined,
+        )
         if (this.key !== key) return
+        succeeded = true
         const next = reuseInboxRows(this.snap.data, parseInbox(r))
         const unchanged = next === this.snap.data
         this.everLoaded = true; this.lastAt = Date.now()
@@ -231,13 +248,22 @@ class LiveInboxStore {
       } catch (e) {
         if (this.key !== key) return
         const err = asErr(e)
+        if (err.code === 'E_ABORTED') {
+          if (this.snap.loading) this.set({ ...this.snap, loading: false })
+          return
+        }
         if (!this.everLoaded || this.snap.error?.code !== err.code) this.set({ ...this.snap, loading: false, hydrated: this.everLoaded, hubKey: key, error: err })
       }
     })()
     this.inflight = run
     await run
-    this.inflight = null
-    if (this.again) { this.again = false; await this.load({ silent: true }) }
+    if (this.inflight === run) this.inflight = null
+    if (this.again) {
+      const force = this.againForce
+      this.again = false
+      this.againForce = false
+      if (succeeded || force) await this.load(force ? { silent: true } : { silent: true, background: opts.background })
+    }
   }
 }
 

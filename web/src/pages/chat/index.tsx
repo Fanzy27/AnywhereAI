@@ -7337,7 +7337,15 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     const isUserLedSession = session.startedBy === 'you' || (session.startedBy === 'device' && !session.taskId)
     if (!liveOn || isBotConversation || isUserLedSession || session.state === 'archived') return
     let cancelled = false
-    const loadLease = () => {
+    let inFlight = false
+    const stream = clientStream()
+    const loadLease = (background = false) => {
+      if (cancelled || inFlight) return
+      if (background) {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+        if (stream.state === 'offline' || stream.isRestDegraded) return
+      }
+      inFlight = true
       void getSessionHumanLease(sid)
         .then((res) => {
           if (cancelled) return
@@ -7347,12 +7355,19 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
           setLeaseServerStoppedAt(res.lastHumanStoppedAt)
         })
         .catch(() => { /* older hub gracefully degrades */ })
+        .finally(() => { inFlight = false })
     }
-    loadLease()
-    const timer = window.setInterval(loadLease, 15_000)
+    loadLease(false)
+    const timer = window.setInterval(() => loadLease(true), 15_000)
+    let prevState = stream.state
+    const offState = stream.onState((st) => {
+      if (st === 'live' && prevState !== 'live' && stream.shouldReconcileRest()) loadLease(true)
+      prevState = st
+    })
     return () => {
       cancelled = true
       window.clearInterval(timer)
+      offState()
     }
   }, [liveOn, isBotConversation, session.startedBy, session.taskId, session.state, sid])
 
@@ -8865,10 +8880,11 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         drawerMode={Boolean(inspector.drawerMode)}
         sessionId={sid}
         terminalSessionId={botProject ? projectFileSessionId : sid}
-        sessionEngineRef={botProject ? undefined : (effectiveMeta?.engineRef ?? session.engineRef)}
+        sessionEngineRef={(botProject || agent.botId) ? undefined : (effectiveMeta?.engineRef ?? session.engineRef)}
         agentId={session.agentId}
         agentName={agent.name}
         agentResumeCommand={agent.resumeCommand}
+        agentDialect={agent.dialect}
         deviceId={effectiveInspectorDeviceId}
         cwd={effectiveCwd}
         events={events ?? []}

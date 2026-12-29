@@ -70,6 +70,15 @@ import {
   rewindAcpForkedSession,
   supportsAcpStoreRewind,
 } from './acp-fork-rewind.ts'
+import {
+  buildAntigravityForkTerminalCommand,
+  cleanupAntigravitySourceFork,
+  detectAntigravityConversationStore,
+  exportAntigravityConversationRemote,
+  exportAntigravityConversationToCliStore,
+  isSafeAntigravityAppDataDir,
+  isSafeAntigravityConversationId,
+} from './antigravity-cli-export.ts'
 import { encodeAcpElicitationAnswers, parseAcpElicitationForm } from './acp-elicitation.ts'
 import { parseSpawnFailureLine, spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
@@ -88,6 +97,7 @@ import type {
   ImportedHistoryBatch,
   SideAskOptions,
   SideAskResult,
+  TerminalHandoffPreparation,
   ForkOptions,
   RemoteSpawnTransport,
   LocalAttachment,
@@ -2792,10 +2802,42 @@ class AcpHost {
    * and guarantees SQLite WAL / file locks on the forked conversation are fully released before
    * platform-side store rewind runs.
    */
-  async forkInIsolatedHelper(sourceAcpId: string, cwd?: string): Promise<string> {
+  async forkInIsolatedHelper(
+    sourceAcpId: string,
+    cwd?: string,
+    opts?: { appDataDirOverride?: string | undefined },
+  ): Promise<string> {
     const launchSpec = this.effectiveLaunchSpec()
     const botRt = this.opts.isolatedBotRuntime
-    const effectiveArgs = botRt && this.isAntigravity()
+    const appDataOverride = !botRt && this.isAntigravity() && isSafeAntigravityAppDataDir(opts?.appDataDirOverride)
+      ? opts!.appDataDirOverride
+      : undefined
+    const applyAppDataDirOverride = (rawArgs: readonly string[], dir: string): string[] => {
+      const out: string[] = []
+      let replaced = false
+      for (let i = 0; i < rawArgs.length; i++) {
+        const a = rawArgs[i]!
+        if (a === '--app-data-dir' || a === '--app_data_dir') {
+          if (!replaced) {
+            out.push('--app-data-dir', dir)
+            replaced = true
+          }
+          i++
+          continue
+        }
+        if (a.startsWith('--app-data-dir=') || a.startsWith('--app_data_dir=')) {
+          if (!replaced) {
+            out.push('--app-data-dir', dir)
+            replaced = true
+          }
+          continue
+        }
+        out.push(a)
+      }
+      if (!replaced) out.push('--app-data-dir', dir)
+      return out
+    }
+    const baseArgs = botRt && this.isAntigravity()
       ? [
           'acp',
           '--app-data-dir',
@@ -2804,6 +2846,7 @@ class AcpHost {
           '--disable-telemetry',
         ]
       : [...(launchSpec.args ?? [])]
+    const effectiveArgs = appDataOverride ? applyAppDataDirOverride(baseArgs, appDataOverride) : baseArgs
     const finalArgs = botRt && this.isAntigravity() && (launchSpec.args?.length ?? 0) > 0 && launchSpec.args![0] !== 'acp' && !launchSpec.args![0]!.startsWith('-')
       ? [launchSpec.args![0]!, ...effectiveArgs]
       : effectiveArgs
@@ -2895,7 +2938,12 @@ class AcpHost {
         throw Object.assign(new Error('ACP session/fork returned no sessionId'), { code: 'E_FORK_UNSUPPORTED' })
       }
       forkRef = r.sessionId
-      if (this.closeAdvertised) {
+      const helperCloseAdvertised = (() => {
+        const caps = isRec(init?.['agentCapabilities']) ? init!['agentCapabilities'] : isRec(init?.['agent_capabilities']) ? init!['agent_capabilities'] : undefined
+        const sessCaps = isRec(caps?.['sessionCapabilities']) ? caps!['sessionCapabilities'] : isRec(caps?.['session_capabilities']) ? caps!['session_capabilities'] : undefined
+        return this.closeAdvertised || (sessCaps?.['close'] !== undefined && sessCaps['close'] !== false)
+      })()
+      if (helperCloseAdvertised) {
         await rpc.request('session/close', { sessionId: forkRef }, { timeoutMs: 5_000 }).catch(() => undefined)
       }
       return forkRef
@@ -6875,6 +6923,161 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         if (!activeHost.hasActiveWork()) activeHost.scheduleIdleReclaim()
       }
     },
+    ...(host.isAntigravity()
+      ? {
+          async prepareTerminalHandoff(req: {
+            sessionId: string
+            engineRef: string
+            cwd?: string | undefined
+          }): Promise<TerminalHandoffPreparation> {
+            if (!isSafeAntigravityConversationId(req.engineRef)) {
+              throw Object.assign(new Error('Invalid Antigravity conversation id'), { code: 'E_VALIDATION' })
+            }
+            const located = findSessionHost(req.sessionId)
+            if (located?.session.botRuntime || (located && located.targetHost !== host)) {
+              throw Object.assign(new Error('Isolated Bot sessions cannot be handed off to personal Antigravity CLI'), {
+                code: 'E_FORBIDDEN',
+              })
+            }
+            const configuredDir = host.antigravityAppDataDir() ?? 'antigravity-cli'
+            const homeDir = host.resolveHomeDir()
+            let effectiveSourceDir = configuredDir
+            if (!options.remote && !(located?.session && !located.session.dead)) {
+              effectiveSourceDir =
+                (await detectAntigravityConversationStore(homeDir, req.engineRef, configuredDir)) ?? configuredDir
+            }
+
+            let forkRef: string | undefined
+            let forkedOnLivePeer = false
+            try {
+              if (effectiveSourceDir === configuredDir && host.isPeerAlive() && host.isForkAllowed()) {
+                try {
+                  const rpc = host.peer()
+                  const reply = (await rpc.request(
+                    'session/fork',
+                    { sessionId: req.engineRef, ...(req.cwd ? { cwd: req.cwd } : {}) },
+                    { timeoutMs: 30_000 },
+                  )) as { sessionId?: unknown } | undefined
+                  if (typeof reply?.sessionId !== 'string' || !reply.sessionId) {
+                    throw Object.assign(new Error('ACP session/fork returned no sessionId'), { code: 'E_FORK_UNSUPPORTED' })
+                  }
+                  forkRef = reply.sessionId
+                  forkedOnLivePeer = true
+                  if (host.closeAdvertised) {
+                    await rpc.request('session/close', { sessionId: forkRef }, { timeoutMs: 5_000 }).catch(() => undefined)
+                  }
+                } catch (err) {
+                  // If an imported `antigravity-cli` session is not present in Desktop's `antigravity` store,
+                  // fall back to an isolated helper pointed directly at `antigravity-cli`.
+                  const notFound = err instanceof AcpRpcError && err.code === -32002
+                  if (!options.remote && notFound && effectiveSourceDir !== 'antigravity-cli') {
+                    const altStore = await detectAntigravityConversationStore(homeDir, req.engineRef, 'antigravity-cli')
+                    if (altStore === 'antigravity-cli') {
+                      effectiveSourceDir = 'antigravity-cli'
+                      forkRef = await host.forkInIsolatedHelper(req.engineRef, req.cwd, {
+                        appDataDirOverride: 'antigravity-cli',
+                      })
+                    } else {
+                      throw err
+                    }
+                  } else {
+                    throw err
+                  }
+                }
+              } else {
+                forkRef = await host.forkInIsolatedHelper(req.engineRef, req.cwd, {
+                  ...(effectiveSourceDir !== configuredDir ? { appDataDirOverride: effectiveSourceDir } : {}),
+                })
+              }
+
+              if (!isSafeAntigravityConversationId(forkRef) || forkRef === req.engineRef) {
+                throw Object.assign(new Error('Antigravity session/fork did not return a distinct valid conversation id'), {
+                  code: 'E_FORK_UNSUPPORTED',
+                })
+              }
+
+              if (effectiveSourceDir !== 'antigravity-cli') {
+                try {
+                  if (options.remote) {
+                    await exportAntigravityConversationRemote({
+                      exec: (execReq) => options.remote!.exec(execReq),
+                      sourceAppDataDir: effectiveSourceDir,
+                      conversationId: forkRef,
+                      protectedParentId: req.engineRef,
+                      env: host.effectiveEnv(),
+                    })
+                    if (forkedOnLivePeer && host.isPeerAlive() && host.deleteAdvertised) {
+                      await host.peer().request('session/delete', { sessionId: forkRef }, { timeoutMs: 5_000 }).catch(() => undefined)
+                    }
+                  } else {
+                    await exportAntigravityConversationToCliStore({
+                      homeDir,
+                      sourceAppDataDir: effectiveSourceDir,
+                      conversationId: forkRef,
+                    })
+                    if (forkedOnLivePeer && host.isPeerAlive() && host.deleteAdvertised) {
+                      await host.peer().request('session/delete', { sessionId: forkRef }, { timeoutMs: 5_000 }).catch(() => undefined)
+                    }
+                    await cleanupAntigravitySourceFork({
+                      homeDir,
+                      sourceAppDataDir: effectiveSourceDir,
+                      conversationId: forkRef,
+                      protectedParentId: req.engineRef,
+                    }).catch(() => undefined)
+                  }
+                } catch (exportErr) {
+                  // Best-effort cleanup of the newly forked orphan in `effectiveSourceDir` on export failure.
+                  if (forkedOnLivePeer && host.isPeerAlive() && host.deleteAdvertised) {
+                    await host.peer().request('session/delete', { sessionId: forkRef }, { timeoutMs: 5_000 }).catch(() => undefined)
+                  }
+                  if (!options.remote) {
+                    await cleanupAntigravitySourceFork({
+                      homeDir,
+                      sourceAppDataDir: effectiveSourceDir,
+                      conversationId: forkRef,
+                      protectedParentId: req.engineRef,
+                    }).catch(() => undefined)
+                  }
+                  throw exportErr
+                }
+              }
+
+              const command = buildAntigravityForkTerminalCommand({
+                forkRef,
+                cwd: req.cwd,
+                resumeCommand: host.currentAgentSpec()?.resumeCommand,
+              })
+              return {
+                mode: 'fork',
+                forkRef,
+                command,
+                label: `Fork in ${host.displayName()} CLI`,
+              }
+            } catch (err) {
+              if (err instanceof AcpRpcError) {
+                if (err.code === -32601) {
+                  throw Object.assign(new Error(`Antigravity CLI does not support session/fork (${err.message})`), {
+                    code: 'E_FORK_UNSUPPORTED',
+                  })
+                }
+                if (err.code === -32002) {
+                  throw Object.assign(new Error(`Antigravity conversation ${req.engineRef} was not found on disk`), {
+                    code: 'E_NOT_FOUND',
+                  })
+                }
+                if (err.code === -32000) {
+                  throw Object.assign(new Error(`Antigravity CLI authentication required (${err.message})`), {
+                    code: 'E_UNAUTHENTICATED',
+                  })
+                }
+              }
+              throw err
+            } finally {
+              host.scheduleIdleReclaim()
+            }
+          },
+        }
+      : {}),
     async dispose(): Promise<void> {
       const toClose = [host, ...botHosts.values()]
       botHosts.clear()

@@ -16,11 +16,12 @@
  */
 import { getHub, onHubChange, stableHubKey, type HubConfig } from './hub'
 import { hubClient } from './index'
-import { ApiError, AUTH_CODES, backoffMs, isApiError } from './client'
+import { ApiError, AUTH_CODES, backoffMs, isApiError, type TransportFailureInfo } from './client'
 import { openFetchSse, type SseSource } from './stream'
 import { loadProtocol, type Protocol, type StreamMsg } from './protocol'
 import { onNativeAppState, onNativeNetworkChange, onSystemResume } from '../native'
 import { createSleepClock, type SleepClock } from './streamClock'
+import { triggerTransportReset } from './transportReset'
 
 const CURSOR_STORAGE_PREFIX = 'aa.sse-cursor.v1:'
 const VALID_CURSOR_RE = /^(0|[1-9][0-9]{0,15})$/
@@ -197,6 +198,11 @@ const BROWSER_OFFLINE_RETRY_MS = 8_000
 const RESUME_INFLIGHT_COALESCE_MS = 500
 const NET_INFLIGHT_COALESCE_MS = 500
 
+const REST_FAIL_WINDOW_MS = 25_000
+const REST_HEALTH_PROBE_TIMEOUT_MS = 3_500
+const REST_AUTO_RECOVER_COOLDOWN_MS = 10_000
+export type ClientStreamHealthFn = (signal: AbortSignal, timeoutMs: number) => Promise<boolean>
+
 export type ClientStreamProbeFn = (
   input: { streamId: string; nonce: string },
   opts: { timeoutMs: number; signal: AbortSignal },
@@ -276,6 +282,7 @@ export class ClientEventStream {
   private readonly waiters: (() => void)[] = []
   private readonly openSse: typeof openFetchSse
   private readonly probeStream: ClientStreamProbeFn
+  private readonly checkHealth: ClientStreamHealthFn
   private readonly connectTimeoutMs: number
   private readonly staleTimeoutMs: number
   private readonly idleProbeMs: number
@@ -313,11 +320,16 @@ export class ClientEventStream {
   private forceReconcileNextLive = false
   private osOffline = false
   private visibleDisconnectPinned = false
+  private restDegraded = false
+  private restFailWindow: Array<{ at: number; path: string }> = []
+  private restProbeCtl: AbortController | null = null
+  private lastAutoRecoverAt = 0
   private reconnectWaiters = new Map<number, Array<(res: ReconnectResult) => void>>()
 
   constructor(opts?: {
     openSse?: typeof openFetchSse
     probeStream?: ClientStreamProbeFn
+    checkHealth?: ClientStreamHealthFn
     connectTimeoutMs?: number
     staleTimeoutMs?: number
     idleProbeMs?: number
@@ -332,6 +344,9 @@ export class ClientEventStream {
         timeoutMs: probeOpts.timeoutMs,
         signal: probeOpts.signal,
       }).then((r) => ({ delivered: r?.delivered === true }))
+    )
+    this.checkHealth = opts?.checkHealth ?? ((signal, timeoutMs) =>
+      hubClient.health(signal, timeoutMs).catch(() => false)
     )
     this.connectTimeoutMs = opts?.connectTimeoutMs ?? CONNECT_TIMEOUT_MS
     this.staleTimeoutMs = opts?.staleTimeoutMs ?? STALL_MS
@@ -352,8 +367,12 @@ export class ClientEventStream {
   /** True when the current/latest connection replayed from a valid `?after=<cursor>` without hitting a `reset` gap. */
   get lastConnectUsedCursor(): boolean { return this.connectUsedCursor && !this.resetInCurrentSession }
 
+  /** True when REST transport health failed even though SSE may have appeared open; pauses background pollers until verified healthy. */
+  get isRestDegraded(): boolean { return this.restDegraded }
+
   /** UI-facing connection state that absorbs short (<8s) background reconnects as `'live'`. */
   get displayState(): ClientStreamState {
+    if (this.restDegraded && this.state === 'live') return 'reconnecting'
     if (this.visibleDisconnectPinned && this.state === 'reconnecting') return 'reconnecting'
     return deriveDisplayConnState(this.state, this.disconnectedSince)
   }
@@ -412,6 +431,7 @@ export class ClientEventStream {
     this.clearTimer()
     this.clearWatchdog()
     this.clearProbe()
+    this.clearRestProbe()
     this.closeSource()
     this.sleepClock.reset()
     this.lastEventId = null
@@ -421,6 +441,8 @@ export class ClientEventStream {
     this.forceReconcileNextLive = false
     this.osOffline = false
     this.visibleDisconnectPinned = false
+    this.restDegraded = false
+    this.restFailWindow = []
     this.resolveReconnectWaiters(this.epoch, { ok: false, state: 'idle' })
     this.setState('idle')
   }
@@ -440,6 +462,7 @@ export class ClientEventStream {
     this.clearTimer()
     this.clearWatchdog()
     this.clearProbe()
+    this.clearRestProbe()
     this.closeSource()
     this.forceReconcileNextLive = false
     this.resolveReconnectWaiters(this.epoch, { ok: false, state: this.state })
@@ -495,6 +518,7 @@ export class ClientEventStream {
     this.clearTimer()
     this.clearWatchdog()
     this.clearProbe()
+    this.clearRestProbe()
     this.probeUnsupported = false
     this.sleepClock.reset()
     this.attempt = 0
@@ -506,6 +530,9 @@ export class ClientEventStream {
     this.forceReconcileNextLive = false
     this.osOffline = false
     this.visibleDisconnectPinned = false
+    this.restDegraded = false
+    this.restFailWindow = []
+    this.lastAutoRecoverAt = 0
     this.resolveReconnectWaiters(this.epoch, { ok: false, state: 'idle' })
     this.hub = getHub()
     if (!this.hub) { this.stopped = true; this.setState('idle'); return }
@@ -544,8 +571,10 @@ export class ClientEventStream {
     this.clearTimer()
     this.clearWatchdog()
     this.clearProbe()
+    this.clearRestProbe()
     const targetEpoch = this.epoch + 1
-    const timeoutMs = Math.max(500, opts?.timeoutMs ?? this.connectTimeoutMs + 1_000)
+    const defaultTimeoutMs = this.connectTimeoutMs + 1_000 + (this.restDegraded ? REST_HEALTH_PROBE_TIMEOUT_MS : 0)
+    const timeoutMs = Math.max(500, opts?.timeoutMs ?? defaultTimeoutMs)
     const resultPromise = new Promise<ReconnectResult>((resolve) => {
       let settled = false
       const finish = (res: ReconnectResult): void => {
@@ -595,8 +624,12 @@ export class ClientEventStream {
     ;(this.timer as unknown as { unref?: () => void }).unref?.()
   }
 
-  /** Called when a REST request succeeds against the hub: wake immediately if the mux was offline, waiting on backoff, or stuck paused while visible. */
+  /** Called when a REST request succeeds against the hub: clears REST failure streak and wakes immediately if offline/backed off. */
   notifyReachable(): void {
+    this.restFailWindow = []
+    this.clearRestProbe()
+    const wasDegraded = this.restDegraded
+    this.restDegraded = false
     if (this.stopped) return
     if (this.paused) {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
@@ -606,7 +639,101 @@ export class ClientEventStream {
     }
     if (this.state === 'offline' || (this.state === 'reconnecting' && this.timer !== null)) {
       this.kick()
+      return
     }
+    if (wasDegraded && this.state === 'live') {
+      this.visibleDisconnectPinned = false
+      this.emitStateSnapshot()
+    }
+  }
+
+  /**
+   * Called by `HubClient.onTransportFailure` whenever REST traffic fails with `E_TIMEOUT`, `E_NETWORK`,
+   * `E_OUTCOME_UNKNOWN`, or bare gateway `502`/`503`/`504`.
+   *
+   * Eliminates the "false-online" deadlock where SSE `: ka` keep-alives keep `state === 'live'` while every
+   * REST call (including sending messages) times out behind saturated HTTP/1.1 sockets or a wedged gateway pool:
+   *  1) Verifies hub REST health via a fast high-priority `/healthz` check (so a single slow remote device never
+   *     causes a false disconnect banner).
+   *  2) If `/healthz` also fails/times out, marks `restDegraded`, immediately surfaces the disconnect bar, aborts
+   *     stalled background/file fetches, wakes desktop `aaSetup.reconnect({ force: true })` to rotate the gateway
+   *     pool, and refuses to report `'live'` again until `/healthz` passes.
+   */
+  notifyTransportFailure(info: TransportFailureInfo): void {
+    if (this.stopped || this.paused) return
+    const now = info.at || Date.now()
+    this.restFailWindow = this.restFailWindow.filter((e) => now - e.at <= REST_FAIL_WINDOW_MS)
+    this.restFailWindow.push({ at: now, path: info.path })
+    const distinctPaths = new Set(this.restFailWindow.map((e) => e.path)).size
+    const shouldVerify =
+      (info.isUserWrite && (info.code === 'E_TIMEOUT' || info.code === 'E_OUTCOME_UNKNOWN' || info.code === 'E_UPSTREAM_5XX'))
+      || distinctPaths >= 2
+      || this.restFailWindow.length >= 3
+    if (!shouldVerify) return
+    if (this.state !== 'live') {
+      if (info.code === 'E_TIMEOUT' || info.code === 'E_UPSTREAM_5XX') {
+        const changed = !this.restDegraded || !this.visibleDisconnectPinned
+        this.restDegraded = true
+        this.visibleDisconnectPinned = true
+        if (changed) this.emitStateSnapshot()
+      }
+      return
+    }
+    this.verifyRestHealthFromLive()
+  }
+
+  private clearRestProbe(): void {
+    if (this.restProbeCtl !== null) {
+      try { this.restProbeCtl.abort() } catch { /* ignore */ }
+      this.restProbeCtl = null
+    }
+  }
+
+  private emitStateSnapshot(): void {
+    const info: ClientStreamInfo = { attempt: this.attempt, ...(this.liveAt !== null ? { liveAt: this.liveAt } : {}) }
+    for (const fn of this.states) { try { fn(this.state, info) } catch { /* isolate listener */ } }
+  }
+
+  private triggerRestSelfHeal(reason: string): void {
+    const now = Date.now()
+    if (now - this.lastAutoRecoverAt < REST_AUTO_RECOVER_COOLDOWN_MS) return
+    this.lastAutoRecoverAt = now
+    // 1) Immediately free any Chromium HTTP/1.1 slots held by background pollers or hung file/PDF/asset fetches.
+    hubClient.abortBackgroundRequests()
+    triggerTransportReset(reason)
+    // 2) On Desktop Electron, ask the local gateway to rotate restHttpAgent/restHttpsAgent and abort stalled pre-header reads.
+    const setupBridge = typeof window !== 'undefined'
+      ? (window as unknown as { aaSetup?: { reconnect?: (opts?: { force?: boolean; reason?: string }) => Promise<unknown> } }).aaSetup
+      : undefined
+    if (typeof setupBridge?.reconnect === 'function') {
+      void setupBridge.reconnect({ force: true, reason }).catch(() => undefined)
+    }
+  }
+
+  private verifyRestHealthFromLive(): void {
+    if (this.stopped || this.paused || this.state !== 'live' || this.restProbeCtl !== null) return
+    const epoch = this.epoch
+    const ctl = new AbortController()
+    this.restProbeCtl = ctl
+    void this.checkHealth(ctl.signal, REST_HEALTH_PROBE_TIMEOUT_MS)
+      .catch(() => false)
+      .then((ok) => {
+        if (this.restProbeCtl === ctl) this.restProbeCtl = null
+        if (this.stopped || this.paused || epoch !== this.epoch || ctl.signal.aborted) return
+        if (ok) {
+          this.restFailWindow = []
+          this.restDegraded = false
+          return
+        }
+        // Confirmed: Hub REST is unresponsive even though SSE appeared live!
+        this.restDegraded = true
+        this.visibleDisconnectPinned = true
+        this.forceReconcileNextLive = true
+        this.triggerRestSelfHeal('rest_timeout')
+        // Break out of fake `'live'` immediately (short backoff ~125-250ms lets desktop IPC finish rotating
+        // restHttpAgent/restHttpsAgent before `connect()` verifies `/healthz` and dials fresh SSE).
+        this.fail(new ApiError('E_TIMEOUT', 'hub REST unreachable', 0), 0, false)
+      })
   }
 
   /**
@@ -628,6 +755,10 @@ export class ClientEventStream {
       this.paused = false
     }
     const interfaceChanged = Boolean(nextType && prevType && nextType !== prevType)
+    if (interfaceChanged) {
+      hubClient.abortBackgroundRequests()
+      triggerTransportReset('network_switch')
+    }
 
     if (this.state !== 'live') {
       const inFlight = !interfaceChanged
@@ -930,6 +1061,23 @@ export class ClientEventStream {
       return
     }
     if (this.stopped || this.paused || epoch !== this.epoch) return
+    // Anti-false-online gate: when recovering from a confirmed REST outage, verify REST `/healthz` BEFORE
+    // opening the SSE stream so we neither waste a Chromium HTTP/1.1 slot while REST is dead nor lose initial
+    // SSE replay frames / `onerror` signals across an async `await` after `openSse()` returns.
+    if (this.restDegraded) {
+      const verifyCtl = new AbortController()
+      this.connectCtl = verifyCtl
+      const restOk = await this.checkHealth(verifyCtl.signal, REST_HEALTH_PROBE_TIMEOUT_MS).catch(() => false)
+      if (this.connectCtl === verifyCtl) this.connectCtl = null
+      if (this.stopped || this.paused || epoch !== this.epoch) return
+      if (!restOk) {
+        this.triggerRestSelfHeal('rest_timeout')
+        this.fail(new ApiError('E_TIMEOUT', 'hub REST still unreachable', 0), 0)
+        return
+      }
+      this.restDegraded = false
+      this.restFailWindow = []
+    }
     const headers: Record<string, string> = {
       authorization: `Bearer ${token}`,
     }
@@ -1163,6 +1311,7 @@ export class ClientEventStream {
     this.epoch++
     this.clearTimer()
     this.clearWatchdog()
+    this.clearRestProbe()
     this.closeSource()
     if (error && AUTH_CODES.has(error.code)) {
       this.authHaltedAt = Date.now()
@@ -1258,7 +1407,9 @@ function bindVisibility(): void {
       if (bgTimer !== null) { clearTimeout(bgTimer); bgTimer = null }
       const target = singleton
       if (!target) return
-      // Wake desktop main process (flushes stale idle keep-alive sockets + wakes DeviceNode/relays/VaultReplica) before/alongside SSE reconnect.
+      hubClient.abortBackgroundRequests()
+      triggerTransportReset('online')
+      // Wake desktop main process (flushes stale keep-alive sockets + wakes DeviceNode/relays/VaultReplica) before/alongside SSE reconnect.
       const setupBridge = (window as unknown as { aaSetup?: { reconnect?: (opts?: { force?: boolean; reason?: string }) => Promise<unknown> } }).aaSetup
       if (typeof setupBridge?.reconnect === 'function') {
         let done = false
@@ -1318,6 +1469,7 @@ function bindVisibility(): void {
     })
   }
   hubClient.onReachable(() => singleton?.notifyReachable())
+  hubClient.onTransportFailure((info) => singleton?.notifyTransportFailure(info))
 }
 
 /**

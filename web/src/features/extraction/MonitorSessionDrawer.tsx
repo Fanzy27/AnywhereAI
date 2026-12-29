@@ -14,6 +14,7 @@ import { Button, IconButton, cx } from '../../ui'
 import { useLang, useT } from '../../lib/i18n'
 import { useActivePage, usePageLive } from '../../lib/active'
 import { hubClient } from '../../lib/api'
+import { clientStream } from '../../lib/api/clientStream'
 import { errorCodeOf, type SourceWindow } from '../../lib/api/extraction'
 import { loadProtocol, type SessionEvent, type SessionMeta } from '../../lib/api/protocol'
 import { projectAll } from '../../lib/api/timeline'
@@ -150,7 +151,9 @@ export function MonitorSessionDrawer({
     if (!open || !pageLive) return
     const activeRun = metaState === 'running' || (metaState === null && target?.state === 'processing')
     if (!activeRun) return
+    const stream = clientStream()
     const timer = setInterval(() => {
+      if (stream.state === 'offline' || stream.isRestDegraded) return
       void loadSnapshot(sessionId, { silent: true })
     }, LIVE_REFRESH_MS)
     return () => clearInterval(timer)

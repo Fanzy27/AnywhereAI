@@ -16,6 +16,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ShieldAlert } from 'lucide-react'
 import { getHub } from '../../lib/api/hub'
+import { onTransportReset } from '../../lib/api/transportReset'
 import { useLang, useT } from '../../lib/i18n'
 import {
   emitViewerReveal,
@@ -169,6 +170,9 @@ export function SandboxedPluginWebview({
     }
 
     if (hub?.url) {
+      const ctl = new AbortController()
+      const offReset = onTransportReset(() => ctl.abort())
+      const timer = setTimeout(() => ctl.abort(), 15_000)
       const headers: Record<string, string> = {}
       if (hub.token) headers['Authorization'] = `Bearer ${hub.token}`
       if (sessionId) headers['X-AA-Session-Id'] = sessionId
@@ -176,6 +180,7 @@ export function SandboxedPluginWebview({
       void fetch(`${webBase}/${cleanEntry}`, {
         headers,
         redirect: 'error',
+        signal: ctl.signal,
       })
         .then(async (resp) => {
           if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
@@ -183,7 +188,7 @@ export function SandboxedPluginWebview({
         })
         .then((html) =>
           inlineRelativeOpaqueWebviewAssets(html, cleanEntry, async (relAssetPath) => {
-            const r = await fetch(`${webBase}/${relAssetPath}`, { headers, redirect: 'error' })
+            const r = await fetch(`${webBase}/${relAssetPath}`, { headers, redirect: 'error', signal: ctl.signal })
             if (!r.ok) return null
             return r.text()
           }),
@@ -196,6 +201,16 @@ export function SandboxedPluginWebview({
         .catch((err) => {
           if (!cancelled) setLoadErr(err instanceof Error ? err.message : 'Failed to load plugin webview')
         })
+        .finally(() => {
+          clearTimeout(timer)
+          offReset()
+        })
+      return () => {
+        cancelled = true
+        clearTimeout(timer)
+        offReset()
+        ctl.abort()
+      }
     }
     return () => { cancelled = true }
   }, [blockedByPrivacy, disableExternalWebview, pluginId, slug, trustTier, entry, sessionId, sessionPrivacy])

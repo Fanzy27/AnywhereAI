@@ -213,11 +213,36 @@ test('terminalHandoff: builds shell-safe resume commands for Claude, Codex, Anti
   assert.ok(agyA && agyB)
   assert.equal(agyA.command, `cd '/work/proj-a' && agy --conversation 'conv-aaa-111'`)
   assert.equal(agyB.command, `cd '/work/proj-b' && agy --conversation 'conv-bbb-222'`)
+  assert.equal(agyA.prepareOnDevice, true)
+  assert.equal(agyA.label, 'Fork in Antigravity CLI')
+  assert.equal(agyA.previewCommand, `cd '/work/proj-a' && agy --conversation <fork>`)
+  assert.equal(agyA.fallbackCommand, `cd '/work/proj-a' && agy`)
   assert.notEqual(agyA.command, agyB.command)
+
+  const agyBare = buildResumeTerminalCommand({ agentId: 'dev_1:antigravity', cwd: '/work/proj-a' })
+  assert.ok(agyBare)
+  assert.equal(agyBare.command, `cd '/work/proj-a' && agy`)
+  assert.equal(agyBare.prepareOnDevice, undefined)
+  assert.equal(agyBare.label, 'Open Antigravity CLI')
+
+  const agyCustom = buildResumeTerminalCommand({
+    agentId: 'dev_1:antigravity-canary',
+    agentName: 'Antigravity Canary',
+    dialect: 'antigravity',
+    engineRef: 'conv-canary-1',
+    cwd: '/work/proj-c',
+    resumeCommand: '/opt/agy-canary/agy --conversation {{sessionId}}',
+  })
+  assert.ok(agyCustom)
+  assert.equal(agyCustom.prepareOnDevice, true)
+  assert.equal(agyCustom.label, 'Fork in Antigravity Canary CLI')
+  assert.equal(agyCustom.previewCommand, `cd '/work/proj-c' && /opt/agy-canary/agy --conversation <fork>`)
+  assert.equal(agyCustom.fallbackCommand, `cd '/work/proj-c' && /opt/agy-canary/agy`)
 
   const agyTilde = buildResumeTerminalCommand({ agentId: 'dev_1:antigravity', engineRef: 'conv-ccc-333', cwd: '~/projects/demo' })
   assert.ok(agyTilde)
   assert.equal(agyTilde.command, `cd "$HOME"/'projects/demo' && agy --conversation 'conv-ccc-333'`)
+  assert.equal(agyTilde.prepareOnDevice, true)
 
   const gemini = buildResumeTerminalCommand({ agentId: 'dev_1:gemini', engineRef: 'gem-1', cwd: '/repo' })
   assert.ok(gemini)

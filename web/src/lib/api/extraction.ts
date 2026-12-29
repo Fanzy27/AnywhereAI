@@ -1771,6 +1771,7 @@ class ExtractionStore {
   private teardown: (() => void) | null = null
   private inflight: Promise<void> | null = null
   private again = false
+  private againForce = false
   private everLoaded = false
   private pushTimer: number | null = null
   private lastAt = 0
@@ -1827,10 +1828,18 @@ class ExtractionStore {
     this.everLoaded = false
     this.set({ data: EMPTY_INBOX(), loading: true, hydrated: false, hubKey: this.key, error: null })
     void this.load()
-    const poll = window.setInterval(() => { void this.load() }, EXTRACTION_POLL_MS)
-    const onVisible = (): void => { if (document.visibilityState !== 'hidden' && Date.now() - this.lastAt > EXTRACTION_POLL_MS / 2) this.schedule() }
-    document.addEventListener('visibilitychange', onVisible)
     const stream = clientStream()
+    const poll = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      if (stream.state === 'offline' || stream.isRestDegraded) return
+      void this.load(true)
+    }, EXTRACTION_POLL_MS)
+    const onVisible = (): void => {
+      if (document.visibilityState !== 'hidden' && Date.now() - this.lastAt > EXTRACTION_POLL_MS / 2 && stream.state !== 'offline' && !stream.isRestDegraded) {
+        this.schedule()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisible)
     let last = stream.state
     const offPush = stream.subscribeInbox(() => this.schedule())
     const offReset = stream.subscribeReset(() => this.schedule(1_200))
@@ -1848,25 +1857,31 @@ class ExtractionStore {
 
   private stop(): void {
     this.teardown?.(); this.teardown = null
-    this.inflight = null; this.again = false
+    this.inflight = null; this.again = false; this.againForce = false
     this.everLoaded = false
     if (this.snap.data.candidates.length || this.snap.data.proposals.length || this.snap.data.acceptances.length || (this.snap.data.confirmations?.length ?? 0) || this.snap.loading || this.snap.hydrated || this.snap.hubKey !== '' || this.snap.error) this.set({ data: EMPTY_INBOX(), loading: false, hydrated: false, hubKey: '', error: null })
   }
 
   private schedule(delayMs = PUSH_DEBOUNCE_MS): void {
     if (this.pushTimer !== null) return
-    this.pushTimer = window.setTimeout(() => { this.pushTimer = null; void this.load() }, delayMs)
+    this.pushTimer = window.setTimeout(() => { this.pushTimer = null; void this.load(true) }, delayMs)
   }
 
   /** Silent refetch; overlapping requests collapse into one trailing rerun so the newest server state always wins. */
-  load = async (): Promise<void> => {
+  load = async (background = false): Promise<void> => {
     if (this.key === '') return
-    if (this.inflight) { this.again = true; return this.inflight }
+    if (this.inflight) {
+      this.again = true
+      if (!background) this.againForce = true
+      return this.inflight
+    }
     const key = this.key
+    let succeeded = false
     const run = (async () => {
       try {
         const next = await listExtractionInbox()
         if (this.key !== key) return
+        succeeded = true
         const prev = this.snap
         const data: ExtractionInboxData = {
           candidates: reuseRows(prev.data.candidates, next.candidates) as Candidate[],
@@ -1890,14 +1905,23 @@ class ExtractionStore {
       } catch (e) {
         if (this.key !== key) return
         const err = isApiError(e) ? e : new ApiError('E_NETWORK', 'hub unreachable')
+        if (err.code === 'E_ABORTED') {
+          if (this.snap.loading) this.set({ ...this.snap, loading: false })
+          return
+        }
         // a failed background refresh keeps what is on screen; the error is only surfaced when there is nothing to show yet
         if (!this.everLoaded || this.snap.error?.code !== err.code) this.set({ ...this.snap, loading: false, hydrated: this.everLoaded, hubKey: key, error: err })
       }
     })()
     this.inflight = run
     await run
-    this.inflight = null
-    if (this.again) { this.again = false; await this.load() }
+    if (this.inflight === run) this.inflight = null
+    if (this.again) {
+      const force = this.againForce
+      this.again = false
+      this.againForce = false
+      if (succeeded || force) await this.load(force ? false : background)
+    }
   }
 }
 
@@ -1943,6 +1967,7 @@ class CompletedInboxStore {
   private teardown: (() => void) | null = null
   private inflight: Promise<void> | null = null
   private again = false
+  private againForce = false
   private everLoaded = false
   private pushTimer: number | null = null
   private lastAt = 0
@@ -1980,9 +2005,13 @@ class CompletedInboxStore {
     this.everLoaded = false
     this.set({ items: EMPTY_COMPLETED, loading: true, error: null })
     void this.load()
-    const onVisible = (): void => { if (document.visibilityState !== 'hidden' && Date.now() - this.lastAt > EXTRACTION_POLL_MS) this.schedule() }
-    document.addEventListener('visibilitychange', onVisible)
     const stream = clientStream()
+    const onVisible = (): void => {
+      if (document.visibilityState !== 'hidden' && Date.now() - this.lastAt > EXTRACTION_POLL_MS && stream.state !== 'offline' && !stream.isRestDegraded) {
+        this.schedule()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisible)
     let last = stream.state
     const offPush = stream.subscribeInbox(() => this.schedule())
     const offReset = stream.subscribeReset(() => this.schedule(1_800))
@@ -1999,23 +2028,29 @@ class CompletedInboxStore {
 
   private stop(): void {
     this.teardown?.(); this.teardown = null
-    this.inflight = null; this.again = false
+    this.inflight = null; this.again = false; this.againForce = false
     if (this.snap.items.length || this.snap.loading || this.snap.error) this.set({ items: EMPTY_COMPLETED, loading: false, error: null })
   }
 
   private schedule(delayMs = PUSH_DEBOUNCE_MS): void {
     if (this.pushTimer !== null) return
-    this.pushTimer = window.setTimeout(() => { this.pushTimer = null; void this.load() }, delayMs)
+    this.pushTimer = window.setTimeout(() => { this.pushTimer = null; void this.load(true) }, delayMs)
   }
 
-  load = async (): Promise<void> => {
+  load = async (background = false): Promise<void> => {
     if (this.key === '') return
-    if (this.inflight) { this.again = true; return this.inflight }
+    if (this.inflight) {
+      this.again = true
+      if (!background) this.againForce = true
+      return this.inflight
+    }
     const key = this.key
+    let succeeded = false
     const run = (async () => {
       try {
         const next = await listCompletedInbox(50)
         if (this.key !== key) return
+        succeeded = true
         const prev = this.snap
         const byKey = new Map(prev.items.map((x) => [`${x.kind}:${x.id}`, x]))
         let same = prev.items.length === next.length
@@ -2030,13 +2065,22 @@ class CompletedInboxStore {
       } catch (e) {
         if (this.key !== key) return
         const err = isApiError(e) ? e : new ApiError('E_NETWORK', 'hub unreachable')
+        if (err.code === 'E_ABORTED') {
+          if (this.snap.loading) this.set({ ...this.snap, loading: false })
+          return
+        }
         if (!this.everLoaded || this.snap.error?.code !== err.code) this.set({ ...this.snap, loading: false, error: err })
       }
     })()
     this.inflight = run
     await run
-    this.inflight = null
-    if (this.again) { this.again = false; await this.load() }
+    if (this.inflight === run) this.inflight = null
+    if (this.again) {
+      const force = this.againForce
+      this.again = false
+      this.againForce = false
+      if (succeeded || force) await this.load(force ? false : background)
+    }
   }
 }
 

@@ -25,7 +25,11 @@ import {
   FileStatParamsSchema, FileStatResultSchema,
   FileReadChunkParamsSchema, FileReadChunkResultSchema,
 } from './files.ts'
-import { TerminalOpenParamsSchema, TerminalInfoSchema, TerminalInputParamsSchema, TerminalResizeParamsSchema, TerminalReadParamsSchema, TerminalReadResultSchema, TerminalCloseParamsSchema, TerminalOkSchema, TerminalCloseResultSchema } from './terminal.ts'
+import {
+  TerminalOpenParamsSchema, TerminalInfoSchema, TerminalInputParamsSchema, TerminalResizeParamsSchema,
+  TerminalReadParamsSchema, TerminalReadResultSchema, TerminalCloseParamsSchema, TerminalOkSchema,
+  TerminalCloseResultSchema, TerminalHandoffParamsSchema, TerminalHandoffResultSchema,
+} from './terminal.ts'
 import { NodeSourceProbeParamsSchema, NodeSourceProbeResultSchema, NodeSourceSyncParamsSchema, NodeSourceSyncResultSchema, NodeSourceWatchParamsSchema, NodeSourceWatchResultSchema, CoreSourcePushParamsSchema, CoreSourcePushResultSchema } from './sources.ts'
 import { NodeMcpTestParamsSchema, NodeMcpTestResultSchema, NodeMcpSyncParamsSchema, NodeMcpSyncResultSchema } from './mcp.ts'
 import { PairParamsSchema, PairResultSchema, HelloParamsSchema, HelloResultSchema, PairingCreateParamsSchema, PairingCreateResultSchema, AuthRevokedParamsSchema } from './handshake.ts'
@@ -560,6 +564,7 @@ export const METHODS = {
   'node.session.stop_task': m('hub_to_device', SessionStopTaskParamsSchema, SessionStopTaskResultSchema, 'device', true),
   'node.session.archive': m('hub_to_device', SessionArchiveParamsSchema, SessionArchiveResultSchema, 'device', true),
   'node.session.fork': m('hub_to_device', SessionForkParamsSchema, SessionForkResultSchema, 'device', true),
+  'node.session.prepare_terminal_handoff': m('hub_to_device', TerminalHandoffParamsSchema, TerminalHandoffResultSchema, 'device', true),
   'node.session.ask': m('hub_to_device', SessionAskParamsSchema, SessionAskResultSchema, 'device', false),
   'node.session.transcript': m('hub_to_device', SessionTranscriptParamsSchema, SessionTranscriptResultSchema, 'device', false),
   'node.session.digest_pull': m('hub_to_device', DigestPullParamsSchema, DigestPullResultSchema, 'device', false),

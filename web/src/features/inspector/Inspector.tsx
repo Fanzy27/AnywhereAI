@@ -874,6 +874,7 @@ export const Inspector = memo(function Inspector({
   agentId,
   agentName,
   agentResumeCommand,
+  agentDialect,
   deviceId,
   cwd,
   events,
@@ -898,6 +899,7 @@ export const Inspector = memo(function Inspector({
   agentId?: string
   agentName?: string
   agentResumeCommand?: string
+  agentDialect?: string
   deviceId?: string
   cwd?: string
   events: AgentEvent[]
@@ -2119,6 +2121,7 @@ export const Inspector = memo(function Inspector({
                 agentId={agentId}
                 agentName={agentName}
                 agentResumeCommand={agentResumeCommand}
+                agentDialect={agentDialect}
                 sessionEngineRef={sessionEngineRef}
                 visible={store.visible && isActive}
                 onNewTerminal={handleAddTerminalTab}

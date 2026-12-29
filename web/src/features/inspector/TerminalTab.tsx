@@ -4,7 +4,7 @@ import { ChevronDown, ChevronUp, Eraser, Plus, Search, X } from 'lucide-react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
-import { TerminalInfoSchema, TerminalReadResultSchema } from '../../../../packages/protocol/src/terminal.ts'
+import { TerminalHandoffResultSchema, TerminalInfoSchema, TerminalReadResultSchema } from '../../../../packages/protocol/src/terminal.ts'
 import { hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { bindXtermCopyShortcut, XTERM_SELECTION_THEME } from '../../lib/clipboard'
@@ -45,12 +45,13 @@ export interface TerminalTabProps {
   agentId?: string
   agentName?: string
   agentResumeCommand?: string
+  agentDialect?: string
   sessionEngineRef?: string
   /** Optional callback to open an additional independent terminal tab (multi-terminal). */
   onNewTerminal?: () => void
   canAddTerminal?: boolean
 }
-export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, agentName, agentResumeCommand, sessionEngineRef, onNewTerminal, canAddTerminal = true }: TerminalTabProps) {
+export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, agentName, agentResumeCommand, agentDialect, sessionEngineRef, onNewTerminal, canAddTerminal = true }: TerminalTabProps) {
   const t = useT()
   const host = useRef<HTMLDivElement>(null)
   const terminal = useRef<Terminal | null>(null)
@@ -67,14 +68,17 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, agentN
   const directFallbackRef = useRef<string | null>(null)
   const [resourceId, setResourceId] = useState<string | null>(null)
   const [handedOff, setHandedOff] = useState(false)
+  const [handoffBusy, setHandoffBusy] = useState(false)
+  const [handoffError, setHandoffError] = useState<string | null>(null)
+  const handoffReqRef = useRef(0)
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [searchMatches, setSearchMatches] = useState<TerminalSearchMatch[]>([])
   const [searchIdx, setSearchIdx] = useState(0)
   const searchInputRef = useRef<HTMLInputElement>(null)
   const handoff = useMemo(
-    () => (agentId ? buildResumeTerminalCommand({ agentId, engineRef: sessionEngineRef, cwd, resumeCommand: agentResumeCommand, agentName }) : null),
-    [agentId, sessionEngineRef, cwd, agentResumeCommand, agentName],
+    () => (agentId ? buildResumeTerminalCommand({ agentId, engineRef: sessionEngineRef, cwd, resumeCommand: agentResumeCommand, agentName, dialect: agentDialect }) : null),
+    [agentId, sessionEngineRef, cwd, agentResumeCommand, agentName, agentDialect],
   )
   const labels = useRef(t); labels.current = t
   useEffect(() => {
@@ -305,7 +309,13 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, agentN
     }
   }, [sessionId, attempt, mode])
   useEffect(() => {
+    handoffReqRef.current += 1
     setHandedOff(false)
+    setHandoffBusy(false)
+    setHandoffError(null)
+    return () => {
+      handoffReqRef.current += 1
+    }
   }, [sessionId, attempt, mode, handoff?.command])
   useEffect(() => {
     if (!visible) return
@@ -323,11 +333,44 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, agentN
     return () => cancelAnimationFrame(frame)
   }, [visible])
   const runHandoff = useCallback(() => {
-    if (!handoff || !sendLineRef.current) return
-    sendLineRef.current(handoff.command)
+    if (!handoff || !sendLineRef.current || handoffBusy) return
+    if (!handoff.prepareOnDevice) {
+      sendLineRef.current(handoff.command)
+      setHandedOff(true)
+      setHandoffError(null)
+      terminal.current?.focus()
+      return
+    }
+    const reqId = ++handoffReqRef.current
+    setHandoffBusy(true)
+    setHandoffError(null)
+    void hubClient.post(`/api/v1/sessions/${encodeURIComponent(sessionId)}/terminal-handoff`, {}, { retries: 0 })
+      .then((raw) => {
+        if (handoffReqRef.current !== reqId) return
+        const prepared = TerminalHandoffResultSchema.parse(raw)
+        if (!sendLineRef.current) return
+        sendLineRef.current(prepared.command)
+        setHandedOff(true)
+        setHandoffBusy(false)
+        setHandoffError(null)
+        terminal.current?.focus()
+      })
+      .catch((reason: unknown) => {
+        if (handoffReqRef.current !== reqId) return
+        const detail = isApiError(reason)
+          ? (reason.message || reason.code)
+          : (reason instanceof Error ? reason.message : 'E_INTERNAL')
+        setHandoffBusy(false)
+        setHandoffError(detail)
+      })
+  }, [handoff, handoffBusy, sessionId])
+  const runFallbackHandoff = useCallback(() => {
+    if (!handoff?.fallbackCommand || !sendLineRef.current || handoffBusy) return
+    sendLineRef.current(handoff.fallbackCommand)
     setHandedOff(true)
+    setHandoffError(null)
     terminal.current?.focus()
-  }, [handoff])
+  }, [handoff, handoffBusy])
   const restartTerminal = useCallback(() => {
     setError(null)
     setHandedOff(false)
@@ -457,9 +500,32 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, agentN
       </div>
     </div>
     {status === 'running' && handoff && !handedOff && (
-      <div className="cx-terminal-handoff">
-        <code className="cx-terminal-handoff-cmd" title={handoff.command}>{handoff.command}</code>
-        <button type="button" className="cx-terminal-handoff-btn" onClick={runHandoff}>{handoff.label}</button>
+      <div className="cx-terminal-handoff" data-testid="terminal-handoff-bar">
+        <code
+          className="cx-terminal-handoff-cmd"
+          title={handoff.prepareOnDevice ? t('insp.terminal.handoffForkHint') : handoff.command}
+        >
+          {handoff.previewCommand ?? handoff.command}
+        </code>
+        <button
+          type="button"
+          className="cx-terminal-handoff-btn"
+          data-testid="terminal-handoff-btn"
+          disabled={handoffBusy}
+          title={handoff.prepareOnDevice ? t('insp.terminal.handoffForkHint') : undefined}
+          onClick={runHandoff}
+        >
+          {handoffBusy ? t('insp.terminal.handoffPreparing') : handoff.label}
+        </button>
+      </div>
+    )}
+    {status === 'running' && handoff && !handedOff && handoffError && (
+      <div className="cx-terminal-handoff-err" role="alert" data-testid="terminal-handoff-error">
+        <span>{t('insp.terminal.handoffFailed', { detail: handoffError })}</span>
+        <button type="button" className="cx-link-btn" onClick={runHandoff} disabled={handoffBusy}>{t('insp.terminal.retry')}</button>
+        {handoff.fallbackCommand && (
+          <button type="button" className="cx-link-btn" onClick={runFallbackHandoff} disabled={handoffBusy}>{t('insp.terminal.handoffOpenFresh')}</button>
+        )}
       </div>
     )}
     {(status === 'opening' || status === 'error' || error) && <div className="cx-inspector-note" role={error ? 'alert' : 'status'}>

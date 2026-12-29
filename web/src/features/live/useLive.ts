@@ -33,7 +33,9 @@ function useInterval(fn: () => void, ms: number, on: boolean) {
     if (!on) return
     const id = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-      if (typeof navigator !== 'undefined' && navigator.onLine === false && clientStream().state !== 'live') return
+      const cs = clientStream()
+      if (cs.state === 'offline' || cs.isRestDegraded) return
+      if (typeof navigator !== 'undefined' && navigator.onLine === false && cs.state !== 'live') return
       ref.current()
     }, ms)
     return () => window.clearInterval(id)
@@ -106,7 +108,9 @@ function useLiveList<R, T>(
   useSharedFeed(on ? `list:${cacheKey}` : null, c.refresh, (refreshShared) => {
     const pollId = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-      const live = clientStream().state === 'live'
+      const cs = clientStream()
+      if (cs.state === 'offline' || cs.isRestDegraded) return
+      const live = cs.state === 'live'
       if (typeof navigator !== 'undefined' && navigator.onLine === false && !live) return
       void refreshShared({ coalesceMs: live ? REFRESH_LIVE_MS - 5_000 : REFRESH_DEGRADED_MS - 3_000 })
     }, REFRESH_DEGRADED_MS)
@@ -844,8 +848,10 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
     if (view?.meta?.state !== 'running') return
     let lastPollAt = 0
     const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       const now = Date.now()
       const cs = clientStream()
+      if (cs.state === 'offline' || cs.state === 'auth' || cs.isRestDegraded) return
       const entry = storeGet(hk, id)
       const muxSilentMs = now - (cs.lastActivityAt ?? cs.liveAt ?? 0)
       const sessionSilentMs = now - Math.max(entry?.lastFrameAt ?? 0, entry?.fetchedAt ?? 0)

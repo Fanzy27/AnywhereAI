@@ -393,12 +393,29 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       return { switched: false };
     }
   }
-  const createRestHttpAgent = () => new http.Agent({ keepAlive: true, keepAliveMsecs: 15_000, maxSockets: 32, maxFreeSockets: 16 });
-  const createRestHttpsAgent = () => new https.Agent({ keepAlive: true, keepAliveMsecs: 15_000, maxSockets: 32, maxFreeSockets: 16 });
+  const createRestHttpAgent = () => new http.Agent({
+    keepAlive: true,
+    keepAliveMsecs: 15_000,
+    timeout: 25_000,
+    maxSockets: 48,
+    maxFreeSockets: 16,
+    scheduling: "lifo",
+  });
+  const createRestHttpsAgent = () => new https.Agent({
+    keepAlive: true,
+    keepAliveMsecs: 15_000,
+    timeout: 25_000,
+    maxSockets: 48,
+    maxFreeSockets: 16,
+    scheduling: "lifo",
+  });
   let restHttpAgent = createRestHttpAgent();
   let restHttpsAgent = createRestHttpsAgent();
+  const retiredAgents = new Map();
   const loopbackProxySseRequests = new Set();
   const externalProxySseRequests = new Set();
+  const loopbackRestProxies = new Set();
+  const STALLED_LOOPBACK_REST_MS = 3_000;
   const destroyAgentFreeSockets = (ag) => {
     if (!ag || !ag.freeSockets) return;
     for (const list of Object.values(ag.freeSockets)) {
@@ -408,7 +425,51 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       }
     }
   };
-  const flushUpstreamConnections = ({ destroyAllAgents = false, closeLoopbackSse = false, closeExternalSse = false } = {}) => {
+  const destroyAllRetiredAgents = () => {
+    for (const [oldAg, poll] of [...retiredAgents.entries()]) {
+      if (poll) clearInterval(poll);
+      try { oldAg.destroy(); } catch { /* ignore */ }
+    }
+    retiredAgents.clear();
+  };
+  const retireAgentGracefully = (ag) => {
+    if (!ag) return;
+    destroyAgentFreeSockets(ag);
+    const hasActive = () => {
+      const sockMap = ag.sockets && typeof ag.sockets === "object" ? Object.values(ag.sockets) : [];
+      if (sockMap.some((list) => Array.isArray(list) && list.length > 0)) return true;
+      const reqMap = ag.requests && typeof ag.requests === "object" ? Object.values(ag.requests) : [];
+      return reqMap.some((list) => Array.isArray(list) && list.length > 0);
+    };
+    if (!hasActive()) {
+      try { ag.destroy(); } catch { /* ignore */ }
+      return;
+    }
+    // Keep retired agent alive briefly so healthy in-flight writes/uploads/Personal Server requests finish cleanly,
+    // then hard-destroy once drained (or after 120s ceiling) so wedged sockets can never leak forever.
+    const started = Date.now();
+    const poll = setInterval(() => {
+      destroyAgentFreeSockets(ag);
+      if (!retiredAgents.has(ag)) {
+        clearInterval(poll);
+        return;
+      }
+      if (!hasActive() || Date.now() - started >= 120_000) {
+        clearInterval(poll);
+        retiredAgents.delete(ag);
+        try { ag.destroy(); } catch { /* ignore */ }
+      }
+    }, 2_000);
+    poll.unref?.();
+    retiredAgents.set(ag, poll);
+  };
+  const flushUpstreamConnections = ({
+    destroyAllAgents = false,
+    rotateAgents = false,
+    abortStalledLoopbackRest = false,
+    closeLoopbackSse = false,
+    closeExternalSse = false,
+  } = {}) => {
     if (destroyAllAgents) {
       const oldHttp = restHttpAgent;
       const oldHttps = restHttpsAgent;
@@ -416,11 +477,34 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       restHttpsAgent = createRestHttpsAgent();
       try { oldHttp.destroy(); } catch { /* ignore */ }
       try { oldHttps.destroy(); } catch { /* ignore */ }
+      destroyAllRetiredAgents();
+    } else if (rotateAgents) {
+      // Swap to fresh Agent instances so all subsequent requests get fresh TCP/TLS connections, DNS,
+      // and clean TLS session caches even if prior sockets were half-open or saturated, while allowing
+      // healthy in-flight writes and Personal Server mobile requests on the retired pool to finish cleanly.
+      const oldHttp = restHttpAgent;
+      const oldHttps = restHttpsAgent;
+      restHttpAgent = createRestHttpAgent();
+      restHttpsAgent = createRestHttpsAgent();
+      retireAgentGracefully(oldHttp);
+      retireAgentGracefully(oldHttps);
     } else {
       // Only destroy idle pooled sockets so active in-flight HTTP writes, uploads, /ask calls,
       // and concurrent Personal Server mobile requests are never aborted while new requests dial fresh sockets.
       destroyAgentFreeSockets(restHttpAgent);
       destroyAgentFreeSockets(restHttpsAgent);
+    }
+    if (abortStalledLoopbackRest) {
+      const now = Date.now();
+      for (const entry of [...loopbackRestProxies]) {
+        if (entry.headersReceived || now - entry.startedAt < STALLED_LOOPBACK_REST_MS) continue;
+        // Always safe to abort idempotent GET/HEAD reads or writes whose upstream TCP/TLS never connected yet;
+        // NEVER destroy a connected in-flight POST/PUT/PATCH/DELETE write/upload (avoids E_OUTCOME_UNKNOWN).
+        const isIdempotentRead = entry.method === "GET" || entry.method === "HEAD";
+        if (isIdempotentRead || !entry.connected) {
+          try { entry.proxy.destroy(new Error("E_RECONNECT_FLUSH")); } catch { /* ignore */ }
+        }
+      }
     }
     if (closeLoopbackSse) {
       for (const reqProxy of [...loopbackProxySseRequests]) {
@@ -908,13 +992,22 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
             u.pathname === "/api/v1/chief/events");
         const isLargeTransfer =
           u.pathname.startsWith("/api/v1/attachments") ||
+          u.pathname.startsWith("/api/v1/docs/assets") ||
           /^\/api\/v1\/plugins\/[^/]+\/blobs\//.test(u.pathname) ||
           u.pathname.endsWith("/files/raw") ||
           u.pathname.endsWith("/files/chunk");
         const isLongRest =
           u.pathname.endsWith("/ask") ||
           u.pathname.includes("/recheck") ||
-          u.pathname.includes("/provision");
+          u.pathname.includes("/provision") ||
+          u.pathname.startsWith("/api/v1/bots") ||
+          u.pathname.startsWith("/api/v1/projects") ||
+          u.pathname.startsWith("/api/v1/speech/") ||
+          u.pathname.startsWith("/api/v1/plugins/") ||
+          u.pathname.startsWith("/api/v1/mcp") ||
+          u.pathname.startsWith("/api/v1/migration/") ||
+          u.pathname.startsWith("/api/v1/server/upgrade/") ||
+          u.pathname.startsWith("/api/v1/docs/import");
         const headers = { ...req.headers, host: dst.host };
         delete headers.origin;
         delete headers.cookie;
@@ -942,15 +1035,91 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
           if (isSse) res.socket?.setNoDelay?.(true);
         }
         const agent = isSse ? false : (dst.protocol === "https:" ? restHttpsAgent : restHttpAgent);
+        const connectTimeoutMs = isSse ? 12_000 : 15_000;
+        const preHeaderTimeoutMs = isSse
+          ? 12_000
+          : isLongRest
+            ? 150_000
+            : 60_000;
+        const postHeaderIdleTimeoutMs = isSse
+          ? 0
+          : isLongRest
+            ? 150_000
+            : 60_000;
+        const uploadIdleTimeoutMs = 60_000;
+        let upstreamRes = null;
+        let connectTimer = null;
+        let uploadIdleTimer = null;
+        let preHeaderTimer = null;
+        let proxyDone = false;
+        const clearConnectTimer = () => {
+          if (connectTimer !== null) {
+            clearTimeout(connectTimer);
+            connectTimer = null;
+          }
+        };
+        const clearUploadIdleTimer = () => {
+          if (uploadIdleTimer !== null) {
+            clearTimeout(uploadIdleTimer);
+            uploadIdleTimer = null;
+          }
+        };
+        const clearPreHeaderTimer = () => {
+          if (preHeaderTimer !== null) {
+            clearTimeout(preHeaderTimer);
+            preHeaderTimer = null;
+          }
+        };
+        const clearAllTimers = () => {
+          clearConnectTimer();
+          clearUploadIdleTimer();
+          clearPreHeaderTimer();
+        };
+        const armPreHeaderTimer = () => {
+          if (proxyDone || upstreamRes || preHeaderTimer !== null) return;
+          preHeaderTimer = setTimeout(() => {
+            preHeaderTimer = null;
+            proxy.destroy(new Error("E_UPSTREAM_TIMEOUT"));
+          }, preHeaderTimeoutMs);
+          preHeaderTimer.unref?.();
+        };
+        const bumpUploadIdleTimer = () => {
+          clearUploadIdleTimer();
+          if (proxyDone || upstreamRes || proxy.writableFinished) return;
+          uploadIdleTimer = setTimeout(() => {
+            uploadIdleTimer = null;
+            proxy.destroy(new Error("E_UPSTREAM_TIMEOUT"));
+          }, uploadIdleTimeoutMs);
+          uploadIdleTimer.unref?.();
+        };
+        const restTrackEntry = !isSse && isLoopbackReq
+          ? { proxy: null, method: String(req.method || "GET").toUpperCase(), connected: false, headersReceived: false, startedAt: Date.now() }
+          : null;
         const proxy = mod.request(dst, { method: req.method, headers, agent }, (r) => {
-          if (isSse) proxy.setTimeout(0);
-          res.writeHead(r.statusCode, r.headers);
-          if (isSse) res.flushHeaders?.();
+          upstreamRes = r;
+          if (restTrackEntry) restTrackEntry.headersReceived = true;
+          clearAllTimers();
+          proxy.setTimeout(postHeaderIdleTimeoutMs);
+          if (!res.destroyed && !res.writableEnded) {
+            res.writeHead(r.statusCode, r.headers);
+            if (isSse) res.flushHeaders?.();
+          }
           r.on("aborted", () => { if (!res.writableEnded) res.destroy(); });
           r.on("error", () => { if (!res.writableEnded) res.destroy(); });
           r.on("close", () => { if (!r.complete && !res.writableEnded) res.destroy(); });
           r.pipe(res);
         });
+        if (restTrackEntry) {
+          restTrackEntry.proxy = proxy;
+          loopbackRestProxies.add(restTrackEntry);
+        }
+        const cleanupTrack = () => {
+          proxyDone = true;
+          clearAllTimers();
+          if (restTrackEntry) loopbackRestProxies.delete(restTrackEntry);
+        };
+        proxy.once("close", cleanupTrack);
+        proxy.once("error", cleanupTrack);
         if (isSse) {
           const sseBucket = isLoopbackReq ? loopbackProxySseRequests : externalProxySseRequests;
           sseBucket.add(proxy);
@@ -958,34 +1127,68 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
           proxy.once("close", untrackSse);
           proxy.once("error", untrackSse);
         }
+        const markConnected = () => {
+          clearConnectTimer();
+          if (restTrackEntry) restTrackEntry.connected = true;
+        };
         proxy.on("socket", (sock) => {
           sock.setNoDelay?.(true);
           sock.setKeepAlive?.(true, 15_000);
-        });
-        if (isSse) {
-          proxy.setTimeout(12_000, () => { proxy.destroy(new Error("E_UPSTREAM_TIMEOUT")); });
-        } else if (isLargeTransfer || isLongRest) {
-          proxy.setTimeout(0);
-        } else {
-          proxy.setTimeout(60_000, () => { proxy.destroy(new Error("E_UPSTREAM_TIMEOUT")); });
-        }
-        proxy.on("error", () => {
-          if (!res.headersSent) {
-            res.writeHead(502);
-            res.end();
-          } else if (!res.writableEnded) {
-            res.destroy();
+          if (!sock.connecting) {
+            markConnected();
+          } else {
+            const connectEv = dst.protocol === "https:" ? "secureConnect" : "connect";
+            sock.once(connectEv, markConnected);
+            proxy.once("close", () => { sock.removeListener(connectEv, markConnected); });
           }
         });
-        req.on("aborted", () => proxy.destroy());
+        // 1) Fast connect wall timer catches dead TCP SYN / TLS ClientHello / agent-queue hangs in 12-15s.
+        connectTimer = setTimeout(() => {
+          connectTimer = null;
+          proxy.destroy(new Error("E_UPSTREAM_TIMEOUT"));
+        }, connectTimeoutMs);
+        connectTimer.unref?.();
+        // 2) Arm response pre-header deadline once request body finishes flushing so large streaming uploads
+        //    (up to 100 MiB attachments / 25 MiB PDFs) are never killed mid-upload by a short wall timer.
+        proxy.once("finish", () => {
+          clearUploadIdleTimer();
+          armPreHeaderTimer();
+        });
+        proxy.setTimeout(preHeaderTimeoutMs, () => {
+          proxy.destroy(new Error("E_UPSTREAM_TIMEOUT"));
+        });
+        proxy.on("error", () => {
+          if (res.destroyed || res.writableEnded) return;
+          try {
+            if (!res.headersSent) {
+              res.writeHead(502);
+              res.end();
+            } else {
+              res.destroy();
+            }
+          } catch { /* ignore */ }
+        });
+        const abortUpstream = () => {
+          proxyDone = true;
+          clearAllTimers();
+          if (upstreamRes && !upstreamRes.complete) {
+            try { upstreamRes.destroy(); } catch { /* ignore */ }
+          }
+          try { proxy.destroy(); } catch { /* ignore */ }
+        };
+        req.on("aborted", abortUpstream);
+        req.on("error", abortUpstream);
         res.on("close", () => {
-          if (!res.writableEnded) proxy.destroy();
+          if (!res.writableEnded) abortUpstream();
         });
         if (bufferedBody !== undefined) {
           proxy.end(bufferedBody);
         } else if (req.complete && req.readableEnded) {
           proxy.end();
         } else {
+          bumpUploadIdleTimer();
+          req.on("data", bumpUploadIdleTimer);
+          proxy.on("drain", bumpUploadIdleTimer);
           req.pipe(proxy);
         }
       };
@@ -5653,6 +5856,8 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
     sleepGuard.dispose();
     try { restHttpAgent.destroy(); } catch { /* ignore */ }
     try { restHttpsAgent.destroy(); } catch { /* ignore */ }
+    destroyAllRetiredAgents();
+    loopbackRestProxies.clear();
     for (const p of [pg, drainingPg]) {
       if (p) {
         try { void p.stop?.().catch(() => undefined); } catch { /* ignore */ }
@@ -5820,7 +6025,13 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       const force = opts?.force === true;
       const closeSse = opts?.closeSse === true;
       try { load(); } catch { /* ignore */ }
-      flushUpstreamConnections({ destroyAllAgents: false, closeLoopbackSse: closeSse, closeExternalSse: false });
+      flushUpstreamConnections({
+        destroyAllAgents: false,
+        rotateAgents: force,
+        abortStalledLoopbackRest: false,
+        closeLoopbackSse: closeSse,
+        closeExternalSse: false,
+      });
       const wakeOpts = force ? { force: true } : undefined;
       if (typeof hasManager !== "function" || hasManager()) {
         void getManager().then((m) => m?.wake?.(wakeOpts)).catch(() => undefined);
@@ -5840,7 +6051,13 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       const force = input?.force !== false;
       const closeSse = input?.closeSse !== false;
       try { load(); } catch { /* ignore */ }
-      flushUpstreamConnections({ destroyAllAgents: false, closeLoopbackSse: closeSse, closeExternalSse: false });
+      flushUpstreamConnections({
+        destroyAllAgents: false,
+        rotateAgents: force,
+        abortStalledLoopbackRest: force,
+        closeLoopbackSse: closeSse,
+        closeExternalSse: false,
+      });
       if (data.mode === "local" && coreRestartTimer) {
         clearTimeout(coreRestartTimer);
         coreRestartTimer = undefined;

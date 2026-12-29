@@ -1811,6 +1811,9 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       const firstLen = Math.min(chunkCap, spanLength)
       firstChunk = await ops.readChunk(resolvedPath, start, firstLen)
     }
+    if (reply.raw.destroyed || reply.raw.writableEnded || Boolean(req.raw.aborted) || (req.raw.destroyed && !req.raw.complete)) {
+      return reply
+    }
     const firstBuf = Buffer.from(firstChunk.contentBase64, 'base64')
     const firstSlice = firstBuf.length > spanLength ? firstBuf.subarray(0, spanLength) : firstBuf
     const singleReply = firstSlice.length >= spanLength || firstChunk.eof
@@ -1839,36 +1842,52 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     // Pipeline up to 3 chunk reads in flight while yielding strictly in offset order so 100 MiB downloads stay fast
     // over WAN links without buffering more than ~1.5 MiB in memory.
     const PIPELINE_DEPTH = 3
+    let clientGone = false
+    const onReplyClose = () => {
+      if (!reply.raw.writableEnded) clientGone = true
+    }
+    reply.raw.once('close', onReplyClose)
+    const isAborted = () =>
+      clientGone
+      || reply.raw.destroyed
+      || reply.raw.writableEnded
+      || Boolean(req.raw.aborted)
+      || (req.raw.destroyed && !req.raw.complete)
     const stream = Readable.from((async function* () {
-      yield firstSlice
-      let nextOffset = start + firstSlice.length
-      let remaining = spanLength - firstSlice.length
-      const queue: Array<{ expected: number; promise: Promise<ResultOf<'node.file.read_chunk'>> }> = []
-      const enqueue = () => {
-        while (remaining > 0 && queue.length < PIPELINE_DEPTH) {
-          const len = Math.min(chunkCap, remaining)
-          const off = nextOffset
-          nextOffset += len
-          remaining -= len
-          const promise = ops.readChunk(resolvedPath, off, len)
-          // Prevent unhandled rejection if an earlier chunk fails or downstream closes early.
-          promise.catch(() => undefined)
-          queue.push({ expected: len, promise })
+      try {
+        yield firstSlice
+        let nextOffset = start + firstSlice.length
+        let remaining = spanLength - firstSlice.length
+        const queue: Array<{ expected: number; promise: Promise<ResultOf<'node.file.read_chunk'>> }> = []
+        const enqueue = () => {
+          while (remaining > 0 && queue.length < PIPELINE_DEPTH && !isAborted()) {
+            const len = Math.min(chunkCap, remaining)
+            const off = nextOffset
+            nextOffset += len
+            remaining -= len
+            const promise = ops.readChunk(resolvedPath, off, len)
+            // Prevent unhandled rejection if an earlier chunk fails or downstream closes early.
+            promise.catch(() => undefined)
+            queue.push({ expected: len, promise })
+          }
         }
-      }
-      enqueue()
-      while (queue.length > 0) {
-        const next = queue.shift()!
-        const chunk = await next.promise
-        if (chunk.size !== totalSize || chunk.mtimeMs !== mtimeMs) {
-          throw new ProtocolError('E_CONFLICT', 'file changed while reading', { path: resolvedPath })
-        }
-        const buf = Buffer.from(chunk.contentBase64, 'base64')
-        const piece = buf.length > next.expected ? buf.subarray(0, next.expected) : buf
-        if (piece.length === 0) break
         enqueue()
-        yield piece
-        if (chunk.eof) break
+        while (queue.length > 0 && !isAborted()) {
+          const next = queue.shift()!
+          const chunk = await next.promise
+          if (isAborted()) break
+          if (chunk.size !== totalSize || chunk.mtimeMs !== mtimeMs) {
+            throw new ProtocolError('E_CONFLICT', 'file changed while reading', { path: resolvedPath })
+          }
+          const buf = Buffer.from(chunk.contentBase64, 'base64')
+          const piece = buf.length > next.expected ? buf.subarray(0, next.expected) : buf
+          if (piece.length === 0) break
+          enqueue()
+          yield piece
+          if (chunk.eof) break
+        }
+      } finally {
+        reply.raw.off('close', onReplyClose)
       }
     })())
     return reply.send(stream)

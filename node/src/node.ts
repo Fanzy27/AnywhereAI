@@ -6101,6 +6101,40 @@ export class DeviceNode {
         return { forkRef: out.forkRef }
       } catch (e) { throw this.subagentFailure(e, 'fork failed') }
     }) as never)
+    /** Prepare an independent native CLI handoff (e.g. Antigravity `session/fork` + atomic export to `antigravity-cli`). */
+    L.handle('node.session.prepare_terminal_handoff', (async (p: ParamsOf<'node.session.prepare_terminal_handoff'>) => {
+      const r = this.rec(p.sessionId)
+      if (r.meta.state === 'archived') throw new ProtocolError('E_CONFLICT', 'the session is archived', { reason: 'session_archived' } as never)
+      if (r.botRuntime !== undefined || r.botIsolationRequired === true) {
+        throw new ProtocolError('E_FORBIDDEN', 'isolated Bot sessions cannot be handed off to personal CLI')
+      }
+      const engineRef = r.meta.engineRef ?? r.session?.engineRef?.()
+      if (!engineRef) {
+        throw new ProtocolError('E_NO_ENGINE_REF', 'session has no engine conversation yet')
+      }
+      if (typeof r.agent.adapter.prepareTerminalHandoff !== 'function') {
+        throw new ProtocolError('E_UNSUPPORTED_METHOD', 'this runtime does not require device-side terminal handoff preparation')
+      }
+      try {
+        const out = await r.agent.adapter.prepareTerminalHandoff({
+          sessionId: r.meta.id,
+          engineRef,
+          ...(r.meta.cwd ? { cwd: r.meta.cwd } : {}),
+        })
+        const command = out.command?.trim()
+        if (!command || /[\r\n\0]/.test(command)) {
+          throw new ProtocolError('E_INTERNAL', 'runtime returned an invalid terminal handoff command')
+        }
+        return {
+          mode: out.mode,
+          command,
+          ...(out.forkRef ? { forkRef: out.forkRef } : {}),
+          ...(out.label ? { label: out.label } : {}),
+        }
+      } catch (e) {
+        throw this.subagentFailure(e, 'terminal handoff preparation failed')
+      }
+    }) as never)
     // ── read-only file access for the inspector panel (device scopes apply inside the fs tools) ─────────────────
     /** Read one file the panel wants to show (an agent-presented file or a file the owner opened). */
     L.handle('node.file.read', (async (p: ParamsOf<'node.file.read'>) => this.readFile(p)) as never)

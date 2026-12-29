@@ -15,6 +15,8 @@ export interface TerminalHandoffInput {
   resumeCommand?: string | null
   /** Optional display name used in the button label when rendering a profile-declared resume command. */
   agentName?: string | null
+  /** Optional ACP dialect id (e.g. `antigravity`, used so custom Antigravity profiles also fork-handoff cleanly). */
+  dialect?: string | null
 }
 
 export interface TerminalHandoffSpec {
@@ -24,6 +26,12 @@ export interface TerminalHandoffSpec {
   command: string
   /** Normalized bare agent id (e.g. `claude`, `codex`, `opencode`). */
   agent: string
+  /** When true, clicking triggers device-side fork/export before running the returned command. */
+  prepareOnDevice?: boolean
+  /** Preview command shown before device-side preparation produces the real forked session id. */
+  previewCommand?: string
+  /** Safe fallback command when device-side preparation is unavailable (launches a fresh CLI). */
+  fallbackCommand?: string
 }
 
 /** POSIX single-quote shell escaping: safe against arbitrary spaces, `$`, backticks, quotes, and newlines. */
@@ -49,25 +57,38 @@ export function buildResumeTerminalCommand(input: TerminalHandoffInput): Termina
   if (!agent || agent === 'dsh') return null
   const ref = input.engineRef?.trim() || undefined
   const cwd = input.cwd?.trim() || undefined
+  const isAntigravity = agent === 'antigravity' || input.dialect?.trim().toLowerCase() === 'antigravity'
+  const wrapCwd = (cmd: string): string => (cwd ? `cd ${shellQuotePath(cwd)} && ${cmd}` : cmd)
 
   const customResume = input.resumeCommand?.trim()
   if (customResume && !/[\r\n\0]/.test(customResume)) {
     const hasPlaceholder = customResume.includes('{{sessionId}}')
+    const baseBin = customResume.split(/\s+/)[0] || customResume
     let cliCmd: string
     if (hasPlaceholder) {
       if (ref) {
         cliCmd = customResume.replaceAll('{{sessionId}}', shellQuote(ref))
       } else {
         // Without a session id, drop the resume flag/placeholder and launch the base CLI binary.
-        cliCmd = customResume.split(/\s+/)[0] || customResume
+        cliCmd = baseBin
       }
     } else {
       cliCmd = customResume
     }
     const displayName = input.agentName?.trim() || agent
+    if (isAntigravity && ref && hasPlaceholder) {
+      const previewCli = customResume.replaceAll('{{sessionId}}', '<fork>')
+      return {
+        label: `Fork in ${displayName} CLI`,
+        command: wrapCwd(cliCmd),
+        agent,
+        prepareOnDevice: true,
+        previewCommand: wrapCwd(previewCli),
+        fallbackCommand: wrapCwd(baseBin),
+      }
+    }
     const label = ref && hasPlaceholder ? `Resume in ${displayName}` : `Open ${displayName}`
-    const command = cwd ? `cd ${shellQuotePath(cwd)} && ${cliCmd}` : cliCmd
-    return { label, command, agent }
+    return { label, command: wrapCwd(cliCmd), agent }
   }
 
   let cliCmd: string | null = null
@@ -93,8 +114,18 @@ export function buildResumeTerminalCommand(input: TerminalHandoffInput): Termina
       label = ref ? 'Resume in Gemini CLI' : 'Open Gemini CLI'
       break
     case 'antigravity':
-      cliCmd = ref ? `agy --conversation ${shellQuote(ref)}` : 'agy'
-      label = ref ? 'Resume in Antigravity CLI' : 'Open Antigravity CLI'
+      if (ref) {
+        return {
+          label: 'Fork in Antigravity CLI',
+          command: wrapCwd(`agy --conversation ${shellQuote(ref)}`),
+          agent,
+          prepareOnDevice: true,
+          previewCommand: wrapCwd('agy --conversation <fork>'),
+          fallbackCommand: wrapCwd('agy'),
+        }
+      }
+      cliCmd = 'agy'
+      label = 'Open Antigravity CLI'
       break
     case 'opencode':
     case 'opencode2':

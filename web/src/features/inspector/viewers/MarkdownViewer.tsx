@@ -16,6 +16,7 @@ import { useT } from '../../../lib/i18n'
 import { usePluginEnabled } from '../../../kernel/uiRegistry'
 import { hubClient } from '../../../lib/api'
 import { errorFromResponse, isApiError } from '../../../lib/api/client'
+import { onTransportReset } from '../../../lib/api/transportReset'
 import { dirnameOfPath, normalizeMarkdownFileLinks, resolveChatFilePath } from '../../chat/fileLinks'
 import { normalizeMarkdownBareUrls } from '../../chat/urlLinks'
 import { docPathFromHref, encodeInternalMarkdownLinks, linkifyDocRefs, workerSessionFromHref } from '../../chat/wikilinks'
@@ -183,19 +184,31 @@ export const MarkdownViewer = memo(function MarkdownViewer({
         if (ref.kind === 'hub-asset') {
           const { token } = hubClient.connection()
           const url = hubClient.urlOf(ref.fetchPath)
-          const res = await fetch(url, {
-            method: 'GET',
-            headers: { authorization: `Bearer ${token}` },
-            signal,
-            cache: 'no-store',
-          })
-          if (!res.ok) {
-            const json = await res.json().catch(() => null)
-            throw errorFromResponse(res.status, json)
+          const assetCtl = new AbortController()
+          const onAssetAbort = () => assetCtl.abort()
+          if (signal?.aborted) assetCtl.abort()
+          else signal?.addEventListener('abort', onAssetAbort, { once: true })
+          const offReset = onTransportReset(() => assetCtl.abort())
+          const assetTimer = setTimeout(() => assetCtl.abort(), 30_000)
+          try {
+            const res = await fetch(url, {
+              method: 'GET',
+              headers: { authorization: `Bearer ${token}` },
+              signal: assetCtl.signal,
+              cache: 'no-store',
+            })
+            if (!res.ok) {
+              const json = await res.json().catch(() => null)
+              throw errorFromResponse(res.status, json)
+            }
+            const buf = await res.arrayBuffer()
+            const mimeType = res.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream'
+            return { bytes: new Uint8Array(buf), mimeType, size: buf.byteLength }
+          } finally {
+            clearTimeout(assetTimer)
+            offReset()
+            signal?.removeEventListener('abort', onAssetAbort)
           }
-          const buf = await res.arrayBuffer()
-          const mimeType = res.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream'
-          return { bytes: new Uint8Array(buf), mimeType, size: buf.byteLength }
         }
         if (!targetSnapshot) {
           throw new LocalImageLoadError('fetch_failed', 'device offline', 'E_DEVICE_OFFLINE')

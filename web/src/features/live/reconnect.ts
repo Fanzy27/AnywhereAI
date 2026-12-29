@@ -14,6 +14,8 @@
  */
 import { clientStream, type ReconnectResult } from '../../lib/api/clientStream'
 import { getHub, hubKey } from '../../lib/api/hub'
+import { hubClient } from '../../lib/api'
+import { triggerTransportReset } from '../../lib/api/transportReset'
 import { docSync } from './docSync'
 import { ensureSnapshot } from './sessionStore'
 
@@ -58,11 +60,15 @@ export async function reconnectAll(opts: ReconnectAllOptions = {}): Promise<Reco
   const reason = opts.reason ?? 'manual'
 
   const run = async (sessionIds: ReadonlySet<string>): Promise<ReconnectResult> => {
-    // 1) Purge stale idle keep-alive/loopback SSE sockets and wake DeviceNode/relays on Desktop first.
+    // 0) Immediately abort hung background polling GETs and hung file/PDF/plugin raw fetches so Chromium's
+    //    6-socket HTTP/1.1 per-origin pool is 100% cleared before dialing fresh connections.
+    hubClient.abortBackgroundRequests()
+    triggerTransportReset(reason)
+    // 1) Purge stale keep-alive/loopback SSE sockets, rotate wedged gateway agents, and wake DeviceNode/relays on Desktop first.
     await wakeDesktopMain(reason, reason === 'manual' || reason === 'online')
     // 2) Reconnect document library SSE in parallel with the global SSE mux.
     docSync.reconnect()
-    // 3) Abort any dead/hung SSE mux and force a real fresh handshake + post-reconnect reconciliation.
+    // 3) Abort any dead/hung SSE mux and force a real fresh handshake + REST verification + post-reconnect reconciliation.
     const res = await clientStream().reconnectNow(
       opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : undefined,
     )

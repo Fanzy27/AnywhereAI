@@ -55,6 +55,17 @@ export function isRetryableIdempotentWriteResponse(status: number, errCode: stri
   return status === 502 || status === 503 || status === 504
 }
 
+export type RequestPriority = 'high' | 'normal' | 'background'
+
+export interface TransportFailureInfo {
+  method: string
+  path: string
+  code: 'E_TIMEOUT' | 'E_NETWORK' | 'E_OUTCOME_UNKNOWN' | 'E_UPSTREAM_5XX'
+  status: number
+  isUserWrite: boolean
+  at: number
+}
+
 export interface ClientOptions {
   /** Called per request so a changed Settings entry applies immediately. */
   hub: () => { url: string; token: string } | null
@@ -64,6 +75,12 @@ export interface ClientOptions {
   /** Extra attempts for idempotent GETs (default 2). */
   retries?: number
   timeoutMs?: number
+  /**
+   * Max concurrent non-high-priority GET requests in flight to the same Hub origin (default 3).
+   * Keeps at least 1 HTTP/1.1 connection slot (out of Chromium's 6-slot per-origin pool, with 2 held by SSE)
+   * permanently available for interactive user actions (`POST /messages`, probes, `/healthz`, session snapshots).
+   */
+  maxConcurrentGets?: number
   /** Optional version getter reported on `/api/v1/server/version` and `/api/v1/update/manifest` (defaults to `getAppVersion`). */
   appVersion?: () => string | undefined
 }
@@ -75,6 +92,10 @@ export interface ReqOptions {
   retries?: number
   timeoutMs?: number
   auth?: boolean
+  /** Scheduling priority: `'high'` bypasses the background GET concurrency gate; `'background'` yields to interactive traffic. */
+  priority?: RequestPriority
+  /** Suppress `onTransportFailure` emission (used by internal health probes to avoid recursive triggers). */
+  skipHealthSignal?: boolean
   /**
    * Opt-in retry for write requests carrying a server-enforced idempotency key (e.g. `clientMessageId`, `sessionId`, `idempotencyKey`).
    * Never retries `E_OUTCOME_UNKNOWN` (HTTP 502, `retryable: false`) or any non-retryable protocol error code.
@@ -88,16 +109,47 @@ export interface RawResponse { status: number; ok: boolean; json: unknown }
 const defaultSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null
 const ZERO_PLACEHOLDER_VERSION_RE = /^0+(?:\.0+)*(?:[-+].*)?$/
+const INTERNAL_PROBE_PATHS = new Set(['/api/v1/client/events/probe', '/api/v1/docs/stream/probe'])
+
+function isHighPriorityPath(method: string, basePath: string): boolean {
+  if (method !== 'GET') return true
+  return basePath === '/healthz'
+    || basePath === '/api/v1/healthz'
+    || basePath === '/api/v1/server/version'
+    || basePath.endsWith('/snapshot')
+    || basePath.endsWith('/files/stat')
+    || basePath.endsWith('/files/list')
+    || basePath.endsWith('/files')
+}
+
+function isUserFacingWrite(method: string, basePath: string): boolean {
+  if (method === 'GET') return false
+  if (INTERNAL_PROBE_PATHS.has(basePath)) return false
+  if (basePath.endsWith('/read') || basePath === '/api/v1/reminders/reads' || basePath.endsWith('/ack')) return false
+  return true
+}
 
 export function backoffMs(attempt: number, random: () => number, base = 250, cap = 4_000): number {
   const d = Math.min(cap, base * 2 ** attempt)
   return Math.round(d / 2 + random() * (d / 2))
 }
 
+interface BgWaiter {
+  priority: 'normal' | 'background'
+  resolve: () => void
+  reject: (err: ApiError) => void
+  cleanup: () => void
+}
+
 export class HubClient {
-  private readonly o: Required<Pick<ClientOptions, 'retries' | 'timeoutMs'>> & ClientOptions
+  private readonly o: Required<Pick<ClientOptions, 'retries' | 'timeoutMs' | 'maxConcurrentGets'>> & ClientOptions
   private readonly reachableListeners = new Set<() => void>()
-  constructor(o: ClientOptions) { this.o = { retries: 2, timeoutMs: 15_000, ...o } }
+  private readonly transportFailureListeners = new Set<(info: TransportFailureInfo) => void>()
+  private activeBgGets = 0
+  private bgResetSeq = 0
+  private readonly bgQueue: BgWaiter[] = []
+  private readonly activeBgCtls = new Set<{ ctl: AbortController; markReset: () => void }>()
+  constructor(o: ClientOptions) { this.o = { retries: 2, timeoutMs: 15_000, maxConcurrentGets: 3, ...o } }
 
   /** Subscribe to successful HTTP responses from the hub (proves transport reachability so an offline SSE mux can wake immediately). */
   onReachable(fn: () => void): () => void {
@@ -106,6 +158,115 @@ export class HubClient {
   }
   private emitReachable(): void {
     for (const fn of this.reachableListeners) { try { fn() } catch { /* isolate listener */ } }
+  }
+
+  /** Subscribe to transport-level failures (`E_TIMEOUT`, `E_NETWORK`, `E_OUTCOME_UNKNOWN`, bare gateway 502/503/504). */
+  onTransportFailure(fn: (info: TransportFailureInfo) => void): () => void {
+    this.transportFailureListeners.add(fn)
+    return () => { this.transportFailureListeners.delete(fn) }
+  }
+  private emitTransportFailure(info: TransportFailureInfo): void {
+    for (const fn of this.transportFailureListeners) { try { fn(info) } catch { /* isolate listener */ } }
+  }
+
+  /**
+   * Immediately abort all queued and in-flight non-high-priority GET requests (background pollers / list refreshes).
+   * Used on manual "Reconnect now" and automatic REST-outage self-heal to immediately clear HTTP/1.1 connection slots.
+   */
+  abortBackgroundRequests(): number {
+    this.bgResetSeq++
+    let aborted = 0
+    while (this.bgQueue.length > 0) {
+      const waiter = this.bgQueue.shift()!
+      waiter.cleanup()
+      waiter.reject(new ApiError('E_ABORTED', 'request aborted'))
+      aborted++
+    }
+    for (const entry of [...this.activeBgCtls]) {
+      entry.markReset()
+      try { entry.ctl.abort() } catch { /* ignore */ }
+      aborted++
+    }
+    return aborted
+  }
+
+  private acquireBgSlot(priority: 'normal' | 'background', timeoutMs: number, signal?: AbortSignal): Promise<() => void> {
+    const cap = this.o.maxConcurrentGets
+    if (cap <= 0) return Promise.resolve(() => {})
+    if (signal?.aborted) return Promise.reject(new ApiError('E_ABORTED', 'request aborted'))
+    if (this.activeBgGets < cap) {
+      this.activeBgGets++
+      let released = false
+      return Promise.resolve(() => {
+        if (released) return
+        released = true
+        this.releaseBgSlot()
+      })
+    }
+    return new Promise<() => void>((resolve, reject) => {
+      let settled = false
+      const removeFromQueue = () => {
+        const idx = this.bgQueue.indexOf(waiter)
+        if (idx >= 0) this.bgQueue.splice(idx, 1)
+      }
+      const cleanup = () => {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
+      }
+      const onAbort = () => {
+        if (settled) return
+        settled = true
+        removeFromQueue()
+        cleanup()
+        reject(new ApiError('E_ABORTED', 'request aborted'))
+      }
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        removeFromQueue()
+        cleanup()
+        reject(new ApiError('E_TIMEOUT', 'request timed out'))
+      }, Math.max(1, timeoutMs))
+      ;(timer as unknown as { unref?: () => void }).unref?.()
+      signal?.addEventListener('abort', onAbort, { once: true })
+      const waiter: BgWaiter = {
+        priority,
+        cleanup,
+        resolve: () => {
+          if (settled) return
+          settled = true
+          cleanup()
+          let released = false
+          resolve(() => {
+            if (released) return
+            released = true
+            this.releaseBgSlot()
+          })
+        },
+        reject: (err) => {
+          if (settled) return
+          settled = true
+          cleanup()
+          reject(err)
+        },
+      }
+      if (priority === 'normal') {
+        const firstBgIdx = this.bgQueue.findIndex((w) => w.priority === 'background')
+        if (firstBgIdx >= 0) this.bgQueue.splice(firstBgIdx, 0, waiter)
+        else this.bgQueue.push(waiter)
+      } else {
+        this.bgQueue.push(waiter)
+      }
+    })
+  }
+
+  private releaseBgSlot(): void {
+    this.activeBgGets = Math.max(0, this.activeBgGets - 1)
+    while (this.activeBgGets < this.o.maxConcurrentGets && this.bgQueue.length > 0) {
+      const next = this.bgQueue.shift()!
+      this.activeBgGets++
+      next.resolve()
+    }
   }
 
   /** Base URL + token of the current config, or throws E_UNAUTHENTICATED when none is set. */
@@ -133,7 +294,11 @@ export class HubClient {
     const maxAttempts = 1 + (idempotent || idempotentWrite ? (o.retries ?? this.o.retries) : 0)
     // Pass clientVersion via query param (never a custom header) on version/manifest checks so upgraded
     // mobile/web clients refresh their version in Hub without risking CORS preflight failures on older servers.
-    const basePath = path.split('?')[0]
+    const basePath = path.split('?')[0] || path
+    const priority: RequestPriority = o.priority ?? (isHighPriorityPath(method, basePath) ? 'high' : 'normal')
+    const gatedBg = idempotent && priority !== 'high'
+    const effectiveTimeoutMs = o.timeoutMs ?? this.o.timeoutMs
+    const canEmitFailure = !o.skipHealthSignal && !INTERNAL_PROBE_PATHS.has(basePath)
     let effectiveQuery = o.query
     if (
       method === 'GET'
@@ -148,15 +313,41 @@ export class HubClient {
         effectiveQuery = { ...effectiveQuery, clientVersion: ver }
       }
     }
+    const myResetSeq = this.bgResetSeq
     let last: ApiError | undefined
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      if (o.signal?.aborted) throw new ApiError('E_ABORTED', 'request aborted')
+      if (o.signal?.aborted || (gatedBg && this.bgResetSeq !== myResetSeq)) throw new ApiError('E_ABORTED', 'request aborted')
       const { token } = this.cfg()
+      let releaseSlot: (() => void) | undefined
+      if (gatedBg) {
+        try {
+          releaseSlot = await this.acquireBgSlot(priority as 'normal' | 'background', effectiveTimeoutMs, o.signal)
+        } catch (slotErr) {
+          if (isApiError(slotErr) && slotErr.code === 'E_TIMEOUT') {
+            recordApiError({ method, path: basePath, status: 0, code: 'E_TIMEOUT', message: slotErr.message })
+            if (canEmitFailure) {
+              this.emitTransportFailure({ method, path: basePath, code: 'E_TIMEOUT', status: 0, isUserWrite: false, at: Date.now() })
+            }
+          }
+          throw slotErr
+        }
+        // Guard the microtask window after `acquireBgSlot` resolves in case caller aborted or transport reset fired.
+        if (o.signal?.aborted || this.bgResetSeq !== myResetSeq) {
+          releaseSlot()
+          throw new ApiError('E_ABORTED', 'request aborted')
+        }
+      }
       const ctl = new AbortController()
       const onAbort = () => ctl.abort()
-      o.signal?.addEventListener('abort', onAbort, { once: true })
+      if (o.signal) {
+        if (o.signal.aborted) ctl.abort()
+        else o.signal.addEventListener('abort', onAbort, { once: true })
+      }
       let timedOut = false
-      const timer = setTimeout(() => { timedOut = true; ctl.abort() }, o.timeoutMs ?? this.o.timeoutMs)
+      let resetAborted = false
+      const bgEntry = gatedBg ? { ctl, markReset: () => { resetAborted = true } } : undefined
+      if (bgEntry) this.activeBgCtls.add(bgEntry)
+      const timer = setTimeout(() => { timedOut = true; ctl.abort() }, effectiveTimeoutMs)
       try {
         const headers: Record<string, string> = {}
         if (o.headers) {
@@ -171,10 +362,13 @@ export class HubClient {
         if (o.auth !== false) headers.authorization = `Bearer ${token}`
         if (o.body !== undefined) headers['content-type'] = 'application/json'
         const res = await f(this.urlOf(path, effectiveQuery), { method, headers, body: o.body === undefined ? undefined : JSON.stringify(o.body), signal: ctl.signal, cache: 'no-store' })
-        if (res.status > 0 && res.status < 500) this.emitReachable()
         let json: unknown = null
         const text = await res.text()
         if (text) { try { json = JSON.parse(text) } catch { json = null } }
+        // Emit reachability AFTER the response body finishes reading and never from internal health probes
+        // (`skipHealthSignal: true`), which would otherwise trigger `notifyReachable()` -> `clearRestProbe()`
+        // and abort their own `/healthz` body mid-read.
+        if (!o.skipHealthSignal && res.status > 0 && res.status < 500) this.emitReachable()
         const errCode = isObj(json) && isObj(json.error) && typeof json.error.code === 'string'
           ? json.error.code
           : (isObj(json) && json.ok === false && typeof json.code === 'string' ? json.code : undefined)
@@ -187,21 +381,54 @@ export class HubClient {
             : idempotentWrite
               ? (attempt === 0 ? 600 : 1_500)
               : backoffMs(attempt, random)
+          releaseSlot?.(); releaseSlot = undefined
+          if (bgEntry) this.activeBgCtls.delete(bgEntry)
+          clearTimeout(timer); o.signal?.removeEventListener('abort', onAbort)
           await sleep(wait); continue
+        }
+        if (canEmitFailure && !errCode && (res.status === 502 || res.status === 503 || res.status === 504)) {
+          this.emitTransportFailure({
+            method,
+            path: basePath,
+            code: 'E_UPSTREAM_5XX',
+            status: res.status,
+            isUserWrite: isUserFacingWrite(method, basePath),
+            at: Date.now(),
+          })
         }
         return { status: res.status, ok: res.ok, json }
       } catch (e) {
         if (isApiError(e)) throw e
-        if (o.signal?.aborted) throw new ApiError('E_ABORTED', 'request aborted')
+        if (o.signal?.aborted || resetAborted) throw new ApiError('E_ABORTED', 'request aborted')
         last = timedOut ? new ApiError('E_TIMEOUT', 'request timed out') : idempotent ? new ApiError('E_NETWORK', 'hub unreachable') : new ApiError('E_OUTCOME_UNKNOWN', 'connection lost; the request may or may not have been applied')
-        const retryTransport = idempotent || (o.idempotentRetry === true && !timedOut)
+        // Never blindly re-enter a congested HTTP/1.1 queue after a full client-side timeout (`timedOut === true`);
+        // fast transport drops (dead keep-alive reset / 502 / 503) still retry cleanly with backoff.
+        const retryTransport = (idempotent && !timedOut) || (o.idempotentRetry === true && !timedOut)
         if (retryTransport && attempt + 1 < maxAttempts) {
+          releaseSlot?.(); releaseSlot = undefined
+          if (bgEntry) this.activeBgCtls.delete(bgEntry)
+          clearTimeout(timer); o.signal?.removeEventListener('abort', onAbort)
           await sleep(o.idempotentRetry === true ? (attempt === 0 ? 600 : 1_500) : backoffMs(attempt, random))
           continue
         }
         recordApiError({ method, path: basePath, status: last.status, code: last.code, message: last.message })
+        if (canEmitFailure && (last.code === 'E_TIMEOUT' || last.code === 'E_NETWORK' || last.code === 'E_OUTCOME_UNKNOWN')) {
+          this.emitTransportFailure({
+            method,
+            path: basePath,
+            code: last.code,
+            status: last.status,
+            isUserWrite: isUserFacingWrite(method, basePath),
+            at: Date.now(),
+          })
+        }
         throw last
-      } finally { clearTimeout(timer); o.signal?.removeEventListener('abort', onAbort) }
+      } finally {
+        clearTimeout(timer)
+        o.signal?.removeEventListener('abort', onAbort)
+        if (bgEntry) this.activeBgCtls.delete(bgEntry)
+        releaseSlot?.()
+      }
     }
     throw last ?? new ApiError('E_NETWORK', 'hub unreachable')
   }
@@ -220,10 +447,34 @@ export class HubClient {
   patch<T>(path: string, body: unknown, o?: ReqOptions): Promise<T> { return this.request<T>('PATCH', path, { ...o, body }) }
   delete<T>(path: string, o?: ReqOptions): Promise<T> { return this.request<T>('DELETE', path, o) }
 
-  /** `/healthz` (unauthenticated). Resolves true when the hub answers `{ok:true}`. */
-  async health(signal?: AbortSignal): Promise<boolean> {
-    const r = await this.raw('GET', '/healthz', { auth: false, retries: 0, timeoutMs: 6_000, ...(signal ? { signal } : {}) })
-    return r.ok && isObj(r.json) && r.json.ok === true
+  /** `/healthz` (unauthenticated, with `/api/v1/healthz` fallback for `/api/`-only reverse proxies). Resolves true when the hub answers `{ok:true}`. */
+  async health(signal?: AbortSignal, timeoutMs = 6_000): Promise<boolean> {
+    const startedAt = Date.now()
+    const r = await this.raw('GET', '/healthz', {
+      auth: false,
+      retries: 0,
+      timeoutMs,
+      priority: 'high',
+      skipHealthSignal: true,
+      ...(signal ? { signal } : {}),
+    })
+    if (r.ok && isObj(r.json) && r.json.ok === true) return true
+    // Reverse proxies that forward only `/api/*` may return 404 or SPA HTML 200 on `/healthz` while `/api/v1/healthz` is healthy.
+    if (r.status === 404 || (r.ok && !(isObj(r.json) && r.json.ok === true))) {
+      const remainingMs = timeoutMs - (Date.now() - startedAt)
+      if (remainingMs >= 250 && !signal?.aborted) {
+        const r2 = await this.raw('GET', '/api/v1/healthz', {
+          auth: false,
+          retries: 0,
+          timeoutMs: remainingMs,
+          priority: 'high',
+          skipHealthSignal: true,
+          ...(signal ? { signal } : {}),
+        })
+        return r2.ok && isObj(r2.json) && r2.json.ok === true
+      }
+    }
+    return false
   }
 }
 

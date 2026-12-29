@@ -14,6 +14,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useLang } from '../../../lib/i18n'
 import { getHub } from '../../../lib/api/hub'
+import { onTransportReset } from '../../../lib/api/transportReset'
 import { resolvePluginText, type LocalizedText } from '../../../lib/api/plugins'
 import { cx } from '../../../ui'
 import { PluginIcon } from '../PluginIcon'
@@ -214,6 +215,9 @@ function SduiSafeImage({
       setFailed(true)
       return
     }
+    const ctl = new AbortController()
+    const offReset = onTransportReset(() => ctl.abort())
+    const timer = setTimeout(() => ctl.abort(), 15_000)
     const run = async () => {
       try {
         if (loadBlobUrl) {
@@ -234,6 +238,7 @@ function SduiSafeImage({
         const resp = await fetch(`${hub.url.replace(/\/+$/, '')}${apiPath}`, {
           headers,
           redirect: 'error',
+          signal: ctl.signal,
         })
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
         const ct = (resp.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase()
@@ -245,11 +250,17 @@ function SduiSafeImage({
         if (!cancelled) setSrc(objectUrl)
       } catch {
         if (!cancelled) setFailed(true)
+      } finally {
+        clearTimeout(timer)
+        offReset()
       }
     }
     void run()
     return () => {
       cancelled = true
+      clearTimeout(timer)
+      offReset()
+      ctl.abort()
       if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
   }, [apiPath, loadBlobUrl, sessionId])

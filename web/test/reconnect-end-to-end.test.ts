@@ -697,3 +697,355 @@ test('ClientEventStream & DocumentStream: idle_silence probe HTTP 404/405 re-arm
     env.restore()
   }
 })
+
+test('HubClient: caps background GET concurrency so POST /messages bypasses stalled polls, fails fast on E_TIMEOUT, and abortBackgroundRequests() clears slots cleanly', async () => {
+  const env = installEnv('http://hub.test')
+  try {
+    const mod = await bundleModules(`
+      export { HubClient, ApiError } from './src/lib/api/client.ts';
+    `) as {
+      HubClient: typeof import('../src/lib/api/client.ts').HubClient
+      ApiError: typeof import('../src/lib/api/client.ts').ApiError
+    }
+
+    let inFlightBg = 0
+    let maxInFlightBg = 0
+    let postStartedImmediately = false
+    const failureEvents: Array<{ code: string; path: string; isUserWrite: boolean }> = []
+    let timeoutAttempts = 0
+
+    const client = new mod.HubClient({
+      hub: () => ({ url: 'http://hub.test', token: 'tok' }),
+      maxConcurrentGets: 3,
+      timeoutMs: 8_000,
+      retries: 2,
+      sleep: async () => {},
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url.includes('/messages')) {
+          postStartedImmediately = true
+          return new Response(JSON.stringify({ landed: 'prompt' }), { status: 202 })
+        }
+        if (url.includes('/slow-timeout')) {
+          timeoutAttempts++
+          return await new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
+          })
+        }
+        inFlightBg++
+        maxInFlightBg = Math.max(maxInFlightBg, inFlightBg)
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            inFlightBg--
+            reject(new DOMException('Aborted', 'AbortError'))
+          }, { once: true })
+        })
+      }) as typeof fetch,
+    })
+    client.onTransportFailure((info) => {
+      failureEvents.push({ code: info.code, path: info.path, isUserWrite: info.isUserWrite })
+    })
+
+    // Launch 8 stalled background polling GETs simultaneously
+    const bgPromises = Array.from({ length: 8 }, (_, i) =>
+      client.get(`/api/v1/reminders?tick=${i}`, { priority: 'background' }).catch((e: unknown) => e),
+    )
+    await sleep(30)
+    assert.equal(inFlightBg, 3, 'at most 3 background GETs may occupy HTTP/1.1 slots simultaneously')
+    assert.equal(maxInFlightBg, 3)
+
+    // Interactive user write (POST /messages) MUST bypass the saturated background queue immediately!
+    const msgRes = await client.post<{ landed: string }>('/api/v1/sessions/s1/messages', { text: 'hello' })
+    assert.equal(postStartedImmediately, true)
+    assert.equal(msgRes.landed, 'prompt')
+
+    // abortBackgroundRequests() frees all 3 in-flight + 5 queued background GETs as E_ABORTED without false failure signals
+    const abortedCount = client.abortBackgroundRequests()
+    assert.equal(abortedCount, 8)
+    const results = await Promise.all(bgPromises)
+    for (const r of results) {
+      assert.equal((r as { code?: string })?.code, 'E_ABORTED')
+    }
+    assert.equal(inFlightBg, 0)
+    assert.equal(failureEvents.length, 0, 'abortBackgroundRequests must NOT emit spurious transport failure signals')
+
+    // Client-side E_TIMEOUT on GET fails cleanly in 1 attempt (never amplifies 3x into 45s retry pile-up) and emits onTransportFailure
+    await assert.rejects(
+      client.get('/api/v1/slow-timeout', { timeoutMs: 80 }),
+      (e: unknown) => (e as { code?: string })?.code === 'E_TIMEOUT',
+    )
+    assert.equal(timeoutAttempts, 1, 'timed-out GET must not re-enter congested queue 3 times')
+    assert.equal(failureEvents.length, 1)
+    assert.equal(failureEvents[0]?.code, 'E_TIMEOUT')
+    assert.equal(failureEvents[0]?.path, '/api/v1/slow-timeout')
+  } finally {
+    env.restore()
+  }
+})
+
+test('ClientEventStream: eliminates false-online when REST times out while SSE stays live, triggers reset + desktop reconnect, and gates live on /healthz', async () => {
+  let desktopReconnectCalls: unknown[] = []
+  const env = installEnv('http://127.0.0.1:9995', {
+    desktopReconnect: async (input) => {
+      desktopReconnectCalls.push(input)
+      return { ok: true }
+    },
+  })
+  try {
+    const mod = await bundleModules(`
+      export * as cs from './src/lib/api/clientStream.ts';
+      export { onTransportReset } from './src/lib/api/transportReset.ts';
+    `) as {
+      cs: typeof import('../src/lib/api/clientStream.ts')
+      onTransportReset: typeof import('../src/lib/api/transportReset.ts').onTransportReset
+    }
+
+    const resetReasons: string[] = []
+    const offReset = mod.onTransportReset((r) => resetReasons.push(r))
+
+    let healthOk = true
+    let healthChecks = 0
+    let sseOpens = 0
+    const stream = new mod.cs.ClientEventStream({
+      staleTimeoutMs: 0,
+      checkHealth: async () => {
+        healthChecks++
+        return healthOk
+      },
+      openSse: async () => {
+        sseOpens++
+        return {
+          ok: true,
+          status: 200,
+          streamId: `sse_fo_${sseOpens}`,
+          source: { onopen: null, onerror: null, addEventListener() {}, close() {} },
+          close() {},
+        }
+      },
+    })
+
+    stream.start()
+    await waitFor(() => stream.state === 'live', 1000)
+
+    // 1) Slow single device RPC while Hub /healthz is healthy: must NOT trigger false disconnect!
+    stream.notifyTransportFailure({
+      method: 'POST',
+      path: '/api/v1/sessions/s1/messages',
+      code: 'E_TIMEOUT',
+      status: 0,
+      isUserWrite: true,
+      at: Date.now(),
+    })
+    await waitFor(() => healthChecks >= 1, 1000)
+    await sleep(40)
+    assert.equal(stream.state, 'live', 'healthy Hub /healthz must keep stream live with zero false disconnect')
+    assert.equal(stream.isRestDegraded, false)
+    assert.equal(resetReasons.length, 0)
+
+    // 2) Real REST outage while SSE stays open (the 6-hour incident): /healthz fails -> immediately drops fake-live,
+    //    aborts background/file fetches, wakes desktop setup.reconnect, and refuses to report live even though SSE returns 200!
+    healthOk = false
+    const checksBefore = healthChecks
+    stream.notifyTransportFailure({
+      method: 'POST',
+      path: '/api/v1/sessions/s1/messages',
+      code: 'E_TIMEOUT',
+      status: 0,
+      isUserWrite: true,
+      at: Date.now(),
+    })
+    await waitFor(() => stream.isRestDegraded === true && stream.displayState !== 'live', 1500, 'false-online immediately broken')
+    assert.ok(healthChecks > checksBefore)
+    assert.ok(resetReasons.includes('rest_timeout'), 'must trigger global transport reset to abort hung file/background fetches')
+    assert.ok(desktopReconnectCalls.length >= 1, 'must invoke Desktop aaSetup.reconnect to rotate wedged gateway agents')
+
+    // While REST is still dead, anti-false-online gate checks /healthz BEFORE opening SSE (saving HTTP/1.1 slots
+    // and never dropping replay frames) and keeps displayState !== live!
+    const sseOpensWhileDead = sseOpens
+    await waitFor(() => healthChecks >= checksBefore + 2, 2000, 'reconnect loop verified /healthz before dialing SSE')
+    await sleep(60)
+    assert.equal(sseOpens, sseOpensWhileDead, 'must not open wasted SSE streams while REST /healthz is still failing')
+    assert.notEqual(stream.state, 'live', 'must NEVER claim live while REST /healthz is still failing')
+    assert.notEqual(stream.displayState, 'live')
+
+    // 3) Once REST recovers, manual reconnectNow() verifies /healthz, opens fresh SSE, and cleanly returns to live!
+    healthOk = true
+    const rec = await stream.reconnectNow({ timeoutMs: 2000 })
+    assert.equal(rec.ok, true)
+    assert.equal(rec.state, 'live')
+    assert.equal(stream.isRestDegraded, false)
+    assert.equal(stream.displayState, 'live')
+    assert.ok(sseOpens > sseOpensWhileDead, 'fresh SSE opened once REST /healthz passed')
+
+    // 4) restart() clears restDegraded cleanly when switching hubs
+    healthOk = false
+    stream.notifyTransportFailure({
+      method: 'POST',
+      path: '/api/v1/sessions/s1/messages',
+      code: 'E_TIMEOUT',
+      status: 0,
+      isUserWrite: true,
+      at: Date.now(),
+    })
+    await waitFor(() => stream.isRestDegraded === true, 1500, 'entered restDegraded before restart')
+    healthOk = true
+    stream.restart()
+    assert.equal(stream.isRestDegraded, false, 'restart() must clear stale restDegraded from previous hub')
+    await waitFor(() => stream.state === 'live', 1500, 'restarted hub went live')
+
+    offReset()
+    stream.stop()
+  } finally {
+    env.restore()
+  }
+})
+
+test('HubClient.health(): does not self-abort via onReachable mid-body and falls back to /api/v1/healthz on 404/SPA-HTML proxies', async () => {
+  const env = installEnv('http://hub.test')
+  try {
+    const mod = await bundleModules(`
+      export { HubClient } from './src/lib/api/client.ts';
+    `) as {
+      HubClient: typeof import('../src/lib/api/client.ts').HubClient
+    }
+
+    const hitPaths: string[] = []
+    let reachableFires = 0
+    const probeCtl = new AbortController()
+    const client = new mod.HubClient({
+      hub: () => ({ url: 'http://hub.test', token: 'tok' }),
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = new URL(String(input))
+        hitPaths.push(u.pathname)
+        if (u.pathname === '/healthz') {
+          return {
+            ok: false,
+            status: 404,
+            text: async () => '<html>404</html>',
+          } as unknown as Response
+        }
+        if (u.pathname === '/api/v1/healthz') {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => {
+              // Simulate async body read: if onReachable fired before res.text() and aborted probeCtl, this fails!
+              await sleep(15)
+              if (init?.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+              return JSON.stringify({ ok: true })
+            },
+          } as unknown as Response
+        }
+        return new Response('{}', { status: 200 })
+      }) as typeof fetch,
+    })
+    // Wire the exact pattern ClientEventStream uses (aborting active restProbeCtl on onReachable)
+    client.onReachable(() => {
+      reachableFires++
+      probeCtl.abort()
+    })
+
+    const ok = await client.health(probeCtl.signal, 2_000)
+    assert.equal(ok, true, 'health() must fall back to /api/v1/healthz and complete body read without self-aborting')
+    assert.deepEqual(hitPaths, ['/healthz', '/api/v1/healthz'])
+    assert.equal(reachableFires, 0, 'skipHealthSignal health probes must NOT emit onReachable')
+  } finally {
+    env.restore()
+  }
+})
+
+test('HubClient: abortBackgroundRequests() cancels sleeping retries and releases slots without launching zombie fetches', async () => {
+  const env = installEnv('http://hub.test')
+  try {
+    const mod = await bundleModules(`
+      export { HubClient } from './src/lib/api/client.ts';
+    `) as {
+      HubClient: typeof import('../src/lib/api/client.ts').HubClient
+    }
+
+    let attempts = 0
+    let resumeSleep: (() => void) | null = null
+    const client = new mod.HubClient({
+      hub: () => ({ url: 'http://hub.test', token: 'tok' }),
+      maxConcurrentGets: 1,
+      retries: 2,
+      sleep: async () => {
+        await new Promise<void>((r) => { resumeSleep = r })
+      },
+      fetch: (async () => {
+        attempts++
+        return new Response('bad gateway', { status: 502 })
+      }) as typeof fetch,
+    })
+
+    const p = client.get('/api/v1/poll', { priority: 'background' }).catch((e: unknown) => e)
+    await waitFor(() => resumeSleep !== null, 1000, 'entered retry backoff sleep')
+    assert.equal(attempts, 1)
+
+    // Transport reset fires while background GET is sleeping between retries
+    client.abortBackgroundRequests()
+    resumeSleep!()
+    const err = await p
+    assert.equal((err as { code?: string })?.code, 'E_ABORTED', 'sleeping background retry must abort on reset')
+    assert.equal(attempts, 1, 'must NOT launch a 2nd attempt after abortBackgroundRequests()')
+  } finally {
+    env.restore()
+  }
+})
+
+test('fileLoader: deduped fetchSessionFileBytes honors bounded timeout, transport reset, and aborts when sole caller aborts', async () => {
+  const env = installEnv('http://127.0.0.1:9994')
+  const origFetch = globalThis.fetch
+  try {
+    const mod = await bundleModules(`
+      export { fetchSessionFileBytes, abortAllInflightFileFetches } from './src/features/inspector/viewers/fileLoader.ts';
+      export { fetchAttachmentBlobUrl } from './src/lib/api/attachments.ts';
+      export { fetchDocAssetBlobUrl } from './src/lib/api/docAssets.ts';
+      export { triggerTransportReset } from './src/lib/api/transportReset.ts';
+    `) as {
+      fetchSessionFileBytes: typeof import('../src/features/inspector/viewers/fileLoader.ts').fetchSessionFileBytes
+      abortAllInflightFileFetches: typeof import('../src/features/inspector/viewers/fileLoader.ts').abortAllInflightFileFetches
+      fetchAttachmentBlobUrl: typeof import('../src/lib/api/attachments.ts').fetchAttachmentBlobUrl
+      fetchDocAssetBlobUrl: typeof import('../src/lib/api/docAssets.ts').fetchDocAssetBlobUrl
+      triggerTransportReset: typeof import('../src/lib/api/transportReset.ts').triggerTransportReset
+    }
+
+    let sawAbortSignals = 0
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      assert.ok(init?.signal, 'raw hub fetches MUST pass an AbortSignal even when caller signal is omitted')
+      return await new Promise<Response>((_resolve, reject) => {
+        init.signal!.addEventListener('abort', () => {
+          sawAbortSignals++
+          reject(new DOMException('Aborted', 'AbortError'))
+        }, { once: true })
+      })
+    }) as typeof fetch
+
+    // 1) Transport reset immediately aborts hung deduped /files/raw, attachment, and doc-asset fetches
+    const p1 = mod.fetchSessionFileBytes('ses_1', 'large.pdf', undefined, { deduplicate: true, timeoutMs: 30_000 })
+    const pAtt = mod.fetchAttachmentBlobUrl('att_1')
+    const pDoc = mod.fetchDocAssetBlobUrl('assets/img.png')
+    await sleep(20)
+    mod.triggerTransportReset('manual')
+    await assert.rejects(p1)
+    await assert.rejects(pAtt)
+    await assert.rejects(pDoc)
+    assert.equal(sawAbortSignals, 3, 'triggerTransportReset must abort hung /files/raw, attachment, and doc-asset fetches')
+
+    // 2) Aborting the SOLE caller of a deduped fetchSessionFileBytes immediately frees the underlying fetch
+    const ac = new AbortController()
+    const pSole = mod.fetchSessionFileBytes('ses_1', 'rapid-click.txt', ac.signal, { deduplicate: true, timeoutMs: 30_000 })
+    await sleep(20)
+    ac.abort()
+    await assert.rejects(pSole)
+    assert.equal(sawAbortSignals, 4, 'aborting the last caller of a deduped /files/raw fetch must immediately cancel the HTTP request')
+
+    // 3) Bounded timeout terminates hung deduped /files/raw fetch with E_TIMEOUT (never pins socket forever)
+    const p2 = mod.fetchSessionFileBytes('ses_1', 'hung.txt', undefined, { deduplicate: true, timeoutMs: 1_000 })
+    await assert.rejects(p2, (e: unknown) => (e as { code?: string })?.code === 'E_TIMEOUT')
+    assert.equal(sawAbortSignals, 5)
+  } finally {
+    globalThis.fetch = origFetch
+    env.restore()
+  }
+})

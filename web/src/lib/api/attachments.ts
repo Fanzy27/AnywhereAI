@@ -4,6 +4,7 @@
  */
 import { ApiError, errorFromResponse } from './client'
 import { hubClient } from './index'
+import { onTransportReset } from './transportReset'
 import type { InputAttachment } from '../../../../packages/protocol/src/deliver.ts'
 import {
   CONVERTIBLE_IMAGE_MIMES,
@@ -28,6 +29,41 @@ const MAX_IMAGE_DIM = 2048
 const BLOB_LRU_MAX = 100
 const DEFAULT_UPLOAD_TIMEOUT_MS = 60_000
 const MAX_UPLOAD_TIMEOUT_MS = 600_000
+const ATTACHMENT_READ_TIMEOUT_MS = 30_000
+
+const activeAttachmentReadCtls = new Set<AbortController>()
+onTransportReset(() => {
+  for (const ctl of [...activeAttachmentReadCtls]) {
+    try { ctl.abort() } catch { /* ignore */ }
+  }
+  activeAttachmentReadCtls.clear()
+})
+
+function createAttachmentFetchControl(
+  timeoutMs: number,
+  externalSignal?: AbortSignal,
+  registerForReset = true,
+): { ctl: AbortController; isTimedOut: () => boolean; cleanup: () => void } {
+  const ctl = new AbortController()
+  let timedOut = false
+  if (registerForReset) activeAttachmentReadCtls.add(ctl)
+  const onExternalAbort = () => ctl.abort()
+  if (externalSignal) {
+    if (externalSignal.aborted) ctl.abort()
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+  }
+  const timer = setTimeout(() => { timedOut = true; ctl.abort() }, Math.max(1_000, timeoutMs))
+  ;(timer as unknown as { unref?: () => void }).unref?.()
+  return {
+    ctl,
+    isTimedOut: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer)
+      if (registerForReset) activeAttachmentReadCtls.delete(ctl)
+      externalSignal?.removeEventListener('abort', onExternalAbort)
+    },
+  }
+}
 
 const IMAGE_EXT_TO_MIME: Readonly<Record<string, string>> = IMAGE_EXT_TO_MIME_MAP
 const MIME_TO_IMAGE_EXT: Readonly<Record<string, string>> = IMAGE_MIME_TO_EXT_MAP
@@ -575,14 +611,29 @@ export async function uploadAttachment(file: File | Blob, opts: UploadAttachment
     'x-attachment-kind': opts.kind,
   }
   if (opts.sessionId) headers['x-session-id'] = opts.sessionId
-  const res = await fetch(uploadUrl, {
-    method: 'POST',
-    headers,
-    body: file,
-    ...(opts.signal ? { signal: opts.signal } : {}),
-  })
+  const computedTimeout = Math.min(
+    MAX_UPLOAD_TIMEOUT_MS,
+    Math.max(DEFAULT_UPLOAD_TIMEOUT_MS, Math.ceil((file.size / (1024 * 1024)) * 5_000)),
+  )
+  const bounded = createAttachmentFetchControl(opts.timeoutMs ?? computedTimeout, opts.signal, false)
+  let res: Response
+  let text = ''
+  try {
+    res = await fetch(uploadUrl, {
+      method: 'POST',
+      headers,
+      body: file,
+      signal: bounded.ctl.signal,
+    })
+    text = await res.text()
+  } catch (err) {
+    if (opts.signal?.aborted) throw new ApiError('E_ABORTED', 'upload aborted')
+    if (bounded.isTimedOut()) throw new ApiError('E_TIMEOUT', 'upload timed out')
+    throw err
+  } finally {
+    bounded.cleanup()
+  }
   let json: unknown = null
-  const text = await res.text()
   if (text) { try { json = JSON.parse(text) } catch { json = null } }
   if (!res.ok) throw errorFromResponse(res.status, json)
   const att = (json as { attachment?: InputAttachment } | null)?.attachment
@@ -614,18 +665,27 @@ export async function fetchAttachmentBlobUrl(
   const req = (async () => {
     const { token } = client.connection()
     const path = ref && ref.startsWith('/api/v1/attachments/') ? ref : `/api/v1/attachments/${encodeURIComponent(id)}`
-    const res = await fetch(client.urlOf(path), {
-      headers: { authorization: `Bearer ${token}` },
-      cache: 'force-cache',
-    })
-    if (!res.ok) {
-      const json = await res.json().catch(() => null)
-      throw errorFromResponse(res.status, json)
+    const bounded = createAttachmentFetchControl(ATTACHMENT_READ_TIMEOUT_MS)
+    try {
+      const res = await fetch(client.urlOf(path), {
+        headers: { authorization: `Bearer ${token}` },
+        cache: 'force-cache',
+        signal: bounded.ctl.signal,
+      })
+      if (!res.ok) {
+        const json = await res.json().catch(() => null)
+        throw errorFromResponse(res.status, json)
+      }
+      const blob = await res.blob()
+      const objUrl = URL.createObjectURL(blob)
+      setBlobLru(cacheKey, objUrl)
+      return objUrl
+    } catch (err) {
+      if (bounded.isTimedOut()) throw new ApiError('E_TIMEOUT', 'attachment fetch timed out', 0)
+      throw err
+    } finally {
+      bounded.cleanup()
     }
-    const blob = await res.blob()
-    const objUrl = URL.createObjectURL(blob)
-    setBlobLru(cacheKey, objUrl)
-    return objUrl
   })().finally(() => {
     blobInflight.delete(cacheKey)
   })
@@ -646,26 +706,35 @@ export async function fetchAttachmentBytes(
   const client = opts.client ?? hubClient
   const { token } = client.connection()
   const path = opts.ref && opts.ref.startsWith('/api/v1/attachments/') ? opts.ref : `/api/v1/attachments/${encodeURIComponent(id)}`
-  const res = await fetch(client.urlOf(path), {
-    headers: { authorization: `Bearer ${token}` },
-    signal: opts.signal,
-    cache: 'no-store',
-  })
-  if (!res.ok) {
-    const json = await res.json().catch(() => null)
-    throw errorFromResponse(res.status, json)
+  const bounded = createAttachmentFetchControl(ATTACHMENT_READ_TIMEOUT_MS, opts.signal)
+  try {
+    const res = await fetch(client.urlOf(path), {
+      headers: { authorization: `Bearer ${token}` },
+      signal: bounded.ctl.signal,
+      cache: 'no-store',
+    })
+    if (!res.ok) {
+      const json = await res.json().catch(() => null)
+      throw errorFromResponse(res.status, json)
+    }
+    const declaredLen = Number(res.headers.get('content-length') ?? '0')
+    if (opts.maxBytes && Number.isFinite(declaredLen) && declaredLen > opts.maxBytes) {
+      try { void res.body?.cancel?.().catch(() => {}) } catch { /* ignore */ }
+      throw new ApiError('E_PAYLOAD_TOO_LARGE', `attachment exceeds ${String(opts.maxBytes)} byte preview cap`, 413)
+    }
+    const buf = await res.arrayBuffer()
+    if (opts.maxBytes && buf.byteLength > opts.maxBytes) {
+      throw new ApiError('E_PAYLOAD_TOO_LARGE', `attachment exceeds ${String(opts.maxBytes)} byte preview cap`, 413)
+    }
+    const bytes = new Uint8Array(buf)
+    const mimeType = res.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream'
+    return { bytes, mimeType, size: bytes.byteLength }
+  } catch (err) {
+    if (bounded.isTimedOut()) throw new ApiError('E_TIMEOUT', 'attachment fetch timed out', 0)
+    throw err
+  } finally {
+    bounded.cleanup()
   }
-  const declaredLen = Number(res.headers.get('content-length') ?? '0')
-  if (opts.maxBytes && Number.isFinite(declaredLen) && declaredLen > opts.maxBytes) {
-    throw new ApiError('E_PAYLOAD_TOO_LARGE', `attachment exceeds ${String(opts.maxBytes)} byte preview cap`, 413)
-  }
-  const buf = await res.arrayBuffer()
-  if (opts.maxBytes && buf.byteLength > opts.maxBytes) {
-    throw new ApiError('E_PAYLOAD_TOO_LARGE', `attachment exceeds ${String(opts.maxBytes)} byte preview cap`, 413)
-  }
-  const bytes = new Uint8Array(buf)
-  const mimeType = res.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream'
-  return { bytes, mimeType, size: bytes.byteLength }
 }
 
 /** Strip client-only UI fields (`preview`, `content`, `status`, `progress`, `error`) before sending over the wire. */

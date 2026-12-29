@@ -4,6 +4,7 @@
  */
 import { useEffect, useRef, useSyncExternalStore } from 'react'
 import { hubClient, useHub } from './api'
+import { clientStream } from './api/clientStream'
 import { hubKey, type HubConfig } from './api/hub'
 import { notifyNow } from './native'
 import { useStore } from './store'
@@ -105,7 +106,8 @@ const EMPTY_SERVER_REMINDERS: ServerReminder[] = []
 let serverRemindersStore: ServerReminder[] = EMPTY_SERVER_REMINDERS
 let serverRemindersHubId: string | null = null
 let serverRemindersTimer: ReturnType<typeof setInterval> | null = null
-let serverRemindersInFlight = false
+let serverRemindersOffState: (() => void) | null = null
+let serverRemindersInFlightHubId: string | null = null
 const serverRemindersSubs = new Set<() => void>()
 
 function sameServerReminders(a: readonly ServerReminder[], b: readonly ServerReminder[]): boolean {
@@ -130,11 +132,18 @@ function emitServerReminders(): void {
   serverRemindersSubs.forEach((fn) => fn())
 }
 
-async function pollServerReminders(expectedHubId: string): Promise<void> {
-  if (serverRemindersInFlight || serverRemindersHubId !== expectedHubId) return
-  serverRemindersInFlight = true
+async function pollServerReminders(expectedHubId: string, background = false): Promise<void> {
+  if (serverRemindersInFlightHubId === expectedHubId || serverRemindersHubId !== expectedHubId) return
+  if (background) {
+    const cs = clientStream()
+    if (cs.state === 'offline' || cs.isRestDegraded) return
+  }
+  serverRemindersInFlightHubId = expectedHubId
   try {
-    const r = await hubClient.get<ListResponse>('/api/v1/reminders?status=pending&limit=100')
+    const r = await hubClient.get<ListResponse>(
+      '/api/v1/reminders?status=pending&limit=100',
+      background ? { retries: 0, priority: 'background' } : undefined,
+    )
     if (serverRemindersHubId !== expectedHubId) return
     const next = r.reminders.length > 0 ? map(r.reminders) : EMPTY_SERVER_REMINDERS
     if (!sameServerReminders(serverRemindersStore, next)) {
@@ -142,19 +151,28 @@ async function pollServerReminders(expectedHubId: string): Promise<void> {
       emitServerReminders()
     }
   } catch { /* offline: keep the last good list */ } finally {
-    serverRemindersInFlight = false
+    if (serverRemindersInFlightHubId === expectedHubId) serverRemindersInFlightHubId = null
+  }
+}
+
+function stopServerRemindersPoller(): void {
+  if (serverRemindersTimer !== null) {
+    clearInterval(serverRemindersTimer)
+    serverRemindersTimer = null
+  }
+  if (serverRemindersOffState !== null) {
+    serverRemindersOffState()
+    serverRemindersOffState = null
   }
 }
 
 function syncServerRemindersPoller(hub: HubConfig | null): void {
   const nextId = hub ? hubKey(hub) : null
   if (!nextId || serverRemindersSubs.size === 0) {
-    if (serverRemindersTimer !== null) {
-      clearInterval(serverRemindersTimer)
-      serverRemindersTimer = null
-    }
+    stopServerRemindersPoller()
     if (!nextId && serverRemindersHubId !== null) {
       serverRemindersHubId = null
+      serverRemindersInFlightHubId = null
       if (serverRemindersStore !== EMPTY_SERVER_REMINDERS) {
         serverRemindersStore = EMPTY_SERVER_REMINDERS
         emitServerReminders()
@@ -164,19 +182,25 @@ function syncServerRemindersPoller(hub: HubConfig | null): void {
   }
   if (serverRemindersHubId !== nextId) {
     serverRemindersHubId = nextId
+    serverRemindersInFlightHubId = null
     if (serverRemindersStore !== EMPTY_SERVER_REMINDERS) {
       serverRemindersStore = EMPTY_SERVER_REMINDERS
       emitServerReminders()
     }
-    if (serverRemindersTimer !== null) {
-      clearInterval(serverRemindersTimer)
-      serverRemindersTimer = null
-    }
+    stopServerRemindersPoller()
   }
   if (serverRemindersTimer === null) {
-    void pollServerReminders(nextId)
-    serverRemindersTimer = setInterval(() => { void pollServerReminders(nextId) }, 60_000)
+    void pollServerReminders(nextId, false)
+    serverRemindersTimer = setInterval(() => { void pollServerReminders(nextId, true) }, 60_000)
     ;(serverRemindersTimer as unknown as { unref?: () => void }).unref?.()
+    const stream = clientStream()
+    let prevState = stream.state
+    serverRemindersOffState = stream.onState((st) => {
+      if (st === 'live' && prevState !== 'live' && stream.shouldReconcileRest()) {
+        void pollServerReminders(nextId, true)
+      }
+      prevState = st
+    })
   }
 }
 
@@ -184,9 +208,8 @@ const subscribeServerReminders = (fn: () => void) => {
   serverRemindersSubs.add(fn)
   return () => {
     serverRemindersSubs.delete(fn)
-    if (serverRemindersSubs.size === 0 && serverRemindersTimer !== null) {
-      clearInterval(serverRemindersTimer)
-      serverRemindersTimer = null
+    if (serverRemindersSubs.size === 0) {
+      stopServerRemindersPoller()
     }
   }
 }
@@ -210,9 +233,17 @@ export function useReminderAlerts(enabled = true): void {
   useEffect(() => {
     if (!hub || !enabled) return
     let stop = false
-    const tick = async () => {
+    let inFlight = false
+    const stream = clientStream()
+    const tick = async (background = false) => {
+      if (stop || inFlight) return
+      if (background && (stream.state === 'offline' || stream.isRestDegraded)) return
+      inFlight = true
       try {
-        const r = await hubClient.get<ListResponse>('/api/v1/reminders?due=1&limit=50')
+        const r = await hubClient.get<ListResponse>(
+          '/api/v1/reminders?due=1&limit=50',
+          background ? { retries: 0, priority: 'background' } : undefined,
+        )
         for (const item of map(r.reminders)) {
           if (stop || alerted.current.has(item.id)) continue
           alerted.current.add(item.id)
@@ -234,10 +265,17 @@ export function useReminderAlerts(enabled = true): void {
           toast(t('reminders.notify.toast', { title: formatReminderPlainText(item.title, 120) || item.title }), { tone: 'default' })
           try { await hubClient.post(`/api/v1/reminders/${encodeURIComponent(item.id)}/ack`, {}) } catch { alerted.current.delete(item.id) }
         }
-      } catch { /* offline: retry next tick */ }
+      } catch { /* offline: retry next tick */ } finally {
+        inFlight = false
+      }
     }
-    void tick()
-    const id = window.setInterval(() => { void tick() }, 20_000)
-    return () => { stop = true; window.clearInterval(id) }
+    void tick(false)
+    const id = window.setInterval(() => { void tick(true) }, 20_000)
+    let prevState = stream.state
+    const offState = stream.onState((st) => {
+      if (st === 'live' && prevState !== 'live' && stream.shouldReconcileRest()) void tick(true)
+      prevState = st
+    })
+    return () => { stop = true; window.clearInterval(id); offState() }
   }, [hub, enabled, t, toast])
 }

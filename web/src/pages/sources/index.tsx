@@ -7,6 +7,7 @@ import { useT, useLang, type TFn } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { useLiveMode } from '../../lib/api'
 import { getHub, useHub, hubKey } from '../../lib/api/hub'
+import { clientStream } from '../../lib/api/clientStream'
 import { usePluginEnabled } from '../../kernel/uiRegistry'
 import { isApiError } from '../../lib/api/client'
 import { openLiveSession } from '../../features/live/useLive'
@@ -113,6 +114,7 @@ export default function Sources({
     token: string
   } | null>(null)
   const generation = useRef(0)
+  const inFlightRef = useRef(false)
   const hubId = hub ? `${hub.url}\0${hub.token}` : ''
   const sourcesRef = useRef<InfoSource[]>([])
   const picked = useRef(false)
@@ -127,7 +129,9 @@ export default function Sources({
 
   const refresh = useCallback(async (silent = false) => {
     if (!getHub() || !sourcesEnabled) return
+    if (silent && inFlightRef.current) return
     const g = ++generation.current
+    inFlightRef.current = true
     if (!silent) setLoading(true)
     try {
       const out = await sourcesApi.list()
@@ -141,15 +145,18 @@ export default function Sources({
       setReady(true)
     } catch (e) {
       if (g === generation.current) {
+        if (silent && isApiError(e) && e.code === 'E_ABORTED') return
         setError(errorCode(e))
         setReady(true)
       }
     } finally {
+      if (g === generation.current) inFlightRef.current = false
       if (!silent && g === generation.current) setLoading(false)
     }
   }, [sourcesEnabled])
 
   useEffect(() => {
+    inFlightRef.current = false
     if (!hubId || !sourcesEnabled) {
       sourcesRef.current = []
       setSources([])
@@ -165,10 +172,24 @@ export default function Sources({
     setCredential(null)
     setReady(false)
     void refresh(false)
-    const timer = setInterval(() => void refresh(true), 15000)
+    const stream = clientStream()
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      if (stream.state === 'offline' || stream.isRestDegraded) return
+      void refresh(true)
+    }, 15000)
+    let prevState = stream.state
+    const offState = stream.onState((st) => {
+      if (st === 'live' && prevState !== 'live' && stream.shouldReconcileRest()) {
+        void refresh(true)
+      }
+      prevState = st
+    })
     return () => {
       generation.current++
+      inFlightRef.current = false
       clearInterval(timer)
+      offState()
     }
   }, [hubId, sourcesEnabled, refresh])
 

@@ -250,6 +250,188 @@ test("setup.cjs wakeConnections() and reconnect() preserve active in-flight HTTP
   assert.deepEqual(await mcpRes.json(), { mcpOk: true });
 });
 
+test("setup.cjs reconnect() rotates restHttpAgent so new requests use fresh sockets even while retired pool still drains active writes, and enforces bounded agent/proxy timeouts", async (t) => {
+  let upstreamSocketCount = 0;
+  let slowRelease = null;
+  const upstream = http.createServer((req, res) => {
+    if (req.url === "/healthz") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.url === "/api/v1/slow-drain") {
+      req.resume();
+      slowRelease = () => {
+        if (!res.writableEnded) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ drained: true }));
+        }
+      };
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  upstream.on("connection", () => { upstreamSocketCount++; });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const upstreamUrl = `http://127.0.0.1:${upstream.address().port}`;
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aa-gw-rotate-"));
+  const webDir = path.join(tmpDir, "web");
+  fs.mkdirSync(webDir, { recursive: true });
+  const webIndex = path.join(webDir, "index.html");
+  fs.writeFileSync(webIndex, "<!doctype html><html><body>ok</body></html>");
+  const shellDir = path.join(tmpDir, "shell");
+  fs.mkdirSync(shellDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(shellDir, "setup-secrets.bin"),
+    Buffer.from(JSON.stringify({ mode: "remote", target: upstreamUrl, clientToken: "tok-rot" }), "utf8"),
+  );
+
+  const rt = createSetupRuntime({
+    app: makeFakeApp(shellDir),
+    safeStorage: makeSafeStorage(),
+    webIndex,
+    getManager: async () => ({ stop: async () => {}, start: async () => {}, status: () => ({ state: "online", paired: true }), wake: () => {} }),
+  });
+
+  t.after(async () => {
+    try { slowRelease?.(); } catch {}
+    await rt.shutdown();
+    upstream.closeAllConnections();
+    await new Promise((resolve) => upstream.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const gwUrl = await rt.startGateway();
+  await rt.status();
+
+  // Warm pooled keep-alive socket
+  const r1 = await fetch(`${gwUrl}/api/v1/ping`);
+  assert.equal(r1.status, 200);
+  await r1.text();
+
+  // Start an active request on the current agent, then rotate via reconnect({ force: true })
+  const drainPromise = fetch(`${gwUrl}/api/v1/slow-drain`);
+  for (let i = 0; i < 40 && !slowRelease; i++) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.ok(slowRelease, "slow-drain reached upstream");
+  const socketsBeforeRotate = upstreamSocketCount;
+
+  rt.reconnect({ force: true, closeSse: false, reason: "rest_timeout" });
+
+  // A new request after rotate MUST dial a fresh TCP socket on the new Agent even while the old one is still active!
+  const r2 = await fetch(`${gwUrl}/api/v1/ping`);
+  assert.equal(r2.status, 200);
+  await r2.text();
+  assert.ok(upstreamSocketCount > socketsBeforeRotate, "rotated agent must dial a brand-new TCP socket");
+
+  // And the healthy active request on the retired agent still finishes cleanly!
+  slowRelease();
+  const drainedRes = await drainPromise;
+  assert.equal(drainedRes.status, 200);
+  assert.deepEqual(await drainedRes.json(), { drained: true });
+
+  // Static invariant: setup.cjs enforces finite agent idle timeout, fast connect deadline, and post-finish pre-header deadline
+  const setupSrc = fs.readFileSync(path.join(__dirname, "..", "src", "setup.cjs"), "utf8");
+  assert.match(setupSrc, /timeout:\s*25_000/, "REST agents must enforce finite idle socket TTL");
+  assert.match(setupSrc, /connectTimer\s*=\s*setTimeout\(/, "upstream proxy must enforce explicit connect deadline");
+  assert.match(setupSrc, /preHeaderTimer\s*=\s*setTimeout\(/, "upstream proxy must enforce explicit pre-header deadline");
+});
+
+test("setup.cjs reconnect() preserves connected in-flight POST writes >= 3s while aborting stalled pre-header GET reads >= 3s", async (t) => {
+  let postRelease = null;
+  let getAborted = false;
+  const upstream = http.createServer((req, res) => {
+    if (req.url === "/healthz") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.url === "/api/v1/long-write" && req.method === "POST") {
+      req.resume();
+      postRelease = () => {
+        if (!res.writableEnded) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, committed: true }));
+        }
+      };
+      return;
+    }
+    if (req.url === "/api/v1/stalled-read" && req.method === "GET") {
+      req.on("close", () => {
+        if (!res.writableEnded) getAborted = true;
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const upstreamUrl = `http://127.0.0.1:${upstream.address().port}`;
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aa-gw-stalled-"));
+  const webDir = path.join(tmpDir, "web");
+  fs.mkdirSync(webDir, { recursive: true });
+  const webIndex = path.join(webDir, "index.html");
+  fs.writeFileSync(webIndex, "<!doctype html><html><body>ok</body></html>");
+  const shellDir = path.join(tmpDir, "shell");
+  fs.mkdirSync(shellDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(shellDir, "setup-secrets.bin"),
+    Buffer.from(JSON.stringify({ mode: "remote", target: upstreamUrl, clientToken: "tok-stall" }), "utf8"),
+  );
+
+  const rt = createSetupRuntime({
+    app: makeFakeApp(shellDir),
+    safeStorage: makeSafeStorage(),
+    webIndex,
+    getManager: async () => ({ stop: async () => {}, start: async () => {}, status: () => ({ state: "online", paired: true }), wake: () => {} }),
+  });
+
+  t.after(async () => {
+    try { postRelease?.(); } catch {}
+    await rt.shutdown();
+    upstream.closeAllConnections();
+    await new Promise((resolve) => upstream.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const gwUrl = await rt.startGateway();
+  await rt.status();
+
+  const postPromise = fetch(`${gwUrl}/api/v1/long-write`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ msg: "important" }),
+  });
+  const stalledGetPromise = fetch(`${gwUrl}/api/v1/stalled-read`);
+
+  for (let i = 0; i < 40 && !postRelease; i++) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.ok(postRelease, "long-write reached upstream");
+
+  // Wait > STALLED_LOOPBACK_REST_MS (3000ms) before triggering forced reconnect
+  await new Promise((r) => setTimeout(r, 3_150));
+  rt.reconnect({ force: true, closeSse: false, reason: "rest_timeout" });
+
+  // Stalled pre-header GET >= 3s MUST be aborted with 502 so Chromium HTTP/1.1 slots clear immediately
+  const getRes = await stalledGetPromise;
+  assert.equal(getRes.status, 502, "stalled pre-header GET >= 3s must be aborted on forced reconnect");
+  for (let i = 0; i < 30 && !getAborted; i++) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(getAborted, true, "upstream socket for stalled GET must be closed");
+
+  // Connected in-flight POST >= 3s MUST survive and finish cleanly without E_OUTCOME_UNKNOWN!
+  postRelease();
+  const postRes = await postPromise;
+  assert.equal(postRes.status, 200, "connected in-flight POST >= 3s must NEVER be killed by abortStalledLoopbackRest");
+  assert.deepEqual(await postRes.json(), { ok: true, committed: true });
+});
+
 test("preload.cjs and main.cjs expose aa:setup:reconnect without altering aaNative / aaDevice allow-lists", () => {
   const preloadSrc = fs.readFileSync(path.join(__dirname, "..", "src", "preload.cjs"), "utf8");
   const mainSrc = fs.readFileSync(path.join(__dirname, "..", "src", "main.cjs"), "utf8");
