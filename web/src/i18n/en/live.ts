@@ -313,7 +313,7 @@ export default {
   "live.err.E_MIGRATION_EXPIRED": "Migration confirmation session expired. Please reconnect to re-check.",
   "live.err.E_MIGRATION_EXPORT_FAILED": "Failed to export local data. Your local connection and data remain untouched.",
   "live.err.E_MIGRATION_APPLY_FAILED": "Failed to apply migration on the server. Your local data remains untouched.",
-  "live.err.E_BOT_CIRCUIT_OPEN": "Bot executor circuit breaker is open due to runtime capability loss. Execution was halted to prevent silent degradation — click “Switch back to server default executor”.",
+  "live.err.E_BOT_CIRCUIT_OPEN": "Bot executor safely paused due to runtime capability loss to prevent degradation — click “Reconnect” or “Switch to server default”.",
   "live.err.E_EXECUTOR_NOT_ENABLED": "This executor is not enabled in Batch 3. Only Server Default (DSH), Claude Code, Codex, and role-gated External Bots are open.",
   "live.err.E_EXTERNAL_ROLE_LOCKED": "External Bot integration is open only for Custom Bots, Chief, and Project Managers in this batch; Monitor and Reporter roles remain locked until multi-concurrency isolation and terminal tool execution rate are verified.",
   "live.err.E_EXTERNAL_WAKE_FAILED": "External Bot Routine Webhook wakeup failed. Check job status and retry log.",

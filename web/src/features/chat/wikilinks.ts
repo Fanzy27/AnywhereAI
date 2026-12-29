@@ -403,8 +403,12 @@ export function friendlyNoticeKey(code?: string, text?: string): string | undefi
   if (code === 'E_RUNTIME_EXITED') return 'cx.notice.runtimeExited'
   if (code === 'E_SESSION_RECONCILED') return 'cx.notice.reconciled'
   if (code === 'E_DEVICE_OFFLINE') return 'cx.notice.deviceOffline'
+  if (code === 'E_ACP_RESUME_FALLBACK' || code === 'E_CODEX_RESUME_FALLBACK') return 'cx.notice.acpResumeFallback'
   if (code === 'E_MEDIA_FALLBACK_TEXT') return 'cx.notice.mediaFallbackText'
   if (typeof text === 'string' && text.startsWith('Vault 同步失败')) return 'cx.notice.vaultSync'
+  if (typeof text === 'string' && /^(?:Could not resume ACP session|ACP agent does not advertise session resume\/load|Could not resume thread)\b/.test(text)) {
+    return 'cx.notice.acpResumeFallback'
+  }
   return undefined
 }
 

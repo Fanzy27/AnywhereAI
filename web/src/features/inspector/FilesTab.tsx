@@ -17,32 +17,37 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import {
   ArrowLeft,
   ArrowRight,
+  ChevronUp,
   Code2,
   Download,
   ExternalLink,
   Eye,
   EyeOff,
+  FileText,
   FolderOpen,
   FolderSearch,
   GitBranch,
+  List,
   ListCollapse,
   ListFilter,
   Loader2,
-  MoreHorizontal,
+  MoreVertical,
   PackageCheck,
-  PanelRight,
   Search,
 } from 'lucide-react'
-import { ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, RefreshCw, X } from '../../ui/icons'
+import { ArrowUp, ChevronDown, ChevronLeft, ChevronRight, Copy, RefreshCw, X } from '../../ui/icons'
+import { copyText } from '../../lib/clipboard'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { useFileReveal } from '../../lib/fileReveal'
+import { hasOpenFloatingMenu } from '../../lib/fullscreen'
 import { browserAvailable } from '../../lib/browserNative'
 import { openDownloadedFile, revealDownloadedFile } from '../../lib/native'
 import { cx } from '../../ui'
-import { FileTypeIcon, FolderTypeIcon } from './fileIcons'
-import { FileContextMenu, type FileContextMenuState } from './FileContextMenu'
-import { baseName, type FileOpenRequest } from './model'
+import { buildFileBreadcrumbs, resolvePreviewSearchMode, showRevealLabelKeyForOs } from './fileBreadcrumb'
+import { FileTypeIcon, FolderTypeIcon, OsRevealIcon } from './fileIcons'
+import { FileContextMenu, type FileContextMenuItem, type FileContextMenuState } from './FileContextMenu'
+import { baseName, isBinaryText, type FileOpenRequest } from './model'
 import { openFileKey, type DirEntry, type InspectorStore, type OpenFile } from './useInspector'
 import {
   patchSessionInspectorUi, readSessionFileViewMode, readSessionInspectorUi, writeSessionFileViewMode,
@@ -111,23 +116,307 @@ export function FilePreview({ path, text, eof }: { path: string; text: string; e
   return <RichFilePreview path={path} text={text} eof={eof} />
 }
 
-function FileCopyButton({ text }: { text: string }) {
+/** Single-line clickable path breadcrumbs + file type icon + highlighted current filename. */
+function FilePreviewBreadcrumbs({
+  file,
+  rootPath,
+  sizeText,
+  maxAncestors = 3,
+  compact = false,
+  onSelectDir,
+}: {
+  file: OpenFile
+  rootPath?: string
+  sizeText?: string
+  maxAncestors?: number
+  compact?: boolean
+  onSelectDir?: (dirPath: string) => void
+}) {
   const t = useT()
-  const [copied, setCopied] = useState(false)
-  return (
-    <button
-      type="button"
-      className="orca-icon-btn"
-      aria-label={copied ? t('cx.copied') : t('cx.copy')}
-      title={copied ? t('cx.copied') : t('cx.copy')}
-      onClick={() => {
-        const done = () => { setCopied(true); window.setTimeout(() => setCopied(false), 1000) }
-        if (navigator.clipboard?.writeText) void navigator.clipboard.writeText(text).then(done).catch(() => {})
-      }}
-    >
-      {copied ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
-    </button>
+  const attachmentOnly = Boolean(file.attachmentId && !file.deviceId)
+  const effectiveMaxAncestors = compact ? Math.min(maxAncestors, 2) : maxAncestors
+  const model = useMemo(
+    () => buildFileBreadcrumbs(file.path, {
+      rootPath,
+      title: file.title,
+      maxAncestors: effectiveMaxAncestors,
+      attachmentOnly,
+    }),
+    [file.path, file.title, rootPath, effectiveMaxAncestors, attachmentOnly],
   )
+  const lineSuffix = file.line !== undefined ? `:${file.line}` : ''
+  const fullTip = [
+    file.deviceName,
+    sizeText ? `${model.fileName}${lineSuffix} (${sizeText})` : undefined,
+    file.path,
+  ].filter(Boolean).join(' · ')
+
+  return (
+    <nav className="aa-files-breadcrumbs" aria-label={t('wb.fe.breadcrumbs')} data-testid="files-breadcrumbs">
+      {file.deviceName && (
+        <span className="orca-fe-size-pill aa-files-crumb-badge" title={file.deviceId}>{file.deviceName}</span>
+      )}
+      {file.attachmentId && (
+        <span className="orca-fe-size-pill aa-files-crumb-badge" title={file.attachmentId}>{t('wb.preview.hubHosted')}</span>
+      )}
+      {model.ancestors.map((seg) => (
+        <span key={seg.id} className={cx('aa-files-crumb-group', seg.isEllipsis && 'is-ellipsis-group')}>
+          {seg.clickable && onSelectDir ? (
+            <button
+              type="button"
+              className={cx('aa-files-crumb-seg', seg.isEllipsis && 'is-ellipsis')}
+              title={seg.path}
+              data-testid={seg.isEllipsis ? 'files-breadcrumb-ellipsis' : 'files-breadcrumb-seg'}
+              onClick={() => onSelectDir(seg.path)}
+            >
+              {seg.label}
+            </button>
+          ) : (
+            <span
+              className={cx('aa-files-crumb-seg is-static', seg.isEllipsis && 'is-ellipsis')}
+              title={seg.path || seg.label}
+            >
+              {seg.label}
+            </span>
+          )}
+          <ChevronRight size={11} strokeWidth={1.75} className="aa-files-crumb-sep" aria-hidden />
+        </span>
+      ))}
+      <span className="aa-files-crumb-file" title={fullTip} data-testid="files-breadcrumb-current">
+        <FileTypeIcon name={baseName(file.path)} size={14} className="aa-files-crumb-icon" />
+        <span className="aa-files-crumb-name">
+          {model.fileName}
+          {lineSuffix}
+        </span>
+      </span>
+    </nav>
+  )
+}
+
+const MAX_FIND_TEXT_CHARS = 300_000
+
+/** Lightweight floating in-file text find bar (for Code / Text / Source views). */
+function PreviewTextFindBar({
+  text,
+  focusTick,
+  onActiveLine,
+  onClose,
+}: {
+  text: string
+  focusTick: number
+  onActiveLine: (line: number | undefined) => void
+  onClose: () => void
+}) {
+  const t = useT()
+  const inputRef = useRef<HTMLInputElement>(null)
+  const [query, setQuery] = useState('')
+  const [activeIdx, setActiveIdx] = useState(0)
+
+  const matchLines = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    if (!q || !text) return []
+    const searchable = text.length > MAX_FIND_TEXT_CHARS ? text.slice(0, MAX_FIND_TEXT_CHARS) : text
+    const lines = searchable.split('\n')
+    const hits: number[] = []
+    for (let i = 0; i < lines.length; i += 1) {
+      if (lines[i]!.toLowerCase().includes(q)) {
+        hits.push(i + 1)
+        if (hits.length >= 500) break
+      }
+    }
+    return hits
+  }, [query, text])
+
+  useEffect(() => {
+    setActiveIdx(0)
+  }, [query, text])
+
+  useEffect(() => {
+    if (matchLines.length === 0) {
+      onActiveLine(undefined)
+      return
+    }
+    const clamped = Math.min(activeIdx, matchLines.length - 1)
+    onActiveLine(matchLines[clamped])
+  }, [matchLines, activeIdx, onActiveLine])
+
+  useEffect(() => {
+    window.requestAnimationFrame(() => {
+      inputRef.current?.focus()
+      inputRef.current?.select()
+    })
+  }, [focusTick])
+
+  useEffect(() => {
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape' || ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return
+      if (hasOpenFloatingMenu()) return
+      ev.preventDefault()
+      ev.stopPropagation()
+      ev.stopImmediatePropagation()
+      onClose()
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [onClose])
+
+  const step = (delta: -1 | 1) => {
+    if (matchLines.length === 0) return
+    setActiveIdx((cur) => (cur + delta + matchLines.length) % matchLines.length)
+  }
+
+  return (
+    <div className="aa-preview-findbar" role="search" data-testid="files-preview-findbar">
+      <Search size={12} className="aa-preview-findbar-ic" aria-hidden />
+      <input
+        ref={inputRef}
+        type="text"
+        className="aa-preview-findbar-input"
+        value={query}
+        spellCheck={false}
+        placeholder={t('wb.preview.searchPlaceholder')}
+        aria-label={t('wb.preview.searchPlaceholder')}
+        onChange={(e) => setQuery(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault()
+            step(e.shiftKey ? -1 : 1)
+          }
+        }}
+      />
+      {query.trim() && (
+        <span className="aa-preview-findbar-count" data-testid="files-preview-find-count">
+          {matchLines.length > 0 ? `${Math.min(activeIdx + 1, matchLines.length)}/${matchLines.length}` : t('wb.preview.searchNoMatch')}
+        </span>
+      )}
+      <button
+        type="button"
+        className="orca-icon-btn"
+        disabled={matchLines.length === 0}
+        title={t('wb.preview.pdfFindPrev')}
+        aria-label={t('wb.preview.pdfFindPrev')}
+        onClick={() => step(-1)}
+      >
+        <ChevronUp size={13} aria-hidden />
+      </button>
+      <button
+        type="button"
+        className="orca-icon-btn"
+        disabled={matchLines.length === 0}
+        title={t('wb.preview.pdfFindNext')}
+        aria-label={t('wb.preview.pdfFindNext')}
+        onClick={() => step(1)}
+      >
+        <ChevronDown size={13} aria-hidden />
+      </button>
+      <button
+        type="button"
+        className="orca-icon-btn"
+        title={t('wb.preview.close')}
+        aria-label={t('wb.preview.close')}
+        onClick={onClose}
+      >
+        <X size={12} aria-hidden />
+      </button>
+    </div>
+  )
+}
+
+export interface PreviewMoreMenuTabActions {
+  onOpenInNewTab?: () => void
+}
+
+function buildPreviewOverflowMenuItems(opts: {
+  file: OpenFile
+  fileReveal: ReturnType<typeof useFileReveal>
+  effectiveDeviceId?: string
+  isForeignDevice?: boolean
+  canToggleSource: boolean
+  viewMode: FilePreviewMode
+  onToggleSource: () => void
+  canCopyContent: boolean
+  onCopyContent: () => void
+  downloadBusy: boolean
+  onDownload: () => void
+  canSearch: boolean
+  onSearch: () => void
+  tabActions?: PreviewMoreMenuTabActions
+  t: ReturnType<typeof useT>
+}): FileContextMenuItem[] {
+  const { file, fileReveal, isForeignDevice = false, t } = opts
+  // Fail-closed: Hub-hosted attachments lacking an owning deviceId must NEVER fall back to the session's local deviceId.
+  const attachmentOnly = Boolean(file.attachmentId && !file.deviceId)
+  const effectiveDeviceId = attachmentOnly ? undefined : opts.effectiveDeviceId
+  const revealOverride = attachmentOnly
+    ? { deviceId: undefined, attachmentOnly: true }
+    : effectiveDeviceId
+      ? { deviceId: effectiveDeviceId, attachmentOnly: false, ...(isForeignDevice ? { baseDir: null } : {}) }
+      : undefined
+  const itemReveal = fileReveal.capabilityFor(revealOverride)
+  const revealLabel = t(showRevealLabelKeyForOs(itemReveal.capability.os))
+
+  const primary: FileContextMenuItem[] = [
+    ...(!attachmentOnly
+      ? [{
+          id: 'copy-path',
+          label: t('wb.preview.copyPath'),
+          icon: <Copy size={15} strokeWidth={1.75} />,
+          onSelect: () => { void fileReveal.copyPath(file.path, isForeignDevice ? null : undefined) },
+        }]
+      : []),
+    {
+      id: 'download',
+      label: opts.downloadBusy ? t('wb.preview.downloading') : t('wb.preview.downloadShort'),
+      disabled: opts.downloadBusy,
+      icon: opts.downloadBusy ? <Loader2 size={15} strokeWidth={1.75} className="cx-spin" /> : <Download size={15} strokeWidth={1.75} />,
+      onSelect: opts.onDownload,
+    },
+    {
+      id: 'search',
+      label: t('wb.preview.search'),
+      hint: opts.canSearch ? t('wb.preview.search') : t('wb.preview.searchUnavailable'),
+      disabled: !opts.canSearch,
+      icon: <Search size={15} strokeWidth={1.75} />,
+      onSelect: opts.onSearch,
+    },
+    {
+      id: 'reveal',
+      label: revealLabel,
+      hint: itemReveal.canRevealNative ? revealLabel : itemReveal.hint,
+      disabled: !itemReveal.canRevealNative,
+      icon: <OsRevealIcon os={itemReveal.capability.os} size={15} />,
+      onSelect: () => { void fileReveal.reveal(file.path, revealOverride) },
+    },
+  ]
+
+  const secondary: FileContextMenuItem[] = []
+  if (opts.canToggleSource) {
+    secondary.push({
+      id: 'toggle-source',
+      label: t(opts.viewMode === 'source' ? 'wb.preview.showPreview' : 'wb.preview.showSource'),
+      icon: opts.viewMode === 'source' ? <Eye size={14} strokeWidth={1.75} /> : <Code2 size={14} strokeWidth={1.75} />,
+      onSelect: opts.onToggleSource,
+    })
+  }
+  if (opts.canCopyContent) {
+    secondary.push({
+      id: 'copy-content',
+      label: t('wb.preview.copyContent'),
+      icon: <FileText size={14} strokeWidth={1.75} />,
+      onSelect: opts.onCopyContent,
+    })
+  }
+  if (opts.tabActions?.onOpenInNewTab) {
+    secondary.push({
+      id: 'open-newtab',
+      label: t('wb.ws.tabMenu.openInNewTab'),
+      icon: <ExternalLink size={14} strokeWidth={1.75} />,
+      onSelect: opts.tabActions.onOpenInNewTab,
+    })
+  }
+  if (secondary.length > 0) secondary[0]!.separatorBefore = true
+
+  return [...primary, ...secondary]
 }
 
 export interface DirCacheEntry {
@@ -504,6 +793,13 @@ function useFilePreviewController(store: InspectorStore, file: OpenFile | undefi
     }
   }, [effectiveKind, file?.path, resolvePreviewTarget])
 
+  const handleCopyContent = useCallback(() => {
+    if (!file?.text) return
+    void copyText(file.text).then((ok) => {
+      if (ok) toast(t('wb.preview.copiedContent'))
+    })
+  }, [file?.text, toast, t])
+
   return {
     fileKey,
     effectiveKind,
@@ -514,6 +810,7 @@ function useFilePreviewController(store: InspectorStore, file: OpenFile | undefi
     viewMode,
     toggleViewMode,
     handleDownload,
+    handleCopyContent,
     hasRenderablePayload,
     localImageTarget,
     localImageScopeKey,
@@ -538,27 +835,80 @@ export function OrcaFilePreviewPane({
 }) {
   const t = useT()
   const ctrl = useFilePreviewController(store, file)
-  const effectiveDeviceId = file.deviceId ?? sessionDeviceId
+  const attachmentOnly = Boolean(file.attachmentId && !file.deviceId)
+  const effectiveDeviceId = attachmentOnly ? undefined : (file.deviceId ?? sessionDeviceId)
   const fileReveal = useFileReveal({
     deviceId: effectiveDeviceId,
     sessionId,
-    attachmentOnly: Boolean(file.attachmentId && !effectiveDeviceId),
+    attachmentOnly,
   })
   const [pillMenu, setPillMenu] = useState<FileContextMenuState | null>(null)
+  const [findTriggerTick, setFindTriggerTick] = useState(0)
+  const [textFindOpen, setTextFindOpen] = useState(false)
+  const [textFindTick, setTextFindTick] = useState(0)
+  const [textFindLine, setTextFindLine] = useState<number | undefined>(undefined)
+  const moreBtnRef = useRef<HTMLButtonElement>(null)
+
+  const modalSearchMode = useMemo(
+    () => resolvePreviewSearchMode({
+      kind: ctrl.effectiveKind,
+      viewMode: ctrl.viewMode,
+      canToggleSource: ctrl.canToggleSource,
+      hasText: Boolean(file.text),
+      hasPdfContent: Boolean(file.pdfBytes || file.pdfRange),
+      tooLarge: file.tooLarge,
+      binaryText: Boolean(file.text && isBinaryText(file.text)),
+    }),
+    [ctrl.effectiveKind, ctrl.viewMode, ctrl.canToggleSource, file.text, file.pdfBytes, file.pdfRange, file.tooLarge],
+  )
+
+  useEffect(() => {
+    setPillMenu(null)
+    setTextFindOpen(false)
+    setTextFindLine(undefined)
+  }, [ctrl.fileKey])
+
+  // Close inline text find bar if user switches a dual-mode file back from source to rich preview.
+  useEffect(() => {
+    if (textFindOpen && ctrl.viewMode !== 'source' && hasSourceToggle(ctrl.effectiveKind)) {
+      setTextFindOpen(false)
+      setTextFindLine(undefined)
+    }
+  }, [textFindOpen, ctrl.viewMode, ctrl.effectiveKind])
+
   const handleRevealCurrent = useCallback(() => {
     void fileReveal.reveal(file.path)
   }, [fileReveal, file.path])
 
+  const handleModalSearch = useCallback(() => {
+    if (modalSearchMode === 'pdf' || modalSearchMode === 'csv') {
+      setFindTriggerTick((n) => n + 1)
+      return
+    }
+    if (modalSearchMode === 'text-via-source') {
+      ctrl.toggleViewMode()
+      setTextFindOpen(true)
+      setTextFindTick((n) => n + 1)
+      return
+    }
+    if (modalSearchMode === 'text') {
+      setTextFindOpen(true)
+      setTextFindTick((n) => n + 1)
+    }
+  }, [modalSearchMode, ctrl])
+
+  const moreMenuOpen = pillMenu?.menuId === 'modal-preview-more'
+
   const openPillMenu = useCallback((item: OpenFile, x: number, y: number) => {
     const itemKey = openFileKey(item)
-    const itemDevId = item.deviceId ?? sessionDeviceId
-    const attachmentOnly = Boolean(item.attachmentId && !itemDevId)
-    const itemReveal = fileReveal.capabilityFor({ deviceId: itemDevId, attachmentOnly })
+    const itemAttachmentOnly = Boolean(item.attachmentId && !item.deviceId)
+    const itemDevId = itemAttachmentOnly ? undefined : (item.deviceId ?? sessionDeviceId)
+    const itemReveal = fileReveal.capabilityFor({ deviceId: itemDevId, attachmentOnly: itemAttachmentOnly })
     setPillMenu({
       x,
       y,
       items: [
-        ...(!attachmentOnly
+        ...(!itemAttachmentOnly
           ? [
               {
                 id: 'copy-path',
@@ -572,7 +922,7 @@ export function OrcaFilePreviewPane({
                 hint: itemReveal.hint,
                 disabled: !itemReveal.canRevealNative,
                 icon: <FolderOpen size={13} />,
-                onSelect: () => { void fileReveal.reveal(item.path, { deviceId: itemDevId, attachmentOnly }) },
+                onSelect: () => { void fileReveal.reveal(item.path, { deviceId: itemDevId, attachmentOnly: itemAttachmentOnly }) },
               },
             ]
           : []),
@@ -580,7 +930,7 @@ export function OrcaFilePreviewPane({
           id: 'close-tab',
           label: t('wb.ws.tabMenu.close'),
           icon: <X size={13} />,
-          separatorBefore: !attachmentOnly,
+          separatorBefore: !itemAttachmentOnly,
           onSelect: () => store.closeFile(itemKey),
         },
         {
@@ -600,152 +950,169 @@ export function OrcaFilePreviewPane({
     })
   }, [fileReveal, sessionDeviceId, store, t])
 
+  const toggleMoreMenu = useCallback(() => {
+    if (pillMenu?.menuId === 'modal-preview-more') {
+      setPillMenu(null)
+      return
+    }
+    const anchor = moreBtnRef.current
+    if (!anchor) return
+    const rect = anchor.getBoundingClientRect()
+    const items = buildPreviewOverflowMenuItems({
+      file,
+      fileReveal,
+      effectiveDeviceId,
+      canToggleSource: ctrl.canToggleSource,
+      viewMode: ctrl.viewMode,
+      onToggleSource: ctrl.toggleViewMode,
+      canCopyContent: Boolean(!ctrl.isBinary && file.text && !isBinaryText(file.text)),
+      onCopyContent: ctrl.handleCopyContent,
+      downloadBusy: ctrl.downloadState.busy,
+      onDownload: () => { void ctrl.handleDownload() },
+      canSearch: modalSearchMode !== 'none',
+      onSearch: handleModalSearch,
+      t,
+    })
+    setPillMenu({
+      x: rect.right,
+      y: rect.bottom + 6,
+      align: 'right',
+      anchorEl: anchor,
+      variant: 'popover',
+      menuId: 'modal-preview-more',
+      items,
+    })
+  }, [pillMenu, file, fileReveal, effectiveDeviceId, ctrl, modalSearchMode, handleModalSearch, t])
+
   return (
     <div className="cx-file-view orca-fe-preview" data-path={file.path} data-device={file.deviceId || undefined} data-source={file.source}>
-      <div className="orca-fe-preview-bar">
-        {!hideBack && (
-          <button
-            type="button"
-            className="orca-fe-back-btn"
-            onClick={() => store.setActiveFile(null)}
-            aria-label={t('wb.fe.backToTree')}
-            title={t('wb.fe.backToTree')}
-          >
-            <ChevronLeft size={14} aria-hidden />
-            <span>{t('wb.act.explorer')}</span>
-          </button>
-        )}
-
-        <div className="orca-fe-open-pills" role="tablist" aria-label={t('insp.files.list')}>
-          {store.files.map((item) => {
-            const itemKey = openFileKey(item)
-            const active = itemKey === ctrl.fileKey
-            const name = item.title?.trim() || baseName(item.path)
-            const tip = item.deviceName ? `${item.deviceName} · ${item.path}` : item.path
-            return (
-              <span
-                key={itemKey}
-                className={cx('orca-fe-pill', active && 'is-active')}
-                onContextMenu={(ev) => {
-                  ev.preventDefault()
-                  ev.stopPropagation()
-                  openPillMenu(item, ev.clientX, ev.clientY)
-                }}
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  title={tip}
-                  className="orca-fe-pill-main"
-                  onClick={() => store.setActiveFile(itemKey)}
-                >
-                  <FileTypeIcon name={baseName(item.path)} size={12} />
-                  <span>{name}</span>
-                </button>
-                <button
-                  type="button"
-                  className="orca-fe-pill-x"
-                  aria-label={t('insp.files.close', { name })}
-                  onClick={() => store.closeFile(itemKey)}
-                >
-                  <X size={11} aria-hidden />
-                </button>
-              </span>
-            )
-          })}
-        </div>
-
-        <div className="orca-fe-preview-tools">
-          {ctrl.canToggleSource && (
+      {store.files.length > 1 && (
+        <div className="orca-fe-preview-bar">
+          {!hideBack && (
             <button
               type="button"
-              className={cx('orca-icon-btn', ctrl.viewMode === 'source' && 'is-active')}
-              aria-label={t(ctrl.viewMode === 'source' ? 'wb.preview.showPreview' : 'wb.preview.showSource')}
-              title={t(ctrl.viewMode === 'source' ? 'wb.preview.showPreview' : 'wb.preview.showSource')}
-              aria-pressed={ctrl.viewMode === 'source'}
-              onClick={ctrl.toggleViewMode}
+              className="orca-fe-back-btn"
+              onClick={() => store.setActiveFile(null)}
+              aria-label={t('wb.fe.backToTree')}
+              title={t('wb.fe.backToTree')}
             >
-              {ctrl.viewMode === 'source' ? <Eye size={13} aria-hidden /> : <Code2 size={13} aria-hidden />}
+              <ChevronLeft size={14} aria-hidden />
+              <span>{t('wb.act.explorer')}</span>
             </button>
           )}
+
+          <div className="orca-fe-open-pills" role="tablist" aria-label={t('insp.files.list')}>
+            {store.files.map((item) => {
+              const itemKey = openFileKey(item)
+              const active = itemKey === ctrl.fileKey
+              const name = item.title?.trim() || baseName(item.path)
+              const tip = item.deviceName ? `${item.deviceName} · ${item.path}` : item.path
+              return (
+                <span
+                  key={itemKey}
+                  className={cx('orca-fe-pill', active && 'is-active')}
+                  onContextMenu={(ev) => {
+                    ev.preventDefault()
+                    ev.stopPropagation()
+                    openPillMenu(item, ev.clientX, ev.clientY)
+                  }}
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    title={tip}
+                    className="orca-fe-pill-main"
+                    onClick={() => store.setActiveFile(itemKey)}
+                  >
+                    <FileTypeIcon name={baseName(item.path)} size={12} />
+                    <span>{name}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="orca-fe-pill-x"
+                    aria-label={t('insp.files.close', { name })}
+                    onClick={() => store.closeFile(itemKey)}
+                  >
+                    <X size={11} aria-hidden />
+                  </button>
+                </span>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
+      <div className="aa-files-bar is-file-preview">
+        <div className="aa-files-bar-left">
+          {!hideBack && store.files.length <= 1 && (
+            <button
+              type="button"
+              className="orca-icon-btn"
+              onClick={() => store.setActiveFile(null)}
+              aria-label={t('wb.fe.backToTree')}
+              title={t('wb.fe.backToTree')}
+            >
+              <ChevronLeft size={14} aria-hidden />
+            </button>
+          )}
+          <FilePreviewBreadcrumbs file={file} sizeText={ctrl.sizeText} compact />
+        </div>
+        <div className="aa-files-bar-right">
+          <button
+            ref={moreBtnRef}
+            type="button"
+            className={cx('orca-icon-btn aa-files-more-btn', moreMenuOpen && 'is-open')}
+            data-testid="files-preview-more-btn"
+            aria-haspopup="menu"
+            aria-expanded={moreMenuOpen}
+            aria-label={t('wb.preview.moreActions')}
+            title={t('wb.preview.moreActions')}
+            onClick={toggleMoreMenu}
+          >
+            <MoreVertical size={15} strokeWidth={1.75} aria-hidden />
+          </button>
           <button
             type="button"
             className="orca-icon-btn"
-            aria-label={t('wb.fe.refresh')}
-            title={t('wb.fe.refresh')}
+            data-testid="files-preview-refresh-btn"
+            aria-label={t('wb.fe.refreshFile')}
+            title={t('wb.fe.refreshFile')}
             disabled={file.loading}
             onClick={() => store.reloadFile(ctrl.fileKey)}
           >
-            <RefreshCw size={12} className={cx(file.loading && 'cx-spin')} aria-hidden />
-          </button>
-          {!ctrl.isBinary && file.text && <FileCopyButton text={file.text} />}
-          <button
-            type="button"
-            className="orca-icon-btn"
-            data-testid="files-preview-reveal-btn"
-            aria-label={fileReveal.label}
-            title={fileReveal.hint}
-            onClick={handleRevealCurrent}
-          >
-            <FolderOpen size={13} aria-hidden />
-          </button>
-          <button
-            type="button"
-            className="orca-icon-btn"
-            aria-label={t('wb.preview.download')}
-            title={t('wb.preview.download')}
-            disabled={ctrl.downloadState.busy}
-            onClick={() => { void ctrl.handleDownload() }}
-          >
-            {ctrl.downloadState.busy ? <Loader2 size={13} className="cx-spin" aria-hidden /> : <Download size={13} aria-hidden />}
-          </button>
-          <button
-            type="button"
-            className="orca-icon-btn"
-            data-testid="files-preview-more-btn"
-            aria-label={t('wb.ws.tabMenu.moreActions')}
-            title={t('wb.ws.tabMenu.moreActions')}
-            onClick={(ev) => {
-              const rect = ev.currentTarget.getBoundingClientRect()
-              openPillMenu(file, rect.right - 200, rect.bottom + 4)
-            }}
-          >
-            <MoreHorizontal size={13} aria-hidden />
+            <RefreshCw size={14} strokeWidth={1.75} className={cx(file.loading && 'cx-spin')} aria-hidden />
           </button>
         </div>
       </div>
 
-      <div className="orca-fe-preview-meta">
-        <div className="orca-fe-preview-path-row">
-          {file.deviceName && (
-            <span className="orca-fe-size-pill" title={file.deviceId}>{file.deviceName}</span>
+      {(file.description || (ctrl.downloadState.error && !ctrl.isBinary && !file.tooLarge) || (file.error && !ctrl.hasRenderablePayload)) && (
+        <div className="aa-fe-preview-notices">
+          {file.description && (
+            <p className="orca-fe-preview-desc">{file.description}</p>
           )}
-          {file.attachmentId && (
-            <span className="orca-fe-size-pill" title={file.attachmentId}>{t('wb.preview.hubHosted')}</span>
+          {ctrl.downloadState.error && !ctrl.isBinary && !file.tooLarge && (
+            <p className="orca-fe-preview-err" role="alert" data-testid="file-download-error">
+              {ctrl.downloadState.error}
+            </p>
           )}
-          <span className="orca-fe-preview-path" title={file.path}>
-            {file.path}
-            {file.line !== undefined ? `:${file.line}` : ''}
-          </span>
-          {ctrl.sizeText && <span className="orca-fe-size-pill">{ctrl.sizeText}</span>}
+          {file.error && !ctrl.hasRenderablePayload && (
+            <p className="orca-fe-preview-err" role="alert">
+              {fileReadErrorText(t, file.error, file.errorDetails, file.errorMessage)}
+            </p>
+          )}
         </div>
-        {file.description && (
-          <p className="orca-fe-preview-desc">{file.description}</p>
-        )}
-        {ctrl.downloadState.error && !ctrl.isBinary && !file.tooLarge && (
-          <p className="orca-fe-preview-err" role="alert" data-testid="file-download-error">
-            {ctrl.downloadState.error}
-          </p>
-        )}
-        {file.error && !ctrl.hasRenderablePayload && (
-          <p className="orca-fe-preview-err" role="alert">
-            {fileReadErrorText(t, file.error, file.errorDetails, file.errorMessage)}
-          </p>
-        )}
-      </div>
+      )}
 
       <div className="orca-fe-preview-body">
+        {textFindOpen && !ctrl.isBinary && file.text && (
+          <PreviewTextFindBar
+            text={file.text}
+            focusTick={textFindTick}
+            onActiveLine={setTextFindLine}
+            onClose={() => { setTextFindOpen(false); setTextFindLine(undefined) }}
+          />
+        )}
         {file.loading && !ctrl.hasRenderablePayload
           ? <div className="orca-pane-empty"><Loader2 size={15} className="cx-spin" aria-hidden /><span>{t('insp.files.loading')}</span></div>
           : (
@@ -761,7 +1128,7 @@ export function OrcaFilePreviewPane({
               pdfRange={file.pdfRange}
               tooLarge={file.tooLarge}
               truncated={file.truncated}
-              line={file.line}
+              line={textFindLine ?? file.line}
               viewMode={ctrl.viewMode}
               downloadState={ctrl.downloadState}
               onDownload={() => { void ctrl.handleDownload() }}
@@ -782,6 +1149,7 @@ export function OrcaFilePreviewPane({
               resolveHtmlLocalImage={ctrl.resolveHtmlLocalImage}
               resolveHtmlLocalText={ctrl.resolveHtmlLocalText}
               onShowSource={ctrl.canToggleSource ? () => { if (ctrl.viewMode !== 'source') ctrl.toggleViewMode() } : undefined}
+              findTriggerTick={findTriggerTick}
             />
           )}
       </div>
@@ -809,6 +1177,7 @@ export interface FilesTabProps {
   onToggleTree?: (open?: boolean) => void
   onOpenFile?: (req: FileOpenRequest, opts?: { newTab?: boolean }) => void
   onOpenPresented?: (keyOrPath: string, opts?: { newTab?: boolean }) => void
+  tabActions?: PreviewMoreMenuTabActions
   onOpenTabActions?: (anchorRect: DOMRect) => void
 }
 
@@ -830,7 +1199,7 @@ export function FilesTab({
   onToggleTree,
   onOpenFile,
   onOpenPresented,
-  onOpenTabActions,
+  tabActions,
 }: FilesTabProps) {
   const t = useT()
   const initialExplorer = useMemo(() => readSessionInspectorUi(store.cacheKey).explorer, [store.cacheKey])
@@ -846,7 +1215,12 @@ export function FilesTab({
   const [deliveredOpen, setDeliveredOpen] = useState(() => initialExplorer?.deliveredOpen ?? true)
   const [collapseAllTick, setCollapseAllTick] = useState(0)
   const [isWidePane, setIsWidePane] = useState(false)
+  const [breadcrumbBudget, setBreadcrumbBudget] = useState<1 | 2 | 3>(3)
   const [ctxMenu, setCtxMenu] = useState<FileContextMenuState | null>(null)
+  const [previewFindTick, setPreviewFindTick] = useState(0)
+  const [textFindOpen, setTextFindOpen] = useState(false)
+  const [textFindTick, setTextFindTick] = useState(0)
+  const [textFindLine, setTextFindLine] = useState<number | undefined>(undefined)
   const fileReveal = useFileReveal({ deviceId, sessionId, baseDir: rootPath })
   const fileRevealRef = useRef(fileReveal)
   fileRevealRef.current = fileReveal
@@ -854,6 +1228,8 @@ export function FilesTab({
   const shellRef = useRef<HTMLDivElement>(null)
   const hubInputRef = useRef<HTMLInputElement>(null)
   const rootInputRef = useRef<HTMLInputElement>(null)
+  const treeFilterInputRef = useRef<HTMLInputElement>(null)
+  const previewMoreBtnRef = useRef<HTMLButtonElement>(null)
   const sessionGenRef = useRef(0)
   const rootSeqRef = useRef(0)
   const dirSeqRef = useRef(new Map<string, number>())
@@ -882,7 +1258,10 @@ export function FilesTab({
     if (!el || typeof ResizeObserver === 'undefined') return
     const update = () => {
       const w = el.getBoundingClientRect().width
-      if (w > 0) setIsWidePane(w >= WIDE_SPLIT_THRESHOLD_PX)
+      if (w > 0) {
+        setIsWidePane(w >= WIDE_SPLIT_THRESHOLD_PX)
+        setBreadcrumbBudget(w < 300 ? 1 : w < 420 ? 2 : 3)
+      }
     }
     update()
     const obs = new ResizeObserver(update)
@@ -904,7 +1283,7 @@ export function FilesTab({
   useEffect(() => {
     if (!visible || !treeOpen || isWidePane) return
     const onKey = (ev: KeyboardEvent) => {
-      if (ev.key !== 'Escape') return
+      if (ev.key !== 'Escape' || ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return
       if (editingRoot) return
       ev.preventDefault()
       onToggleTree?.(false)
@@ -1530,9 +1909,101 @@ export function FilesTab({
   const rootCache = dirCache[rootPath]
   const rootLabel = rootPath === '.' ? t('wb.fe.workspace') : rootPath === '/' ? '/' : baseName(rootPath)
   const canGoUp = rootPath !== '' && rootPath !== '/' && rootPath !== '.'
-  const fileDisplayPath = activeFile ? relativeDisplayPath(activeFile.path, rootPath) : ''
   const showSplitTree = treeOpen && isWidePane
   const showOverlayTree = treeOpen && !isWidePane
+
+  const activeFileForeignDevice = Boolean(activeFile?.deviceId && activeFile.deviceId !== deviceId)
+
+  const previewSearchMode = useMemo(
+    () => (activeFile
+      ? resolvePreviewSearchMode({
+          kind: ctrl.effectiveKind,
+          viewMode: ctrl.viewMode,
+          canToggleSource: ctrl.canToggleSource,
+          hasText: Boolean(activeFile.text),
+          hasPdfContent: Boolean(activeFile.pdfBytes || activeFile.pdfRange),
+          tooLarge: activeFile.tooLarge,
+          binaryText: Boolean(activeFile.text && isBinaryText(activeFile.text)),
+        })
+      : 'none'),
+    [activeFile, ctrl.effectiveKind, ctrl.viewMode, ctrl.canToggleSource],
+  )
+
+  useEffect(() => {
+    setTextFindOpen(false)
+    setTextFindLine(undefined)
+  }, [ctrl.fileKey, entry.view])
+
+  // Auto-close portaled context/overflow menu when switching files, tabs, views, sessions, or hiding the pane.
+  useEffect(() => {
+    setCtxMenu(null)
+  }, [visible, entry.view, ctrl.fileKey, sessionId, treeOpen])
+
+  // Close inline text find bar if user switches a dual-mode file back from source to rich preview.
+  useEffect(() => {
+    if (textFindOpen && ctrl.viewMode !== 'source' && hasSourceToggle(ctrl.effectiveKind)) {
+      setTextFindOpen(false)
+      setTextFindLine(undefined)
+    }
+  }, [textFindOpen, ctrl.viewMode, ctrl.effectiveKind])
+
+  const handlePreviewSearch = useCallback(() => {
+    if (!activeFile) return
+    if (previewSearchMode === 'pdf' || previewSearchMode === 'csv') {
+      setPreviewFindTick((n) => n + 1)
+      return
+    }
+    if (previewSearchMode === 'text-via-source') {
+      ctrl.toggleViewMode()
+      setTextFindOpen(true)
+      setTextFindTick((n) => n + 1)
+      return
+    }
+    if (previewSearchMode === 'text') {
+      setTextFindOpen(true)
+      setTextFindTick((n) => n + 1)
+    }
+  }, [activeFile, previewSearchMode, ctrl])
+
+  const previewMoreMenuOpen = ctxMenu?.menuId === 'files-preview-more'
+
+  const togglePreviewMoreMenu = useCallback(() => {
+    if (!activeFile) return
+    if (ctxMenu?.menuId === 'files-preview-more') {
+      setCtxMenu(null)
+      return
+    }
+    const anchor = previewMoreBtnRef.current
+    if (!anchor) return
+    const rect = anchor.getBoundingClientRect()
+    const attachmentOnly = Boolean(activeFile.attachmentId && !activeFile.deviceId)
+    const items = buildPreviewOverflowMenuItems({
+      file: activeFile,
+      fileReveal: fileRevealRef.current,
+      effectiveDeviceId: attachmentOnly ? undefined : (activeFile.deviceId ?? deviceId),
+      isForeignDevice: activeFileForeignDevice,
+      canToggleSource: ctrl.canToggleSource,
+      viewMode: ctrl.viewMode,
+      onToggleSource: ctrl.toggleViewMode,
+      canCopyContent: Boolean(!ctrl.isBinary && activeFile.text && !isBinaryText(activeFile.text)),
+      onCopyContent: ctrl.handleCopyContent,
+      downloadBusy: ctrl.downloadState.busy,
+      onDownload: () => { void ctrl.handleDownload() },
+      canSearch: previewSearchMode !== 'none',
+      onSearch: handlePreviewSearch,
+      tabActions,
+      t,
+    })
+    setCtxMenu({
+      x: rect.right,
+      y: rect.bottom + 6,
+      align: 'right',
+      anchorEl: anchor,
+      variant: 'popover',
+      menuId: 'files-preview-more',
+      items,
+    })
+  }, [activeFile, activeFileForeignDevice, ctxMenu?.menuId, deviceId, ctrl, previewSearchMode, handlePreviewSearch, tabActions, t])
 
   const renderTreePanel = (mode: 'split' | 'drawer') => (
     <div
@@ -1672,6 +2143,7 @@ export function FilesTab({
         >
           <ListFilter size={12} className="orca-fe-filter-ic" aria-hidden />
           <input
+            ref={treeFilterInputRef}
             type="text"
             className="orca-fe-filter-input"
             aria-label={t('wb.fe.filterLabel')}
@@ -1770,46 +2242,47 @@ export function FilesTab({
       data-testid={entry.view === 'hub' ? 'inspector-explorer' : undefined}
       data-files-view={entry.view}
     >
-      {/* Single 36px Unified Navigation & Context Bar */}
-      <div className="aa-files-bar">
+      {/* Single Minimalist Context Bar (Breadcrumbs + 3-Icon Action Cluster on File Preview) */}
+      <div className={cx('aa-files-bar', entry.view === 'file' && activeFile && 'is-file-preview')}>
         <div className="aa-files-bar-left">
-          <button
-            type="button"
-            className="orca-icon-btn"
-            disabled={!canGoBack}
-            aria-label={t('wb.fe.historyBack')}
-            title={t('wb.fe.historyBack')}
-            data-testid="files-nav-back"
-            onClick={() => onStepHistory?.(-1)}
-          >
-            <ArrowLeft size={14} aria-hidden />
-          </button>
-          <button
-            type="button"
-            className="orca-icon-btn"
-            disabled={!canGoForward}
-            aria-label={t('wb.fe.historyForward')}
-            title={t('wb.fe.historyForward')}
-            data-testid="files-nav-forward"
-            onClick={() => onStepHistory?.(1)}
-          >
-            <ArrowRight size={14} aria-hidden />
-          </button>
+          {entry.view !== 'file' && (
+            <>
+              <button
+                type="button"
+                className="orca-icon-btn"
+                disabled={!canGoBack}
+                aria-label={t('wb.fe.historyBack')}
+                title={t('wb.fe.historyBack')}
+                data-testid="files-nav-back"
+                onClick={() => onStepHistory?.(-1)}
+              >
+                <ArrowLeft size={14} aria-hidden />
+              </button>
+              <button
+                type="button"
+                className="orca-icon-btn"
+                disabled={!canGoForward}
+                aria-label={t('wb.fe.historyForward')}
+                title={t('wb.fe.historyForward')}
+                data-testid="files-nav-forward"
+                onClick={() => onStepHistory?.(1)}
+              >
+                <ArrowRight size={14} aria-hidden />
+              </button>
+            </>
+          )}
 
           {entry.view === 'file' && activeFile && (
-            <div className="aa-files-bar-context" title={activeFile.path}>
-              {activeFile.deviceName && (
-                <span className="orca-fe-size-pill" title={activeFile.deviceId}>{activeFile.deviceName}</span>
-              )}
-              {activeFile.attachmentId && (
-                <span className="orca-fe-size-pill" title={activeFile.attachmentId}>{t('wb.preview.hubHosted')}</span>
-              )}
-              <span className="aa-files-bar-path">
-                {fileDisplayPath}
-                {activeFile.line !== undefined ? `:${activeFile.line}` : ''}
-              </span>
-              {ctrl.sizeText && <span className="orca-fe-size-pill">{ctrl.sizeText}</span>}
-            </div>
+            <FilePreviewBreadcrumbs
+              file={activeFile}
+              rootPath={activeFileForeignDevice ? undefined : rootPath}
+              sizeText={ctrl.sizeText}
+              maxAncestors={breadcrumbBudget}
+              onSelectDir={activeFileForeignDevice ? undefined : (dirPath) => {
+                jumpToRoot(dirPath)
+                onToggleTree?.(true)
+              }}
+            />
           )}
 
           {entry.view === 'changes' && (
@@ -1830,66 +2303,30 @@ export function FilesTab({
         <div className="aa-files-bar-right">
           {entry.view === 'file' && activeFile && (
             <>
-              {ctrl.canToggleSource && (
-                <button
-                  type="button"
-                  className={cx('orca-icon-btn', ctrl.viewMode === 'source' && 'is-active')}
-                  aria-label={t(ctrl.viewMode === 'source' ? 'wb.preview.showPreview' : 'wb.preview.showSource')}
-                  title={t(ctrl.viewMode === 'source' ? 'wb.preview.showPreview' : 'wb.preview.showSource')}
-                  aria-pressed={ctrl.viewMode === 'source'}
-                  onClick={ctrl.toggleViewMode}
-                >
-                  {ctrl.viewMode === 'source' ? <Eye size={13} aria-hidden /> : <Code2 size={13} aria-hidden />}
-                </button>
-              )}
+              <button
+                ref={previewMoreBtnRef}
+                type="button"
+                className={cx('orca-icon-btn aa-files-more-btn', previewMoreMenuOpen && 'is-open')}
+                data-testid="files-preview-more-btn"
+                aria-haspopup="menu"
+                aria-expanded={previewMoreMenuOpen}
+                aria-label={t('wb.preview.moreActions')}
+                title={t('wb.preview.moreActions')}
+                onClick={togglePreviewMoreMenu}
+              >
+                <MoreVertical size={15} strokeWidth={1.75} aria-hidden />
+              </button>
               <button
                 type="button"
                 className="orca-icon-btn"
-                aria-label={t('wb.fe.refresh')}
-                title={t('wb.fe.refresh')}
+                data-testid="files-preview-refresh-btn"
+                aria-label={t('wb.fe.refreshFile')}
+                title={t('wb.fe.refreshFile')}
                 disabled={activeFile.loading}
                 onClick={() => store.reloadFile(ctrl.fileKey)}
               >
-                <RefreshCw size={12} className={cx(activeFile.loading && 'cx-spin')} aria-hidden />
+                <RefreshCw size={14} strokeWidth={1.75} className={cx(activeFile.loading && 'cx-spin')} aria-hidden />
               </button>
-              {!ctrl.isBinary && activeFile.text && <FileCopyButton text={activeFile.text} />}
-              <button
-                type="button"
-                className="orca-icon-btn"
-                data-testid="files-preview-reveal-btn"
-                aria-label={fileReveal.label}
-                title={fileReveal.hint}
-                onClick={() => {
-                  void fileReveal.reveal(activeFile.path, {
-                    ...(activeFile.deviceId ? { deviceId: activeFile.deviceId } : {}),
-                    attachmentOnly: Boolean(activeFile.attachmentId && !activeFile.deviceId),
-                  })
-                }}
-              >
-                <FolderOpen size={13} aria-hidden />
-              </button>
-              <button
-                type="button"
-                className="orca-icon-btn"
-                aria-label={t('wb.preview.download')}
-                title={t('wb.preview.download')}
-                disabled={ctrl.downloadState.busy}
-                onClick={() => { void ctrl.handleDownload() }}
-              >
-                {ctrl.downloadState.busy ? <Loader2 size={13} className="cx-spin" aria-hidden /> : <Download size={13} aria-hidden />}
-              </button>
-              {onOpenTabActions && (
-                <button
-                  type="button"
-                  className="orca-icon-btn"
-                  data-testid="files-preview-more-btn"
-                  aria-label={t('wb.ws.tabMenu.moreActions')}
-                  title={t('wb.ws.tabMenu.moreActions')}
-                  onClick={(ev) => onOpenTabActions(ev.currentTarget.getBoundingClientRect())}
-                >
-                  <MoreHorizontal size={13} aria-hidden />
-                </button>
-              )}
             </>
           )}
 
@@ -1926,7 +2363,7 @@ export function FilesTab({
             data-testid="files-toggle-tree"
             onClick={() => onToggleTree?.(!treeOpen)}
           >
-            <PanelRight size={14} aria-hidden />
+            <List size={15} strokeWidth={1.75} aria-hidden />
           </button>
         </div>
       </div>
@@ -2296,6 +2733,14 @@ export function FilesTab({
                 )}
 
                 <div className="orca-fe-preview-body">
+                  {textFindOpen && !ctrl.isBinary && activeFile.text && (
+                    <PreviewTextFindBar
+                      text={activeFile.text}
+                      focusTick={textFindTick}
+                      onActiveLine={setTextFindLine}
+                      onClose={() => { setTextFindOpen(false); setTextFindLine(undefined) }}
+                    />
+                  )}
                   {activeFile.loading && !ctrl.hasRenderablePayload ? (
                     <div className="orca-pane-empty">
                       <Loader2 size={15} className="cx-spin" aria-hidden />
@@ -2314,7 +2759,7 @@ export function FilesTab({
                       pdfRange={activeFile.pdfRange}
                       tooLarge={activeFile.tooLarge}
                       truncated={activeFile.truncated}
-                      line={activeFile.line}
+                      line={textFindLine ?? activeFile.line}
                       viewMode={ctrl.viewMode}
                       downloadState={ctrl.downloadState}
                       onDownload={() => { void ctrl.handleDownload() }}
@@ -2340,6 +2785,7 @@ export function FilesTab({
                       resolveHtmlLocalImage={ctrl.resolveHtmlLocalImage}
                       resolveHtmlLocalText={ctrl.resolveHtmlLocalText}
                       onShowSource={ctrl.canToggleSource ? () => { if (ctrl.viewMode !== 'source') ctrl.toggleViewMode() } : undefined}
+                      findTriggerTick={previewFindTick}
                     />
                   )}
                 </div>

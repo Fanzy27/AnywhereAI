@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { ExternalLink, FileDiff, ShieldAlert, Undo2, Cpu, Quote } from 'lucide-react'
 import { Check, ChevronDown, PenLine } from '../ui/icons'
 import type { InboxItem } from '../data/types'
@@ -16,13 +16,14 @@ import { AgentTile, Button, Card, Check_, Dot, Kbd, cx } from '../ui'
  * "blocking" is a status dot + word; only the external-send flag keeps a tinted label. Diff/impact are one consistent grey.
  * `emphasis={false}` renders the primary action as a neutral button — lists use it so only the focused card carries the accent fill.
  */
-export function ProposalCard({ item, compact, focused, onOpen, emphasis = true, selection }: {
+export function ProposalCard({ item, compact, focused, onOpen, emphasis = true, selection, extraAction }: {
   item: InboxItem
   compact?: boolean
   focused?: boolean
   onOpen?: () => void
   emphasis?: boolean
   selection?: { eligible: boolean; checked: boolean; onToggle: () => void }
+  extraAction?: ReactNode
 }) {
   const { approve, reject, snooze, answer, agents } = useStore()
   const t = useT(); const lang = useLang()
@@ -97,13 +98,15 @@ export function ProposalCard({ item, compact, focused, onOpen, emphasis = true, 
               {!isConflict && <Button variant="ghost" size="sm" icon={PenLine} onClick={onOpen}>{t('inbox.editThenApprove')}</Button>}
               <Button variant="ghost" size="sm" onClick={() => snooze(item.id)}>{t('inbox.later')}</Button>
               <Button variant="ghost" size="sm" className="pc-reject" onClick={() => reject(item.id)}>{t('inbox.reject')} {focused && <Kbd>⌫</Kbd>}</Button>
+              {extraAction}
               <button className={cx('pc-toggle', phone && 'is-icon')} onClick={() => setOpen(!open)} aria-expanded={open} aria-label={open ? t('inbox.less') : t('inbox.details')}>
                 {!phone && (open ? t('inbox.less') : t('inbox.details'))} <ChevronDown size={phone ? 18 : 14} strokeWidth={phone ? 2 : undefined} style={{ transform: open ? 'rotate(180deg)' : undefined, transition: 'transform var(--t-micro)' }} aria-hidden />
               </button>
             </div>
           )}
           {isQuestion && (
-            <div className="row gap-2"><Button variant="ghost" size="sm" onClick={() => snooze(item.id)}>{t('inbox.later')}</Button>
+            <div className="pc-actions row gap-2 wrap"><Button variant="ghost" size="sm" onClick={() => snooze(item.id)}>{t('inbox.later')}</Button>
+              {extraAction}
               <button className="pc-toggle" onClick={() => setOpen(!open)} aria-expanded={open}>{open ? t('inbox.less') : t('inbox.details')} <ChevronDown size={14} aria-hidden /></button></div>
           )}
         </div>

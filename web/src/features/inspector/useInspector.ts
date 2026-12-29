@@ -267,7 +267,10 @@ function useWide(): boolean {
 }
 
 function useDrawerCapable(): boolean {
-  return useMediaMatches(`(min-width: ${INSPECTOR_DRAWER_MIN_WIDTH}px) and (max-width: ${INSPECTOR_MIN_WIDTH - 1}px)`)
+  // Gate only on >=720px (not <=1099px): `drawerMode = !wide && drawerCapable` already excludes >=1100px,
+  // and avoiding a second 1100px media query prevents a torn `wide=false && drawerCapable=false` intermediate render
+  // when resizing across 1100px (e.g. entering/exiting native fullscreen from drawer mode).
+  return useMediaMatches(`(min-width: ${INSPECTOR_DRAWER_MIN_WIDTH}px)`)
 }
 
 const normalizeEntry = (entry: SubagentEntry): SubagentEntry => ({
@@ -339,15 +342,29 @@ export function useInspector(options: {
   const drawerCapable = useDrawerCapable()
   const drawerMode = !wide && drawerCapable
   const [drawerOpen, setDrawerOpen] = useState(false)
+  const [drawerExpanded, setDrawerExpanded] = useState(false)
   const drawerModeRef = useRef(drawerMode)
   drawerModeRef.current = drawerMode
   const drawerOpenRef = useRef(drawerOpen)
   drawerOpenRef.current = drawerOpen
+  const promotedFromDrawerRef = useRef(false)
   useEffect(() => {
-    if (wide || !drawerCapable) setDrawerOpen(false)
+    if (wide) {
+      // Keep drawerOpen across a drawer -> native-fullscreen -> exit round-trip so exiting fullscreen returns cleanly to the open drawer.
+      if (!promotedFromDrawerRef.current) {
+        setDrawerOpen(false)
+      }
+      setDrawerExpanded(false)
+    } else if (!drawerCapable) {
+      promotedFromDrawerRef.current = false
+      setDrawerOpen(false)
+      setDrawerExpanded(false)
+    }
   }, [wide, drawerCapable])
   useEffect(() => {
+    promotedFromDrawerRef.current = false
     setDrawerOpen(false)
+    setDrawerExpanded(false)
   }, [panelScope])
   const [panelStateBox, setPanelStateBox] = useState<{ scope: string; state: SessionInspectorState }>(() => ({
     scope: panelScope,
@@ -1285,15 +1302,21 @@ export function useInspector(options: {
     }))
   }, [commitPanelState])
   const closePanel = useCallback(() => {
+    promotedFromDrawerRef.current = false
     if (drawerModeRef.current) {
       setDrawerOpen(false)
+      setDrawerExpanded(false)
       return
     }
     commitPanelState((cur) => ({ ...cur, hidden: true, manual: true, expanded: false }))
   }, [commitPanelState])
   const togglePanel = useCallback(() => {
+    promotedFromDrawerRef.current = false
     if (drawerModeRef.current) {
-      setDrawerOpen((v) => !v)
+      setDrawerOpen((v) => {
+        if (v) setDrawerExpanded(false)
+        return !v
+      })
       return
     }
     commitPanelState((cur) => (
@@ -1303,6 +1326,26 @@ export function useInspector(options: {
     ))
   }, [commitPanelState])
   const setExpanded = useCallback((next: boolean) => {
+    if (drawerModeRef.current) {
+      setDrawerExpanded(next)
+      if (next) {
+        setDrawerOpen(true)
+        // Mirror expanded into wide panelState so native HTML5 fullscreen expanding a <1100px window to >=1100px
+        // seamlessly preserves visible+fullscreen state without bouncing out or unmounting Inspector.
+        promotedFromDrawerRef.current = true
+        commitPanelState((cur) => ({ ...cur, hidden: false, manual: false, expanded: true }))
+      } else {
+        promotedFromDrawerRef.current = false
+        commitPanelState((cur) => (cur.expanded ? { ...cur, expanded: false } : cur))
+      }
+      return
+    }
+    if (!next && promotedFromDrawerRef.current) {
+      promotedFromDrawerRef.current = false
+      // Exiting native fullscreen returns a previously-narrow window back to drawer mode; keep drawer open.
+      setDrawerOpen(true)
+      setDrawerExpanded(false)
+    }
     commitPanelState((cur) => ({
       ...cur,
       expanded: next,
@@ -1310,8 +1353,28 @@ export function useInspector(options: {
     }))
   }, [commitPanelState])
   const toggleExpanded = useCallback(() => {
+    if (drawerModeRef.current) {
+      setDrawerExpanded((cur) => {
+        const next = !cur
+        if (next) {
+          setDrawerOpen(true)
+          promotedFromDrawerRef.current = true
+          commitPanelState((p) => ({ ...p, hidden: false, manual: false, expanded: true }))
+        } else {
+          promotedFromDrawerRef.current = false
+          commitPanelState((p) => (p.expanded ? { ...p, expanded: false } : p))
+        }
+        return next
+      })
+      return
+    }
     commitPanelState((cur) => {
       const nextExpanded = !cur.expanded
+      if (!nextExpanded && promotedFromDrawerRef.current) {
+        promotedFromDrawerRef.current = false
+        setDrawerOpen(true)
+        setDrawerExpanded(false)
+      }
       return {
         ...cur,
         expanded: nextExpanded,
@@ -1523,7 +1586,7 @@ export function useInspector(options: {
   const hidden = drawerMode ? !drawerOpen : panelState.hidden
   const tab = normalizeInspectorTab(panelState.tab, allowedTabs)
   const visible = enabled && (wide ? !panelState.hidden : (drawerMode && drawerOpen))
-  const expanded = visible && panelState.expanded && wide
+  const expanded = visible && panelState.expanded && wide || (visible && drawerMode && drawerExpanded)
 
   // One stable object per data change so `memo(Inspector)` skips renders the parent causes for unrelated reasons.
   return useMemo(() => ({

@@ -103,6 +103,13 @@
         }
       }, 0);
     }, true);
+    // Forward trusted unhandled Escape keypresses to parent so CSS-fallback fullscreen can exit cleanly even while focus is inside the iframe.
+    window.addEventListener('keydown', function (ev) {
+      if (!ev.isTrusted || ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return;
+      if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+      if (ev.key !== 'Escape') return;
+      try { window.parent.postMessage({ type: 'aa-html-sandbox:escape', sid: sid }, '*'); } catch (_) {}
+    });
   }
 
   /**

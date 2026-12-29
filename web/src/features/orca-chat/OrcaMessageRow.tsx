@@ -937,20 +937,22 @@ function ProposalSlot({ id, go, onOpenAcceptance }: { id: string; go: PageProps[
   if (!item) return <div className="chat-line"><Check size={14} aria-hidden />{t('chat.proposal.handled')}</div>
   return (
     <div className="chat-proposal">
-      <ProposalCard item={item} compact onOpen={() => (onOpenAcceptance ? onOpenAcceptance(item.id) : go('inbox', item.id))} />
-      {onOpenAcceptance && (
-        <div className="orca-proposal-inline-bar">
+      <ProposalCard
+        item={item}
+        compact
+        onOpen={() => (onOpenAcceptance ? onOpenAcceptance(item.id) : go('inbox', item.id))}
+        extraAction={onOpenAcceptance ? (
           <button
             type="button"
-            className="orca-inline-pill is-acceptance"
+            className="pc-extra-accept"
             data-testid="transcript-open-acceptance"
             data-acceptance-id={item.id}
             onClick={() => onOpenAcceptance(item.id)}
           >
             <span>{t('wb.tx.acceptInline')}</span>
           </button>
-        </div>
-      )}
+        ) : undefined}
+      />
     </div>
   )
 }

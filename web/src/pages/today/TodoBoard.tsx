@@ -10,6 +10,7 @@ import {
   CheckSquare,
   Columns3,
   FileText,
+  Folder,
   List,
   MoreHorizontal,
   Plus,
@@ -39,6 +40,7 @@ import {
 } from '../../ui'
 import { TodoDetailSheet, TodoLaunchPopover, TodoRow, TodoSessionChip } from '../../features/todo-launch'
 import { buildTodoContextMenu } from '../../features/todo-launch/todoContextMenu'
+import { TODO_LAUNCHABLE, todoStateOf } from '../../lib/todoSessions'
 import { formatCompactTodoDue } from './todayModel'
 import {
   DEFAULT_TODO_BOARD_FILTER,
@@ -346,12 +348,24 @@ export function TodoBoard({
     )
   }
 
-  const renderCard = (todo: TodoItem, _col: TodoBoardColumnId) => {
+  const renderCard = (todo: TodoItem, col: TodoBoardColumnId) => {
     const checked = selectedIds.has(todo.id)
     const lp = longPress.bind(todo)
     const showProj = !hideBoardProject && Boolean(todo.project)
     const dueEl = renderCardDue(todo)
-    const hasMeta = showProj || Boolean(dueEl)
+    const baseState = todoStateOf(todo)
+    const activeSession = todo.activeSessionId
+      ? sessions.find((s) => s.id === todo.activeSessionId && s.state !== 'archived')
+      : undefined
+    const hasBoundSession = Boolean(
+      activeSession ||
+      (!todo.done && todo.sessionIds?.length && (baseState === 'ready' || baseState === 'launching') &&
+        todo.sessionIds.some((id) => sessions.some((s) => s.id === id && s.state !== 'archived'))),
+    )
+    const canLaunchHere = !hasBoundSession && !compact && !todo.done && TODO_LAUNCHABLE.includes(baseState) && baseState !== 'cancelled'
+    const isHighPrio = !todo.done && todo.priority === 'high'
+    const hasFoot = Boolean(dueEl || isHighPrio)
+    const launchInEyebrow = canLaunchHere && !hasFoot
     const card = (
       <article
         key={todo.id}
@@ -368,6 +382,40 @@ export function TodoBoard({
         }}
         {...lp}
       >
+        {/* Zone 1: Quiet monochrome eyebrow (project folder + session chip / soft-square status tag / zero-shift hover start) */}
+        <div className="tb-card-eyebrow">
+          {!hideBoardProject ? (
+            <span className="tb-card-proj" title={todo.project || t('docs.allTodos.project.noProject')}>
+              <Folder size={12} strokeWidth={1.8} aria-hidden />
+              <span className="clamp-1">{todo.project || t('docs.allTodos.project.noProject')}</span>
+            </span>
+          ) : (
+            <span className="tb-card-proj" />
+          )}
+          <span className="tb-card-eyebrow-r">
+            {hasBoundSession ? (
+              <TodoSessionChip
+                todo={todo}
+                onOpenSession={(sid) => go('chat', sid)}
+                hideStart
+                compact={compact}
+              />
+            ) : (
+              <>
+                <span className={cx('tb-col-tag', launchInEyebrow && 'has-hover-swap')}>{t(`todo.board.col.${col}`)}</span>
+                {launchInEyebrow && (
+                  <TodoSessionChip
+                    todo={todo}
+                    onStart={() => setLaunchTodoId(todo.id)}
+                    compact={compact}
+                  />
+                )}
+              </>
+            )}
+          </span>
+        </div>
+
+        {/* Zone 2: Circular check + task title + hover menu */}
         <div className="tb-card-top">
           {batchMode ? (
             <input
@@ -408,23 +456,22 @@ export function TodoBoard({
           </button>
         </div>
 
-        {hasMeta && (
-          <div className="tb-card-meta">
-            {showProj && <span className="tb-meta-proj clamp-1" title={todo.project}>{todo.project}</span>}
-            {showProj && dueEl && <span className="tb-meta-sep" aria-hidden>·</span>}
-            {dueEl}
+        {/* Zone 3: Clean hairline footer (only rendered when there is real due/priority metadata — zero layout shift, zero dead bottom line) */}
+        {hasFoot && (
+          <div className="tb-card-foot">
+            <div className="tb-card-foot-l">{dueEl}</div>
+            <div className="tb-card-foot-r">
+              {isHighPrio && <span className={cx('tb-card-prio', canLaunchHere && 'has-hover-swap')}>{t('todoLaunch.prio.high')}</span>}
+              {canLaunchHere && (
+                <TodoSessionChip
+                  todo={todo}
+                  onStart={() => setLaunchTodoId(todo.id)}
+                  compact={compact}
+                />
+              )}
+            </div>
           </div>
         )}
-
-        <div className="tb-card-foot">
-          <TodoSessionChip
-            todo={todo}
-            onOpenSession={(sid) => go('chat', sid)}
-            onStart={!compact && !todo.done ? () => setLaunchTodoId(todo.id) : undefined}
-            hideStart={compact}
-            compact={compact}
-          />
-        </div>
       </article>
     )
     if (!compact || batchMode) return card

@@ -4,19 +4,31 @@
  * RFC 4180 parser adapted from Orca (stablyai/orca, MIT, Copyright (c) 2026 Lovecast Inc.):
  * `src/renderer/src/components/editor/csv/document/csv-parse.ts` & `csv-delimiter-detection.ts`.
  */
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, Search, X } from 'lucide-react'
 import { useT } from '../../../lib/i18n'
 import { MAX_CSV_DISPLAY_ROWS, detectCsvDelimiter, parseCsvTable } from './csvParse'
 
 export { detectCsvDelimiter, parseCsvTable }
 
-export function CsvViewer({ filePath, text }: { filePath: string; text: string }) {
+export function CsvViewer({ filePath, text, findTriggerTick = 0 }: { filePath: string; text: string; findTriggerTick?: number }) {
   const t = useT()
   const detected = useMemo(() => detectCsvDelimiter(text, filePath), [text, filePath])
   const [delimiter, setDelimiter] = useState<',' | '\t' | ';'>(detected)
   const [filter, setFilter] = useState('')
   const [sort, setSort] = useState<{ col: number; dir: 'asc' | 'desc' } | null>(null)
+  const searchInputRef = useRef<HTMLInputElement>(null)
+  const lastFindTriggerRef = useRef(findTriggerTick)
+
+  useEffect(() => {
+    if (findTriggerTick > lastFindTriggerRef.current) {
+      lastFindTriggerRef.current = findTriggerTick
+      window.requestAnimationFrame(() => {
+        searchInputRef.current?.focus()
+        searchInputRef.current?.select()
+      })
+    }
+  }, [findTriggerTick])
 
   const parsed = useMemo(() => parseCsvTable(text, delimiter), [text, delimiter])
   const header = parsed.rows[0] ?? []
@@ -59,6 +71,7 @@ export function CsvViewer({ filePath, text }: { filePath: string; text: string }
         <div className="orca-csv-search">
           <Search size={12} aria-hidden />
           <input
+            ref={searchInputRef}
             type="text"
             value={filter}
             onChange={(e) => setFilter(e.target.value)}

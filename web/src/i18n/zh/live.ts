@@ -313,7 +313,7 @@ export default {
   "live.err.E_MIGRATION_EXPIRED": "迁移确认会话已过期，请重新点击连接进行检测。",
   "live.err.E_MIGRATION_EXPORT_FAILED": "导出本机数据时失败，当前本机连接与数据未被修改。",
   "live.err.E_MIGRATION_APPLY_FAILED": "向服务器合并数据时失败，当前本机数据保持原样。",
-  "live.err.E_BOT_CIRCUIT_OPEN": "Bot 执行器因能力缺失已熔断，已阻止本次执行以防降级，请点击「一键切回服务端默认执行器」。",
+  "live.err.E_BOT_CIRCUIT_OPEN": "Bot 执行器因能力异常已安全暂停以防降级，可点击「重新连接」或「切回服务端默认」。",
   "live.err.E_EXECUTOR_NOT_ENABLED": "该执行器本批未开放，目前仅开放服务端默认 DSH、Claude Code、Codex 与角色受控的外部 Bot。",
   "live.err.E_EXTERNAL_ROLE_LOCKED": "外部 Bot 首批仅开放自建 Bot、总管、项目管家三类角色；监控与日报类须待多并发无状态隔离与终态工具执行率实测达标后解锁。",
   "live.err.E_EXTERNAL_WAKE_FAILED": "外部 Bot Routine Webhook 唤醒失败，请查看任务状态与重试记录。",

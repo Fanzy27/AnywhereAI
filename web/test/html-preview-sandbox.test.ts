@@ -136,6 +136,7 @@ test('html-sandbox.html & SandboxedHtmlFrame: resilient ping handshake, opaque-o
 
   assert.ok(runnerSrc.includes('aa-html-sandbox:ping'), 'runner must answer ping handshake')
   assert.ok(runnerSrc.includes('aa-html-sandbox:diagnostic'), 'runner must report diagnostics')
+  assert.ok(runnerSrc.includes('aa-html-sandbox:escape'), 'runner must forward unhandled Escape to parent for CSS-fallback fullscreen exit')
   assert.ok(runnerSrc.includes('localStorage') && runnerSrc.includes('sessionStorage'), 'runner must shim opaque-origin Web Storage')
   assert.ok(runnerSrc.includes('securitypolicyviolation'), 'runner must capture CSP violations')
   assert.doesNotMatch(runnerNoComments, /allow-same-origin/, 'runner code must never use allow-same-origin')
@@ -144,6 +145,7 @@ test('html-sandbox.html & SandboxedHtmlFrame: resilient ping handshake, opaque-o
   assert.ok(frameSrc.includes('aa-html-sandbox:ping'), 'SandboxedHtmlFrame must actively ping runner onLoad')
   assert.ok(frameSrc.includes('aa-html-sandbox:ack'), 'SandboxedHtmlFrame must accept immediate ack before synchronous document.write')
   assert.ok(frameSrc.includes('aa-html-sandbox:diagnostic'), 'SandboxedHtmlFrame must forward diagnostics')
+  assert.ok(frameSrc.includes('aa-html-sandbox:escape'), 'SandboxedHtmlFrame must bridge sandboxed Escape to fullscreen controller')
   assert.ok(runnerSrc.includes('installPostRenderBridge'), 'runner must reinstall post-render bridge handling ping after document.open()')
   assert.ok(runnerSrc.includes('aa-html-sandbox:ack'), 'runner must send immediate ack before document.write')
 })
@@ -228,9 +230,13 @@ test('SandboxedHtmlFrame & HtmlViewer: root-anchored runner URL, post-render pin
   )
 
   const htmlViewerSrc = readFileSync(resolve(WEB_ROOT, 'src/features/inspector/viewers/HtmlViewer.tsx'), 'utf8')
-  assert.ok(htmlViewerSrc.includes('isRunnerFallback'), 'HtmlViewer must track runnerFallback separately from active green scripts')
-  assert.ok(htmlViewerSrc.includes("isRunnerFallback ? 'is-warn'"), 'HtmlViewer pill must switch to warning state on fallback (never green + yellow banner)')
+  assert.ok(htmlViewerSrc.includes('isRunnerFallback'), 'HtmlViewer must track runnerFallback state')
+  assert.ok(htmlViewerSrc.includes("data-runner-state={isRunnerFallback ? 'fallback' : 'active'}"), 'HtmlViewer must expose honest runner state attribute')
   assert.ok(htmlViewerSrc.includes('html-runner-retry'), 'HtmlViewer must provide an explicit Retry button on fallback')
+  assert.ok(!htmlViewerSrc.includes('orca-html-bar'), 'HtmlViewer must not render redundant interactive/zoom/duplicate-fullscreen bar')
+  assert.ok(!htmlViewerSrc.includes('html-scripts-toggle'), 'HtmlViewer must not render redundant interactive toggle pill')
+  assert.ok(!htmlViewerSrc.includes('html-zoom-reset'), 'HtmlViewer must not render redundant zoom controls')
+  assert.ok(!htmlViewerSrc.includes('html-fullscreen-btn'), 'HtmlViewer must not render duplicate inner fullscreen button')
 
   // P2-2: Vault HtmlDocView must stay aligned with HtmlViewer (onDiagnostic / isRunnerFallback / retryNonce)
   const htmlDocViewSrc = readFileSync(resolve(WEB_ROOT, 'src/pages/docs/HtmlDocView.tsx'), 'utf8')

@@ -87,6 +87,11 @@
   border-width: 1.5px;
   background: var(--surface-card);
 }
+.tr-row .check[aria-checked="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
 
 .tr-batch-cb {
   width: 16px;

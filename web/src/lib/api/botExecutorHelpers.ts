@@ -495,6 +495,42 @@ function splitCleanCsv(raw: string): string[] {
     .filter(Boolean)
 }
 
+/**
+ * Redact credentials, auth tokens, URL userinfo/query secrets, and OS user home directories
+ * from raw circuit-breaker / resume-fallback diagnostic strings before rendering or copying,
+ * while preserving error codes, localhost ports, receipt/bot IDs, and relative `~/.anywhereai/...` paths.
+ */
+export function sanitizeCircuitBreakerText(raw: string): string {
+  if (!raw) return raw
+  let out = raw
+  // 1. Authorization headers and Bearer/Basic credentials
+  out = out.replace(/\b(Authorization\s*:\s*)(?:Bearer|Basic|Token)\s+[^\s"',;)}\]]+/gi, '$1[REDACTED]')
+  out = out.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}\b/g, '$1 [REDACTED]')
+  // 2. URL embedded credentials (https://user:pass@host)
+  out = out.replace(/(https?:\/\/)([^:@/\s]+):([^@/\s]+)@/gi, '$1[REDACTED]@')
+  // 3. Sensitive URL query parameters (?token=..., &api_key=..., etc.)
+  out = out.replace(
+    /([?&](?:token|access_token|refresh_token|id_token|api[_-]?key|apikey|secret|client_secret|password|passwd|auth|sig|signature)=)[^&\s)'"}\]]+/gi,
+    '$1[REDACTED]',
+  )
+  // 4. Structured secret key-value pairs (requires `:` or `=` delimiter so codes like API_KEY_INVALID stay intact)
+  out = out.replace(
+    /\b((?:[A-Za-z0-9-]+_)?(?:x-api-key|api[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|cookie|set-cookie|password|passwd|secret)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s"',;)}\]]{6,})/gi,
+    '$1[REDACTED]',
+  )
+  // 5. Well-known API key / token / JWT shapes
+  out = out.replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[REDACTED_JWT]')
+  out = out.replace(/\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}\b/g, '[REDACTED_KEY]')
+  out = out.replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[REDACTED_KEY]')
+  out = out.replace(/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, '[REDACTED_TOKEN]')
+  out = out.replace(/\b(?:tok|aa_tok|pat)_[A-Za-z0-9_-]{12,}\b/g, '[REDACTED_TOKEN]')
+  // 6. Local OS user home paths (preserve relative suffix like ~/.anywhereai/... for troubleshooting)
+  out = out.replace(/\/(?:Users|home)\/[^/\s)'"}\]]+(?=\/|$)/g, '~')
+  out = out.replace(/[A-Za-z]:\\Users\\[^\\\s)'"}\]]+(?=\\|$)/g, '~')
+  out = out.replace(/\/private\/var\/folders\/[^/\s)'"}\]]+\/[^/\s)'"}\]]+(?=\/|$)/g, '<tmp>')
+  return out
+}
+
 function uniqueStrings(list: readonly string[]): string[] {
   const seen = new Set<string>()
   const out: string[] = []
@@ -569,9 +605,10 @@ export function parseCircuitBreakerDiagnostics(input: {
   const uMissingMem = uniqueStrings(missingMemoryTools)
   const uExtraTools = uniqueStrings(unauthorizedExtraTools)
   const uMissingSections = uniqueStrings(missingSections)
-  const uMcpErrors = uniqueStrings(mcpServerErrors)
+  const rawMcpErrors = uniqueStrings(mcpServerErrors)
 
-  const combinedErrText = [inner, ...uMcpErrors].join(' ')
+  // Classify cause BEFORE redaction so auth/token codes (401, E_TOKEN_REVOKED, etc.) are detected faithfully.
+  const combinedErrText = [inner, ...rawMcpErrors].join(' ')
   const causeCode = (breaker?.causeCode ?? '').trim()
   const hasTokenRevoked = /E_TOKEN_REVOKED|token was revoked|HTTP 401/i.test(combinedErrText)
   const hasAuthExpired = causeCode === 'E_UNAUTHENTICATED' || /^E_UNAUTHENTICATED:/i.test(inner)
@@ -581,6 +618,12 @@ export function parseCircuitBreakerDiagnostics(input: {
     || causeCode === 'E_RUNTIME_RESTARTED'
     || causeCode === 'E_AGENT_UNAVAILABLE'
     || /^(?:E_RUNTIME_EXITED|E_RUNTIME_RESTARTED|E_AGENT_UNAVAILABLE):/i.test(inner)
+
+  // Sanitize all free-text diagnostic surfaces (and dedupe again after redaction so React keys stay unique).
+  const uMcpErrors = uniqueStrings(rawMcpErrors.map(sanitizeCircuitBreakerText))
+  const sanitizedInner = sanitizeCircuitBreakerText(inner)
+  const sanitizedRawInput = sanitizeCircuitBreakerText(rawInput)
+
   const cause: ParsedCircuitBreakerDiagnostics['cause'] = hasTokenRevoked
     ? 'token_revoked'
     : hasAuthExpired
@@ -602,8 +645,8 @@ export function parseCircuitBreakerDiagnostics(input: {
     || uMissingSections.length > 0
     || uMcpErrors.length > 0
 
-  const plainReason = !hasDriftTokens && inner ? inner : null
-  const rawDetail = hasStructured || inner.length > 140 ? (inner || rawInput || null) : null
+  const plainReason = !hasDriftTokens && sanitizedInner ? sanitizedInner : null
+  const rawDetail = hasStructured || sanitizedInner.length > 140 ? (sanitizedInner || sanitizedRawInput || null) : null
 
   return {
     cause,
@@ -616,4 +659,67 @@ export function parseCircuitBreakerDiagnostics(input: {
     rawDetail,
     hasDetails: hasStructured || Boolean(rawDetail && plainReason === null),
   }
+}
+
+export function formatBreakerTriggeredTime(ts?: number): string | null {
+  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return null
+  try {
+    const dt = new Date(ts)
+    const now = new Date()
+    const sameDay =
+      dt.getFullYear() === now.getFullYear()
+      && dt.getMonth() === now.getMonth()
+      && dt.getDate() === now.getDate()
+    if (sameDay) {
+      return dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+    }
+    const mm = String(dt.getMonth() + 1).padStart(2, '0')
+    const dd = String(dt.getDate()).padStart(2, '0')
+    const time = dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+    return `${mm}-${dd} ${time}`
+  } catch {
+    return null
+  }
+}
+
+export function buildCircuitBreakerDiagnosticsText(input: {
+  bot: Pick<BotRegistryRecordView, 'name' | 'executorKind' | 'executorEngine' | 'hostDeviceId'>
+  breaker: BotCircuitBreakerState | null | undefined
+  diag: ParsedCircuitBreakerDiagnostics
+  headline: string
+}): string {
+  const { bot, breaker, diag, headline } = input
+  const code = breaker?.code ?? 'E_BOT_CIRCUIT_OPEN'
+  const engineLabel = executorEngineDisplayName(bot.executorEngine, bot.executorKind)
+  const triggered = formatBreakerTriggeredTime(breaker?.triggeredAt)
+  const safeHeadline = sanitizeCircuitBreakerText(headline)
+  const safeMcpErrors = diag.mcpServerErrors.map(sanitizeCircuitBreakerText)
+  const safeRawDetail = diag.rawDetail ? sanitizeCircuitBreakerText(diag.rawDetail) : null
+  const lines = [
+    `Bot: ${bot.name}`,
+    `Executor: ${engineLabel}${bot.hostDeviceId ? ` (${bot.hostDeviceId})` : ''}`,
+    `Code: ${code}${breaker?.causeCode ? ` (${breaker.causeCode})` : ''}`,
+    ...(breaker?.receiptId ? [`Receipt: ${breaker.receiptId}`] : []),
+    ...(triggered ? [`Triggered: ${triggered}`] : []),
+    `Summary: ${safeHeadline}`,
+  ]
+  if (safeMcpErrors.length > 0) {
+    lines.push(`MCP Errors: ${safeMcpErrors.join(' | ')}`)
+  }
+  if (diag.missingTools.length > 0) {
+    lines.push(`Missing Tools: ${diag.missingTools.join(', ')}`)
+  }
+  if (diag.missingMemoryTools.length > 0) {
+    lines.push(`Missing Memory Tools: ${diag.missingMemoryTools.join(', ')}`)
+  }
+  if (diag.unauthorizedExtraTools.length > 0) {
+    lines.push(`Unauthorized Extra Tools: ${diag.unauthorizedExtraTools.join(', ')}`)
+  }
+  if (diag.missingSections.length > 0) {
+    lines.push(`Missing Sections: ${diag.missingSections.join(', ')}`)
+  }
+  if (safeRawDetail) {
+    lines.push(`Raw: ${safeRawDetail}`)
+  }
+  return lines.join('\n')
 }

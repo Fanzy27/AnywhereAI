@@ -4,12 +4,14 @@
  * Intentionally omits multi-tab Terminal & embedded Browser on 390px phone screens,
  * giving mobile users clean read-only file browsing, file preview, and change diffs.
  */
-import { useEffect, useState } from 'react'
-import { Files, GitBranch } from 'lucide-react'
+import { useCallback, useEffect, useState } from 'react'
+import { Files, GitBranch, Maximize2, Minimize2 } from 'lucide-react'
 import type { Agent, ProjectView, Session } from '../../data/types'
 import { useLiveMode } from '../../lib/api'
+import { useActivePage } from '../../lib/active'
+import { useTrueFullscreen } from '../../lib/fullscreen'
 import { useT } from '../../lib/i18n'
-import { Overlay, Segmented } from '../../ui'
+import { IconButton, Overlay, Segmented, cx } from '../../ui'
 import { FilesTab } from '../../features/inspector/FilesTab'
 import { ChangesTab } from '../../features/inspector/ChangesTab'
 import { openFileKey, type InspectorStore } from '../../features/inspector/useInspector'
@@ -54,6 +56,7 @@ export function PhoneFilesDrawer({
   onClose: () => void
 }) {
   const t = useT()
+  const activePage = useActivePage()
   const liveOn = useLiveMode()
   const gitActive = useGitWorktreeActive(sessionPrivacy)
   const effectiveDeviceId = deviceId ?? project?.deviceId
@@ -69,9 +72,13 @@ export function PhoneFilesDrawer({
   const [tab, setTab] = useState<PhoneFilesDrawerTab>(initialTab)
   const [entry, setEntry] = useState<FileHistoryEntry>({ view: 'hub' })
   const [treeOpen, setTreeOpen] = useState(false)
+  const [fullscreen, setFullscreen] = useState(false)
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      setFullscreen(false)
+      return
+    }
     setTab(initialTab)
     if (initialTab === 'files' && store.activePath) {
       const f = store.files.find((x) => openFileKey(x) === store.activePath)
@@ -81,6 +88,27 @@ export function PhoneFilesDrawer({
     }
   }, [open, initialTab, store.activePath, store.files])
 
+  const closeDrawer = useCallback(() => {
+    setFullscreen(false)
+    onClose()
+  }, [onClose])
+
+  const canFullscreen = tab === 'files' && entry.view === 'file'
+
+  useEffect(() => {
+    if (!canFullscreen) setFullscreen(false)
+  }, [canFullscreen])
+
+  const drawerFs = useTrueFullscreen({
+    active: fullscreen && open && canFullscreen,
+    onChange: setFullscreen,
+    enabled: activePage,
+    // On a real mobile device (`screen.width < 720`), allow native fullscreen; on a shrunk desktop window (<720px on a >=720px screen),
+    // stay in CSS viewport fullscreen so native fullscreen expansion doesn't cross the 720px breakpoint and unmount PhoneChat.
+    allowNative: typeof window === 'undefined' || window.screen.width < 720,
+    ownDialogSelector: '[role="dialog"]:has([data-testid="phone-files-drawer"])',
+  })
+
   if (!open) return null
 
   const changesCount = store.changes.length
@@ -89,8 +117,20 @@ export function PhoneFilesDrawer({
     <Overlay
       open
       wide
+      draggable={!fullscreen}
       title={t('wb.tabs.files')}
-      onClose={onClose}
+      headerActions={canFullscreen ? (
+        <IconButton
+          icon={fullscreen ? Minimize2 : Maximize2}
+          size={16}
+          label={t(fullscreen ? 'wb.panel.exitFullscreen' : 'wb.panel.fullscreen')}
+          aria-pressed={fullscreen}
+          data-testid="phone-files-fullscreen"
+          onClick={drawerFs.toggle}
+        />
+      ) : undefined}
+      className={cx('orca-preview-overlay', fullscreen && 'is-fullscreen')}
+      onClose={closeDrawer}
     >
       <div className="ph-files-drawer" data-testid="phone-files-drawer">
         <div className="ph-files-drawer-seg">

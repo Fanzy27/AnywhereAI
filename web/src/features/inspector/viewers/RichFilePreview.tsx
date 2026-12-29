@@ -66,6 +66,8 @@ export interface RichFilePreviewProps {
   resolveHtmlLocalImage?: (rawSrc: string) => Promise<string | null>
   resolveHtmlLocalText?: (rawRef: string, baseDir?: string) => Promise<ResolvedLocalTextFile | null>
   onShowSource?: () => void
+  /** Incrementing signal from the preview `⋮` menu "Search" action (opens PDF Find / focuses CSV filter). */
+  findTriggerTick?: number
 }
 
 function CodePreviewWithLine({
@@ -159,6 +161,7 @@ export const RichFilePreview = memo(function RichFilePreview({
   resolveHtmlLocalImage,
   resolveHtmlLocalText,
   onShowSource,
+  findTriggerTick = 0,
 }: RichFilePreviewProps) {
   const t = useT()
   const labels = useMemo(
@@ -204,6 +207,7 @@ export const RichFilePreview = memo(function RichFilePreview({
           onRevealInOs={onRevealInOs}
           revealLabel={revealLabel}
           revealHint={revealHint}
+          findTriggerTick={findTriggerTick}
         />
       </Suspense>
     )
@@ -254,7 +258,7 @@ export const RichFilePreview = memo(function RichFilePreview({
   }
 
   if (effectiveKind === 'csv') {
-    return <CsvViewer filePath={path} text={text} />
+    return <CsvViewer filePath={path} text={text} findTriggerTick={findTriggerTick} />
   }
 
   if (effectiveKind === 'ipynb') {
@@ -277,10 +281,6 @@ export const RichFilePreview = memo(function RichFilePreview({
         resolveLocalImage={resolveHtmlLocalImage}
         resolveLocalText={resolveHtmlLocalText}
         onShowSource={onShowSource}
-        onRevealInOs={onRevealInOs}
-        revealLabel={revealLabel}
-        revealHint={revealHint}
-        revealInFullscreenOnly
       />
     )
   }

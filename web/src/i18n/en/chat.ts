@@ -239,6 +239,7 @@ export default {
   "cx.notice.runtimeExited": "Device runtime process exited unexpectedly — turn settled with no final reply",
   "cx.notice.reconciled": "Turn was interrupted without a final reply — status reconciled with device",
   "cx.notice.deviceOffline": "Device stayed offline with no activity — turn marked as interrupted",
+  "cx.notice.acpResumeFallback": "Could not resume the previous local executor session; started a fresh session automatically (history is preserved)",
   "cx.notice.mediaExecutorFallback": "the current model/executor",
   "cx.notice.mediaFallbackText": "This agent does not advertise direct image input — attached image(s) were passed as local file paths.",
   "cx.notice.mediaUnsupported": "Image “{name}” ({format}) is not supported by {executor}. Supported formats: PNG, JPEG, WebP, GIF, AVIF, HEIC, BMP, TIFF, SVG (auto-converted to PNG/JPEG). Please retry with a standard PNG or JPEG image under 10 MB.",

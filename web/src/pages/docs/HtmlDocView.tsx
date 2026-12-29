@@ -7,6 +7,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type ReactNode } from 'react'
 import { Columns2, Download, Eye, FileCode2, Loader2, Maximize2, Minimize2, RotateCw, ShieldCheck, ShieldOff, X } from 'lucide-react'
 import { AlertTriangle, Check } from '../../ui/icons'
+import { useActivePage } from '../../lib/active'
+import { useTrueFullscreen } from '../../lib/fullscreen'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { Segmented, cx } from '../../ui'
@@ -43,6 +45,7 @@ function escapeHtmlAttr(s: string): string {
 
 export function HtmlDocView({ path, body, onSave, readOnly, live, phone, scrollHeading = null }: HtmlDocViewProps) {
   const t = useT()
+  const activePage = useActivePage()
   const { toast } = useStore()
   const [draft, setDraftState] = useState(body)
   const [previewHtml, setPreviewHtml] = useState(body)
@@ -112,12 +115,13 @@ export function HtmlDocView({ path, body, onSave, readOnly, live, phone, scrollH
 
   useEffect(() => { if (!conflict && status === 'conflict') schedule() }, [conflict, status, schedule])
 
-  useEffect(() => {
-    if (!fullscreen) return
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setFullscreen(false) }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [fullscreen])
+  const docFs = useTrueFullscreen({
+    active: fullscreen,
+    onChange: setFullscreen,
+    enabled: activePage,
+    // Prevent shrunk desktop windows (<720px on a >=720px monitor) from crossing the docs-phone breakpoint and remounting HtmlDocView.
+    allowNative: !phone || typeof window === 'undefined' || window.screen.width < 720,
+  })
 
   // Remote body update (another device, agent, or disk vault edit)
   useLayoutEffect(() => {
@@ -331,7 +335,8 @@ export function HtmlDocView({ path, body, onSave, readOnly, live, phone, scrollH
         <button
           type="button"
           className="docs-html-icbtn"
-          onClick={() => setFullscreen((v) => !v)}
+          onClick={docFs.toggle}
+          aria-pressed={fullscreen}
           title={t(fullscreen ? 'docs.html.exitFullscreen' : 'docs.html.fullscreen')}
           aria-label={t(fullscreen ? 'docs.html.exitFullscreen' : 'docs.html.fullscreen')}
         >

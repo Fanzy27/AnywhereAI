@@ -157,8 +157,9 @@
 .chat-who { display: flex; align-items: baseline; gap: var(--s2); font-size: var(--fs-sm); }
 .chat-who b { font-weight: 500; color: var(--text); }
 .chat-time { font-size: var(--fs-xs); color: var(--text-3); }
-.chat-time-break { display: flex; justify-content: center; align-self: center; width: 100%; margin: 2px 0; user-select: none; -webkit-user-select: none; }
-.chat-time-break time { font-size: 12px; line-height: 1.4; font-variant-numeric: tabular-nums; color: var(--text-3); background: var(--surface-3); border-radius: 999px; padding: 2px 10px; }
+.chat-time-break { display: flex; align-items: center; justify-content: center; gap: 12px; align-self: center; width: 100%; margin: 2px 0; user-select: none; -webkit-user-select: none; }
+.chat-time-break::before, .chat-time-break::after { content: ""; flex: 1; height: 1px; background: var(--line); max-width: 110px; }
+.chat-time-break time { font-size: 11.5px; line-height: 1.4; font-variant-numeric: tabular-nums; color: var(--text-3); background: transparent; border-radius: 0; padding: 0; }
 .chat-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; }
 .chat-msg-agent .chat-text { color: var(--text); }
 
@@ -949,45 +950,92 @@
   padding-right: 4px;
 }
 
-/* Single 1px vertical rail dropping straight under the folder chevron, wrapping BOTH Keeper card and sessions */
+/* Curved L-shaped monochrome tree connectors (zero dangling trunk, zero double-alpha beading) */
 .chat-list[data-sidebar-style="rail"] .chat-proj-children {
+  --chat-tree-line: color-mix(in srgb, var(--line-strong) 82%, var(--bg));
+  position: relative;
   margin-left: 13px;
-  padding-left: 11px;
-  border-left: 1px solid color-mix(in srgb, var(--text) 11%, transparent);
-  gap: 6px;
+  padding-left: 14px;
+  border-left: 0;
+  gap: 5px;
   margin-top: 4px;
-  transition: border-color 160ms var(--ease);
 }
 .chat-list[data-sidebar-style="rail"] .chat-proj-item.is-active-overflow > .chat-proj-children {
-  border-left-color: color-mix(in srgb, var(--info) 45%, transparent);
+  --chat-tree-line: color-mix(in srgb, var(--info) 45%, var(--line-strong));
+}
+.chat-list[data-sidebar-style="rail"] .chat-proj-children > .chat-proj-keeper-wrap,
+.chat-list[data-sidebar-style="rail"] .chat-proj-children > .chat-proj-no-keeper,
+.chat-list[data-sidebar-style="rail"] .chat-proj-children .chat-sessions-all > li {
+  position: relative;
+}
+/* Vertical continuation down into next sibling (omitted on final branch so trunk never dangles) */
+.chat-list[data-sidebar-style="rail"] .chat-proj-children > .chat-proj-keeper-wrap:has(+ .chat-proj-sessions-wrap .chat-sessions-all > li)::after,
+.chat-list[data-sidebar-style="rail"] .chat-proj-children > .chat-proj-no-keeper:has(+ .chat-proj-sessions-wrap .chat-sessions-all > li)::after {
+  content: "";
+  position: absolute;
+  left: -14px;
+  top: 15px;
+  bottom: -24px;
+  width: 1px;
+  background: var(--chat-tree-line);
+  pointer-events: none;
+}
+.chat-list[data-sidebar-style="rail"] .chat-proj-children .chat-sessions-all > li:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  left: -14px;
+  top: 15px;
+  bottom: -3px;
+  width: 1px;
+  background: var(--chat-tree-line);
+  pointer-events: none;
+}
+/* Curved L-elbow connecting vertical rail into each child card/row */
+.chat-list[data-sidebar-style="rail"] .chat-proj-children > .chat-proj-keeper-wrap::before,
+.chat-list[data-sidebar-style="rail"] .chat-proj-children > .chat-proj-no-keeper::before,
+.chat-list[data-sidebar-style="rail"] .chat-proj-children .chat-sessions-all > li::before {
+  content: "";
+  position: absolute;
+  left: -14px;
+  top: -1px;
+  width: 12px;
+  height: 16px;
+  border-left: 1px solid var(--chat-tree-line);
+  border-bottom: 1px solid var(--chat-tree-line);
+  border-bottom-left-radius: 7px;
+  pointer-events: none;
 }
 
-/* Pinned Keeper card inside the vertical rail — soft #f2f2f5 wash + white 28px avatar tile + quiet pin icon */
+/* Pinned Keeper card inside the curved tree branch — crisp monochrome card + subtle hairline */
 .chat-list[data-sidebar-style="rail"] .chat-proj-keeper-card {
-  padding: 8px 9px;
+  padding: 7px 9px;
   gap: 9px;
-  border-radius: 10px;
-  border: 0;
-  background: color-mix(in srgb, var(--text) 4.2%, transparent);
-  box-shadow: none;
+  border-radius: var(--r-control, 8px);
+  border: 1px solid var(--line);
+  background: var(--surface-card);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.025);
 }
 .chat-list[data-sidebar-style="rail"] .chat-proj-keeper-card:not(.is-sel):hover {
-  background: color-mix(in srgb, var(--text) 7.2%, transparent);
+  background: var(--surface-card);
+  border-color: var(--line-strong);
 }
 .chat-list[data-sidebar-style="rail"] .chat-proj-keeper-card.is-sel {
-  background: color-mix(in srgb, var(--text) 7.8%, transparent);
-  border-color: transparent;
-  box-shadow: none;
+  background: var(--surface-card);
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow-card);
 }
 :root[data-theme="dark"] .chat-list[data-sidebar-style="rail"] .chat-proj-keeper-card {
-  background: color-mix(in srgb, var(--text) 5%, transparent);
+  background: var(--surface-float);
+  border-color: var(--line);
+  box-shadow: none;
 }
 :root[data-theme="dark"] .chat-list[data-sidebar-style="rail"] .chat-proj-keeper-card:not(.is-sel):hover {
-  background: color-mix(in srgb, var(--text) 8%, transparent);
+  background: var(--surface-3);
+  border-color: var(--line-strong);
 }
 :root[data-theme="dark"] .chat-list[data-sidebar-style="rail"] .chat-proj-keeper-card.is-sel {
   background: var(--surface-3);
-  border-color: transparent;
+  border-color: var(--line-strong);
   box-shadow: none;
 }
 .chat-list[data-sidebar-style="rail"] .chat-proj-keeper-tile,
@@ -1004,13 +1052,13 @@
   color: var(--text);
 }
 .chat-list[data-sidebar-style="rail"] .chat-proj-keeper-dot {
-  border-color: color-mix(in srgb, var(--text) 4.2%, var(--surface-right));
+  border-color: var(--surface-card);
 }
 .chat-list[data-sidebar-style="rail"] .chat-proj-keeper-card.is-sel .chat-proj-keeper-dot {
-  border-color: color-mix(in srgb, var(--text) 7.8%, var(--surface-right));
+  border-color: var(--surface-card);
 }
 :root[data-theme="dark"] .chat-list[data-sidebar-style="rail"] .chat-proj-keeper-dot {
-  border-color: color-mix(in srgb, var(--text) 5%, var(--bg));
+  border-color: var(--surface-float);
 }
 :root[data-theme="dark"] .chat-list[data-sidebar-style="rail"] .chat-proj-keeper-card.is-sel .chat-proj-keeper-dot {
   border-color: var(--surface-3);
@@ -1133,24 +1181,24 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 2px 10px 0 14px;
+  padding: 4px 10px 8px 10px;
   margin: 0 -6px 6px -8px;
   border-bottom: 1px solid var(--line);
 }
 .chat-tab-seg {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 18px;
-  padding: 0;
-  border-radius: 0;
-  border: 0;
-  background: transparent;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--r-control, 8px);
+  border: 1px solid color-mix(in srgb, var(--line-strong) 55%, transparent);
+  background: color-mix(in srgb, var(--text) 4.5%, transparent);
 }
 .chat-tab-actions {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding-bottom: 5px;
+  padding-bottom: 0;
   flex: none;
 }
 .chat-create-wrap {
@@ -1240,7 +1288,8 @@
   color: var(--text-3);
 }
 :root[data-theme="dark"] .chat-tab-seg {
-  background: transparent;
+  background: var(--surface-2);
+  border-color: var(--line);
 }
 .chat-tab-btn {
   position: relative;
@@ -1249,18 +1298,18 @@
   align-items: center;
   justify-content: center;
   gap: 5px;
-  height: 34px;
-  padding: 0 2px 4px;
+  height: 26px;
+  padding: 0 10px;
   border: 0;
-  border-radius: 0;
+  border-radius: 6px;
   background: transparent;
-  color: var(--text-3);
+  color: var(--text-2);
   font: inherit;
-  font-size: 14px;
+  font-size: 12.5px;
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
-  transition: color 140ms var(--ease);
+  transition: background 140ms var(--ease), color 140ms var(--ease), box-shadow 140ms var(--ease);
 }
 .chat-tab-btn > svg {
   display: none;
@@ -1269,24 +1318,17 @@
   color: var(--text);
 }
 .chat-tab-btn.is-active {
-  background: transparent;
+  background: var(--surface-card);
   color: var(--text);
   font-weight: 600;
-  box-shadow: none;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06), 0 0 0 1px color-mix(in srgb, var(--line-strong) 40%, transparent);
 }
 .chat-tab-btn.is-active::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: -1px;
-  height: 2px;
-  border-radius: 2px;
-  background: var(--text);
+  display: none;
 }
 :root[data-theme="dark"] .chat-tab-btn.is-active {
-  background: transparent;
-  box-shadow: none;
+  background: var(--surface-3);
+  box-shadow: 0 0 0 1px var(--line-strong);
 }
 .chat-tab-btn:focus-visible {
   outline: 2px solid var(--accent);
@@ -1297,20 +1339,24 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 16px;
-  height: 16px;
-  padding: 0 4px;
-  border-radius: 999px;
-  background: var(--warn-soft);
-  color: var(--warn);
-  font-size: 10px;
-  font-weight: 600;
+  min-width: auto;
+  height: auto;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 500;
   line-height: 1;
   font-variant-numeric: tabular-nums;
 }
 .chat-tab-badge.is-waiting {
-  background: var(--warn-soft);
-  color: var(--warn);
+  padding: 1px 5px;
+  border-radius: var(--r-tag, 6px);
+  background: var(--terra-soft);
+  color: var(--terra-ink);
+  font-size: 10.5px;
+  font-weight: 600;
 }
 .chat-tab-unread {
   flex: none;
@@ -1549,16 +1595,17 @@
 }
 .chat-bot-tile {
   position: relative;
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
   flex: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: color-mix(in srgb, var(--text) 6%, transparent);
-  border: 0;
+  background: var(--surface-card);
+  border: 1px solid var(--line);
   color: var(--text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
 }
 .chat-bot-tile-dot {
   position: absolute;
@@ -2534,6 +2581,9 @@
   flex: none;
   background: var(--terra);
 }
+.chat-float-pill-dot.is-warn {
+  background: var(--warn);
+}
 .chat-float-pill-count {
   display: inline-flex;
   align-items: center;
@@ -2570,7 +2620,7 @@
 .chat-list[data-dock-enabled="on"] .chat-tab-bar {
   max-height: var(--chat-dock-head-h, 50px);
   padding-top: calc(4px * var(--chat-dock-head-o, 1));
-  padding-bottom: 0;
+  padding-bottom: calc(8px * var(--chat-dock-head-o, 1));
   margin-bottom: calc(6px * var(--chat-dock-head-o, 1));
   opacity: var(--chat-dock-head-o, 1);
   border-bottom-color: color-mix(in srgb, var(--line) calc(var(--chat-dock-head-o, 1) * 100%), transparent);

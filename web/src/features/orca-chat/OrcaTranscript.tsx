@@ -51,12 +51,12 @@ import {
   type Transcript as FoldedTranscript,
 } from '../../lib/agentEvents'
 import { commandFilePath, toolFilePaths, type FileOpenRequest } from '../inspector/model'
-import { parseCircuitBreakerDiagnostics } from '../../lib/api/botExecutorHelpers'
+import { parseCircuitBreakerDiagnostics, sanitizeCircuitBreakerText } from '../../lib/api/botExecutorHelpers'
 import type { Session } from '../../data/types'
 import type { PageProps } from '../../App'
 import { cx } from '../../ui'
 import { answerLabel } from '../chat/questionPresentation'
-import { docPathFromHref, extractAcceptanceIdFromText, formatFriendlyNotice, sessionIdFromHref, workerSessionFromHref } from '../chat/wikilinks'
+import { docPathFromHref, extractAcceptanceIdFromText, formatFriendlyNotice, friendlyNoticeKey, sessionIdFromHref, workerSessionFromHref } from '../chat/wikilinks'
 import { isPluginEnabled } from '../../kernel/uiRegistry'
 import { openWorkerDrawer } from '../../lib/api/reports'
 import { openDocQuickPreview } from '../docs/docQuickPreview'
@@ -751,28 +751,66 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
       if (isCircuitBreakerNotice) {
         const diag = parseCircuitBreakerDiagnostics({ reason: n.text })
         const missingCount = diag.missingTools.length + diag.missingMemoryTools.length
+        const causeLabel = diag.cause === 'token_revoked'
+          ? t('settings.botExec.breaker.cause.tokenRevoked')
+          : diag.cause === 'auth_expired'
+            ? t('settings.botExec.breaker.cause.authExpired')
+            : diag.cause === 'device_offline'
+              ? t('settings.botExec.breaker.cause.deviceOffline')
+              : diag.cause === 'runtime_exited'
+                ? t('settings.botExec.breaker.cause.runtimeExited')
+                : diag.cause === 'mcp_error'
+                  ? t('settings.botExec.breaker.cause.mcpError')
+                  : diag.cause === 'missing_tools'
+                    ? t('settings.botExec.breaker.cause.missingTools')
+                    : t('settings.botExec.breaker.cause.generic')
         const summaryText = diag.cause === 'token_revoked'
           ? t('settings.botExec.breaker.tokenRevokedHeadline')
-          : diag.cause === 'mcp_error'
-            ? t('settings.botExec.breaker.mcpErrorHeadline')
-            : diag.cause === 'missing_tools'
-              ? t('settings.botExec.breaker.missingToolsHeadline', { n: missingCount })
-              : (diag.plainReason || t('live.err.E_BOT_CIRCUIT_OPEN'))
+          : diag.cause === 'auth_expired'
+            ? t('settings.botExec.breaker.authExpiredHeadline')
+            : diag.cause === 'device_offline'
+              ? t('settings.botExec.breaker.deviceOfflineHeadline')
+              : diag.cause === 'runtime_exited'
+                ? t('settings.botExec.breaker.runtimeExitedHeadline')
+                : diag.cause === 'mcp_error'
+                  ? t('settings.botExec.breaker.mcpErrorHeadline')
+                  : diag.cause === 'missing_tools'
+                    ? t('settings.botExec.breaker.missingToolsHeadline', { n: missingCount })
+                    : (diag.plainReason || t('live.err.E_BOT_CIRCUIT_OPEN'))
+        const showDetails = diag.hasDetails || Boolean(n.code)
         return (
           <div
-            className="cx-notice is-error is-breaker"
+            className="cx-notice is-breaker"
             role="alert"
             data-testid="transcript-breaker-notice"
             data-orca-key={b.key}
             data-orca-gidx={p.groupIndex}
           >
-            <AlertCircle size={14} aria-hidden />
+            <span className="cx-notice-breaker-ic" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" />
+                <line x1="10" y1="9.5" x2="10" y2="14.5" />
+                <line x1="14" y1="9.5" x2="14" y2="14.5" />
+              </svg>
+            </span>
             <div className="cx-notice-body">
-              <span className="cx-notice-text">{summaryText}</span>
-              {diag.hasDetails && (
+              <div className="cx-notice-breaker-head">
+                <span className="cx-notice-breaker-cause">{causeLabel}</span>
+                <span className="cx-notice-text">{summaryText}</span>
+              </div>
+              {showDetails && (
                 <details className="cx-notice-details" data-testid="transcript-breaker-details">
-                  <summary>{t('settings.botExec.breaker.detailsToggle')}</summary>
+                  <summary>
+                    <span>{t('settings.botExec.breaker.detailsToggle')}</span>
+                    <ChevronDown size={12} className="cx-notice-details-chev" aria-hidden />
+                  </summary>
                   <div className="cx-notice-details-body">
+                    {n.code && (
+                      <div className="cx-notice-detail-kv">
+                        <span className="cx-notice-detail-label">{t('settings.botExec.breaker.metaCode')}</span>
+                        <code className="cx-notice-chip">{n.code}</code>
+                      </div>
+                    )}
                     {diag.mcpServerErrors.length > 0 && (
                       <div className="cx-notice-detail-sec">
                         <span className="cx-notice-detail-label">{t('settings.botExec.breaker.mcpErrorsLabel')}</span>
@@ -807,6 +845,30 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
                         </div>
                       </div>
                     )}
+                    {diag.unauthorizedExtraTools.length > 0 && (
+                      <div className="cx-notice-detail-sec">
+                        <span className="cx-notice-detail-label">
+                          {t('settings.botExec.breaker.extraToolsLabel', { n: diag.unauthorizedExtraTools.length })}
+                        </span>
+                        <div className="cx-notice-chip-list">
+                          {diag.unauthorizedExtraTools.map((toolName) => (
+                            <code key={toolName} className="cx-notice-chip">{toolName}</code>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {diag.missingSections.length > 0 && (
+                      <div className="cx-notice-detail-sec">
+                        <span className="cx-notice-detail-label">
+                          {t('settings.botExec.breaker.missingSectionsLabel', { n: diag.missingSections.length })}
+                        </span>
+                        <div className="cx-notice-chip-list">
+                          {diag.missingSections.map((secName) => (
+                            <code key={secName} className="cx-notice-chip">{secName}</code>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                     {diag.rawDetail && (
                       <div className="cx-notice-detail-sec">
                         <span className="cx-notice-detail-label">{t('settings.botExec.breaker.rawLabel')}</span>
@@ -822,6 +884,10 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
       }
       const formatted = formatFriendlyNotice(t, n.code, n.text)
       const isNonErrorFriendly = Boolean(formatted?.isFriendly)
+      const isResumeFallbackNotice = friendlyNoticeKey(n.code, n.text) === 'cx.notice.acpResumeFallback'
+      const sanitizedResumeDetail = isResumeFallbackNotice && n.text && n.text.trim() !== formatted?.text
+        ? sanitizeCircuitBreakerText(n.text.trim())
+        : null
       const label = n.tone === 'stopped' ? t('cx.notice.stopped')
         : n.tone === 'overflow' ? t('cx.notice.overflow')
           : formatted ? formatted.text
@@ -842,9 +908,34 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
             .trim()
         : label
       return (
-        <div className={cx('cx-notice', n.tone === 'error' && !isNonErrorFriendly && 'is-error')} data-orca-key={b.key} data-orca-gidx={p.groupIndex}>
+        <div
+          className={cx('cx-notice', n.tone === 'error' && !isNonErrorFriendly && 'is-error', sanitizedResumeDetail && 'has-resume-details')}
+          data-orca-key={b.key}
+          data-orca-gidx={p.groupIndex}
+        >
           <AlertCircle size={14} aria-hidden />
-          <span className="cx-notice-text">{displayLabel}</span>
+          {sanitizedResumeDetail ? (
+            <div className="cx-notice-body">
+              <span className="cx-notice-text">{displayLabel}</span>
+              <details className="cx-notice-details is-quiet" data-testid="transcript-resume-fallback-details">
+                <summary>
+                  <span>{t('settings.botExec.breaker.detailsToggle')}</span>
+                  <ChevronDown size={12} className="cx-notice-details-chev" aria-hidden />
+                </summary>
+                <div className="cx-notice-details-body">
+                  {n.code && (
+                    <div className="cx-notice-detail-kv">
+                      <span className="cx-notice-detail-label">{t('settings.botExec.breaker.metaCode')}</span>
+                      <code className="cx-notice-chip">{n.code}</code>
+                    </div>
+                  )}
+                  <pre className="cx-notice-raw">{sanitizedResumeDetail}</pre>
+                </div>
+              </details>
+            </div>
+          ) : (
+            <span className="cx-notice-text">{displayLabel}</span>
+          )}
           {handoffDocPath && (
             <button
               type="button"

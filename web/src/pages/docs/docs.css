@@ -65,10 +65,32 @@
 .docs-search-x { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 6px; color: var(--text-2); }
 .docs-search-x:hover { background: var(--surface-3); }
 
-/* tree (crisp 12.5px real-filesystem rows: folders clearly distinguished from leaf docs) */
+/* tree (crisp 12.5px real-filesystem rows + dangling-free monochrome curved L-shaped tree connectors) */
 .docs-tlist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 1px; }
-.docs-tgroup { position: relative; }
-.docs-tgroup::before { content: ''; position: absolute; top: 2px; bottom: 4px; left: calc(var(--depth, 0) * 14px + 12px); width: 1px; background: var(--line); opacity: .4; pointer-events: none; }
+.docs-tgroup { --docs-tree-line: color-mix(in srgb, var(--line-strong) 76%, var(--bg)); position: relative; }
+.docs-tgroup > li { position: relative; }
+.docs-tgroup > li:not(:last-child)::after {
+  content: '';
+  position: absolute;
+  left: calc(var(--depth, 0) * 14px + 10px);
+  top: 14px;
+  bottom: -2px;
+  width: 1px;
+  background: var(--docs-tree-line);
+  pointer-events: none;
+}
+.docs-tgroup > li::before {
+  content: '';
+  position: absolute;
+  left: calc(var(--depth, 0) * 14px + 10px);
+  top: -1px;
+  width: 7px;
+  height: 16px;
+  border-left: 1px solid var(--docs-tree-line);
+  border-bottom: 1px solid var(--docs-tree-line);
+  border-bottom-left-radius: 5px;
+  pointer-events: none;
+}
 .docs-trow { position: relative; display: flex; align-items: center; padding-left: calc(var(--depth, 0) * 14px); padding-right: 4px; border-radius: 8px; font-size: 12.5px; line-height: 19px; font-weight: var(--fw-ui); color: var(--text-2); transition: background 110ms var(--ease), color 110ms var(--ease), box-shadow 110ms var(--ease); }
 .docs-trow.is-folder { color: var(--text); font-weight: var(--fw-semi); }
 .docs-trow:hover { background: color-mix(in srgb, var(--text) 4.8%, transparent); color: var(--text); }
@@ -983,23 +1005,41 @@ button.docs-live-status:hover { text-decoration: underline; }
   flex-direction: column;
   background: var(--surface);
 }
+.page-slot:has(.docs-html-stage.is-fullscreen) {
+  animation: none !important;
+  transform: none !important;
+  contain: none !important;
+  overflow: visible !important;
+}
+.swipe-back-inline:has(.docs-html-stage.is-fullscreen) {
+  will-change: auto !important;
+  transform: none !important;
+}
 .app:has(.docs-html-stage.is-fullscreen) > .topstrip {
-  pointer-events: none;
-  -webkit-app-region: no-drag;
-  app-region: no-drag;
+  pointer-events: none !important;
+  -webkit-app-region: no-drag !important;
+  app-region: no-drag !important;
 }
 .docs-html-stage.is-fullscreen {
   position: fixed;
   inset: 0;
-  z-index: 105;
+  width: 100vw;
+  height: 100dvh;
+  z-index: 88;
   padding-top: var(--safe-top, 0px);
   padding-bottom: var(--safe-bottom, 0px);
   background: var(--surface);
 }
 .docs-html-stage.is-fullscreen .docs-html-bar {
   min-height: max(var(--strip-h, 38px), 38px);
-  padding-left: calc(max(var(--strip-inset-left, 0px), env(titlebar-area-x, 0px)) + 10px);
-  padding-right: calc(var(--strip-inset-right, 0px) + 10px);
+  padding-left: calc(max(var(--strip-inset-left, 0px), env(titlebar-area-x, 0px), env(safe-area-inset-left, 0px)) + 10px);
+  padding-right: calc(max(var(--strip-inset-right, 0px), env(safe-area-inset-right, 0px)) + 10px);
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+:root[data-fullscreen="on"] .docs-html-stage.is-fullscreen .docs-html-bar {
+  padding-left: calc(env(safe-area-inset-left, 0px) + 10px);
+  padding-right: calc(env(safe-area-inset-right, 0px) + 10px);
 }
 .docs-html-bar {
   display: flex;
@@ -1749,9 +1789,9 @@ button.docs-html-status { border: 0; background: none; font: inherit; font-size:
 }
 .docs-start-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .docs-start-pill {
-  height: 32px;
-  padding: 0 13px;
-  border-radius: 999px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--r-control, 8px);
   border: 1px solid var(--line);
   background: var(--surface-card);
   color: var(--text-2);
@@ -1767,7 +1807,7 @@ button.docs-html-status { border: 0; background: none; font: inherit; font-size:
 .docs-start-pill:hover { border-color: var(--line-strong); background: var(--surface-2); color: var(--text); }
 .docs-start-pill.is-primary { background: var(--accent); border-color: transparent; color: var(--on-accent); }
 .docs-start-pill.is-primary:hover { opacity: .88; background: var(--accent); color: var(--on-accent); }
-.docs-start-pill.is-icon { width: 32px; padding: 0; justify-content: center; }
+.docs-start-pill.is-icon { width: 30px; padding: 0; justify-content: center; }
 .docs-start-kbd {
   font-family: var(--mono);
   font-size: 10px;
@@ -1898,24 +1938,41 @@ button.docs-html-status { border: 0; background: none; font: inherit; font-size:
   padding-bottom: 8px;
   border-bottom: 1px solid var(--line-inner, var(--line));
 }
-.docs-start-tabs { display: inline-flex; align-items: center; gap: 4px; }
+.docs-start-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--r-control, 8px);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
 .docs-start-tab {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 5px 11px;
+  padding: 4px 10px;
   border: 0;
-  border-radius: 8px;
+  border-radius: 6px;
   background: transparent;
-  color: var(--text-3);
+  color: var(--text-2);
   font: inherit;
   font-size: 12.5px;
-  font-weight: 500;
+  font-weight: 400;
   cursor: pointer;
-  transition: background 120ms var(--ease), color 120ms var(--ease);
+  transition: background 120ms var(--ease), color 120ms var(--ease), box-shadow 120ms var(--ease);
 }
 .docs-start-tab:hover { color: var(--text); }
-.docs-start-tab.is-active { background: var(--surface-2); color: var(--text); font-weight: var(--fw-semi); }
+.docs-start-tab.is-active {
+  background: var(--surface-card);
+  color: var(--text);
+  font-weight: var(--fw-semi);
+  box-shadow: var(--shadow-card);
+}
+:root[data-theme="dark"] .docs-start-tab.is-active {
+  background: var(--surface-3);
+  box-shadow: none;
+}
 .docs-start-tab-n { font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums; }
 .docs-start-all-link {
   border: 0;

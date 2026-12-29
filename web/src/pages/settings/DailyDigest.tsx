@@ -253,6 +253,9 @@ export function DailyDigestSettings({
                         {(reporterReg?.followChiefConfig ?? reporterAgent?.followChiefConfig) && (
                           <Pill>{t('settings.botExec.followChief.badge')}</Pill>
                         )}
+                        {reporterReg && isBotCircuitOpen(reporterReg) && (
+                          <Pill tone="warn">{t('settings.botExec.badge.breakerOpen')}</Pill>
+                        )}
                       </span>
                       <span className="settings-meta-chips">
                         {(reporterAgent?.deviceName || reporterReg?.executionMode) && (

@@ -273,6 +273,22 @@ function TodayPageInner({ param, query, go }: PageProps) {
       return d >= startIso && d <= endIso
     }).length
   }, [s.events, weekDays])
+  const weekPulseLevels = useMemo(() => {
+    const counts = weekDays.map((d) => {
+      const evs = s.events.filter((e) => e.status !== 'cancelled' && e.start.slice(0, 10) === d.iso).length
+      const dues = s.todos.filter((item) => item.due === d.iso).length
+      return evs + dues
+    })
+    const peak = Math.max(1, ...counts)
+    return weekDays.map((d, i) => ({
+      iso: d.iso,
+      label: d.weekday,
+      count: counts[i] ?? 0,
+      dots: counts[i] > 0 ? Math.max(1, Math.min(5, Math.round((counts[i]! / peak) * 5))) : 1,
+      isToday: d.isToday,
+      isSelected: d.iso === selectedDate,
+    }))
+  }, [weekDays, s.events, s.todos, selectedDate])
   const openTodosCount = useMemo(() => s.todos.filter((x) => !x.done).length, [s.todos])
   const weekEndIso = ymd(7)
   const weekDueTodosCount = useMemo(
@@ -805,6 +821,34 @@ function TodayPageInner({ param, query, go }: PageProps) {
                         {t('home.pulse.count', { n: doneTodosCount })}
                       </span>
                     </button>
+                  </div>
+                  <div className="wb-pulse-dot-viz" aria-hidden="true" data-testid="wb-pulse-dot-viz">
+                    {weekPulseLevels.map((day) => (
+                      <button
+                        key={day.iso}
+                        type="button"
+                        tabIndex={-1}
+                        className={cx('wb-pdot-col', day.isSelected && 'is-sel')}
+                        onClick={() => setSelectedDate(day.iso)}
+                        title={`${day.iso} · ${day.count}`}
+                      >
+                        {[1, 2, 3, 4, 5].map((k) => (
+                          k <= day.dots ? (
+                            <span
+                              key={k}
+                              className={cx(
+                                'wb-pdot',
+                                (day.isSelected || day.isToday) && day.count > 0
+                                  ? 'is-hot'
+                                  : day.count > 0 && k >= 3
+                                    ? 'is-mid'
+                                    : '',
+                              )}
+                            />
+                          ) : null
+                        ))}
+                      </button>
+                    ))}
                   </div>
                 </section>
               </aside>

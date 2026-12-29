@@ -239,6 +239,7 @@ export default {
   "cx.notice.runtimeExited": "设备侧执行进程已异常退出，本轮已自动收尾（无收尾回复）",
   "cx.notice.reconciled": "本轮已异常中断（未收到收尾回复），状态已与设备同步",
   "cx.notice.deviceOffline": "设备长时间离线且无新活动，本轮已自动标记为异常中断",
+  "cx.notice.acpResumeFallback": "未能恢复上次本地执行会话，已自动开启新会话继续（历史记录已完整保留）",
   "cx.notice.mediaExecutorFallback": "当前执行器/模型",
   "cx.notice.mediaFallbackText": "当前智能体未声明原生识图能力，已将图片以本地文件路径方式附带给智能体。",
   "cx.notice.mediaUnsupported": "{executor} 不支持处理图片「{name}」（{format}）。支持的输入格式：PNG、JPEG、WebP、GIF、AVIF、HEIC、BMP、TIFF、SVG（会自动转为 PNG/JPEG），建议改用 10 MB 以内的标准 PNG 或 JPEG 后重试。",

@@ -69,9 +69,11 @@
   /* spacing (4px grid) */
   --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 20px; --s6: 24px; --s8: 32px; --s10: 40px; --s12: 48px;
 
-  /* shape */
+  /* shape (Scheme A concentric geometry: R_outer = R_inner + padding) */
   --border: var(--line); --text-muted: var(--text-3); --r1: 6px; --r2: 8px; --r3: 11px; --shadow-1: var(--shadow-card);
-  --r-control: 7px; --r-card: 12px; --r-sheet: 22px; --r-pill: 999px;
+  --r-control: 8px; --r-card: 12px; --r-sheet: 22px; --r-pill: 999px;
+  --r-tag: 6px; --r-tray: 16px; --tray-pad: 8px; --r-tray-item: 8px; --r-msg: 16px; --r-msg-inner: 10px;
+  --dot-idle: #e4e4df; --dot-mid: #c4c4be; --dot-hot: var(--terra);
 
   /* type scale (11px meta · 12px sub · 13px sidebar/list · 14px body/chat) */
   --fs-xs: 11px; --fs-sm: 12px; --fs-ui: 13px; --fs-md: 14px; --fs-lg: 16px; --fs-xl: 18px; --fs-2xl: 22px;
@@ -154,6 +156,7 @@
 
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.55);
   --shadow-float: 0 16px 44px rgba(0, 0, 0, 0.72), 0 2px 10px rgba(0, 0, 0, 0.45);
+  --dot-idle: #292932; --dot-mid: #444452; --dot-hot: var(--terra);
 
   /* Settings v2 Scheme C Dark Mode (deep warm charcoal frame + elevated #1d1d20 rounded canvas) */
   --settings-frame: #141416;

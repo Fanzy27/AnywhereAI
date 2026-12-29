@@ -22,6 +22,7 @@ import {
 } from 'pdfjs-dist/web/pdf_viewer.mjs'
 import 'pdfjs-dist/web/pdf_viewer.css'
 import { useT } from '../../../lib/i18n'
+import { hasOpenFloatingMenu } from '../../../lib/fullscreen'
 import { baseName } from '../model'
 import { formatFileBytes } from './fileKind'
 import { fetchSessionFileRange } from './fileLoader'
@@ -71,6 +72,8 @@ export interface PdfViewerProps {
   onRevealInOs?: () => void
   revealLabel?: string
   revealHint?: string
+  /** Incrementing external signal (e.g. from preview `⋮` menu "Search") to open & focus Find-in-PDF. */
+  findTriggerTick?: number
 }
 
 function createEndpointRangeTransport(
@@ -146,6 +149,7 @@ export default function PdfViewer({
   onRevealInOs,
   revealLabel,
   revealHint,
+  findTriggerTick = 0,
 }: PdfViewerProps) {
   const t = useT()
   const rootRef = useRef<HTMLDivElement>(null)
@@ -194,6 +198,9 @@ export default function PdfViewer({
     setError(null)
     setPageNumber(1)
     setPagesCount(0)
+    setFindOpen(false)
+    setFindQuery('')
+    setFindMatches({ current: 0, total: 0 })
     scalePrefRef.current = 'page-width'
 
     const eventBus = new EventBus()
@@ -416,6 +423,31 @@ export default function PdfViewer({
     })
   }, [])
 
+  const lastFindTriggerRef = useRef(findTriggerTick)
+  useEffect(() => {
+    if (findTriggerTick > lastFindTriggerRef.current) {
+      lastFindTriggerRef.current = findTriggerTick
+      openFind()
+    }
+  }, [findTriggerTick, openFind])
+
+  // Capture-phase Escape dismissal for Find-in-PDF so Escape closes the find bar cleanly without
+  // leaking through to fullscreen exit or an outer <Overlay> (e.g. PhoneFilesDrawer), while still
+  // yielding when a floating popover menu (like `⋮`) is open on top.
+  useEffect(() => {
+    if (!findOpen) return
+    const onEscape = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape' || ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return
+      if (hasOpenFloatingMenu()) return
+      ev.preventDefault()
+      ev.stopPropagation()
+      ev.stopImmediatePropagation()
+      closeFind()
+    }
+    window.addEventListener('keydown', onEscape, true)
+    return () => window.removeEventListener('keydown', onEscape, true)
+  }, [findOpen, closeFind])
+
   const onKeyDown = useCallback((e: React.KeyboardEvent) => {
     if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f') {
       e.preventDefault()
@@ -456,9 +488,11 @@ export default function PdfViewer({
               placeholder={t('wb.preview.pdfFindPlaceholder')}
               onChange={(e) => setFindQuery(e.target.value)}
               onKeyDown={(e) => {
-                e.stopPropagation()
-                if (e.key === 'Escape') closeFind()
-                else if (e.key === 'Enter') stepFind(e.shiftKey)
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  stepFind(e.shiftKey)
+                }
               }}
             />
             {findQuery.trim() && (

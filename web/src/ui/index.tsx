@@ -313,7 +313,8 @@ export function Overlay({ open, onClose, title, headerActions, ariaLabel, childr
   useFocusTrap(ref, shown)
   const isPhone = useIsPhoneViewport()
   const useSheet = phoneSheet && isPhone
-  const sheetDrag = useSheetDragToClose(shown && useSheet, onClose)
+  const canDragSheet = shown && useSheet && draggable
+  const sheetDrag = useSheetDragToClose(canDragSheet, onClose)
   const canDragModal = shown && !useSheet && draggable && title !== undefined
   const modalDrag = useModalDrag(canDragModal, ref)
   if (!shown) return null
@@ -326,13 +327,13 @@ export function Overlay({ open, onClose, title, headerActions, ariaLabel, childr
     : undefined
   const desktopStyle: CSSProperties | undefined = !useSheet
     ? (desktopBaseStyle || modalDrag.modalDragStyle ? { ...desktopBaseStyle, ...modalDrag.modalDragStyle } : undefined)
-    : sheetDrag.sheetStyle
+    : (canDragSheet ? sheetDrag.sheetStyle : undefined)
   return createPortal(
     <>
       <div className={cx('scrim', scrimClassName)} onClick={onClose} />
       <div ref={ref} role="dialog" aria-modal="true" aria-label={typeof title === 'string' ? title : ariaLabel} tabIndex={-1} className={cx(useSheet ? 'sheet' : 'modal', modalDrag.dragging && 'is-dragging', title === undefined && 'is-headless', className)} style={desktopStyle}>
         {useSheet && (
-          <div className="sheet-handle-zone" {...sheetDrag.handleProps}>
+          <div className="sheet-handle-zone" {...(canDragSheet ? sheetDrag.handleProps : undefined)}>
             <div className="sheet-grip" />
             {title !== undefined && (
               <div className="sheet-head"><h3 className="grow clamp-1">{title}</h3>{headerActions}<IconButton icon={X} label={t('common.close')} onClick={onClose} /></div>

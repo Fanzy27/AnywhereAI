@@ -974,6 +974,15 @@ describe('Grounded AI prompt builder, citation extractor & zero banned jargon', 
     g.CSS = { escape: (s: string) => String(s) }
 
     const flushTick = () => new Promise<void>((r) => setTimeout(r, 25))
+    const waitFor = async (predicate: () => boolean, label: string, timeoutMs = 4_000) => {
+      const deadline = Date.now() + timeoutMs
+      while (!predicate()) {
+        if (Date.now() >= deadline) {
+          assert.fail(`Timed out after ${timeoutMs}ms waiting for: ${label}`)
+        }
+        await new Promise<void>((r) => setTimeout(r, 15))
+      }
+    }
     const navManifest = {
       installedPluginIds: ['anywhere.docs', 'community.literature'],
       enabledPluginIds: ['anywhere.docs', 'community.literature'],
@@ -1033,19 +1042,22 @@ describe('Grounded AI prompt builder, citation extractor & zero banned jargon', 
         serverManifest: navManifest,
       })
       renderWorkbenchPage()
-      await flushTick()
+      const findByTestId = (id: string) => walkDom(container).find((el) => el.getAttribute('data-testid') === id)
+      await waitFor(
+        () => curParam === 'lit/library' && curQuery === undefined && Boolean(findByTestId('lit-back-to-list')),
+        'first paper://#p=3 deep link to open PDF Reader and consume curParam',
+      )
 
       // Deep link #1 opened reader on p.3 AND consumed `curParam` back to `'lit/library'`!
       assert.equal(curParam, 'lit/library')
       assert.equal(curQuery, undefined)
-      const findByTestId = (id: string) => walkDom(container).find((el) => el.getAttribute('data-testid') === id)
       assert.ok(findByTestId('lit-back-to-list'), 'first paper://#p=3 deep link must open PDF Reader')
 
       // Click left folder "全部文献" to switch back to library table (just like user switching folders)
       const firstFolderBtn = walkDom(container).find((el) => (el.getAttribute('class') ?? '').includes('lit-tree-row'))
       assert.ok(firstFolderBtn)
       ;(reactPropsOf(firstFolderBtn!)?.onClick as (() => void))()
-      await flushTick()
+      await waitFor(() => Boolean(findByTestId('lit-tree-table')), 'library tree-table after clicking folder')
       assert.ok(findByTestId('lit-tree-table'), 'expected library tree-table after clicking folder')
 
       // P1-5: Double-clicking `.lit-tt-star-btn` inside `.lit-tt-row` must NOT open PDF Reader!
@@ -1061,7 +1073,10 @@ describe('Grounded AI prompt builder, citation extractor & zero banned jargon', 
       curParam = 'lit/library/chord-2025'
       curQuery = 'page=3'
       renderWorkbenchPage()
-      await flushTick()
+      await waitFor(
+        () => curParam === 'lit/library' && Boolean(findByTestId('lit-back-to-list')),
+        'second click on identical paper://chord-2025#p=3 to re-open PDF Reader',
+      )
       assert.ok(findByTestId('lit-back-to-list'), 'second click on identical paper://chord-2025#p=3 must re-open PDF Reader')
 
       // P0-1: Disable -> Re-enable `community.literature` while PluginWorkbenchPage stays mounted (keep-alive):
@@ -1072,7 +1087,7 @@ describe('Grounded AI prompt builder, citation extractor & zero banned jargon', 
         disabledPluginIds: ['community.literature'],
         serverManifest: { ...navManifest, enabledPluginIds: ['anywhere.docs'], disabledPluginIds: ['community.literature'], navItems: [] },
       })
-      await flushTick()
+      await waitFor(() => findByTestId('literature-workbench') === undefined, 'workbench unmount when disabled')
       assert.equal(findByTestId('literature-workbench'), undefined, 'workbench unmounts cleanly when disabled')
 
       B.setPluginsUiState({
@@ -1081,7 +1096,7 @@ describe('Grounded AI prompt builder, citation extractor & zero banned jargon', 
         disabledPluginIds: [],
         serverManifest: navManifest,
       })
-      await flushTick()
+      await waitFor(() => Boolean(findByTestId('literature-workbench')), 'workbench remount when re-enabled')
       assert.ok(findByTestId('literature-workbench'), 'workbench remounts cleanly when re-enabled')
       assert.deepEqual(renderErrors, [], `Expected 0 React Hook / render errors, got: ${JSON.stringify(renderErrors)}`)
     } finally {

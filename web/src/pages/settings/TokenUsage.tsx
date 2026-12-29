@@ -153,6 +153,20 @@ export function TokenUsageSettings({ go }: { go?: PageProps['go'] }) {
     return [...report.daily].reverse()
   }, [report])
 
+  const dotMatrixDays = useMemo(() => {
+    if (!report) return []
+    const slice = report.daily.slice(-14)
+    const peak = Math.max(1, ...slice.map((d) => valueForScope(d, scope).total))
+    return slice.map((d) => {
+      const val = valueForScope(d, scope).total
+      return {
+        date: d.date,
+        total: val,
+        dots: val > 0 ? Math.max(1, Math.min(4, Math.round((val / peak) * 4))) : 1,
+      }
+    })
+  }, [report, scope])
+
   const handleExportCsv = useCallback(() => {
     if (!report) return
     const csv = buildTokenUsageCsv(report, scope)
@@ -184,6 +198,10 @@ export function TokenUsageSettings({ go }: { go?: PageProps['go'] }) {
   const periodScoped = report ? valueForScope(report.totals, scope) : null
   const todayScoped = report ? valueForScope(report.today, scope) : null
   const avgPerDay = report && periodScoped ? Math.round(periodScoped.total / Math.max(1, report.days)) : 0
+  const todayDeltaPct = avgPerDay > 0 && todayScoped
+    ? Math.round(((todayScoped.total - avgPerDay) / avgPerDay) * 1000) / 10
+    : null
+  const activeHighlightDate = selectedDate ?? report?.today.date ?? null
   const [sysShare, workShare] = report
     ? splitShares(report.totals.system.total, report.totals.workAgents.total)
     : [0, 0]
@@ -253,19 +271,27 @@ export function TokenUsageSettings({ go }: { go?: PageProps['go'] }) {
         </Card>
       ) : report ? (
         <>
-          {/* 1) KPI Summary Cards */}
+          {/* 1) KPI Summary Cards (Scheme A 1.45:1 decluttered hero + interactive monochrome dot-matrix) */}
           <div className="tu-kpi-grid">
-            <div className="tu-kpi-card" data-testid="tu-kpi-today">
+            <div className="tu-kpi-card tu-kpi-hero" data-testid="tu-kpi-today">
               <div className="tu-kpi-label">
-                <span>{t('settings.tokens.kpi.today')}</span>
-                <span className="tu-tz">{report.today.date}</span>
+                <span className="tu-kpi-label-ic">
+                  <BarChart3 size={13} strokeWidth={1.9} aria-hidden />
+                  <span>{t('settings.tokens.kpi.today')}</span>
+                </span>
+                {todayDeltaPct !== null ? (
+                  <span
+                    className={cx('tu-delta-tag', todayDeltaPct < 0 && 'is-ok')}
+                    title={t('settings.tokens.kpi.dailyAvg', { n: formatTokenCount(avgPerDay) })}
+                  >
+                    {todayDeltaPct === 0 ? '0.0%' : todayDeltaPct < 0 ? `↓ ${Math.abs(todayDeltaPct).toFixed(1)}%` : `↑ ${todayDeltaPct.toFixed(1)}%`}
+                  </span>
+                ) : (
+                  <span className="tu-tz">{report.today.date}</span>
+                )}
               </div>
               <div className="tu-kpi-val" title={formatExactTokens(todayScoped?.total ?? 0)}>
                 {formatTokenCount(todayScoped?.total ?? 0)}
-              </div>
-              <div className="tu-kpi-sub">
-                <span><span className="tu-dot tu-dot-sys" /> {t('settings.tokens.short.system')} {formatTokenCount(report.today.system.total)}</span>
-                <span><span className="tu-dot tu-dot-work" /> {t('settings.tokens.short.work')} {formatTokenCount(report.today.workAgents.total)}</span>
               </div>
               <div className="tu-kpi-sub">
                 <span>{t('settings.tokens.io', {
@@ -273,34 +299,51 @@ export function TokenUsageSettings({ go }: { go?: PageProps['go'] }) {
                   out: formatTokenCount(todayScoped?.output ?? 0),
                 })}</span>
                 {(todayScoped?.cacheRead ?? 0) > 0 && (
-                  <span>{t('settings.tokens.cacheHit', { pct: cacheHitPercent(todayScoped!) })}</span>
+                  <span>· {t('settings.tokens.cacheHit', { pct: cacheHitPercent(todayScoped!) })}</span>
                 )}
               </div>
+              {dotMatrixDays.length > 0 && (
+                <div
+                  className="tu-dot-viz"
+                  style={{ gridTemplateColumns: `repeat(${dotMatrixDays.length}, minmax(0, 1fr))` }}
+                  onMouseLeave={() => setHoveredDate(null)}
+                >
+                  {dotMatrixDays.map((d) => {
+                    const isPeak = activeHighlightDate === d.date
+                    return (
+                      <button
+                        key={d.date}
+                        type="button"
+                        className={cx('tu-pdot-col', isPeak && 'is-sel')}
+                        aria-pressed={selectedDate === d.date}
+                        aria-label={`${d.date}: ${formatTokenCount(d.total)}`}
+                        title={`${d.date} · ${formatTokenCount(d.total)}`}
+                        onMouseEnter={() => setHoveredDate(d.date)}
+                        onFocus={() => setHoveredDate(d.date)}
+                        onBlur={() => setHoveredDate(null)}
+                        onClick={() => toggleDate(d.date)}
+                      >
+                        {[1, 2, 3, 4].map((k) => (
+                          k <= d.dots ? (
+                            <span
+                              key={k}
+                              className={cx('tu-pdot', isPeak && d.total > 0 ? 'is-hot' : d.total > 0 && k >= 3 ? 'is-mid' : '')}
+                            />
+                          ) : null
+                        ))}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
             </div>
 
-            <div className="tu-kpi-card" data-testid="tu-kpi-period">
-              <div className="tu-kpi-label">
-                <span>{t('settings.tokens.kpi.period', { n: report.days })}</span>
-                <span className="tu-tz">{shortDateLabel(report.fromDate)} ~ {shortDateLabel(report.toDate)}</span>
-              </div>
-              <div className="tu-kpi-val" title={formatExactTokens(periodScoped?.total ?? 0)}>
-                {formatTokenCount(periodScoped?.total ?? 0)}
-              </div>
-              <div className="tu-kpi-sub">
-                <span>{t('settings.tokens.kpi.dailyAvg', { n: formatTokenCount(avgPerDay) })}</span>
-                <span>{t('settings.tokens.calls', { n: periodScoped?.calls ?? 0 })}</span>
-              </div>
-              <div className="tu-kpi-sub">
-                <span>{t('settings.tokens.io', {
-                  in: formatTokenCount(periodScoped?.input ?? 0),
-                  out: formatTokenCount(periodScoped?.output ?? 0),
-                })}</span>
-              </div>
-            </div>
-
-            <div className="tu-kpi-card" data-testid="tu-kpi-split">
-              <div className="tu-kpi-label">
-                <span>{t('settings.tokens.kpi.split')}</span>
+            <div className="tu-kpi-card tu-kpi-split-card" data-testid="tu-kpi-split">
+              <div className="tu-kpi-label" data-testid="tu-kpi-period">
+                <span>{t('settings.tokens.kpi.period', { n: report.days })} · {t('settings.tokens.kpi.split')}</span>
+                <strong className="tu-kpi-total-inline" title={formatExactTokens(periodScoped?.total ?? 0)}>
+                  {formatTokenCount(periodScoped?.total ?? 0)}
+                </strong>
               </div>
               <div className="tu-split-bar" aria-hidden>
                 <div className="tu-split-seg tu-split-sys" style={{ width: `${sysShare}%` }} />
@@ -325,6 +368,11 @@ export function TokenUsageSettings({ go }: { go?: PageProps['go'] }) {
                     {formatTokenCount(report.totals.workAgents.total)} ({workShare}%)
                   </span>
                 </div>
+              </div>
+              <div className="tu-kpi-foot">
+                <span>{t('settings.tokens.kpi.dailyAvg', { n: formatTokenCount(avgPerDay) })}</span>
+                <span>· {t('settings.tokens.calls', { n: periodScoped?.calls ?? 0 })}</span>
+                <span className="tu-tz tu-kpi-range">{shortDateLabel(report.fromDate)} ~ {shortDateLabel(report.toDate)}</span>
               </div>
             </div>
           </div>
@@ -540,8 +588,9 @@ function DailyStackedChart({
   const ticks = [0, 0.5, 1]
   const n = Math.max(1, daily.length)
   const slotW = plotW / n
-  const barW = Math.max(3, Math.min(28, slotW * 0.62))
+  const barW = Math.max(4, Math.min(14, slotW * 0.34))
   const labelEvery = n <= 10 ? 1 : n <= 20 ? 2 : n <= 40 ? 5 : 14
+  const highlightDate = selectedDate ?? daily[daily.length - 1]?.date ?? null
 
   return (
     <div className="tu-chart-wrap" onMouseLeave={() => onHover(null)}>
@@ -571,18 +620,21 @@ function DailyStackedChart({
           const workVal = scope === 'system' ? 0 : d.workAgents.total
           const sysH = sysVal > 0 ? Math.max(2, (sysVal / axisMax) * plotH) : 0
           const workH = workVal > 0 ? Math.max(2, (workVal / axisMax) * plotH) : 0
-          const totalH = Math.min(plotH, sysH + workH)
-          const clampedSysH = totalH > 0 && sysH + workH > plotH ? (sysH / (sysH + workH)) * plotH : sysH
-          const clampedWorkH = totalH > 0 && sysH + workH > plotH ? (workH / (sysH + workH)) * plotH : workH
+          const segGap = sysH > 0 && workH > 0 ? 2 : 0
+          const availH = Math.max(0, plotH - segGap)
+          const totalH = Math.min(availH, sysH + workH)
+          const clampedSysH = totalH > 0 && sysH + workH > availH ? (sysH / (sysH + workH)) * availH : sysH
+          const clampedWorkH = totalH > 0 && sysH + workH > availH ? (workH / (sysH + workH)) * availH : workH
           const ySys = padT + plotH - clampedSysH
-          const yWork = ySys - clampedWorkH
+          const yWork = ySys - segGap - clampedWorkH
           const showLabel = idx % labelEvery === 0 || idx === n - 1
           const isSelected = selectedDate === d.date
+          const isPeak = highlightDate === d.date
 
           return (
             <g
               key={d.date}
-              className={cx('tu-bar-hit', isSelected && 'is-selected')}
+              className={cx('tu-bar-hit', isSelected && 'is-selected', isPeak && 'is-peak')}
               tabIndex={0}
               role="button"
               aria-pressed={isSelected}
@@ -597,7 +649,7 @@ function DailyStackedChart({
                 }
               }}
             >
-              <rect x={xSlot} y={padT} width={slotW} height={plotH} rx={4} className="tu-bar-bg" />
+              <rect x={xSlot} y={padT} width={slotW} height={plotH} rx={6} className="tu-bar-bg" />
               {clampedSysH === 0 && clampedWorkH === 0 ? (
                 <rect x={xBar} y={padT + plotH - 2} width={barW} height={2} rx={1} className="tu-bar-zero" />
               ) : (
@@ -608,8 +660,8 @@ function DailyStackedChart({
                       y={ySys}
                       width={barW}
                       height={clampedSysH}
-                      rx={clampedWorkH > 0 ? 1.5 : 3}
-                      className="tu-bar-sys"
+                      rx={2.5}
+                      className={cx('tu-bar-sys', isPeak && clampedWorkH === 0 && 'is-peak-fill')}
                     />
                   )}
                   {clampedWorkH > 0 && (
@@ -618,8 +670,8 @@ function DailyStackedChart({
                       y={yWork}
                       width={barW}
                       height={clampedWorkH}
-                      rx={3}
-                      className="tu-bar-work"
+                      rx={2.5}
+                      className={cx('tu-bar-work', isPeak && 'is-peak-fill')}
                     />
                   )}
                 </>
@@ -629,7 +681,7 @@ function DailyStackedChart({
                   x={xSlot + slotW / 2}
                   y={H - 7}
                   textAnchor="middle"
-                  className="tu-axis-label"
+                  className={cx('tu-axis-label', isPeak && 'is-peak')}
                 >
                   {shortDateLabel(d.date)}
                 </text>

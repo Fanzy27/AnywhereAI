@@ -15,7 +15,7 @@ import { PhoneFilesDrawer, type PhoneFilesDrawerTab } from './PhoneFilesDrawer'
 import { copyText } from '../../lib/clipboard'
 
 const SESSION_DRAG_MIME = 'application/x-anywhereai-session-id'
-import { AlertTriangle, ArrowLeft, Circle, CornerDownRight, Cpu, Download, FolderGit2, FolderPlus, GitBranch, Layers, LayoutGrid, Link2, List, ListFilter, Loader2, Menu, PanelLeftOpen, PanelRight, PinOff, Power, Puzzle, RefreshCw, RotateCcw, Send, Settings2, SlidersHorizontal, Square, Trash2, Undo2, UserRound, X } from 'lucide-react'
+import { AlertTriangle, ArrowLeft, Circle, CornerDownRight, Cpu, Download, FolderGit2, FolderPlus, GitBranch, Layers, LayoutGrid, Link2, List, ListFilter, Loader2, Maximize2, Menu, Minimize2, PanelLeftOpen, PanelRight, PinOff, Power, Puzzle, RefreshCw, RotateCcw, Send, Settings2, SlidersHorizontal, Square, Trash2, Undo2, UserRound, X } from 'lucide-react'
 import { AlertCircle, Archive, Bot, CalendarDays, Check, ChevronDown, ChevronRight, Copy, FileText, Folder, FolderOpen, GitFork, Inbox, Laptop, Lock, MessageCircle, MoreHorizontal, Pin, Plus, Server, Settings, Terminal } from '../../ui/icons'
 import './chat.css'
 import type { PageProps } from '../../App'
@@ -27,6 +27,7 @@ import { useLang, useT } from '../../lib/i18n'
 import { relTime, fullDate } from '../../lib/format'
 import { parseHashRoute, previousRoute, useBreakpoint, type PageId } from '../../lib/router'
 import { registerBackHandler, setPhoneDirectChatRoot } from '../../lib/native'
+import { useTrueFullscreen } from '../../lib/fullscreen'
 import { PageActiveProvider, useActivePage } from '../../lib/active'
 import { WindowBarContent } from '../../shell/WindowBar'
 import { setSidebarCollapsed, useShellInboxBadge, useSidebarCollapsed } from '../../shell/sidebarState'
@@ -7959,6 +7960,9 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   const hasFileSidebar = inspector.wide && !phone
   const hasWorkbenchSidebar = hasFileSidebar || (Boolean(inspector.drawerMode) && !phone)
   const hasBrowserSidebar = inspector.wide && !phone && browserAvailable()
+  const [modalFileFullscreen, setModalFileFullscreen] = useState(false)
+  const modalFileFullscreenRef = useRef(modalFileFullscreen)
+  modalFileFullscreenRef.current = modalFileFullscreen
   const [modalFileOpen, setModalFileOpenState] = useState<boolean>(() =>
     !hasWorkbenchSidebar && readSessionInspectorUi(inspector.cacheKey).mobileFileOpen === true,
   )
@@ -7968,7 +7972,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   }, [inspector.cacheKey])
   useEffect(() => {
     if (hasWorkbenchSidebar) {
-      setModalFileOpenState(false)
+      if (!modalFileFullscreenRef.current) setModalFileOpenState(false)
       return
     }
     setModalFileOpenState(readSessionInspectorUi(inspector.cacheKey).mobileFileOpen === true)
@@ -8028,9 +8032,18 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     check()
     return subscribeOpenSessionDiff(check)
   }, [sid, handleOpenChatDiff])
-  const modalActiveFile = !hasWorkbenchSidebar && modalFileOpen && inspector.activePath
+  const modalActiveFile = modalFileOpen && inspector.activePath
     ? inspector.files.find((f) => openFileKey(f) === inspector.activePath)
     : undefined
+  useEffect(() => {
+    if (!modalActiveFile) setModalFileFullscreen(false)
+  }, [modalActiveFile])
+  const chatModalFs = useTrueFullscreen({
+    active: modalFileFullscreen && modalActiveFile !== undefined,
+    onChange: setModalFileFullscreen,
+    enabled: activePage,
+    ownDialogSelector: '[role="dialog"]:has([data-testid="chat-mobile-file-preview"])',
+  })
   // Batch 4 G2.3: Global shortcuts in Conversation even while Inspector is closed:
   // Cmd/Ctrl+Shift+B toggles right workbench (docked or <1100px drawer), Ctrl+` opens Terminal directly.
   useEffect(() => {
@@ -8469,6 +8482,19 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     })
   }, [sid, sessionPrivacy, handleComposerDraft])
   const effectiveConn = !online && liveConn === 'live' ? 'offline' : liveConn
+  const botBreakerOpen = Boolean(liveOn && isBotAgent && isBotCircuitOpen(liveBotReg))
+  const botBreakerDockEl = botBreakerOpen && liveBotReg ? (
+    <BotCircuitBreakerBanner
+      key={liveBotReg.id}
+      bot={liveBotReg}
+      placement="dock"
+      onFallbackDone={(updated) => {
+        setLiveBotReg((cur) => (cur && cur.id !== updated.id ? cur : updated))
+        onSessionsChanged()
+      }}
+      onOpenExecutors={() => setBotExecModalOpen(true)}
+    />
+  ) : null
   return (
     <>
     {showDesktopBotPill && (
@@ -8488,6 +8514,14 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
               : <BotAvatar agent={agent} size={15} />}
           </span>
           <span className="chat-float-pill-name">{agent.name}</span>
+          {botBreakerOpen && (
+            <span
+              className="chat-float-pill-dot is-warn"
+              data-testid="chat-float-pill-breaker-dot"
+              title={t('settings.botExec.badge.breakerOpen')}
+              aria-label={t('settings.botExec.badge.breakerOpen')}
+            />
+          )}
           {pendingAcceptancesCount > 0 && (
             <span
               className="chat-float-pill-count"
@@ -8615,16 +8649,6 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       {(phone || !ownerProject) && (
         <TodoStrip todos={todos} sessionId={sid} onOpenTodo={() => go('today', 'board')} go={go} />
       )}
-      {liveOn && isBotAgent && isBotCircuitOpen(liveBotReg) && (
-        <BotCircuitBreakerBanner
-          bot={liveBotReg}
-          onFallbackDone={(updated) => {
-            setLiveBotReg(updated)
-            onSessionsChanged()
-          }}
-          onOpenExecutors={() => setBotExecModalOpen(true)}
-        />
-      )}
       <PageActiveProvider value={activePage && !inspector.expanded}>
       <Transcript nodes={viewNodes} turns={displayTurns} sessions={sessions} running={running} pendingSend={pendingForTranscript} pendingTurn={matchedTurn} chiefSession={isBotAgent} canResult={todos.length > 0} onResult={onResult} onForkMessage={onForkMessage} onReplyMessage={setReplyTo} go={go}
         sessionId={sid}
@@ -8683,6 +8707,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
             onEdit={editQueuedItem}
             onRemove={removeQueuedItem}
             onSteer={steerQueuedItem} />
+          {!folded && botBreakerDockEl}
           {/* DSH parity: the decision panel takes the composer seat (same place, same width) instead of a timeline card. */}
           <PendingDecisions items={pending} handlers={decisionHandlers} collapsed={folded} sheet={phone}
             onToggle={(next) => setFoldedDecision(phone ? (!next && decisionHead ? 'open:' + decisionHead : null) : next && decisionHead ? decisionHead : null)} />
@@ -8691,6 +8716,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
               {implicitHandbackEl}
               {starterPromptsEl}
               {gitComposerBar}
+              {botBreakerDockEl}
               {composer}
             </>
           ) : null}
@@ -8720,7 +8746,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
             onEdit={editQueuedItem}
             onRemove={removeQueuedItem}
             onSteer={steerQueuedItem} />
-          {!isArchived && <>{implicitHandbackEl}{starterPromptsEl}{gitComposerBar}{composer}</>}
+          {!isArchived && <>{implicitHandbackEl}{starterPromptsEl}{gitComposerBar}{botBreakerDockEl}{composer}</>}
         </div>
       )}
       <HumanStopToast
@@ -8817,12 +8843,24 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       ) : (
         <Overlay
           open={modalActiveFile !== undefined}
-          onClose={() => setModalFileOpen(false)}
+          onClose={() => { setModalFileOpen(false); setModalFileFullscreen(false) }}
           title={modalActiveFile ? (modalActiveFile.title?.trim() || baseName(modalActiveFile.path)) : ''}
+          draggable={!modalFileFullscreen}
+          headerActions={modalActiveFile ? (
+            <IconButton
+              icon={modalFileFullscreen ? Minimize2 : Maximize2}
+              size={16}
+              label={t(modalFileFullscreen ? 'wb.panel.exitFullscreen' : 'wb.panel.fullscreen')}
+              aria-pressed={modalFileFullscreen}
+              data-testid="chat-modal-preview-fullscreen"
+              onClick={chatModalFs.toggle}
+            />
+          ) : undefined}
+          className={cx('orca-preview-overlay', modalFileFullscreen && 'is-fullscreen')}
           wide
         >
           {modalActiveFile && (
-            <div className="orca-modal-preview" data-testid="chat-mobile-file-preview">
+            <div className="orca-modal-preview" data-testid="chat-mobile-file-preview" data-fullscreen={modalFileFullscreen ? 'true' : 'false'}>
               <OrcaFilePreviewPane
                 store={inspector}
                 file={modalActiveFile}
@@ -8871,7 +8909,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       </div>
     )}
     {inspector.wide && inspector.visible && !inspector.expanded && onResizeInspector && <div className="chat-resizer" role="separator" aria-orientation="vertical" aria-label={t('chat.resize.inspector')} onPointerDown={onResizeInspector} />}
-    {inspector.drawerMode && inspector.visible && !phone && (
+    {inspector.drawerMode && inspector.visible && !inspector.expanded && !phone && (
       <div className="orca-drawer-scrim" data-testid="inspector-drawer-scrim" onClick={inspector.closePanel} />
     )}
     {(inspector.wide || inspector.drawerMode) && !phone && (

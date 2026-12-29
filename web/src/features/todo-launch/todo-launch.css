@@ -1,12 +1,12 @@
 /* Todo launch: session chip + launch & detail sheets. Airy borderless-first language matching McpAddModal. */
-.tl-chip { display: inline-flex; align-items: center; gap: 5px; max-width: 176px; min-width: 0; min-height: 23px; padding: 0 8px; border: 1px solid var(--line); border-radius: var(--r-pill); background: transparent; color: var(--text-2); font-size: var(--fs-xs); cursor: pointer; flex-shrink: 1; }
+.tl-chip { display: inline-flex; align-items: center; gap: 5px; max-width: 176px; min-width: 0; min-height: 22px; padding: 0 7px; border: 1px solid var(--line); border-radius: var(--r-tag, 6px); background: transparent; color: var(--text-2); font-size: var(--fs-xs); font-weight: 500; cursor: pointer; flex-shrink: 1; }
 .tl-chip:hover { background: var(--surface-3); color: var(--text); }
-.tl-chip.is-compact { max-width: 148px; min-height: 21px; padding: 0 7px; font-size: 11px; }
+.tl-chip.is-compact { max-width: 148px; min-height: 20px; padding: 0 6px; font-size: 11px; }
 .tl-chip-static { cursor: default; }
 .tl-chip-static:hover { background: transparent; color: var(--text-2); }
 .tl-chip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .tl-chip-attn { background: var(--terra-soft); border-color: transparent; color: var(--terra-ink); }
-.tl-start { display: inline-flex; align-items: center; gap: 4px; min-height: 22px; padding: 0 8px; border: 1px solid transparent; border-radius: var(--r-pill); background: transparent; color: var(--text-3); font-size: 11px; font-weight: 400; letter-spacing: .01em; white-space: nowrap; cursor: pointer; transition: opacity var(--t-micro), background var(--t-micro), color var(--t-micro), border-color var(--t-micro); }
+.tl-start { display: inline-flex; align-items: center; gap: 4px; min-height: 22px; padding: 0 7px; border: 1px solid transparent; border-radius: var(--r-tag, 6px); background: transparent; color: var(--text-3); font-size: 11px; font-weight: 500; letter-spacing: .01em; white-space: nowrap; cursor: pointer; transition: opacity var(--t-micro), background var(--t-micro), color var(--t-micro), border-color var(--t-micro); }
 @media (hover: hover) and (pointer: fine) {
   .wb-todo-row .tl-start,
   .tr-row .tl-start { opacity: 0; }

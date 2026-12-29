@@ -41,7 +41,7 @@
     "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
   },
   "dependencies": {
-    "@anywhereai/protocol": "0.2.0-dev.3"
+    "@anywhereai/protocol": "0.2.0-dev.4"
   },
   "devDependencies": {
     "@types/node": "24.19.2",

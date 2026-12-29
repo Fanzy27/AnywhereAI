@@ -538,6 +538,15 @@ test('P1-6 interactive regressions: inline onStatusChange re-renders do not re-p
   }
   const textOf = (n: FakeNode) => walk(n).map((c) => c.textContentValue).join('')
   const flush = (ms = 25) => new Promise<void>((r) => setTimeout(r, ms))
+  const waitFor = async (predicate: () => boolean, label: string, timeoutMs = 4_000) => {
+    const deadline = Date.now() + timeoutMs
+    while (!predicate()) {
+      if (Date.now() >= deadline) {
+        assert.fail(`Timed out after ${timeoutMs}ms waiting for: ${label}`)
+      }
+      await new Promise<void>((r) => setTimeout(r, 15))
+    }
+  }
 
   // Mount with inline onStatusChange closure
   const renderWithInline = (tick: number) => {
@@ -557,7 +566,7 @@ test('P1-6 interactive regressions: inline onStatusChange re-renders do not re-p
   }
 
   renderWithInline(1)
-  await flush(40)
+  await waitFor(() => statusCalls === 1 && probeCalls.length === 1, 'initial PersonalServerPanel status + tailscale probe')
   assert.equal(statusCalls, 1)
   assert.deepEqual(probeCalls, [443])
 
@@ -582,7 +591,12 @@ test('P1-6 interactive regressions: inline onStatusChange re-renders do not re-p
       httpsPort: 443,
     },
   })
-  await flush(30)
+  await waitFor(
+    () =>
+      Boolean(walk(container).find((n) => n.tagName === 'BUTTON' && textOf(n).trim() === '8443')) &&
+      Boolean(walk(container).find((n) => n.tagName === 'BUTTON' && textOf(n).includes('Re-check'))),
+    'ready Tailscale state with 8443 segmented option and Re-check button',
+  )
 
   const port8443Btn = walk(container).find((n) => n.tagName === 'BUTTON' && textOf(n).trim() === '8443')
   assert.ok(port8443Btn, '8443 segmented option should be rendered')
@@ -590,9 +604,9 @@ test('P1-6 interactive regressions: inline onStatusChange re-renders do not re-p
   assert.ok(recheckBtn)
   // Trigger slow 443 re-probe, then immediately switch to 8443 while 443 is still in flight
   ;(reactProps(recheckBtn)?.onClick as (() => void) | undefined)?.()
-  await flush(15)
+  await waitFor(() => probeCalls.length === 2, '443 re-probe dispatched')
   ;(reactProps(port8443Btn)?.onClick as (() => void) | undefined)?.()
-  await flush(20)
+  await waitFor(() => probeCalls.length === 3, '8443 switch probe dispatched')
   assert.deepEqual(probeCalls, [443, 443, 8443], 'switching to 8443 while 443 probe is in-flight must not be dropped')
 
   // Resolve 8443 FIRST as port_conflict, then resolve older 443 as ready -> UI must keep 8443 conflict!
@@ -611,7 +625,7 @@ test('P1-6 interactive regressions: inline onStatusChange re-renders do not re-p
       conflictTarget: 'http://127.0.0.1:3000',
     },
   })
-  await flush(20)
+  await waitFor(() => /http:\/\/127\.0\.0\.1:3000/.test(textOf(container)), '8443 port_conflict rendered')
   slow443Resolve({
     ok: true,
     value: {
@@ -623,61 +637,61 @@ test('P1-6 interactive regressions: inline onStatusChange re-renders do not re-p
       httpsPort: 443,
     },
   })
-  await flush(25)
+  await flush(30)
   assert.match(textOf(container), /http:\/\/127\.0\.0\.1:3000/, 'stale 443 probe must not overwrite newer 8443 probe result')
 
   // Test authUrl clearing: consent error shows consent banner, then successful enable clears authUrl so a later generic error does NOT resurrect it
   // First resolve back to ready on 443
   const port443Btn = walk(container).find((n) => n.tagName === 'BUTTON' && textOf(n).trim() === '443')
   ;(reactProps(port443Btn)?.onClick as (() => void) | undefined)?.()
-  await flush(15)
+  await waitFor(() => probeResolvers.length >= 1, '443 probe queued')
   probeResolvers.shift()?.({
     ok: true,
     value: { state: 'ready', installed: true, httpsEnabled: true, certDomains: ['mac.tail8a3b2.ts.net'], dnsName: 'mac.tail8a3b2.ts.net', httpsPort: 443 },
   })
-  await flush(20)
+  await waitFor(() => Boolean(byTestId('ps-enable-tailscale-btn')), 'enable button ready on 443')
 
   enableBehavior = 'consent'
   ;(reactProps(byTestId('ps-enable-tailscale-btn'))?.onClick as (() => void) | undefined)?.()
-  await flush(25)
+  await waitFor(() => /One-time Tailscale Serve approval/i.test(textOf(container)), 'consent banner rendered on E_TAILSCALE_SERVE_AUTH_REQUIRED')
   assert.match(textOf(container), /One-time Tailscale Serve approval/i, 'consent banner should appear on E_TAILSCALE_SERVE_AUTH_REQUIRED')
 
   enableBehavior = 'success'
   const retryConsentBtn = walk(container).find((n) => n.tagName === 'BUTTON' && textOf(n).includes('Retry after approval'))
   assert.ok(retryConsentBtn, 'Retry after approval button should be rendered')
   ;(reactProps(retryConsentBtn)?.onClick as (() => void) | undefined)?.()
-  await flush(30)
+  await waitFor(() => !/Approve Tailscale Serve once/i.test(textOf(container)), 'consent banner cleared after enable succeeds')
   assert.doesNotMatch(textOf(container), /Approve Tailscale Serve once/i, 'consent banner must disappear after enable succeeds')
 
   // Trigger an unrelated error after success (e.g. switch to 8443 and fail with generic error): stale authUrl must NOT resurrect the consent banner!
   const port8443Btn2 = walk(container).find((n) => n.tagName === 'BUTTON' && textOf(n).trim() === '8443')
   assert.ok(port8443Btn2)
   ;(reactProps(port8443Btn2)?.onClick as (() => void) | undefined)?.()
-  await flush(15)
+  await waitFor(() => probeResolvers.length >= 1, '8443 probe queued after enable')
   probeResolvers.shift()?.({
     ok: true,
     value: { state: 'ready', installed: true, httpsEnabled: true, certDomains: ['mac.tail8a3b2.ts.net'], dnsName: 'mac.tail8a3b2.ts.net', httpsPort: 8443 },
   })
-  await flush(20)
+  await waitFor(() => Boolean(byTestId('ps-enable-tailscale-btn')), 'enable button ready on 8443')
   enableBehavior = 'generic-err'
   ;(reactProps(byTestId('ps-enable-tailscale-btn'))?.onClick as (() => void) | undefined)?.()
-  await flush(25)
+  await waitFor(() => probeResolvers.length >= 1, 'error recovery probe queued')
   probeResolvers.shift()?.({
     ok: true,
     value: { state: 'ready', installed: true, httpsEnabled: true, certDomains: ['mac.tail8a3b2.ts.net'], dnsName: 'mac.tail8a3b2.ts.net', httpsPort: 8443 },
   })
-  await flush(20)
+  await flush(30)
   assert.doesNotMatch(textOf(container), /Approve Tailscale Serve once/i, 'cleared authUrl must not resurrect stale consent banner on unrelated error')
 
   // Test switching to Custom Tunnel tab: background status event with mode=tailscale must NOT yank user back to Tailscale tab!
   ;(reactProps(byTestId('ps-mode-custom'))?.onClick as (() => void) | undefined)?.()
-  await flush(20)
+  await waitFor(() => Boolean(byTestId('ps-custom-panel')), 'Custom Tunnel panel active')
   assert.ok(byTestId('ps-custom-panel'), 'Custom Tunnel panel should be active')
 
   for (const cb of statusListeners) {
     cb({ ...baseStatus, mode: 'tailscale', active: false, updatedAt: Date.now() })
   }
-  await flush(20)
+  await flush(30)
   assert.ok(byTestId('ps-custom-panel'), 'background onPersonalServerChanged must NOT steal user back to Tailscale tab')
 
   // Test verifyTunnelNow stale-result protection: start verify for A, edit input to B before A resolves -> A's ok result must NOT appear for B!
@@ -686,9 +700,9 @@ test('P1-6 interactive regressions: inline onStatusChange re-renders do not re-p
   ;(reactProps(urlInput)?.onChange as ((e: { target: { value: string } }) => void) | undefined)?.({
     target: { value: 'https://a.example.com' },
   })
-  await flush(20)
+  await waitFor(() => String(reactProps(byTestId('ps-custom-url-input'))?.value ?? '') === 'https://a.example.com', 'URL input updated to A')
   ;(reactProps(byTestId('ps-custom-verify-btn'))?.onClick as (() => void) | undefined)?.()
-  await flush(20)
+  await waitFor(() => verifyResolvers.length === 1, 'verify A dispatched')
   assert.equal(verifyResolvers.length, 1)
   assert.equal(verifyResolvers[0]!.url, 'https://a.example.com')
 
@@ -696,7 +710,7 @@ test('P1-6 interactive regressions: inline onStatusChange re-renders do not re-p
   ;(reactProps(byTestId('ps-custom-url-input'))?.onChange as ((e: { target: { value: string } }) => void) | undefined)?.({
     target: { value: 'https://b.example.com' },
   })
-  await flush(20)
+  await waitFor(() => String(reactProps(byTestId('ps-custom-url-input'))?.value ?? '') === 'https://b.example.com', 'URL input updated to B')
 
   // Now resolve A's verification as ok -> must be ignored so B is NOT falsely marked verified!
   verifyResolvers.shift()!.resolve({
@@ -705,6 +719,6 @@ test('P1-6 interactive regressions: inline onStatusChange re-renders do not re-p
     host: 'a.example.com',
     latencyMs: 12,
   })
-  await flush(25)
+  await flush(30)
   assert.doesNotMatch(textOf(container), /Verified.*12/, 'stale verify result for A must not display for edited URL B')
 })

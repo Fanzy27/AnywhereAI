@@ -20,6 +20,14 @@ export interface FileContextMenuState {
   x: number
   y: number
   items: FileContextMenuItem[]
+  /** Horizontal alignment relative to `x` (`left` = standard context menu, `right` = anchored dropdown under a right-aligned button). */
+  align?: 'left' | 'right'
+  /** Optional trigger element that owns toggle-click handling (clicks on it won't bounce-close/reopen via pointerdown). */
+  anchorEl?: HTMLElement | null
+  /** Visual variant (`popover` uses slightly roomier rounded dropdown styling for toolbar `⋮` menus). */
+  variant?: 'context' | 'popover'
+  /** Optional extra testid attribute (`data-menu-id`) alongside `data-testid="file-context-menu"`. */
+  menuId?: string
 }
 
 export function FileContextMenu({
@@ -43,8 +51,9 @@ export function FileContextMenu({
     const h = el?.offsetHeight || 140
     const maxLeft = Math.max(pad, window.innerWidth - w - pad)
     const maxTop = Math.max(pad, window.innerHeight - h - pad)
+    const desiredLeft = menu.align === 'right' ? menu.x - w : menu.x
     setPos({
-      left: Math.min(Math.max(pad, menu.x), maxLeft),
+      left: Math.min(Math.max(pad, desiredLeft), maxLeft),
       top: Math.min(Math.max(pad, menu.y), maxTop),
     })
   }, [menu])
@@ -52,18 +61,29 @@ export function FileContextMenu({
   useEffect(() => {
     if (!menu) return
     const onPointerDown = (ev: PointerEvent) => {
-      if (!ref.current?.contains(ev.target as Node)) onClose()
+      const target = ev.target as Node | null
+      if (target && ref.current?.contains(target)) return
+      if (target && menu.anchorEl?.contains(target)) return
+      onClose()
     }
     const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.isComposing || ev.keyCode === 229) return
       if (ev.key === 'Escape') {
         ev.preventDefault()
         ev.stopPropagation()
         ev.stopImmediatePropagation()
         onClose()
-      } else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+        if (menu.anchorEl && typeof menu.anchorEl.focus === 'function' && menu.anchorEl.isConnected) {
+          menu.anchorEl.focus()
+        }
+      } else if (ev.key === 'Tab') {
+        onClose()
+      } else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp' || ev.key === 'Home' || ev.key === 'End') {
         ev.preventDefault()
         const btns = [...(ref.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? [])]
         if (btns.length === 0) return
+        if (ev.key === 'Home') { btns[0]?.focus(); return }
+        if (ev.key === 'End') { btns[btns.length - 1]?.focus(); return }
         const idx = btns.indexOf(document.activeElement as HTMLButtonElement)
         const next = idx < 0
           ? (ev.key === 'ArrowDown' ? 0 : btns.length - 1)
@@ -71,16 +91,23 @@ export function FileContextMenu({
         btns[next]?.focus()
       }
     }
-    const onScroll = () => onClose()
+    const onDismiss = () => onClose()
+    const onScroll = (ev: Event) => {
+      const target = ev.target as Node | null
+      if (target && ref.current?.contains(target)) return
+      onClose()
+    }
     window.addEventListener('pointerdown', onPointerDown, true)
     window.addEventListener('keydown', onKeyDown, true)
-    window.addEventListener('resize', onScroll)
-    window.addEventListener('blur', onScroll)
+    window.addEventListener('scroll', onScroll, true)
+    window.addEventListener('resize', onDismiss)
+    window.addEventListener('blur', onDismiss)
     return () => {
       window.removeEventListener('pointerdown', onPointerDown, true)
       window.removeEventListener('keydown', onKeyDown, true)
-      window.removeEventListener('resize', onScroll)
-      window.removeEventListener('blur', onScroll)
+      window.removeEventListener('scroll', onScroll, true)
+      window.removeEventListener('resize', onDismiss)
+      window.removeEventListener('blur', onDismiss)
     }
   }, [menu, onClose])
 
@@ -90,8 +117,9 @@ export function FileContextMenu({
     <div
       ref={ref}
       role="menu"
-      className="aa-file-ctx-menu"
+      className={cx('aa-file-ctx-menu', menu.variant === 'popover' && 'is-popover')}
       data-testid="file-context-menu"
+      data-menu-id={menu.menuId}
       style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
       onContextMenu={(e) => e.preventDefault()}
     >

@@ -233,10 +233,12 @@ test('fullscreen sidebar mode hides conversation/stage pane and resizer, and Cha
   assert.ok(inboxSrc.includes('inspector.visible && !inspector.expanded && activeAcceptance'))
   assert.ok(wbCss.includes('.orca-sidebar.is-viewport-fullscreen'))
 
-  // Inspector delegates expanded state to the per-session store instead of component-local state.
+  // Inspector delegates expanded state to the per-session store through useTrueFullscreen instead of component-local state.
   assert.ok(!inspSrc.includes('const [expanded, setExpanded] = useState(false)'))
   assert.ok(inspSrc.includes('const expanded = store.expanded'))
-  assert.ok(inspSrc.includes('onClick={store.toggleExpanded}'))
+  assert.ok(inspSrc.includes('const isViewportFullscreen = expanded && store.visible'))
+  assert.ok(inspSrc.includes('onChange: store.setExpanded'))
+  assert.ok(inspSrc.includes('onClick={inspectorFs.toggle}'))
   assert.ok(hookSrc.includes('const expanded = visible && panelState.expanded'))
 
   // CSS gives expanded sidebar full width and hides `.chat-conv` / `.inbox-stage` instead of reserving 360px.

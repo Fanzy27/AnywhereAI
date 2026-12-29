@@ -21,6 +21,7 @@
  */
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { copyText } from '../../../lib/clipboard'
+import { dispatchFullscreenEscape } from '../../../lib/fullscreen'
 import { resolveHtmlSandboxRunnerUrl } from '../../../kernel/docMedia'
 
 export { resolveHtmlSandboxRunnerUrl }
@@ -226,6 +227,12 @@ export const SandboxedHtmlFrame = memo(function SandboxedHtmlFrame({
         })
       } else if (data.type === 'aa-html-sandbox:copy' && typeof data.text === 'string' && data.text.length > 0) {
         void copyText(data.text)
+      } else if (data.type === 'aa-html-sandbox:escape') {
+        const frame = iframeRef.current
+        // Only honor Escape from the currently visible & focused sandboxed iframe so background or unfocused untrusted HTML cannot tamper with fullscreen state.
+        if (frame && document.activeElement === frame && isFrameElementVisible(frame)) {
+          dispatchFullscreenEscape(frame)
+        }
       }
     }
 

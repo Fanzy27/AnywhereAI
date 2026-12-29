@@ -695,7 +695,7 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
                       {(botReg?.status === 'disabled' || a.botStatus === 'disabled') && (
                         <Pill tone="warn">{t('botSettings.badge.disabled')}</Pill>
                       )}
-                      {breakerOpen && <Pill tone="danger">{t('settings.botExec.badge.breakerOpen')}</Pill>}
+                      {breakerOpen && <Pill tone="warn">{t('settings.botExec.badge.breakerOpen')}</Pill>}
                       {a.awaitingModel && <Pill tone="warn">{t('status.agent.awaitingModel')}</Pill>}
                     </span>
                     <span className="settings-meta-chips">
@@ -771,7 +771,7 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
                         <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
                           <span className="clamp-1">{a.name}</span>
                           {followsChief && <Pill>{t('settings.botExec.followChief.badge')}</Pill>}
-                          {breakerOpen && <Pill tone="danger">{t('settings.botExec.badge.breakerOpen')}</Pill>}
+                          {breakerOpen && <Pill tone="warn">{t('settings.botExec.badge.breakerOpen')}</Pill>}
                         </span>
                         <span className="settings-meta-chips">
                           {hostText && <span className="settings-meta-chip">{hostText}</span>}

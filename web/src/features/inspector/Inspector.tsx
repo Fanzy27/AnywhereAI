@@ -36,6 +36,7 @@ import { useActivePage } from '../../lib/active'
 import { useLang, useT } from '../../lib/i18n'
 import { copyText } from '../../lib/clipboard'
 import { useFileReveal } from '../../lib/fileReveal'
+import { useTrueFullscreen } from '../../lib/fullscreen'
 import { resolveRevealTargetPath } from '../../lib/fileRevealModel'
 import { relTime } from '../../lib/format'
 import { openExternal } from '../../lib/native'
@@ -1162,8 +1163,13 @@ export const Inspector = memo(function Inspector({
   const emptyPanelRef = useRef<HTMLElement>(null)
   const stripRef = useRef<HTMLDivElement>(null)
   const expanded = store.expanded
-  const isViewportFullscreen = fullscreenOverlay && expanded && store.visible
+  const isViewportFullscreen = expanded && store.visible
   const isDrawerOverlay = drawerMode && store.visible
+  const inspectorFs = useTrueFullscreen({
+    active: isViewportFullscreen,
+    onChange: store.setExpanded,
+    enabled: activePage,
+  })
   useWindowBarPanel(drawerMode ? emptyPanelRef : panelRef, `${store.visible && !drawerMode ? 1 : 0}:${expanded ? 1 : 0}`)
 
   const allowedTabs = useMemo(
@@ -1282,7 +1288,11 @@ export const Inspector = memo(function Inspector({
     hasTab,
   ])
 
-  // Keep active tab pill scrolled into view when opening or switching tabs.
+  // Keep active tab pill scrolled into view when opening or switching tabs, and dismiss any stale context menu.
+  useEffect(() => {
+    setWsCtxMenu(null)
+  }, [store.visible, wsState.activeId, sessionId])
+
   useEffect(() => {
     const el = stripRef.current?.querySelector<HTMLElement>(`[data-workspace-tab-id="${wsState.activeId}"]`)
     el?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
@@ -1647,7 +1657,7 @@ export const Inspector = memo(function Inspector({
     if (!activePage || !store.visible) return
     const onKey = (event: KeyboardEvent) => {
       const target = event.target instanceof Element ? event.target : null
-      if (event.key === 'Escape' && isDrawerOverlay) {
+      if (event.key === 'Escape' && isDrawerOverlay && !isViewportFullscreen) {
         if (document.querySelector('[role=dialog]')) return
         if (target?.closest('.cx-terminal-search, input, textarea')) return
         event.preventDefault()
@@ -1673,19 +1683,7 @@ export const Inspector = memo(function Inspector({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [activePage, store.visible, isDrawerOverlay, store, allowFiles, allowTerminal, handleAddTab, sessionId])
-
-  useEffect(() => {
-    if (!activePage || !isViewportFullscreen) return
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      if (document.querySelector('[role=dialog]')) return
-      event.preventDefault()
-      store.toggleExpanded()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [activePage, isViewportFullscreen, store])
+  }, [activePage, store.visible, isDrawerOverlay, isViewportFullscreen, store, allowFiles, allowTerminal, handleAddTab, sessionId])
 
   const runningSubagents = useMemo(
     () => store.subagents.filter((entry) => entryStatus(entry) === 'running').length,
@@ -1919,12 +1917,12 @@ export const Inspector = memo(function Inspector({
   return (
     <aside
       ref={panelRef}
-      className={cx('cx-inspector orca-sidebar', expanded && 'orca-sidebar-expanded', isViewportFullscreen && 'is-viewport-fullscreen', isDrawerOverlay && 'is-drawer-overlay')}
+      className={cx('cx-inspector orca-sidebar', expanded && 'orca-sidebar-expanded', isViewportFullscreen && 'is-viewport-fullscreen', isDrawerOverlay && !isViewportFullscreen && 'is-drawer-overlay')}
       data-testid={store.visible ? 'inspector' : undefined}
       data-tab={activeInspectorTab}
       data-expanded={expanded ? 'true' : 'false'}
       data-fullscreen={isViewportFullscreen ? 'true' : 'false'}
-      data-drawer={isDrawerOverlay ? 'true' : 'false'}
+      data-drawer={isDrawerOverlay && !isViewportFullscreen ? 'true' : 'false'}
       aria-label={t('insp.panel.label')}
       aria-hidden={!store.visible || undefined}
       inert={!store.visible}
@@ -1940,27 +1938,43 @@ export const Inspector = memo(function Inspector({
               className="strip-action"
               size={15}
               icon={expanded ? Minimize2 : Maximize2}
-              label={t(fullscreenOverlay ? (expanded ? 'wb.panel.exitFullscreen' : 'wb.panel.fullscreen') : (expanded ? 'wb.panel.restore' : 'wb.panel.expand'))}
+              label={t(expanded ? 'wb.panel.exitFullscreen' : 'wb.panel.fullscreen')}
               aria-pressed={expanded}
               data-testid="inspector-expand"
-              onClick={store.toggleExpanded}
+              onClick={inspectorFs.toggle}
             />
           </WindowBarContent>
         </>
       )}
 
       {(isViewportFullscreen || isDrawerOverlay) && (
-        <header className={cx('orca-fs-bar', isDrawerOverlay && 'orca-drawer-bar')} data-testid={isDrawerOverlay ? 'inspector-drawer-bar' : 'inspector-fullscreen-bar'}>
+        <header
+          className={cx('orca-fs-bar', isDrawerOverlay && !isViewportFullscreen && 'orca-drawer-bar')}
+          data-testid={isViewportFullscreen ? 'inspector-fullscreen-bar' : 'inspector-drawer-bar'}
+        >
           <div className="orca-fs-tabs">{workspaceTabBar}</div>
-          <IconButton
-            className="strip-action orca-fs-exit"
-            size={15}
-            icon={isDrawerOverlay ? X : Minimize2}
-            label={t(isDrawerOverlay ? 'common.close' : 'wb.panel.exitFullscreen')}
-            aria-pressed={isViewportFullscreen ? true : undefined}
-            data-testid={isDrawerOverlay ? 'inspector-drawer-close' : 'inspector-exit-fullscreen'}
-            onClick={isDrawerOverlay ? store.closePanel : store.toggleExpanded}
-          />
+          <div className="orca-fs-actions">
+            {isDrawerOverlay && !isViewportFullscreen && (
+              <IconButton
+                className="strip-action orca-fs-exit"
+                size={15}
+                icon={Maximize2}
+                label={t('wb.panel.fullscreen')}
+                aria-pressed={false}
+                data-testid="inspector-expand"
+                onClick={inspectorFs.enter}
+              />
+            )}
+            <IconButton
+              className="strip-action orca-fs-exit"
+              size={15}
+              icon={isViewportFullscreen ? Minimize2 : X}
+              label={t(isViewportFullscreen ? 'wb.panel.exitFullscreen' : 'common.close')}
+              aria-pressed={isViewportFullscreen ? true : undefined}
+              data-testid={isViewportFullscreen ? 'inspector-exit-fullscreen' : 'inspector-drawer-close'}
+              onClick={isViewportFullscreen ? inspectorFs.exit : store.closePanel}
+            />
+          </div>
         </header>
       )}
 
@@ -2064,6 +2078,25 @@ export const Inspector = memo(function Inspector({
               }}
               onOpenFile={(req, opts) => store.openFile(req, opts?.newTab ? { forceNewTab: true } : { inCurrentTab: true })}
               onOpenPresented={(keyOrPath, opts) => store.openPresented(keyOrPath, opts?.newTab ? { forceNewTab: true } : { inCurrentTab: true })}
+              tabActions={activeWsTab.kind === 'files' && activeFileEntry?.view === 'file'
+                ? {
+                    onOpenInNewTab: () => {
+                      setWsState((prev) => {
+                        const res = openFileWorkspaceTab(
+                          prev,
+                          {
+                            fileKey: activeFileEntry.fileKey,
+                            path: activeFileEntry.path,
+                            ...(activeFileEntry.title ? { title: activeFileEntry.title } : {}),
+                          },
+                          { inCurrentTab: false, reuseExisting: false, forceNewTab: true },
+                        )
+                        if (res.limitReached) setLimitNotice(t('wb.ws.tabLimit', { n: MAX_WORKSPACE_TABS }))
+                        return res.state
+                      })
+                    },
+                  }
+                : undefined}
               onOpenTabActions={activeWsTab.kind === 'files'
                 ? (rect) => openWorkspaceTabMenuAt(activeWsTab, rect.right - 200, rect.bottom + 4)
                 : undefined}
