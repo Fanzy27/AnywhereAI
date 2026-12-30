@@ -20,6 +20,8 @@ import { extractConnectCodeFromUrl, setPendingConnectCode, stripConnectParamFrom
 import { docSync } from '../features/live/docSync'
 import { LiveDocDialogs, UnsyncedBanner } from '../features/live/LiveDocDialogs'
 import { isDemoOptIn, useHub } from './api/hub'
+import { hubKey } from './api'
+import { DEMO_SESSION_REF_SCOPE, syncSessionRefCatalog } from '../features/chat/sessionRefStore'
 import { useLiveInbox } from './api/inbox'
 import { useExtractionInbox } from './api/extraction'
 import { deriveLiveAgents, mapLiveInbox, mergeLiveTasks, wireAgentId } from './api/mappers'
@@ -1351,5 +1353,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   else boxRef.current.set(value)
   const box = boxRef.current
   useLayoutEffect(() => { box.set(value); box.notify() }, [box, value])
+  const sessionRefScope = hub ? hubKey(hub) : DEMO_SESSION_REF_SCOPE
+  const sessionRefList = live ? liveSessions.data : data.sessions
+  useEffect(() => {
+    syncSessionRefCatalog(sessionRefScope, sessionRefList, live ? liveProjects.data : undefined)
+  }, [sessionRefScope, sessionRefList, live, liveProjects.data])
   return <Ctx.Provider value={box}><I18nProvider lang={lang}>{children}<UnsyncedBanner /><LiveDocDialogs /></I18nProvider></Ctx.Provider>
 }

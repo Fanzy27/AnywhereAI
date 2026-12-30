@@ -32,6 +32,11 @@
 .ph-avatar.is-running::after { content: ""; position: absolute; inset: -3.5px; border-radius: 50%; border: 2px solid var(--ok); }
 .ph-avatar.is-running::before { content: ""; position: absolute; inset: -3.5px; border-radius: 50%; border: 2px solid var(--ok); animation: ph-live-ring 1.8s cubic-bezier(.2, .7, .2, 1) infinite; pointer-events: none; }
 .ph-presence { position: absolute; right: 0; bottom: 0; width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--ph-canvas); background: var(--ok); }
+.ph-avatar:has(> .ph-presence) .aa-cat-dot,
+.ph-roster-av:has(> .ph-presence) .aa-cat-dot,
+.ph-running-chip-ic:has(> .ph-running-chip-dot, > .orca-monitoring-dot) .aa-cat-dot,
+.ph-proj-tile:has(> .ph-live-corner, > .ph-proj-badge) .aa-cat-dot,
+.ph-session-icon:has(> .ph-live-corner) .aa-cat-dot { display: none; }
 .ph-presence.is-busy { background: var(--terra); } .ph-presence.is-off { background: var(--line-strong); }
 .ph-presence.is-running { background: var(--ok); box-shadow: 0 0 0 2px var(--ok-soft); }
 .ph-agent-name { max-width: 66px; font-size: 11px; line-height: 1.25; font-weight: 400; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

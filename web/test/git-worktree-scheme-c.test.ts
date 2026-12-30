@@ -308,7 +308,7 @@ describe('Scheme C Git & Worktree Frontend Modules & Microkernel Fallback', () =
 
   test('De-Orca catalog presentation & microkernel disable / sensitive / non-Git fallback restore Core Changes cleanly', async () => {
     const items = B.buildOfflineDiscoverItems(new Set(['anywhere.docs']))
-    const gitItem = items.find((i) => i.id === 'community.orca-git')
+    const gitItem = items.find((i) => i.id === 'community.git-worktree')
     assert.ok(gitItem)
     assert.equal((gitItem.displayName as { zh: string; en: string }).zh, 'Git & Worktree 工作流')
     assert.equal((gitItem.displayName as { zh: string; en: string }).en, 'Git & Worktree')
@@ -323,19 +323,19 @@ describe('Scheme C Git & Worktree Frontend Modules & Microkernel Fallback', () =
       /orca|赛马|\brace\b|并行|in parallel/i,
     )
 
-    const manifest = JSON.parse(readFileSync(resolve(repoRoot, 'plugins/community-orca-git/manifest.json'), 'utf8'))
+    const manifest = JSON.parse(readFileSync(resolve(repoRoot, 'plugins/community-git-worktree/manifest.json'), 'utf8'))
     assert.doesNotMatch(JSON.stringify(manifest.presentation), /orca|赛马|\brace\b|并行|in parallel/i)
     const tab = manifest.contributes.ui.inspectorTabs[0]
 
     // Enabled -> Git & Worktree active & replaces Core Changes for Git workspaces (['.git'])
     B.setPluginsUiState({
-      enabledPluginIds: ['community.orca-git'],
+      enabledPluginIds: ['community.git-worktree'],
       disabledPluginIds: [],
       serverManifest: {
-        enabledPluginIds: ['community.orca-git'],
+        enabledPluginIds: ['community.git-worktree'],
         disabledPluginIds: [],
         settingsSections: [],
-        inspectorTabs: [{ pluginId: 'community.orca-git', slug: 'orcagit', trustTier: 'community_local', ...tab }],
+        inspectorTabs: [{ pluginId: 'community.git-worktree', slug: 'gitwt', trustTier: 'community_local', ...tab }],
         draftSessionOptions: [],
         homeWidgets: [],
       },
@@ -344,7 +344,7 @@ describe('Scheme C Git & Worktree Frontend Modules & Microkernel Fallback', () =
     assert.equal(B.isGitWorktreeActive(B.getUiContributionsSnapshot(), 'sensitive'), false)
     assert.equal(
       B.resolveCoreTabReplacement('changes', { surface: 'chat', hasProject: true, sessionPrivacy: 'normal', workspaceHints: ['.git'] })?.qualifiedId,
-      'community.orca-git:worktree-pr',
+      'community.git-worktree:worktree-pr',
     )
 
     // Non-Git workspace (`workspaceHints: []` from `recordRepoGitProbe(..., 'not_git')`) -> immediately restores Core Changes!
@@ -435,12 +435,12 @@ describe('Scheme C Git & Worktree Frontend Modules & Microkernel Fallback', () =
     // Disabled -> Git & Worktree inactive & Core Changes restored immediately
     B.setPluginsUiState({
       enabledPluginIds: [],
-      disabledPluginIds: ['community.orca-git'],
+      disabledPluginIds: ['community.git-worktree'],
       serverManifest: {
         enabledPluginIds: [],
-        disabledPluginIds: ['community.orca-git'],
+        disabledPluginIds: ['community.git-worktree'],
         settingsSections: [],
-        inspectorTabs: [{ pluginId: 'community.orca-git', slug: 'orcagit', trustTier: 'community_local', ...tab }],
+        inspectorTabs: [{ pluginId: 'community.git-worktree', slug: 'gitwt', trustTier: 'community_local', ...tab }],
         draftSessionOptions: [],
         homeWidgets: [],
       },

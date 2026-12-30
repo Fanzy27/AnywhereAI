@@ -396,7 +396,7 @@ for (const regFile of [
   'registry-repo-template/schemas/plugin-entry.schema.json',
   'registry-repo-template/schemas/index.schema.json',
   'registry-repo-template/schemas/revoked.schema.json',
-  'registry-repo-template/plugins/community.orca-git.json',
+  'registry-repo-template/plugins/community.git-worktree.json',
   'registry-repo-template/plugins/community.literature.json',
   'registry-repo-template/scripts/validate-registry.mjs',
   'registry-repo-template/scripts/build-index.mjs',
@@ -467,7 +467,7 @@ for (const builtinDir of ['anywhere-reports', 'anywhere-sources', 'anywhere-inbo
 }
 
 // Verify flagship community showcase plugins are staged & verified across Desktop and Server packagers
-for (const featuredDir of ['community-orca-git', 'community-literature']) {
+for (const featuredDir of ['community-git-worktree', 'community-literature']) {
   for (const [category, relFile, text] of [
     ['featured-plugin-packaging', 'desktop/scripts/runtime.mjs', desktopRuntimeMjs],
     ['featured-plugin-packaging', 'desktop/scripts/check-runtime.cjs', checkRuntimeCjs],

@@ -16,7 +16,7 @@ import type { Db, Tx } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import { KeyedQueue } from '../util/sync.ts'
 import { newId } from '../util/ids.ts'
-import { rowToEvent, rowToMeta, sourceKey, splitDraft, normalizeEngineTitle, type EventRow, type SessionRow, type TitleSource } from './rows.ts'
+import { rowToEvent, rowToMeta, sourceKey, splitDraft, normalizeEngineTitle, isSilentNoReplyText, isSilentPreviewArtifact, type EventRow, type SessionRow, type TitleSource } from './rows.ts'
 import { applyEvent, deriveState, extractTurnReason, type DerivedState } from './derive.ts'
 import { pickDeepestProject } from '../projects/paths.ts'
 
@@ -94,12 +94,6 @@ const PASSIVE_META_KINDS = new Set([
   'unknown_runtime_event',
 ])
 
-const SILENT_NO_REPLY_RE = /^\[(?:NO_REPLY|PASS)\](?:[^\s\p{P}\p{S}]?[\s\p{P}\p{S}]*)$/iu
-const isSilentNoReplyText = (s: string): boolean => {
-  const clean = s.trim().replace(/^`+|`+$/g, '').trim()
-  return SILENT_NO_REPLY_RE.test(clean)
-}
-
 function isPassiveActivityEvent(d: SessionEventDraft, turnActive: boolean): boolean {
   if (PASSIVE_META_KINDS.has(d.kind)) return true
   if (!turnActive) {
@@ -139,6 +133,19 @@ const stripPreTurnContext = (s: string): string => {
   return out
 }
 const collapsePreview = (s: string): string => stripPreTurnContext(s).replace(/\s+/g, ' ').trim().slice(0, 140).trimEnd()
+/**
+ * True for hub-injected automation wakes & hidden daily/vault prompts (rendered as collapsed `hub` rows in the UI,
+ * never as human user bubbles) so silent `[NO_REPLY]` wake turns never overwrite a Bot's last visible preview.
+ * Chief / Project-Bot dispatched prompts (`source: 'chief' | 'project_bot'`) remain visible session prompts.
+ */
+const isInternalAutomationWake = (origin: unknown, input: string): boolean => {
+  if (input.startsWith('[Anywhere daily digest]') || input.startsWith('[Anywhere 文档校验反馈')) return true
+  if (origin && typeof origin === 'object' && !Array.isArray(origin)) {
+    const rec = origin as { kind?: unknown; source?: unknown }
+    if (rec.kind === 'automation' && rec.source !== 'chief' && rec.source !== 'project_bot') return true
+  }
+  return false
+}
 
 /** One open approval/question, resolved from the durable session row plus its `app_request` events (bugfix-contract §3.3). */
 export interface InboxItem {
@@ -993,7 +1000,9 @@ export class SessionStore {
         const prevWorkingMode = cur.working_mode ?? null
         const prevBgJson = JSON.stringify(Array.isArray(cur.background_tasks) ? cur.background_tasks : [])
         let seq = cur.last_seq
-        let nextPreview: string | null = cur.privacy === 'normal' ? (cur.last_preview ?? null) : null
+        let nextPreview: string | null = cur.privacy === 'normal' && cur.last_preview && !isSilentPreviewArtifact(cur.last_preview)
+          ? cur.last_preview
+          : null
         let nextPlanMode: boolean | null = cur.plan_mode ?? null
         let nextModeId: string | null = cur.mode_id ?? null
         let nextPermissionMode = cur.permission_mode
@@ -1029,6 +1038,10 @@ export class SessionStore {
             } else {
               ts.sawVisibleText = true
               ts.lastTextWasSilent = false
+              if (cur.privacy === 'normal') {
+                const p = collapsePreview(stagedStream.buf)
+                if (p !== '' && !isSilentPreviewArtifact(p)) nextPreview = p
+              }
             }
           }
           stagedStream = undefined
@@ -1085,12 +1098,19 @@ export class SessionStore {
               flushStagedStream()
             } else if (d.kind === 'user_message') {
               stagedStream = undefined
-              if (cur.privacy === 'normal') {
+              if (cur.privacy === 'normal' && !isInternalAutomationWake(d.origin, d.input)) {
                 const p = collapsePreview(d.input)
-                if (p !== '') nextPreview = p
-                else if (d.attachments?.length) {
+                if (p !== '' && !isSilentPreviewArtifact(p)) nextPreview = p
+                else if (d.reviewComments?.length) {
+                  nextPreview = d.reviewComments.length === 1 ? '1 Comment' : `${d.reviewComments.length} Comments`
+                } else if (d.quoteRefs?.length) {
+                  const first = d.quoteRefs[0]!
+                  const fn = first.fileName || first.path.split('/').filter(Boolean).pop() || first.path
+                  const qp = collapsePreview(`[${fn}] ${first.quote}`)
+                  if (qp !== '' && !isSilentPreviewArtifact(qp)) nextPreview = qp
+                } else if (d.attachments?.length) {
                   const ap = collapsePreview(d.attachments.map((a) => `[${a.name}]`).join(' '))
-                  if (ap !== '') nextPreview = ap
+                  if (ap !== '' && !isSilentPreviewArtifact(ap)) nextPreview = ap
                 }
               }
             } else if (d.kind === 'text_delta') {
@@ -1105,7 +1125,7 @@ export class SessionStore {
               if (stagedStream.buf.length < 600) stagedStream.buf += d.text
               if (cur.privacy === 'normal') {
                 const p = collapsePreview(stagedStream.buf)
-                if (p !== '' && !isSilentNoReplyText(p)) nextPreview = p
+                if (p !== '' && !isSilentPreviewArtifact(p)) nextPreview = p
               }
             } else if (d.kind === 'turn_yielded') {
               flushStagedStream()
@@ -1412,6 +1432,12 @@ export class SessionStore {
               const grp = chunkGroups[g]!
               let groupPreview: string | null = null
               let textStream: { messageId?: string | undefined; buf: string } | undefined
+              const flushCopyTextStream = (): void => {
+                if (!textStream) return
+                const p = collapsePreview(textStream.buf)
+                if (p !== '' && !isSilentPreviewArtifact(p)) groupPreview = p
+                textStream = undefined
+              }
               for (const s of grp) {
                 const er = bySeq.get(s)
                 if (!er) continue
@@ -1419,35 +1445,40 @@ export class SessionStore {
                   ? (er.payload as Record<string, unknown>)
                   : {}
                 if (er.kind === 'user_message') {
-                  textStream = undefined
+                  flushCopyTextStream()
                   const input = typeof payloadObj['input'] === 'string' ? payloadObj['input'] : ''
-                  const p = collapsePreview(input)
-                  if (p !== '') groupPreview = p
-                  else if (Array.isArray(payloadObj['attachments']) && payloadObj['attachments'].length > 0) {
-                    const names = (payloadObj['attachments'] as Array<{ name?: unknown }>)
-                      .map((a) => (typeof a?.name === 'string' ? `[${a.name}]` : ''))
-                      .filter(Boolean)
-                      .join(' ')
-                    const ap = collapsePreview(names)
-                    if (ap !== '') groupPreview = ap
+                  if (!isInternalAutomationWake(payloadObj['origin'], input)) {
+                    const p = collapsePreview(input)
+                    if (p !== '' && !isSilentPreviewArtifact(p)) groupPreview = p
+                    else if (Array.isArray(payloadObj['attachments']) && payloadObj['attachments'].length > 0) {
+                      const names = (payloadObj['attachments'] as Array<{ name?: unknown }>)
+                        .map((a) => (typeof a?.name === 'string' ? `[${a.name}]` : ''))
+                        .filter(Boolean)
+                        .join(' ')
+                      const ap = collapsePreview(names)
+                      if (ap !== '' && !isSilentPreviewArtifact(ap)) groupPreview = ap
+                    }
                   }
                 } else if (er.kind === 'text_delta') {
                   const msgId = typeof payloadObj['messageId'] === 'string' ? payloadObj['messageId'] : undefined
                   const text = typeof payloadObj['text'] === 'string' ? payloadObj['text'] : ''
-                  if (!textStream || (msgId !== undefined && textStream.messageId !== undefined && textStream.messageId !== msgId)) {
+                  if (textStream && msgId !== undefined && textStream.messageId !== undefined && textStream.messageId !== msgId) {
+                    flushCopyTextStream()
+                  }
+                  if (!textStream) {
                     textStream = { messageId: msgId, buf: '' }
                   } else if (msgId !== undefined && textStream.messageId === undefined) {
                     textStream.messageId = msgId
                   }
                   if (textStream.buf.length < 600) textStream.buf += text
-                  const p = collapsePreview(textStream.buf)
-                  if (p !== '' && !isSilentNoReplyText(p)) groupPreview = p
                 } else if (er.kind === 'message') {
+                  flushCopyTextStream()
                   const text = typeof payloadObj['text'] === 'string' ? payloadObj['text'] : ''
                   const p = collapsePreview(text)
-                  if (p !== '') groupPreview = p
+                  if (p !== '' && !isSilentPreviewArtifact(p)) groupPreview = p
                 }
               }
+              flushCopyTextStream()
               if (groupPreview !== null) lastPreview = groupPreview
             }
             endIdx = startIdx

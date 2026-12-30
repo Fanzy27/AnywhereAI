@@ -166,17 +166,49 @@ async function isReadableFile(localPath, fsImpl) {
   }
 }
 
+export const HOST_ATTACHMENT_NOTE_PREFIX = '[Anywhere attachment note:'
+
+function effectiveAttachmentPath(att) {
+  if (typeof att?.normalizedLocalPath === 'string' && att.normalizedLocalPath.trim() !== '') {
+    return att.normalizedLocalPath
+  }
+  return typeof att?.localPath === 'string' ? att.localPath : ''
+}
+
+export function isModelDoesNotSupportImagesError(error) {
+  if (!error || typeof error !== 'object') return false
+  const reason = error?.details?.reason ?? error?.cause?.details?.reason
+  if (reason === 'MODEL_DOES_NOT_SUPPORT_IMAGES') return true
+  const msg = String(error?.message ?? '')
+  return /MODEL_DOES_NOT_SUPPORT_IMAGES|does not support image input|does not declare image input/i.test(msg)
+}
+
+export function formatModelImageFallbackNote(attachments) {
+  const imageIds = []
+  for (const att of Array.isArray(attachments) ? attachments : []) {
+    if (!att || typeof att !== 'object') continue
+    const isImg = att.kind === 'image' || (typeof att.mediaType === 'string' && att.mediaType.toLowerCase().startsWith('image/'))
+    if (!isImg) continue
+    const id = cleanSingleLine(att.id)
+    if (id) imageIds.push(id)
+  }
+  const forwardHint = imageIds.length > 0
+    ? `You can still forward attachment_id (${imageIds.join(', ')}) to a vision-capable execution agent via agent_send/project_dispatch(attachments: [${imageIds.map((id) => JSON.stringify(id)).join(', ')}]).`
+    : 'You can still forward the attachment_id to a vision-capable execution agent via agent_send/project_dispatch.'
+  return `${HOST_ATTACHMENT_NOTE_PREFIX} The current model does not declare image input capability, so attached image(s) could not be viewed inline by this model (this is a model modality setting, not a security block). ${forwardHint} If this model actually supports vision, ask the user to enable "Image input / 支持图片" for this model in Settings › Agents & models (设置 › Agent 与模型).]`
+}
+
 /**
  * Format a single-line, projector-strippable reference describing where the attachment lives on the
  * host and its Hub `attachment_id` so both multimodal and text-only models (e.g. Chief on DeepSeek)
  * can inspect the file or forward it to another device agent via `attachments: ["att_..."]`.
  */
-export function formatAttachmentReference(att, { readable = false, inlineDelivered = false } = {}) {
+export function formatAttachmentReference(att, { readable = false, inlineDelivered = false, resolvedPath } = {}) {
   const label = att?.kind === 'image' ? 'image' : 'file'
   const id = cleanSingleLine(att?.id)
   const name = cleanSingleLine(att?.name) || id || 'attachment'
   const mediaType = cleanSingleLine(att?.mediaType)
-  const localPath = cleanSingleLine(att?.localPath)
+  const localPath = cleanSingleLine(resolvedPath ?? effectiveAttachmentPath(att))
   const metaParts = []
   if (mediaType) metaParts.push(mediaType)
   if (id) metaParts.push(`attachment_id=${id}`)
@@ -201,22 +233,38 @@ function logAttachmentFallback(stage, error) {
   } catch { /* logging must never break delivery */ }
 }
 
-export async function stageFileAttachment({ ctx, sessionId, att, fsImpl = DEFAULT_FS }) {
+export async function stageFileAttachment({ ctx, sessionId, att, fsImpl = DEFAULT_FS, onAllowedReadPath }) {
   const fileUploads = ctx?.get?.('fileUploads')
+  const attachmentStore = ctx?.get?.('attachments')
   const name = typeof att?.name === 'string' && att.name !== '' ? att.name : undefined
-  const readable = await isReadableFile(att?.localPath, fsImpl)
+  const preferredPath = effectiveAttachmentPath(att)
+  const preferredReadable = await isReadableFile(preferredPath, fsImpl)
+  const fallbackReadable = !preferredReadable && preferredPath !== att?.localPath ? await isReadableFile(att?.localPath, fsImpl) : false
+  const readPath = preferredReadable ? preferredPath : (fallbackReadable ? att.localPath : '')
+  const readable = preferredReadable || fallbackReadable
+
+  const notifyStagedHostPath = (fileRef) => {
+    if (typeof onAllowedReadPath !== 'function' || !fileRef) return
+    try {
+      if (typeof attachmentStore?.fileHostPath === 'function') {
+        const hostPath = attachmentStore.fileHostPath(fileRef)
+        if (typeof hostPath === 'string' && hostPath.trim() !== '') onAllowedReadPath(hostPath, 'staged')
+      }
+    } catch { /* best-effort host path registration */ }
+  }
 
   if (fileUploads && typeof fileUploads.uploadStream === 'function') {
     try {
       if (readable) {
         const stream = typeof fsImpl.createReadStream === 'function'
-          ? fsImpl.createReadStream(att.localPath)
-          : [await fsImpl.readFile(att.localPath)]
+          ? fsImpl.createReadStream(readPath)
+          : [await fsImpl.readFile(readPath)]
         const uploaded = await fileUploads.uploadStream({
           sessionId,
           data: stream,
           ...(name !== undefined ? { name } : {}),
         })
+        notifyStagedHostPath(uploaded?.file)
         return { type: 'file', receiptId: uploaded.receiptId }
       }
       if (typeof att?.base64Image === 'string' && att.base64Image.trim() !== '') {
@@ -228,6 +276,7 @@ export async function stageFileAttachment({ ctx, sessionId, att, fsImpl = DEFAUL
             data: [buf],
             ...(name !== undefined ? { name } : {}),
           })
+          notifyStagedHostPath(uploaded?.file)
           return { type: 'file', receiptId: uploaded.receiptId }
         }
       }
@@ -237,11 +286,10 @@ export async function stageFileAttachment({ ctx, sessionId, att, fsImpl = DEFAUL
   }
 
   // Secondary staging fallback if a host/test provides `attachments.saveFile` + `fileUploads.stage`.
-  const attachmentStore = ctx?.get?.('attachments')
   if (fileUploads && typeof fileUploads.stage === 'function' && attachmentStore && typeof attachmentStore.saveFile === 'function') {
     try {
       let bytes
-      if (readable) bytes = await fsImpl.readFile(att.localPath)
+      if (readable) bytes = await fsImpl.readFile(readPath)
       else if (typeof att?.base64Image === 'string' && att.base64Image.trim() !== '') {
         const data = stripDataUrlPrefix(att.base64Image)
         if (data !== '') bytes = Buffer.from(data, 'base64')
@@ -255,6 +303,7 @@ export async function stageFileAttachment({ ctx, sessionId, att, fsImpl = DEFAUL
         const agent = resolved && 'agent' in resolved ? resolved.agent : resolved
         if (agent) {
           const receiptId = fileUploads.stage(agent, { type: 'file', attachment: ref })
+          notifyStagedHostPath(ref)
           return { type: 'file', receiptId }
         }
       }
@@ -263,10 +312,10 @@ export async function stageFileAttachment({ ctx, sessionId, att, fsImpl = DEFAUL
     }
   }
 
-  return { type: 'text', text: formatAttachmentReference(att, { readable, inlineDelivered: false }) }
+  return { type: 'text', text: formatAttachmentReference(att, { readable, inlineDelivered: false, resolvedPath: readPath || preferredPath }) }
 }
 
-export async function buildPromptContent({ ctx, sessionId, text, attachments, forceFiles = false, forceTextOnly = false, fsImpl = DEFAULT_FS }) {
+export async function buildPromptContent({ ctx, sessionId, text, attachments, forceFiles = false, forceTextOnly = false, fsImpl = DEFAULT_FS, onAllowedReadPath, fallbackNote }) {
   const content = []
   const trailingRefs = []
   if (typeof text === 'string' && text.trim() !== '') {
@@ -275,9 +324,17 @@ export async function buildPromptContent({ ctx, sessionId, text, attachments, fo
   let totalInlineBytes = 0
   for (const att of Array.isArray(attachments) ? attachments : []) {
     if (!att || typeof att !== 'object') continue
-    const readable = await isReadableFile(att.localPath, fsImpl)
+    if (typeof onAllowedReadPath === 'function') {
+      if (typeof att.localPath === 'string' && att.localPath.trim() !== '') onAllowedReadPath(att.localPath, 'local')
+      if (typeof att.normalizedLocalPath === 'string' && att.normalizedLocalPath.trim() !== '') onAllowedReadPath(att.normalizedLocalPath, 'local')
+    }
+    const preferredPath = effectiveAttachmentPath(att)
+    const preferredReadable = await isReadableFile(preferredPath, fsImpl)
+    const fallbackReadable = !preferredReadable && preferredPath !== att.localPath ? await isReadableFile(att.localPath, fsImpl) : false
+    const resolvedPath = preferredReadable ? preferredPath : (fallbackReadable ? att.localPath : preferredPath)
+    const readable = preferredReadable || fallbackReadable
     if (forceTextOnly) {
-      trailingRefs.push({ type: 'text', text: formatAttachmentReference(att, { readable, inlineDelivered: false }) })
+      trailingRefs.push({ type: 'text', text: formatAttachmentReference(att, { readable, inlineDelivered: false, resolvedPath }) })
       continue
     }
     const remainingBudget = Math.max(0, MAX_TOTAL_INLINE_IMAGE_BYTES - totalInlineBytes)
@@ -291,32 +348,39 @@ export async function buildPromptContent({ ctx, sessionId, text, attachments, fo
           data: img.data,
           ...(img.name !== undefined ? { name: img.name } : {}),
         })
-        const ref = formatAttachmentReference(att, { readable, inlineDelivered: true })
+        const ref = formatAttachmentReference(att, { readable, inlineDelivered: true, resolvedPath })
         if (ref) trailingRefs.push({ type: 'text', text: ref })
         continue
       }
     }
-    const staged = await stageFileAttachment({ ctx, sessionId, att, fsImpl })
+    const staged = await stageFileAttachment({ ctx, sessionId, att, fsImpl, onAllowedReadPath })
     if (staged.type === 'file') {
       content.push(staged)
-      const ref = formatAttachmentReference(att, { readable, inlineDelivered: true })
+      const ref = formatAttachmentReference(att, { readable, inlineDelivered: true, resolvedPath })
       if (ref) trailingRefs.push({ type: 'text', text: ref })
     } else {
       trailingRefs.push(staged)
     }
   }
   content.push(...trailingRefs)
+  if (typeof fallbackNote === 'string' && fallbackNote.trim() !== '') {
+    content.push({ type: 'text', text: cleanSingleLine(fallbackNote) })
+  }
   if (content.length === 0) {
     content.push({ type: 'text', text: typeof text === 'string' ? text : '' })
   }
   return content
 }
 
-export async function buildCommandSubmittedAttachments({ ctx, sessionId, attachments, forceFiles = false, fsImpl = DEFAULT_FS }) {
+export async function buildCommandSubmittedAttachments({ ctx, sessionId, attachments, forceFiles = false, fsImpl = DEFAULT_FS, onAllowedReadPath }) {
   const out = []
   let totalInlineBytes = 0
   for (const att of Array.isArray(attachments) ? attachments : []) {
     if (!att || typeof att !== 'object') continue
+    if (typeof onAllowedReadPath === 'function') {
+      if (typeof att.localPath === 'string' && att.localPath.trim() !== '') onAllowedReadPath(att.localPath, 'local')
+      if (typeof att.normalizedLocalPath === 'string' && att.normalizedLocalPath.trim() !== '') onAllowedReadPath(att.normalizedLocalPath, 'local')
+    }
     const remainingBudget = Math.max(0, MAX_TOTAL_INLINE_IMAGE_BYTES - totalInlineBytes)
     if (!forceFiles && remainingBudget > 0) {
       const img = await resolveRasterImage(att, fsImpl, { maxBytes: Math.min(MAX_SINGLE_INLINE_IMAGE_BYTES, remainingBudget) })
@@ -331,7 +395,7 @@ export async function buildCommandSubmittedAttachments({ ctx, sessionId, attachm
         continue
       }
     }
-    const staged = await stageFileAttachment({ ctx, sessionId, att, fsImpl })
+    const staged = await stageFileAttachment({ ctx, sessionId, att, fsImpl, onAllowedReadPath })
     if (staged.type === 'file') out.push(staged)
   }
   return out
@@ -382,13 +446,13 @@ export function mapDshCommandErrorCode(error, fallbackCode = 'E_CHIEF_COMMAND_FA
   return fallbackCode
 }
 
-export async function sendPromptWithAttachments({ ctx, controller, sessionId, requestId, text, attachments, signal, fsImpl = DEFAULT_FS }) {
+export async function sendPromptWithAttachments({ ctx, controller, sessionId, requestId, text, attachments, signal, fsImpl = DEFAULT_FS, onAllowedReadPath }) {
   if (!controller || typeof controller.prompt !== 'function') {
     throw Object.assign(new Error('E_DSH_SESSION_CONTROLLER'), { code: 'E_DSH_SESSION_CONTROLLER' })
   }
   const abortSignal = signal ?? new AbortController().signal
   const hasAttachments = Array.isArray(attachments) && attachments.length > 0
-  const content = await buildPromptContent({ ctx, sessionId, text, attachments, forceFiles: false, forceTextOnly: false, fsImpl })
+  const content = await buildPromptContent({ ctx, sessionId, text, attachments, forceFiles: false, forceTextOnly: false, fsImpl, onAllowedReadPath })
   const hasImagePart = content.some((p) => p?.type === 'image')
   const hasFilePart = content.some((p) => p?.type === 'file')
   try {
@@ -402,11 +466,14 @@ export async function sendPromptWithAttachments({ ctx, controller, sessionId, re
     if (!hasAttachments || !isUnsupportedImageError(error)) {
       throw error
     }
+    const fallbackNote = isModelDoesNotSupportImagesError(error)
+      ? formatModelImageFallbackNote(attachments)
+      : undefined
     // Tier 2: if images failed admission (text-only model, sharp missing, MIME mismatch, size cap, etc.),
-    // degrade to staged file receipts + host path/attachment_id references.
+    // degrade to staged file receipts + host path/attachment_id references (+ explicit modality guidance when applicable).
     if (hasImagePart) {
       logAttachmentFallback('prompt.image->file', error)
-      const fileContent = await buildPromptContent({ ctx, sessionId, text, attachments, forceFiles: true, forceTextOnly: false, fsImpl })
+      const fileContent = await buildPromptContent({ ctx, sessionId, text, attachments, forceFiles: true, forceTextOnly: false, fsImpl, onAllowedReadPath, fallbackNote })
       const fileTierHasFile = fileContent.some((p) => p?.type === 'file')
       try {
         return await controller.prompt({
@@ -418,7 +485,7 @@ export async function sendPromptWithAttachments({ ctx, controller, sessionId, re
       } catch (fileErr) {
         if (!fileTierHasFile || !isUnsupportedImageError(fileErr)) throw fileErr
         logAttachmentFallback('prompt.file->text', fileErr)
-        const textOnlyContent = await buildPromptContent({ ctx, sessionId, text, attachments, forceFiles: true, forceTextOnly: true, fsImpl })
+        const textOnlyContent = await buildPromptContent({ ctx, sessionId, text, attachments, forceFiles: true, forceTextOnly: true, fsImpl, onAllowedReadPath, fallbackNote })
         return await controller.prompt({
           requestId,
           sessionId,
@@ -430,7 +497,7 @@ export async function sendPromptWithAttachments({ ctx, controller, sessionId, re
     // Tier 3: file receipt admission failed directly -> degrade to pure text with host path + attachment_id.
     if (hasFilePart) {
       logAttachmentFallback('prompt.file->text', error)
-      const textOnlyContent = await buildPromptContent({ ctx, sessionId, text, attachments, forceFiles: true, forceTextOnly: true, fsImpl })
+      const textOnlyContent = await buildPromptContent({ ctx, sessionId, text, attachments, forceFiles: true, forceTextOnly: true, fsImpl, onAllowedReadPath, fallbackNote })
       return await controller.prompt({
         requestId,
         sessionId,

@@ -40,6 +40,10 @@ export const OrcaDisclosureRow = memo(function OrcaDisclosureRow({
 }: OrcaDisclosureRowProps) {
   const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
     if (!expandable) return
+    if (e.target !== e.currentTarget) {
+      const el = e.target as HTMLElement | null
+      if (el?.closest('button, a, input, textarea, select')) return
+    }
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault()
       onToggle()

@@ -179,14 +179,14 @@ describe('0.2.0 Phase 5: Web Plugin Marketplace UI (#/settings/plugins)', () => 
       'anywhere.inbox',
       'anywhere.sources',
       'anywhere.reports',
-      'community.orca-git',
+      'community.git-worktree',
       'community.literature',
     ]) {
       assert.ok(ids.has(id), `Expected offline catalog to include ${id}`)
     }
 
     const devOnly = B.filterMarketplaceItems(items, { query: '', category: 'devtools', tier: 'all' })
-    assert.deepEqual(devOnly.map((i) => i.id), ['community.orca-git'])
+    assert.deepEqual(devOnly.map((i) => i.id), ['community.git-worktree'])
 
     const searchPdf = B.filterMarketplaceItems(items, { query: 'PDF', category: 'all', tier: 'all' })
     assert.deepEqual(searchPdf.map((i) => i.id), ['community.literature'])
@@ -210,56 +210,103 @@ describe('0.2.0 Phase 5: Web Plugin Marketplace UI (#/settings/plugins)', () => 
       assert.ok(html.includes('data-testid="pm-tab-archived"'))
       assert.ok(html.includes('data-testid="pm-tab-developer"'))
       assert.ok(html.includes('data-testid="pm-card-anywhere.docs"'))
-      assert.ok(html.includes('data-testid="pm-card-community.orca-git"'))
+      assert.ok(html.includes('data-testid="pm-card-community.git-worktree"'))
       assert.ok(html.includes('data-testid="pm-card-community.literature"'))
     }
   })
 
   test('3. AI-Native Pre-Install Impact Preview Card renders tools/budget/bots/privacy and enforces risk confirmation gate', () => {
     const samplePreview = {
-      pluginId: 'community.orca-git',
-      slug: 'orcagit',
+      pluginId: 'community.git-worktree',
+      slug: 'gitwt',
       version: '1.0.0',
-      displayName: { zh: 'Orca Git', en: 'Orca Git' },
+      displayName: { zh: 'Git & Worktree 工作流', en: 'Git & Worktree' },
       description: { zh: 'Worktree 工作流', en: 'Worktree DevOps' },
+      icon: 'git-branch',
+      presentation: {
+        tagline: { zh: '独立 Worktree 隔离开发', en: 'Isolated worktree per chat' },
+        highlights: [
+          {
+            title: { zh: '独立隔离工作区', en: 'Isolated Worktree Per Chat' },
+            description: { zh: '保持主分支始终干净', en: 'Keeps main checkout spotless' },
+          },
+        ],
+      },
       trustTier: 'community_local' as const,
       capabilityTier: 'high_risk_human_gate' as const,
       origin: 'registry' as const,
       requiresRiskConfirmation: true,
       riskWarnings: ['High-capability plugin'],
+      riskWarningItems: [
+        {
+          code: 'high_capability' as const,
+          severity: 'warn' as const,
+          title: { zh: '具备写入能力（人工确认护栏）', en: 'Declares write/action tools' },
+          detail: { zh: '推送与 PR 结论必须由你确认。', en: 'Pushes and PR verdicts require human confirmation.' },
+        },
+      ],
       tools: [
         {
-          name: 'create_pr',
-          wireName: 'mcp__aa__orcagit_create_pr',
+          name: 'push_branch',
+          wireName: 'mcp__aa__gitwt_push_branch',
+          description: 'Push the session worktree branch with explicit human confirmation.',
           tier: 'act' as const,
           taintPolicy: 'strict_confirm' as const,
-          schemaTokens: 210,
+          schemaTokens: 105,
           scopes: ['workspace_sessions'],
+        },
+        {
+          name: 'pr_context',
+          wireName: 'mcp__aa__gitwt_pr_context',
+          description: 'Collect bound worktree status, commits, and diff for PR review.',
+          tier: 'read' as const,
+          taintPolicy: 'strict_confirm' as const,
+          schemaTokens: 82,
+          scopes: ['plugin_bots'],
         },
       ],
       toolBudget: {
-        directToolCount: 1,
+        directToolCount: 2,
         foldedToolCount: 0,
         actToolCount: 1,
-        readToolCount: 0,
-        estimatedSchemaTokens: 210,
+        readToolCount: 1,
+        estimatedSchemaTokens: 187,
         budgetLimitTools: 12,
         budgetLimitSchemaTokens: 3500,
-        tokenBudgetPercent: 6,
+        tokenBudgetPercent: 5,
+        userSessionToolCount: 1,
+        userSessionSchemaTokens: 105,
+        userSessionTokenBudgetPercent: 3,
+        botOnlyToolCount: 1,
       },
-      prompts: [{ id: 'git-discipline', slot: null, priority: 120, maxTokens: 180, scopes: ['workspace_sessions'] }],
-      estimatedPromptTokens: 180,
+      prompts: [
+        {
+          id: 'git-worktree-discipline',
+          slot: null,
+          priority: 120,
+          maxTokens: 90,
+          scopes: ['workspace_sessions'],
+          template: { zh: '使用原生 git 核对改动，禁强推主分支。', en: 'Use native git; never force-push main.' },
+        },
+      ],
+      estimatedPromptTokens: 90,
       contextProviders: [{ id: 'worktree-diff', mode: 'push_snapshot', minTaint: 'user_local', maxTokens: 380 }],
       estimatedContextTokens: 380,
       botTemplates: [
         {
-          templateId: 'community.orca-git:reviewer',
+          templateId: 'community.git-worktree:reviewer',
           name: { zh: '代码审查员', en: 'PR Reviewer' },
+          role: { zh: '审查 PR Diff 与安全边界', en: 'Review PR diffs for security and regressions' },
           cardinality: 'per_project',
+          autoProvision: false,
           headless: true,
+          executionStance: 'scoped_mcp_only',
           declaredNativeToolPolicy: 'readonly_sandbox',
           enforcedNativeToolPolicy: 'readonly_sandbox',
           enforcedAllowExternalMcpRelay: false,
+          triggers: [{ kind: 'manual' }, { kind: 'event', eventName: 'gitwt:pr.opened' }],
+          grantedPluginTools: ['pr_context'],
+          promptPreview: { zh: '通过 pr_context 审阅变更。', en: 'Review changes via pr_context.' },
         },
       ],
       permissions: {
@@ -285,9 +332,12 @@ describe('0.2.0 Phase 5: Web Plugin Marketplace UI (#/settings/plugins)', () => 
     }
 
     assert.equal(B.canConfirmInstallPreview(samplePreview, false, false), false, 'Must block confirm until risk checkbox checked')
-    assert.equal(B.canConfirmInstallPreview(samplePreview, true, false), true)
-    assert.equal(B.canConfirmInstallPreview(samplePreview, true, true), false, 'Must block while busy')
+    assert.equal(B.canConfirmInstallPreview(samplePreview, true, false), true, '3-arg call remains backward compatible')
+    assert.equal(B.canConfirmInstallPreview(samplePreview, true, false, false), false, '4-arg call must block until local-exec confirmed')
+    assert.equal(B.canConfirmInstallPreview(samplePreview, true, false, true), true)
+    assert.equal(B.canConfirmInstallPreview(samplePreview, true, true, true), false, 'Must block while busy')
 
+    // Default collapsed Scheme A view: calm highlights, clickable Bot icon chip, localized risk notice, collapsed tech details, both gates
     const html = B.renderToStaticMarkup(
       B.React.createElement(
         B.I18nProvider,
@@ -301,12 +351,83 @@ describe('0.2.0 Phase 5: Web Plugin Marketplace UI (#/settings/plugins)', () => 
       ),
     )
     assert.ok(html.includes('data-testid="plugin-impact-preview-modal"'))
-    assert.ok(html.includes('mcp__aa__orcagit_create_pr'))
-    assert.ok(html.includes('strict_confirm'))
-    assert.ok(html.includes('api.github.com'))
+    assert.ok(html.includes('data-testid="preview-bot-chip-community.git-worktree:reviewer"'))
+    assert.ok(html.includes('data-testid="preview-tech-toggle"'))
+    assert.ok(!html.includes('mcp__aa__gitwt_push_branch'), 'Raw wire names stay tucked inside collapsed technical details by default')
     assert.ok(html.includes('Hard-blocked in sensitive sessions'))
+    assert.ok(html.includes('data-testid="preview-local-exec-ack-checkbox"'))
     assert.ok(html.includes('data-testid="preview-risk-ack-checkbox"'))
     assert.ok(html.includes('disabled=""') || html.includes('disabled'), 'Confirm button must start disabled')
+
+    // Expanded technical details + Bot detail drawer views
+    const expandedHtml = B.renderToStaticMarkup(
+      B.React.createElement(
+        B.I18nProvider,
+        { lang: 'en' },
+        B.React.createElement(B.PluginImpactPreviewModal, {
+          preview: samplePreview,
+          busy: false,
+          defaultTechOpen: true,
+          defaultBotIdx: 0,
+          onCancel: () => {},
+          onConfirm: () => {},
+        }),
+      ),
+    )
+    assert.ok(expandedHtml.includes('data-testid="preview-tech-body"'))
+    assert.ok(expandedHtml.includes('mcp__aa__gitwt_push_branch'))
+    assert.ok(expandedHtml.includes('strict_confirm'))
+    assert.ok(expandedHtml.includes('api.github.com'))
+    assert.ok(expandedHtml.includes('data-testid="preview-bot-drawer"'))
+    assert.ok(expandedHtml.includes('Review PR diffs for security and regressions'))
+    assert.ok(expandedHtml.includes('gitwt:pr.opened'))
+
+    // Tools with empty scopes or `steward_bots` scope stay aligned with Core (not counted as user-session tools)
+    const botOnlyPreview = {
+      ...samplePreview,
+      tools: [
+        {
+          name: 'steward_audit',
+          wireName: 'mcp__aa__gitwt_steward_audit',
+          description: 'Steward-only audit tool',
+          tier: 'read' as const,
+          taintPolicy: 'strict_confirm' as const,
+          schemaTokens: 40,
+          scopes: ['steward_bots'],
+        },
+        {
+          name: 'unscoped_helper',
+          wireName: 'mcp__aa__gitwt_unscoped_helper',
+          description: 'Unscoped helper',
+          tier: 'read' as const,
+          taintPolicy: 'strict_confirm' as const,
+          schemaTokens: 30,
+          scopes: [],
+        },
+      ],
+      toolBudget: {
+        ...samplePreview.toolBudget,
+        userSessionToolCount: 0,
+        userSessionSchemaTokens: 0,
+        userSessionTokenBudgetPercent: 0,
+        botOnlyToolCount: 1,
+      },
+    }
+    const botOnlyHtml = B.renderToStaticMarkup(
+      B.React.createElement(
+        B.I18nProvider,
+        { lang: 'en' },
+        B.React.createElement(B.PluginImpactPreviewModal, {
+          preview: botOnlyPreview,
+          busy: false,
+          defaultTechOpen: true,
+          onCancel: () => {},
+          onConfirm: () => {},
+        }),
+      ),
+    )
+    assert.ok(botOnlyHtml.includes('0 session tools'), 'Summary badge must report 0 session tools')
+    assert.ok(!botOnlyHtml.includes('Injected into regular coding sessions'), 'Empty/steward-scoped tools must not render under user-session heading')
   })
 
   test('4. Repo spec validator, byte formatter, phone title & Cmd+K Marketplace command item', () => {
@@ -467,7 +588,7 @@ describe('0.2.0 Phase 5: Web Plugin Marketplace UI (#/settings/plugins)', () => 
     const cssSrc = readFileSync(resolve(webRoot, 'src/pages/settings/plugins-marketplace.css'), 'utf8')
 
     assert.match(modalSrc, /setRiskChecked\(false\)/, 'Impact Preview Modal must reset riskChecked when preview identity changes')
-    assert.match(modalSrc, /<Overlay[\s\S]*wide/, 'Impact Preview Modal must use wide <Overlay> without clipped fixed-width wrapper')
+    assert.match(modalSrc, /<Overlay[\s\S]*className="pm-impact-overlay"/, 'Impact Preview Modal must use pm-impact-overlay <Overlay> sized to Scheme A proportions')
     assert.ok(!modalSrc.includes('dangerouslySetInnerHTML'))
     assert.ok(!pageSrc.includes('dangerouslySetInnerHTML'))
     assert.match(pageSrc, /activeHubKey/, 'PluginsMarketplace must track Hub/token identity to prevent stale async overwrites')
@@ -915,6 +1036,10 @@ describe('0.2.0 Phase 5: Web Plugin Marketplace UI (#/settings/plugins)', () => 
     const marketCss = readFileSync(resolve(webRoot, 'src/pages/settings/plugins-marketplace.css'), 'utf8')
     assert.match(marketCss, /@media\s*\(max-width:\s*719px\)\s*\{[\s\S]*?\.psw-back-bar\s*\{\s*display:\s*none;\s*\}/)
     assert.match(marketCss, /@media\s*\(max-width:\s*719px\)\s*\{[\s\S]*?\.psw-shell\.is-in-store\s+\.psw-pane\s*\{[\s\S]*?border-left:\s*0;/)
+    // Scheme A Impact Preview parity: focused 600px modal, dark-mode subtle/card surface tokens & left-accent notice border
+    assert.match(marketCss, /\.pm-impact-overlay\.modal\s*\{[\s\S]*?width:\s*min\(600px,\s*calc\(100vw - 32px\)\);/)
+    assert.match(marketCss, /:root\[data-theme="dark"\]\s+\.pm-impact-overlay\s*\{[\s\S]*?--pm-a-subtle:\s*#14141a;/)
+    assert.match(marketCss, /\.pm-a-notice-card\.is-warn-accent\s*\{\s*border-left:\s*2\.5px solid var\(--warn\);\s*\}/)
 
     const sourcesSrc = readFileSync(resolve(webRoot, 'src/pages/sources/index.tsx'), 'utf8')
     assert.match(sourcesSrc, /<SwipeBackLayer\s+mode="inline"\s+active=\{phone\s*&&\s*!workbench\}/)

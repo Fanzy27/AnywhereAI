@@ -3,10 +3,10 @@
  * Document undo receipt, TurnHeader). Every row is strictly memoized on COW `TNode` references.
  */
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
-import { Activity, Pencil, Reply } from 'lucide-react'
+import { Activity, MessageSquare, Pencil, Reply } from 'lucide-react'
 import { Check, ChevronDown, Copy, FileText, GitFork } from '../../ui/icons'
 import { copyText } from '../../lib/clipboard'
-import { fetchAttachmentBlobUrl, invalidateAttachmentBlobUrl, isImageAttachment } from '../../lib/api/attachments'
+import { fetchAttachmentBlobUrl, invalidateAttachmentBlobUrl, isImageAttachment, peekAttachmentBlobUrl } from '../../lib/api/attachments'
 import { downloadAttachmentFile } from '../inspector/viewers/fileLoader'
 import { errText } from '../live/errors'
 import { getHub } from '../../lib/api/hub'
@@ -35,6 +35,10 @@ import {
 import { parseDispatchPrompt, type DispatchIntent } from './dispatchPromptParser'
 import { parseFileHrefFallback, resolveChatFilePath } from '../chat/fileLinks'
 import { PlainTextWithLinks } from '../chat/PlainTextWithLinks'
+import { AnnotationFileIcon } from '../chat/ReviewCommentsModal'
+import { useReviewAnnotationContext } from '../chat/reviewAnnotationContext'
+import { annotationFileName, formatAnnotationLocation, formatCommentCountLabel } from '../chat/reviewComments'
+import { activateSessionRef } from '../chat/sessionRefStore'
 import { openWorkerDrawer } from '../../lib/api/reports'
 import { openDocQuickPreview } from '../docs/docQuickPreview'
 import { isPluginEnabled } from '../../kernel/uiRegistry'
@@ -205,7 +209,10 @@ function TranscriptAttachment({ a, onPreview }: { a: UserAttachment; onPreview: 
   const { toast } = useStore()
   const t = useT()
   const isImg = isImageAttachment(a)
-  const [blobUrl, setBlobUrl] = useState<string | null>(null)
+  const canFetchLive = Boolean(a.ref || (getHub() && a.id))
+  const [blobUrl, setBlobUrl] = useState<string | null>(() => (
+    isImg && !a.preview && canFetchLive ? peekAttachmentBlobUrl(a.id) : null
+  ))
   const [previewBroken, setPreviewBroken] = useState(false)
   const [failed, setFailed] = useState(false)
   const [retried, setRetried] = useState(false)
@@ -229,11 +236,11 @@ function TranscriptAttachment({ a, onPreview }: { a: UserAttachment; onPreview: 
 
   useEffect(() => {
     setOwnedLocalUrl(null)
-    setBlobUrl(null)
+    setBlobUrl(isImg && !a.preview && canFetchLive ? peekAttachmentBlobUrl(a.id) : null)
     setPreviewBroken(false)
     setFailed(false)
     setRetried(false)
-  }, [a.id, a.ref, a.preview, setOwnedLocalUrl])
+  }, [isImg, a.id, a.ref, a.preview, canFetchLive, setOwnedLocalUrl])
 
   useEffect(() => {
     if (!isImg) return
@@ -241,8 +248,12 @@ function TranscriptAttachment({ a, onPreview }: { a: UserAttachment; onPreview: 
     if (hasUsablePreview) return
     let dead = false
     setFailed(false)
-    const canFetchLive = Boolean(a.ref || (getHub() && a.id))
     if (canFetchLive) {
+      const cached = peekAttachmentBlobUrl(a.id)
+      if (cached) {
+        setBlobUrl((prev) => (prev === cached ? prev : cached))
+        return
+      }
       void fetchAttachmentBlobUrl(a.id, a.ref)
         .then((u) => { if (!dead) setBlobUrl(u) })
         .catch(() => { if (!dead) setFailed(true) })
@@ -261,7 +272,7 @@ function TranscriptAttachment({ a, onPreview }: { a: UserAttachment; onPreview: 
       dead = true
       setOwnedLocalUrl(null)
     }
-  }, [isImg, a.preview, previewBroken, a.ref, a.id, setOwnedLocalUrl])
+  }, [isImg, a.preview, previewBroken, a.ref, a.id, canFetchLive, setOwnedLocalUrl])
 
   const src = !failed ? ((!previewBroken && a.preview) || blobUrl) : null
 
@@ -333,7 +344,7 @@ function TranscriptAttachment({ a, onPreview }: { a: UserAttachment; onPreview: 
       onClick={() => void handleClick()}
       title={isImg && failed ? `${a.name} — ${t('cx.att.imgLoadFailed')}` : a.name}
     >
-      {src ? <img src={src} alt={a.name} onError={handleImgError} /> : <FileText size={13} aria-hidden />}
+      {src ? <img src={src} alt={a.name} decoding="sync" onError={handleImgError} /> : <FileText size={13} aria-hidden />}
       <span className="clamp-1">{a.name}</span>
     </button>
   )
@@ -639,17 +650,20 @@ export const UserMsg = memo(function UserMsg({
   n,
   groupIndex,
   anchorKey,
+  currentSessionId,
   onOpenUrl,
   onOpenWorkSession,
 }: {
   n: Extract<TNode, { k: 'user' }>
   groupIndex?: number
   anchorKey?: string
+  currentSessionId?: string
   onOpenUrl?: (url: string) => void
   onOpenWorkSession?: (sessionId: string) => void
 }) {
   const t = useT()
   const projectEnv = useContext(ProjectTranscriptContext)
+  const reviewCtx = useReviewAnnotationContext()
   const [preview, setPreview] = useState<{ url: string; name: string } | null>(null)
   if (n.from === 'chief') {
     const isBotProject = Boolean(projectEnv?.botProject)
@@ -681,9 +695,50 @@ export const UserMsg = memo(function UserMsg({
       />
     )
   }
+  const hasComments = Boolean(n.reviewComments?.length)
+  const hasQuotes = Boolean(n.quoteRefs?.length)
+  const hasBelowComments = hasQuotes || Boolean(n.attachments?.length) || Boolean(n.text)
   return (
     <div className="chat-msg chat-msg-you" data-orca-gidx={groupIndex} data-orca-key={anchorKey}>
       <UserMessageBubble className="cx-user-bubble">
+        {hasComments && n.reviewComments ? (
+          <button
+            type="button"
+            className={cx('aa-rc-bubble-trigger', !hasBelowComments && 'is-only')}
+            data-testid="user-bubble-comments-trigger"
+            onClick={() => reviewCtx?.openSentCommentsModal(n.reviewComments!)}
+          >
+            <MessageSquare size={14} strokeWidth={1.9} aria-hidden />
+            <span>{formatCommentCountLabel(n.reviewComments.length)}</span>
+          </button>
+        ) : null}
+        {hasQuotes && n.quoteRefs ? (
+          <div className={cx('aa-rc-bubble-quotes', !n.attachments?.length && !n.text && 'is-only')}>
+            {n.quoteRefs.map((qt) => {
+              const name = annotationFileName(qt.path, qt.fileName)
+              const loc = formatAnnotationLocation(qt)
+              return (
+                <button
+                  key={qt.id}
+                  type="button"
+                  className="aa-rc-bubble-quote-btn"
+                  title={`${qt.path}${loc ? ` (${loc})` : ''}\n${qt.quote}`}
+                  onClick={() => reviewCtx?.jumpToAnnotation({
+                    path: qt.path,
+                    ...(qt.lineStart !== undefined ? { line: qt.lineStart } : {}),
+                    ...(qt.page !== undefined ? { page: qt.page } : {}),
+                    quote: qt.quote,
+                    ...(qt.deviceId ? { deviceId: qt.deviceId } : {}),
+                  })}
+                >
+                  <AnnotationFileIcon fileName={name} size={13} />
+                  <span className="aa-rc-quote-loc">{loc ? `${name}:${loc}` : name}</span>
+                  <span className="aa-rc-quote-excerpt">“{qt.quote}”</span>
+                </button>
+              )
+            })}
+          </div>
+        ) : null}
         {n.attachments?.length ? (
           <div className={cx('cx-att-row', !n.text && 'is-only')}>
             {n.attachments.map((a) => (
@@ -691,7 +746,7 @@ export const UserMsg = memo(function UserMsg({
             ))}
           </div>
         ) : null}
-        {n.text ? <PlainTextWithLinks text={n.text} onOpenUrl={onOpenUrl} onOpenSession={onOpenWorkSession} /> : null}
+        {n.text ? <PlainTextWithLinks text={n.text} currentSessionId={currentSessionId} onOpenUrl={onOpenUrl} onOpenSession={onOpenWorkSession} /> : null}
       </UserMessageBubble>
       {n.text ? (
         <div className="cx-user-actions">
@@ -707,6 +762,7 @@ export const UserMsg = memo(function UserMsg({
   a.n === b.n
   && a.groupIndex === b.groupIndex
   && a.anchorKey === b.anchorKey
+  && a.currentSessionId === b.currentSessionId
   && a.onOpenUrl === b.onOpenUrl
   && a.onOpenWorkSession === b.onOpenWorkSession)
 
@@ -759,6 +815,7 @@ export function summarizeRawAutomationText(text: string): string | undefined {
 export const HubRow = memo(function HubRow({
   n,
   sessions,
+  currentSessionId,
   go,
   onOpenWorkSession,
   onOpenAcceptance,
@@ -767,6 +824,7 @@ export const HubRow = memo(function HubRow({
 }: {
   n: Extract<TNode, { k: 'hub' }>
   sessions?: Session[]
+  currentSessionId?: string
   go: PageProps['go']
   onOpenWorkSession?: (sessionId: string) => void
   onOpenAcceptance?: (acceptanceId?: string) => void
@@ -811,7 +869,7 @@ export const HubRow = memo(function HubRow({
         {open && (
           <div className="cx-step-body cx-hub-body">
             <pre className="cx-hub-raw">
-              <PlainTextWithLinks text={n.text} onOpenDoc={(path) => openDocQuickPreview({ path })} onOpenSession={openSession} />
+              <PlainTextWithLinks text={n.text} currentSessionId={currentSessionId} onOpenDoc={(path) => openDocQuickPreview({ path })} onOpenSession={openSession} />
             </pre>
           </div>
         )}
@@ -873,7 +931,7 @@ export const HubRow = memo(function HubRow({
                 <code>{labelFor(item.type)}</code>
                 <span>
                   {item.text === '' ? '—' : (
-                    <PlainTextWithLinks text={item.text} onOpenDoc={(path) => openDocQuickPreview({ path })} onOpenSession={openSession} />
+                    <PlainTextWithLinks text={item.text} currentSessionId={currentSessionId} onOpenDoc={(path) => openDocQuickPreview({ path })} onOpenSession={openSession} />
                   )}
                 </span>
               </li>
@@ -892,6 +950,7 @@ export const HubRow = memo(function HubRow({
 }, (a, b) =>
   a.n === b.n
   && a.sessions === b.sessions
+  && a.currentSessionId === b.currentSessionId
   && a.go === b.go
   && a.onOpenWorkSession === b.onOpenWorkSession
   && a.onOpenAcceptance === b.onOpenAcceptance
@@ -1023,6 +1082,7 @@ export function canForkAssistantMessage(opts: {
 export const AssistantMsg = memo(function AssistantMsg({
   n,
   chiefSession,
+  currentSessionId,
   onForkMessage,
   onReply,
   onOpenFile,
@@ -1037,6 +1097,7 @@ export const AssistantMsg = memo(function AssistantMsg({
 }: {
   n: Extract<TNode, { k: 'assistant' }>
   chiefSession: boolean
+  currentSessionId?: string
   canResult: boolean
   onResult: (id: string, text: string, on: boolean) => void
   onForkMessage?: (at: number, seq?: number) => void
@@ -1051,7 +1112,7 @@ export const AssistantMsg = memo(function AssistantMsg({
   tail?: boolean
   turnMeta?: FoldedTranscript['turns'][number]
 }) {
-  const { devices, lang } = useStore()
+  const { devices, lang, toast } = useStore()
   const t = useT()
   const onFileContextMenu = useContext(TranscriptFileMenuContext)
   const device = n.executedOn ? devices.find((d) => d.id === n.executedOn!.deviceId) : undefined
@@ -1075,8 +1136,17 @@ export const AssistantMsg = memo(function AssistantMsg({
     const targetSessionId = sessionIdFromHref(href)
     if (targetSessionId !== undefined) {
       e.preventDefault()
-      if (onOpenWorkSession) onOpenWorkSession(targetSessionId)
-      else go('chat', targetSessionId)
+      if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+      activateSessionRef(targetSessionId, {
+        currentSessionId,
+        label: target?.textContent?.trim() || undefined,
+        toast,
+        t,
+        onNavigate: (sid) => {
+          if (onOpenWorkSession) onOpenWorkSession(sid)
+          else go('chat', sid)
+        },
+      })
       return
     }
     const docPath = docPathFromHref(href)
@@ -1095,7 +1165,7 @@ export const AssistantMsg = memo(function AssistantMsg({
         onOpenFile({ path: resolved.path, ...(line !== undefined ? { line } : {}) })
       }
     }
-  }, [go, onOpenFile, onOpenWorkSession, cwd, knownPaths])
+  }, [go, onOpenFile, onOpenWorkSession, cwd, knownPaths, currentSessionId, toast, t])
 
   const onBodyContextMenu = useCallback((e: ReactMouseEvent<HTMLDivElement>) => {
     if (e.defaultPrevented || !onFileContextMenu) return
@@ -1157,6 +1227,7 @@ export const AssistantMsg = memo(function AssistantMsg({
 }, (a, b) =>
   a.n === b.n
   && a.chiefSession === b.chiefSession
+  && a.currentSessionId === b.currentSessionId
   && a.canResult === b.canResult
   && a.onResult === b.onResult
   && a.onForkMessage === b.onForkMessage

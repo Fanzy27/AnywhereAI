@@ -244,7 +244,7 @@ export function verifyMacPackage(opts = {}) {
       existsSync(join(runtimeDir, "packages", "agents", "cordis.patch.yml")),
   );
   const featuredPluginSpecs = [
-    ["community-orca-git", "community.orca-git"],
+    ["community-git-worktree", "community.git-worktree"],
     ["community-literature", "community.literature"],
   ];
   const findAnySymlinksInTree = (dir, rootDir = dir, found = []) => {
@@ -299,7 +299,7 @@ export function verifyMacPackage(opts = {}) {
     }
   }
   check(
-    "packaged runtime featured community plugins exist (community-orca-git, community-literature)",
+    "packaged runtime featured community plugins exist (community-git-worktree, community-literature)",
     featuredPluginIssues.length === 0,
     featuredPluginIssues.length === 0
       ? `${featuredPluginSpecs.length} featured plugins OK`

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Out-of-process stdio JSON-RPC 2.0 Sidecar for `community.orca-git` v1.0.0.
+ * Out-of-process stdio JSON-RPC 2.0 Sidecar for `community.git-worktree` v1.0.0.
  *
  * Strictly zero external npm dependencies; runs in an isolated child process with sanitized env.
  * Uses bidirectional Core Host RPC (`AA_PLUGIN_HOST_BRIDGE=1`) to:
@@ -10,7 +10,7 @@
  */
 import { createInterface } from 'node:readline'
 
-const PLUGIN_ID = 'community.orca-git'
+const PLUGIN_ID = 'community.git-worktree'
 const PLUGIN_VERSION = '1.0.0'
 const HOST_BRIDGE = process.env['AA_PLUGIN_HOST_BRIDGE'] === '1'
 
@@ -93,7 +93,7 @@ async function handleToolsCall(params) {
     ? params._verifiedContext
     : (params?._meta && typeof params._meta === 'object' ? params._meta : {})
   if (ctx.sessionPrivacy === 'sensitive') {
-    return { ok: false, code: 'E_FORBIDDEN', message: 'community.orca-git is blocked in sensitive sessions' }
+    return { ok: false, code: 'E_FORBIDDEN', message: 'community.git-worktree is blocked in sensitive sessions' }
   }
 
   switch (name) {
@@ -149,7 +149,7 @@ async function handleHttp(params) {
     ? params._verifiedContext
     : (params?._meta && typeof params._meta === 'object' ? params._meta : {})
   if (ctx.sessionPrivacy === 'sensitive') {
-    return { ok: false, code: 'E_FORBIDDEN', message: 'community.orca-git is blocked in sensitive sessions' }
+    return { ok: false, code: 'E_FORBIDDEN', message: 'community.git-worktree is blocked in sensitive sessions' }
   }
   const method = String(params?.method ?? 'GET').toUpperCase()
   const path = String(params?.path ?? '').replace(/^\/+/, '')

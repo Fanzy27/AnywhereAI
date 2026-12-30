@@ -60,8 +60,14 @@ export function isQueuedItemCancellable(item: Pick<QueuedMsg, 'cancellable' | 'o
 }
 
 /** True iff the human user authored this queued item and its full untruncated text is available for inline editing. */
-export function isQueuedItemEditable(item: Pick<QueuedMsg, 'cancellable' | 'origin' | 'textTruncated'>): boolean {
-  return isQueuedItemCancellable(item) && (item.origin === undefined || item.origin.kind === 'user') && item.textTruncated !== true
+export function isQueuedItemEditable(item: Pick<QueuedMsg, 'cancellable' | 'origin' | 'textTruncated' | 'text' | 'fullText' | 'reviewComments' | 'quoteRefs'>): boolean {
+  if (!isQueuedItemCancellable(item) || (item.origin !== undefined && item.origin.kind !== 'user') || item.textTruncated === true) return false
+  // Comment-only / quote-only queued messages carry a synthetic preview label (`2 Comments`) with empty user text;
+  // don't prefill the synthetic preview into inline text editing and overwrite the message text.
+  const hasAnnotations = Boolean(item.reviewComments?.length || item.quoteRefs?.length)
+  if (hasAnnotations && !(item.fullText ?? item.text).trim()) return false
+  if (item.fullText === undefined && /^\d+\s+Comments?$/.test((item.text ?? '').trim())) return false
+  return true
 }
 
 /** Optional short source-badge i18n key for non-user automatic queued items. */
@@ -178,7 +184,14 @@ export function QueueDock({ items, canSteer, busy = true, supportsDirectSteer = 
                           commitEdit(q)
                           setEditing(null)
                         }} />
-                    : <span className="cx-queue-text clamp-1 grow" title={editableTextOf(q)}>{q.text}</span>}
+                    : <span className="cx-queue-text clamp-1 grow" title={editableTextOf(q)}>
+                        {q.text.trim()
+                          || (q.reviewComments?.length
+                            ? (q.reviewComments.length === 1 ? '1 Comment' : `${q.reviewComments.length} Comments`)
+                            : q.quoteRefs?.length
+                              ? `[${q.quoteRefs[0]!.fileName || q.quoteRefs[0]!.path.split('/').filter(Boolean).pop() || q.quoteRefs[0]!.path}] ${q.quoteRefs[0]!.quote}`
+                              : '…')}
+                      </span>}
                   {canCancel && (
                     <div className="cx-queue-actions">
                       {canSteer && (

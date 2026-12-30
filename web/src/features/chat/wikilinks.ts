@@ -53,7 +53,7 @@ export function normalizeWorkerTarget(raw: string): string | undefined {
 
 export function normalizeSessionTarget(raw: string): string | undefined {
   const trimmed = raw.trim().replace(/\\+$/, '').trim()
-  const match = /^session[:：](.*)$/.exec(trimmed)
+  const match = /^session(?::\/\/|[:：])(.*)$/.exec(trimmed)
   if (!match) return undefined
   const id = match[1]!.trim()
   return isSafeWorkerSessionId(id) ? id : undefined
@@ -106,10 +106,22 @@ function formatInlineCode(label: string): string {
   return needsPad ? `${fence} ${clean} ${fence}` : `${fence}${clean}${fence}`
 }
 
+/**
+ * Escape CommonMark / GFM / KaTeX metacharacters inside a Markdown link label `[label](dest)`.
+ * Intentionally leaves `(` and `)` unescaped so `MarkdownText`'s LaTeX `\(...\)` parser never turns parenthesized titles into math.
+ */
+function escapeWikiLinkLabel(label: string): string {
+  return label.replace(/([\\[\]*_~`$<>|&!])/g, '\\$1')
+}
+
 /** Replace `[[path|title]]`, `[[path]]`, `[[worker:<sessionId>|label]]`, and `[[session:<sessionId>|label]]` outside code fences/spans with Markdown links. */
-export function linkifyDocRefs(text: string, opts?: { docsEnabled?: boolean }): string {
+export function linkifyDocRefs(
+  text: string,
+  opts?: { docsEnabled?: boolean; resolveSessionLabel?: (sessionId: string) => string | undefined },
+): string {
   if (!text.includes('[[')) return text
   const docsEnabled = opts?.docsEnabled !== false
+  const resolveSessionLabel = opts?.resolveSessionLabel
   // Split on fenced code blocks first (``` ... ```), preserving them verbatim.
   const fenceParts = text.split(/(```[\s\S]*?```)/g)
   return fenceParts
@@ -128,8 +140,15 @@ export function linkifyDocRefs(text: string, opts?: { docsEnabled?: boolean }): 
             }
             const sessionId = normalizeSessionTarget(rawTarget)
             if (sessionId !== undefined) {
-              const label = (rawLabel?.trim() || '查看执行会话').replace(/[[\]]/g, '')
-              return `[${label}](${encodeSessionHash(sessionId)})`
+              const explicit = rawLabel?.trim()
+              if (explicit) {
+                return `[${explicit.replace(/[[\]]/g, '')}](${encodeSessionHash(sessionId)})`
+              }
+              const resolved = resolveSessionLabel?.(sessionId)?.trim()
+              if (resolved) {
+                return `[${escapeWikiLinkLabel(resolved)}](${encodeSessionHash(sessionId)})`
+              }
+              return `[查看执行会话](${encodeSessionHash(sessionId)})`
             }
             const path = normalizeDocTarget(rawTarget)
             if (path === undefined) return full
@@ -150,7 +169,7 @@ export type PlainTextToken =
   | { kind: 'url'; href: string; label: string }
   | { kind: 'doc'; path: string; href: string; label: string }
   | { kind: 'worker'; sessionId: string; href: string; label: string }
-  | { kind: 'session'; sessionId: string; href: string; label: string }
+  | { kind: 'session'; sessionId: string; href: string; label: string; explicitLabel?: boolean }
 
 function pushTextWithUrls(out: PlainTextToken[], text: string): void {
   if (!text) return
@@ -220,8 +239,15 @@ export function splitPlainTextTokens(text: string): PlainTextToken[] {
         const sessionId = normalizeSessionTarget(rawTarget)
         if (sessionId !== undefined) {
           if (start > last) pushTextWithUrls(out, seg.slice(last, start))
-          const label = (rawLabel?.trim() || '查看执行会话').replace(/[[\]]/g, '')
-          out.push({ kind: 'session', sessionId, href: encodeSessionHref(sessionId), label })
+          const explicit = rawLabel?.trim()
+          const label = (explicit || '查看执行会话').replace(/[[\]]/g, '')
+          out.push({
+            kind: 'session',
+            sessionId,
+            href: encodeSessionHref(sessionId),
+            label,
+            ...(explicit ? { explicitLabel: true } : {}),
+          })
           last = start + full.length
           continue
         }
@@ -329,12 +355,16 @@ export function workerSessionFromHref(href: string | null): string | undefined {
   }
 }
 
-/** Extract a child execution session id from an internal `#/session/<id>` or `aa-session:<id>` href, or undefined for other links. */
+/** Extract a child execution session id from an internal `#/session/<id>`, `aa-session:<id>`, `session://<id>`, or `session:<id>` href, or undefined for other links. */
 export function sessionIdFromHref(href: string | null): string | undefined {
   if (!href) return undefined
   let raw: string | undefined
   if (href.startsWith('aa-session:')) {
     raw = href.slice('aa-session:'.length).replace(/^\/+/, '')
+  } else if (href.startsWith('session://')) {
+    raw = href.slice('session://'.length).replace(/^\/+/, '')
+  } else if (href.startsWith('session:') || href.startsWith('session：')) {
+    raw = href.slice('session:'.length).replace(/^\/+/, '')
   } else {
     const idx = href.indexOf('#/session/')
     if (idx >= 0) raw = href.slice(idx + '#/session/'.length)

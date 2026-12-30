@@ -14,6 +14,7 @@ import type {
 import { inboxItemKey, type InboxPending } from './inbox'
 import { candidateCardsOf, failedTaskCandidatesOf, isAcceptanceActiveForUser, isAcceptanceStaleNoReply, type ExtractionInboxData } from './extraction'
 import { filterEligibleMcpBots, type HubBotEntry } from './mcp'
+import { isSilentPreviewArtifact } from '../agentEvents'
 
 const PLATFORMS: readonly Platform[] = ['macos', 'windows', 'linux', 'android', 'ios', 'web']
 /** Tool tiers a device may declare in `node.hello`; anything else is dropped instead of being shown as a guess. */
@@ -246,7 +247,7 @@ export function mapSession(s: SessionMeta): MappedSession {
     ...(s.model ? { model: s.model } : {}), ...(s.effort ? { effort: s.effort } : {}),
     ...(s.titleSource ? { titleSource: s.titleSource } : {}), ...(typeof s.pendingCount === 'number' ? { pendingCount: s.pendingCount } : {}), ...(s.lastTurnReason ? { lastTurnReason: s.lastTurnReason } : {}),
     ...(s.privacy ? { privacy: s.privacy } : {}),
-    ...(s.lastPreview && (!s.privacy || s.privacy === 'normal') ? { lastPreview: s.lastPreview } : {}),
+    ...(s.lastPreview && (!s.privacy || s.privacy === 'normal') && !isSilentPreviewArtifact(s.lastPreview) ? { lastPreview: s.lastPreview } : {}),
     ...(s.planMode !== undefined ? { planMode: s.planMode } : {}),
     ...(s.modeId ? { modeId: s.modeId } : {}),
     ...(Array.isArray(s.availableModes) ? { availableModes: s.availableModes } : {}),

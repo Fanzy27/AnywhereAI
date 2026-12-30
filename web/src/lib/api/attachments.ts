@@ -197,16 +197,61 @@ export function extractFilesFromDataTransfer(dt: DataTransfer | null | undefined
 const blobUrlCache = new Map<string, string>()
 const blobInflight = new Map<string, Promise<string>>()
 
+function blobCacheKeyOf(
+  id: string,
+  client: { connection(): { url: string; token: string } } = hubClient,
+): string | null {
+  if (!id) return null
+  try {
+    const url = client.connection().url
+    return url ? `${url}\u0000${id}` : null
+  } catch {
+    return null
+  }
+}
+
+/** Synchronously look up an already-cached attachment object URL (refreshes LRU recency on hit). */
+export function peekAttachmentBlobUrl(
+  id: string,
+  client: { connection(): { url: string; token: string } } = hubClient,
+): string | null {
+  const cacheKey = blobCacheKeyOf(id, client)
+  if (!cacheKey) return null
+  const hit = blobUrlCache.get(cacheKey)
+  if (!hit) return null
+  blobUrlCache.delete(cacheKey)
+  blobUrlCache.set(cacheKey, hit)
+  return hit
+}
+
+/** Adopt a local `blob:` preview URL into the LRU cache under the uploaded attachment id so echo renders with 0-frame flash. */
+export function seedAttachmentBlobUrl(
+  id: string,
+  url: string,
+  client: { connection(): { url: string; token: string } } = hubClient,
+): boolean {
+  if (!url || !url.startsWith('blob:')) return false
+  const cacheKey = blobCacheKeyOf(id, client)
+  if (!cacheKey) return false
+  setBlobLru(cacheKey, url)
+  return true
+}
+
+/** True when `url` is currently owned by the attachment blob LRU cache (callers must not eagerly revoke it). */
+export function isAttachmentBlobUrlCached(url: string | undefined): boolean {
+  if (!url || !url.startsWith('blob:')) return false
+  for (const v of blobUrlCache.values()) {
+    if (v === url) return true
+  }
+  return false
+}
+
 export function invalidateAttachmentBlobUrl(
   id: string,
   client: { connection(): { url: string; token: string } } = hubClient,
 ): void {
-  let cacheKey: string
-  try {
-    cacheKey = `${client.connection().url}\u0000${id}`
-  } catch {
-    return
-  }
+  const cacheKey = blobCacheKeyOf(id, client)
+  if (!cacheKey) return
   const existing = blobUrlCache.get(cacheKey)
   if (existing) {
     blobUrlCache.delete(cacheKey)

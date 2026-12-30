@@ -66,7 +66,7 @@ const DEFAULT_ICON_BY_ID: Record<string, string> = {
   'anywhere.inbox': 'inbox',
   'anywhere.sources': 'radio',
   'anywhere.reports': 'sparkles',
-  'community.orca-git': 'git-branch',
+  'community.git-worktree': 'git-branch',
   'community.literature': 'book-open',
 }
 
@@ -236,7 +236,7 @@ export const BUILTIN_OFFLINE_BUNDLES: readonly MarketplaceBundleView[] = [
       en: 'Isolated per-session Git worktrees, sandboxed Diff viewer, and inbox review workflow.',
     },
     gradient: 'linear-gradient(135deg, #047857 0%, #4338ca 100%)',
-    pluginIds: ['community.orca-git', 'anywhere.inbox', 'anywhere.docs'],
+    pluginIds: ['community.git-worktree', 'anywhere.inbox', 'anywhere.docs'],
     mode: 'install',
   },
   {
@@ -568,8 +568,8 @@ export function buildOfflineDiscoverItems(enabledPluginIds: ReadonlySet<string>)
       },
     ),
     mk(
-      'community.orca-git',
-      'orcagit',
+      'community.git-worktree',
+      'gitwt',
       'Git & Worktree 工作流',
       'Git & Worktree',
       '每次编码对话独立 Git Worktree 隔离开发，集成提交分支图、行级批注、跨分支冲突预警与安全合并/PR 闭环。',
@@ -626,7 +626,12 @@ export function buildOfflineDiscoverItems(enabledPluginIds: ReadonlySet<string>)
             },
           },
           botTemplates: [{ key: 'reviewer', defaultName: { zh: '代码审查员', en: 'PR Reviewer' } }],
-          tools: new Array(9).fill({ name: 'worktree' }),
+          tools: [
+            { name: 'pr_context' },
+            { name: 'post_review_comment' },
+            { name: 'submit_pr_verdict' },
+            { name: 'push_branch' },
+          ],
         },
       },
     ),
@@ -727,14 +732,16 @@ export function filterMarketplaceItems(
   })
 }
 
-/** Whether the pre-install confirm button is allowed to proceed given current risk checkbox state. */
+/** Whether the pre-install confirm button is allowed to proceed given current risk & local-exec checkbox states. */
 export function canConfirmInstallPreview(
   preview: InstallImpactPreviewView | null,
   riskChecked: boolean,
   busy: boolean,
+  localExecChecked = true,
 ): boolean {
   if (!preview || busy) return false
   if (preview.requiresRiskConfirmation && !riskChecked) return false
+  if (preview.sidecar?.requiresLocalExecConfirmation && !localExecChecked) return false
   return true
 }
 

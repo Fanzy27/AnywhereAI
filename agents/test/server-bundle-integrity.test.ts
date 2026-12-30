@@ -73,7 +73,7 @@ function makeMinimalValidStage(arch: 'x64' | 'arm64') {
   makePkg(nm, '@vscode/ripgrep')
 
   for (const [pluginDir, pluginId] of [
-    ['community-orca-git', 'community.orca-git'],
+    ['community-git-worktree', 'community.git-worktree'],
     ['community-literature', 'community.literature'],
   ] as const) {
     const pRoot = join(stage, 'plugins', pluginDir)

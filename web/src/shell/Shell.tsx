@@ -280,8 +280,8 @@ export function Shell({ page, param, query, go, onSelectPage, children, detail }
       const dark = root.dataset.theme === 'dark' || (root.dataset.theme !== 'light' && Boolean(darkMq?.matches))
       const cs = window.getComputedStyle(root)
       const color = dark && phoneMq?.matches
-        ? (cs.getPropertyValue('--surface').trim() || '#070708')
-        : (cs.getPropertyValue('--bg').trim() || (dark ? '#111115' : '#ededed'))
+        ? (cs.getPropertyValue('--surface').trim() || '#151518')
+        : (cs.getPropertyValue('--bg').trim() || (dark ? '#0e0e10' : '#fafafa'))
       const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')
       if (meta && meta.content !== color) meta.content = color
       setStatusBarDark(dark, color)

@@ -57,6 +57,8 @@ import { errText, fileReadErrorText } from '../live/errors'
 import { classifyFileKind, formatFileBytes, hasSourceToggle, isBinaryViewerKind } from './viewers/fileKind'
 import { fetchSessionFileBytes, fileApiBase } from './viewers/fileLoader'
 import { RichFilePreview } from './viewers/RichFilePreview'
+import { InspectorAnnotationOverlay } from './InspectorAnnotationOverlay'
+import { useReviewAnnotationContext } from '../chat/reviewAnnotationContext'
 import type { BinaryDownloadState } from './viewers/BinaryViewer'
 import { dirnameOfPath, resolveChatFilePath } from '../chat/fileLinks'
 import { fetchDocAssetDataUrl } from '../../lib/api/docAssets'
@@ -834,6 +836,7 @@ export function OrcaFilePreviewPane({
   hideBack?: boolean
 }) {
   const t = useT()
+  const reviewCtx = useReviewAnnotationContext()
   const ctrl = useFilePreviewController(store, file)
   const attachmentOnly = Boolean(file.attachmentId && !file.deviceId)
   const effectiveDeviceId = attachmentOnly ? undefined : (file.deviceId ?? sessionDeviceId)
@@ -1116,41 +1119,64 @@ export function OrcaFilePreviewPane({
         {file.loading && !ctrl.hasRenderablePayload
           ? <div className="orca-pane-empty"><Loader2 size={15} className="cx-spin" aria-hidden /><span>{t('insp.files.loading')}</span></div>
           : (
-            <RichFilePreview
+            <InspectorAnnotationOverlay
               path={file.path}
-              text={file.text}
-              eof={file.eof}
+              rawText={file.text}
               viewerKind={ctrl.effectiveKind}
-              mimeType={file.mimeType}
-              byteSize={file.byteSize}
-              blobUrl={file.blobUrl}
-              pdfBytes={file.pdfBytes}
-              pdfRange={file.pdfRange}
-              tooLarge={file.tooLarge}
-              truncated={file.truncated}
-              line={textFindLine ?? file.line}
               viewMode={ctrl.viewMode}
-              downloadState={ctrl.downloadState}
-              onDownload={() => { void ctrl.handleDownload() }}
-              onRevealDownloaded={ctrl.downloadState.savedPath ? () => { void revealDownloadedFile(ctrl.downloadState.savedPath!) } : undefined}
-              onOpenDownloaded={ctrl.downloadState.savedPath ? () => { void openDownloadedFile(ctrl.downloadState.savedPath!) } : undefined}
-              onRevealInOs={handleRevealCurrent}
-              revealLabel={fileReveal.label}
-              revealHint={fileReveal.hint}
-              onOpenLinkedFile={(req) => store.openFile({
-                ...req,
-                ...(file.deviceId ? { deviceId: file.deviceId } : {}),
-                ...(file.deviceName ? { deviceName: file.deviceName } : {}),
-              })}
-              onOpenExternalUrl={browserAvailable() ? store.openUrl : undefined}
-              reloadVersion={file.reloadVersion}
-              imageTarget={ctrl.localImageTarget}
-              imageScopeKey={ctrl.localImageScopeKey}
-              resolveHtmlLocalImage={ctrl.resolveHtmlLocalImage}
-              resolveHtmlLocalText={ctrl.resolveHtmlLocalText}
-              onShowSource={ctrl.canToggleSource ? () => { if (ctrl.viewMode !== 'source') ctrl.toggleViewMode() } : undefined}
-              findTriggerTick={findTriggerTick}
-            />
+              deviceId={file.deviceId ?? sessionDeviceId}
+              disabled={
+                ctrl.isBinary
+                || ctrl.effectiveKind === 'image'
+                || ctrl.effectiveKind === 'audio'
+                || ctrl.effectiveKind === 'video'
+                || ((ctrl.effectiveKind === 'html' || ctrl.effectiveKind === 'svg' || ctrl.effectiveKind === 'mermaid') && ctrl.viewMode !== 'source')
+              }
+            >
+              <RichFilePreview
+                path={file.path}
+                text={file.text}
+                eof={file.eof}
+                viewerKind={ctrl.effectiveKind}
+                mimeType={file.mimeType}
+                byteSize={file.byteSize}
+                blobUrl={file.blobUrl}
+                pdfBytes={file.pdfBytes}
+                pdfRange={file.pdfRange}
+                tooLarge={file.tooLarge}
+                truncated={file.truncated}
+                line={textFindLine ?? file.line}
+                viewMode={ctrl.viewMode}
+                downloadState={ctrl.downloadState}
+                onDownload={() => { void ctrl.handleDownload() }}
+                onRevealDownloaded={ctrl.downloadState.savedPath ? () => { void revealDownloadedFile(ctrl.downloadState.savedPath!) } : undefined}
+                onOpenDownloaded={ctrl.downloadState.savedPath ? () => { void openDownloadedFile(ctrl.downloadState.savedPath!) } : undefined}
+                onRevealInOs={handleRevealCurrent}
+                revealLabel={fileReveal.label}
+                revealHint={fileReveal.hint}
+                onOpenLinkedFile={(req) => store.openFile({
+                  ...req,
+                  ...(file.deviceId ? { deviceId: file.deviceId } : {}),
+                  ...(file.deviceName ? { deviceName: file.deviceName } : {}),
+                })}
+                onOpenExternalUrl={browserAvailable() ? store.openUrl : undefined}
+                reloadVersion={file.reloadVersion}
+                imageTarget={ctrl.localImageTarget}
+                imageScopeKey={ctrl.localImageScopeKey}
+                resolveHtmlLocalImage={ctrl.resolveHtmlLocalImage}
+                resolveHtmlLocalText={ctrl.resolveHtmlLocalText}
+                onShowSource={ctrl.canToggleSource ? () => { if (ctrl.viewMode !== 'source') ctrl.toggleViewMode() } : undefined}
+                findTriggerTick={findTriggerTick}
+                pdfRevealTarget={
+                  reviewCtx?.jumpFlash
+                  && reviewCtx.jumpFlash.path === file.path
+                  && reviewCtx.jumpFlash.page !== undefined
+                  && (!reviewCtx.jumpFlash.deviceId || !effectiveDeviceId || reviewCtx.jumpFlash.deviceId === effectiveDeviceId)
+                    ? { page: reviewCtx.jumpFlash.page, seq: reviewCtx.jumpFlash.seq }
+                    : null
+                }
+              />
+            </InspectorAnnotationOverlay>
           )}
       </div>
       <FileContextMenu menu={pillMenu} onClose={() => setPillMenu(null)} />
@@ -1222,6 +1248,7 @@ export function FilesTab({
   const [textFindTick, setTextFindTick] = useState(0)
   const [textFindLine, setTextFindLine] = useState<number | undefined>(undefined)
   const fileReveal = useFileReveal({ deviceId, sessionId, baseDir: rootPath })
+  const reviewCtx = useReviewAnnotationContext()
   const fileRevealRef = useRef(fileReveal)
   fileRevealRef.current = fileReveal
 
@@ -2747,46 +2774,69 @@ export function FilesTab({
                       <span>{t('insp.files.loading')}</span>
                     </div>
                   ) : (
-                    <RichFilePreview
+                    <InspectorAnnotationOverlay
                       path={activeFile.path}
-                      text={activeFile.text}
-                      eof={activeFile.eof}
+                      rawText={activeFile.text}
                       viewerKind={ctrl.effectiveKind}
-                      mimeType={activeFile.mimeType}
-                      byteSize={activeFile.byteSize}
-                      blobUrl={activeFile.blobUrl}
-                      pdfBytes={activeFile.pdfBytes}
-                      pdfRange={activeFile.pdfRange}
-                      tooLarge={activeFile.tooLarge}
-                      truncated={activeFile.truncated}
-                      line={textFindLine ?? activeFile.line}
                       viewMode={ctrl.viewMode}
-                      downloadState={ctrl.downloadState}
-                      onDownload={() => { void ctrl.handleDownload() }}
-                      onRevealDownloaded={ctrl.downloadState.savedPath ? () => { void revealDownloadedFile(ctrl.downloadState.savedPath!) } : undefined}
-                      onOpenDownloaded={ctrl.downloadState.savedPath ? () => { void openDownloadedFile(ctrl.downloadState.savedPath!) } : undefined}
-                      onRevealInOs={() => {
-                        void fileReveal.reveal(activeFile.path, {
+                      deviceId={activeFile.deviceId ?? deviceId}
+                      disabled={
+                        ctrl.isBinary
+                        || ctrl.effectiveKind === 'image'
+                        || ctrl.effectiveKind === 'audio'
+                        || ctrl.effectiveKind === 'video'
+                        || ((ctrl.effectiveKind === 'html' || ctrl.effectiveKind === 'svg' || ctrl.effectiveKind === 'mermaid') && ctrl.viewMode !== 'source')
+                      }
+                    >
+                      <RichFilePreview
+                        path={activeFile.path}
+                        text={activeFile.text}
+                        eof={activeFile.eof}
+                        viewerKind={ctrl.effectiveKind}
+                        mimeType={activeFile.mimeType}
+                        byteSize={activeFile.byteSize}
+                        blobUrl={activeFile.blobUrl}
+                        pdfBytes={activeFile.pdfBytes}
+                        pdfRange={activeFile.pdfRange}
+                        tooLarge={activeFile.tooLarge}
+                        truncated={activeFile.truncated}
+                        line={textFindLine ?? activeFile.line}
+                        viewMode={ctrl.viewMode}
+                        downloadState={ctrl.downloadState}
+                        onDownload={() => { void ctrl.handleDownload() }}
+                        onRevealDownloaded={ctrl.downloadState.savedPath ? () => { void revealDownloadedFile(ctrl.downloadState.savedPath!) } : undefined}
+                        onOpenDownloaded={ctrl.downloadState.savedPath ? () => { void openDownloadedFile(ctrl.downloadState.savedPath!) } : undefined}
+                        onRevealInOs={() => {
+                          void fileReveal.reveal(activeFile.path, {
+                            ...(activeFile.deviceId ? { deviceId: activeFile.deviceId } : {}),
+                            attachmentOnly: Boolean(activeFile.attachmentId && !activeFile.deviceId),
+                          })
+                        }}
+                        revealLabel={fileReveal.label}
+                        revealHint={fileReveal.hint}
+                        pdfRevealTarget={
+                          reviewCtx?.jumpFlash
+                          && reviewCtx.jumpFlash.path === activeFile.path
+                          && reviewCtx.jumpFlash.page !== undefined
+                          && (!reviewCtx.jumpFlash.deviceId || !(activeFile.deviceId ?? deviceId) || reviewCtx.jumpFlash.deviceId === (activeFile.deviceId ?? deviceId))
+                            ? { page: reviewCtx.jumpFlash.page, seq: reviewCtx.jumpFlash.seq }
+                            : null
+                        }
+                        onOpenLinkedFile={(req) => triggerOpenFile({
+                          ...req,
                           ...(activeFile.deviceId ? { deviceId: activeFile.deviceId } : {}),
-                          attachmentOnly: Boolean(activeFile.attachmentId && !activeFile.deviceId),
-                        })
-                      }}
-                      revealLabel={fileReveal.label}
-                      revealHint={fileReveal.hint}
-                      onOpenLinkedFile={(req) => triggerOpenFile({
-                        ...req,
-                        ...(activeFile.deviceId ? { deviceId: activeFile.deviceId } : {}),
-                        ...(activeFile.deviceName ? { deviceName: activeFile.deviceName } : {}),
-                      }, false)}
-                      onOpenExternalUrl={browserAvailable() ? store.openUrl : undefined}
-                      reloadVersion={activeFile.reloadVersion}
-                      imageTarget={ctrl.localImageTarget}
-                      imageScopeKey={ctrl.localImageScopeKey}
-                      resolveHtmlLocalImage={ctrl.resolveHtmlLocalImage}
-                      resolveHtmlLocalText={ctrl.resolveHtmlLocalText}
-                      onShowSource={ctrl.canToggleSource ? () => { if (ctrl.viewMode !== 'source') ctrl.toggleViewMode() } : undefined}
-                      findTriggerTick={previewFindTick}
-                    />
+                          ...(activeFile.deviceName ? { deviceName: activeFile.deviceName } : {}),
+                        }, false)}
+                        onOpenExternalUrl={browserAvailable() ? store.openUrl : undefined}
+                        reloadVersion={activeFile.reloadVersion}
+                        imageTarget={ctrl.localImageTarget}
+                        imageScopeKey={ctrl.localImageScopeKey}
+                        resolveHtmlLocalImage={ctrl.resolveHtmlLocalImage}
+                        resolveHtmlLocalText={ctrl.resolveHtmlLocalText}
+                        onShowSource={ctrl.canToggleSource ? () => { if (ctrl.viewMode !== 'source') ctrl.toggleViewMode() } : undefined}
+                        findTriggerTick={previewFindTick}
+                      />
+                    </InspectorAnnotationOverlay>
                   )}
                 </div>
               </div>

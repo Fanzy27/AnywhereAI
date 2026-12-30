@@ -181,7 +181,7 @@ describe('Settings v2 Scheme C immersive space & hybrid layout', () => {
 
     assert.ok(B.PLUGIN_SEARCH_KEYWORDS['anywhere.sources']?.includes('飞书'))
     assert.ok(B.PLUGIN_SEARCH_KEYWORDS['community.literature']?.includes('引文'))
-    assert.ok(B.PLUGIN_SEARCH_KEYWORDS['community.orca-git']?.includes('worktree'))
+    assert.ok(B.PLUGIN_SEARCH_KEYWORDS['community.git-worktree']?.includes('worktree'))
 
     for (const lang of ['zh', 'en'] as const) {
       const html = B.renderToStaticMarkup(

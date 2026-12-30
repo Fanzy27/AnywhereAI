@@ -317,6 +317,152 @@ export function capResult<T extends Record<string, unknown>>(res: T, max: number
   return out as T & { truncated?: true }
 }
 
+export interface CachedAttachmentPathResolverDeps {
+  readonly db: {
+    query<R extends Record<string, any> = Record<string, any>>(sql: string, params?: unknown[]): Promise<{ rows: R[]; rowCount?: number | null }>
+  }
+  readonly blobExists: (sha256: string) => boolean
+}
+
+function looksLikeAnywhereAttachmentCachePath(cleanPath: string, pathSessionSeg: string): boolean {
+  const norm = cleanPath.replace(/\\/g, '/').toLowerCase()
+  if (/(?:^|\/)(?:\.anywhereai|\.dsh|anywhereai-chief|anywhereai)(?:\/[^/]+)*\/attachments\//.test(norm)) {
+    return true
+  }
+  return /^(?:ses_|sess_)/i.test(pathSessionSeg)
+}
+
+/**
+ * Resolve a cached device attachment path (`.../attachments/<safeSessionId>/<attId>_<name>`) directly
+ * against Hub `AttachmentStore` ONLY when the attachment belongs to (or was delivered to) `callerSessionId`.
+ * Keeps `node/src/path-guard.ts` 100% locked against `.anywhereai` / `/var/lib/anywhereai-chief` while
+ * allowing Bots that echo back their own session's `[Attached ... at <localPath>]` path to forward
+ * attachments across devices without `E_FORBIDDEN` (and strictly blocking cross-session path forgery).
+ */
+export async function resolveSameSessionCachedAttachmentPathHelper(
+  deps: CachedAttachmentPathResolverDeps,
+  cleanPath: string,
+  callerSessionId: string | undefined,
+  obj: { name?: string | undefined; media_type?: string | undefined } = {},
+): Promise<InputAttachment | null> {
+  const pathSegs = cleanPath.split(/[\\/]+/).filter(Boolean)
+  const isWinLikePath = /^[A-Za-z]:[\\/]/.test(cleanPath)
+  const hasUnsafeSeg = pathSegs.some((seg) => seg === '..' || /^\.{2,}[. ]*$/.test(seg) || (isWinLikePath && /[. ]$/.test(seg)))
+  const restAfterDrive = isWinLikePath ? cleanPath.slice(2) : cleanPath
+  if (hasUnsafeSeg || (isWinLikePath && restAfterDrive.includes(':')) || /^[/\\]{2}|^\\\?\?[\\/]/.test(cleanPath)) {
+    throw new ProtocolError('E_FORBIDDEN', 'cached attachment path must not contain traversal or unsafe segments', {
+      path: cleanPath,
+      reason: 'invalid_cached_attachment_path',
+    })
+  }
+  const m = /(?:^|[\\/])attachments[\\/]([^\\/]+)[\\/](att_[^\\/]+)$/i.exec(cleanPath)
+  if (!m) return null
+  const pathSessionSeg = m[1]!
+  const leaf = m[2]!
+  const trimmedCaller = typeof callerSessionId === 'string' ? callerSessionId.trim() : ''
+  const cleanedCaller = trimmedCaller
+    ? trimmedCaller.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 80)
+    : ''
+  const safeCallerSession = cleanedCaller !== '' ? cleanedCaller : undefined
+  const matchesCallerSession = Boolean(safeCallerSession && pathSessionSeg === safeCallerSession)
+
+  if (!matchesCallerSession) {
+    if (!looksLikeAnywhereAttachmentCachePath(cleanPath, pathSessionSeg)) {
+      // Ordinary repository fixture path (e.g. `/repo/attachments/fixtures/att_demo.png`): fall through to
+      // normal paired-device staging, where `node/src/path-guard.ts` still strictly blocks all runtime dirs.
+      return null
+    }
+    throw new ProtocolError(
+      'E_FORBIDDEN',
+      callerSessionId
+        ? 'cannot forward cached attachment path belonging to another session; pass attachment_id explicitly if authorized'
+        : 'cannot forward cached attachment path without a verified caller session; pass attachment_id explicitly',
+      { path: cleanPath, reason: 'cross_session_attachment_path' },
+    )
+  }
+
+  // Generate candidate `att_*` IDs from `<attId>_<safeName>` (handling `_` inside nanoid/base64url IDs).
+  const candidates: string[] = []
+  if (/^att_[A-Za-z0-9_-]+$/.test(leaf)) candidates.push(leaf)
+  let searchFrom = 4 // after "att_"
+  while (candidates.length < 12) {
+    const idx = leaf.indexOf('_', searchFrom)
+    if (idx < 0) break
+    const prefix = leaf.slice(0, idx)
+    if (/^att_[A-Za-z0-9_-]+$/.test(prefix) && !candidates.includes(prefix)) {
+      candidates.push(prefix)
+    }
+    searchFrom = idx + 1
+  }
+  if (candidates.length === 0) {
+    throw new ProtocolError('E_FORBIDDEN', 'invalid cached attachment path', { path: cleanPath, reason: 'invalid_cached_attachment_path' })
+  }
+
+  const rows = (await deps.db.query<{
+    id: string
+    sha256: string
+    name: string
+    kind: 'image' | 'file' | 'paste'
+    media_type: string
+    size_bytes: number
+    session_id: string | null
+  }>(
+    `SELECT id, sha256, name, kind, media_type, size_bytes, session_id FROM attachments WHERE id = ANY($1::text[])`,
+    [candidates],
+  )).rows
+  // Prefer longest matching attachment id so prefixes never collide with longer ids.
+  rows.sort((a, b) => b.id.length - a.id.length)
+  const row = rows[0]
+  if (!row || !deps.blobExists(row.sha256)) {
+    throw new ProtocolError('E_NOT_FOUND', 'cached attachment not found on hub', { path: cleanPath, reason: 'attachment_not_found' })
+  }
+
+  let authorizedForSession = row.session_id === callerSessionId
+  if (!authorizedForSession) {
+    const delHit = await deps.db.query(
+      `SELECT 1 FROM deliveries
+        WHERE session_id = $1
+          AND status IN ('sending', 'landed')
+          AND payload->'attachments' IS NOT NULL
+          AND jsonb_typeof(payload->'attachments') = 'array'
+          AND EXISTS (SELECT 1 FROM jsonb_array_elements(payload->'attachments') AS elem WHERE elem->>'id' = $2)
+        LIMIT 1`,
+      [callerSessionId, row.id],
+    )
+    authorizedForSession = (delHit.rowCount ?? 0) > 0
+  }
+  if (!authorizedForSession) {
+    const evHit = await deps.db.query(
+      `SELECT 1 FROM session_events
+        WHERE session_id = $1
+          AND kind = 'user_message'
+          AND payload->'attachments' IS NOT NULL
+          AND jsonb_typeof(payload->'attachments') = 'array'
+          AND EXISTS (SELECT 1 FROM jsonb_array_elements(payload->'attachments') AS elem WHERE elem->>'id' = $2)
+        LIMIT 1`,
+      [callerSessionId, row.id],
+    )
+    authorizedForSession = (evHit.rowCount ?? 0) > 0
+  }
+  if (!authorizedForSession) {
+    throw new ProtocolError(
+      'E_FORBIDDEN',
+      'cannot forward cached attachment that does not belong to the caller session',
+      { path: cleanPath, attachmentId: row.id, reason: 'cross_session_attachment_path' },
+    )
+  }
+
+  const rawMime = obj.media_type?.trim()
+  return {
+    id: row.id,
+    name: obj.name?.trim() || row.name,
+    kind: row.kind,
+    mediaType: rawMime || row.media_type,
+    size: row.size_bytes,
+    ref: `/api/v1/attachments/${row.id}`,
+  }
+}
+
 /**
  * Fit a page under the Chief result byte cap. `capResult()` would otherwise halve an over-long array *after* the
  * cursor was computed, silently skipping entries for a paging client; trimming here keeps every skipped entry
@@ -4792,8 +4938,59 @@ export class ToolRouter {
   }
 
   /**
+   * Resolve the authenticated caller's own session ID for same-session cached attachment path verification,
+   * even when `reply_to` is `'user'` or `'none'` (where `fromSession` is intentionally omitted for dispatch receipts).
+   */
+  private async resolveCallerAttachmentSessionId(
+    scope: ProjectScope | undefined,
+    customBotId: string | undefined,
+    fromSession: string | undefined,
+  ): Promise<string | undefined> {
+    if (fromSession) return fromSession
+    if (scope?.botSessionId) return scope.botSessionId
+    if (customBotId) {
+      const own = (await this.hub.db.query<{ id: string }>(
+        `SELECT id FROM sessions WHERE ${sessionMatchesBotSql('$1', '')} AND state<>'archived' AND privacy='normal' AND worker=false ORDER BY last_at DESC LIMIT 1`,
+        [customBotId],
+      )).rows[0]
+      return own?.id
+    }
+    const chiefs = (await this.hub.db.query<{ id: string }>(
+      `SELECT s.id FROM sessions s LEFT JOIN devices d ON d.id=s.device_id
+        WHERE s.state<>'archived' AND s.privacy='normal' AND s.kind='normal' AND s.worker=false
+          AND ${sessionIsChiefSql('s', 'd')}
+        ORDER BY s.last_at DESC LIMIT 2`,
+    )).rows
+    return chiefs.length === 1 ? chiefs[0]!.id : undefined
+  }
+
+  /**
+   * Resolve a cached device attachment path (`.../attachments/<safeSessionId>/<attId>_<name>`) directly
+   * against Hub `AttachmentStore` ONLY when the attachment belongs to (or was delivered to) `callerSessionId`.
+   * Keeps `node/src/path-guard.ts` 100% locked against `.anywhereai` / `/var/lib/anywhereai-chief` while
+   * allowing Bots that echo back their own session's `[Attached ... at <localPath>]` path to forward
+   * attachments across devices without `E_FORBIDDEN` (and strictly blocking cross-session path forgery).
+   */
+  private async resolveSameSessionCachedAttachmentPath(
+    cleanPath: string,
+    callerSessionId: string | undefined,
+    obj: { name?: string | undefined; media_type?: string | undefined },
+  ): Promise<InputAttachment | null> {
+    const store = this.hub.attachments
+    if (!store) return null
+    return resolveSameSessionCachedAttachmentPathHelper(
+      { db: this.hub.db, blobExists: (sha256) => store.blobExists(sha256) },
+      cleanPath,
+      callerSessionId,
+      obj,
+    )
+  }
+
+  /**
    * Resolve outbound `attachments` passed to `agent_send` / `project_dispatch` into Hub-backed `InputAttachment[]`.
    * - Hub `attachment_id` (`att_*` or `/api/v1/attachments/att_*`) is validated against `AttachmentStore` and reused directly.
+   * - A cached same-session attachment path (`.../attachments/<callerSessionId>/<attId>_<name>`) is verified against
+   *   Hub `AttachmentStore` + session ownership/delivery without relaxing `node/src/path-guard.ts`.
    * - A paired-device `path` is read in binary chunks via `hub.statDeviceFile` + `hub.readDeviceFileChunk` (subject to
    *   project scope and device `read` tier) and saved into Hub `AttachmentStore` so `hub.deliver` can transfer it to the
    *   target device's isolated temporary attachment directory.
@@ -4802,6 +4999,7 @@ export class ToolRouter {
     rawAttachments: readonly OutboundAttachmentInput[] | undefined,
     opts: {
       actor: string
+      callerSessionId?: string | undefined
       callerHostDeviceId?: string | undefined
       fallbackDeviceId?: string | undefined
       scope?: ProjectScope | undefined
@@ -4857,6 +5055,15 @@ export class ToolRouter {
 
       if (obj.path !== undefined) {
         const cleanPath = this.assertReviewDevicePath(obj.path, 'attachments[].path')
+        const cachedSameSession = await this.resolveSameSessionCachedAttachmentPath(cleanPath, opts.callerSessionId, obj)
+        if (cachedSameSession) {
+          const key = `att:${cachedSameSession.id}`
+          if (!seen.has(key)) {
+            seen.add(key)
+            out.push(cachedSameSession)
+          }
+          continue
+        }
         const explicitDev = obj.device ?? obj.device_id
         const candidateIds: string[] = []
         if (explicitDev) {
@@ -5414,9 +5621,11 @@ export class ToolRouter {
       const effectiveNewWrites = desiredTierForNew !== undefined ? desiredTierForNew !== 'read' : (a.writes ?? true)
       const deliveryCaps = deliveryCapabilitiesOf(decl?.capabilities)
       const receiptProjectId = scope?.projectId ?? sess?.project_id ?? managedProj?.id ?? null
+      const attachmentCallerSessionId = await this.resolveCallerAttachmentSessionId(scope, customBotId, fromSession)
       const resolvedAttachments = await this.resolveOutboundAttachments(a.attachments, {
         actor: c.actor,
-        callerHostDeviceId: await this.resolveCallerHostDeviceId(c, scope, fromSession),
+        callerSessionId: attachmentCallerSessionId,
+        callerHostDeviceId: await this.resolveCallerHostDeviceId(c, scope, attachmentCallerSessionId),
         fallbackDeviceId: deviceId ?? undefined,
         scope,
         ownerAgentId: scope?.botAgentId ?? null,
@@ -9088,9 +9297,11 @@ export class ToolRouter {
           excludeSessionIds: scope?.botSessionId ? [scope.botSessionId] : [],
         })
       }
+      const attachmentCallerSessionId = await this.resolveCallerAttachmentSessionId(scope, customBotId, fromSession)
       const resolvedAttachments = await this.resolveOutboundAttachments(a.attachments, {
         actor: c.actor,
-        callerHostDeviceId: await this.resolveCallerHostDeviceId(c, scope, fromSession),
+        callerSessionId: attachmentCallerSessionId,
+        callerHostDeviceId: await this.resolveCallerHostDeviceId(c, scope, attachmentCallerSessionId),
         fallbackDeviceId: dev.id,
         scope,
         ownerAgentId: scope?.botAgentId ?? null,
@@ -10900,9 +11111,11 @@ export class ToolRouter {
         ...(replyModeNotice ? [replyModeNotice] : []),
       ].join('\n\n')
 
+      const attachmentCallerSessionId = await this.resolveCallerAttachmentSessionId(undefined, customBotId, fromSession)
       const resolvedAttachments = await this.resolveOutboundAttachments(a.attachments, {
         actor: c.actor,
-        callerHostDeviceId: await this.resolveCallerHostDeviceId(c, undefined, fromSession),
+        callerSessionId: attachmentCallerSessionId,
+        callerHostDeviceId: await this.resolveCallerHostDeviceId(c, undefined, attachmentCallerSessionId),
         fallbackDeviceId: proj.device_id,
         scope: undefined,
         ownerAgentId: null,

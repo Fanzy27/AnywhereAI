@@ -18,9 +18,9 @@ import type { BotSettingsTab } from '../../features/bots/BotSettingsModal'
 import type { PhoneKeeperItem, PhoneKeepersModel, PhoneWorkerItem } from '../../features/chat/phoneKeepers'
 import { agentTone } from './PhoneChat'
 
-function KeeperGlyph({ agent, size }: { agent?: Agent; size: number }) {
+function KeeperGlyph({ agent, size, showDot = true }: { agent?: Agent; size: number; showDot?: boolean }) {
   if (isQuietCatAgent(agent) || !agent) {
-    return <BotAvatar agent={agent ?? { kind: 'super', name: 'Anywhere' }} size={size} />
+    return <BotAvatar agent={agent ?? { kind: 'super', name: 'Anywhere' }} size={size} showDot={showDot} />
   }
   const brand = brandOfAgent(agent)
   if (brand) return <BrandIcon brand={brand} variant="mono" size={size} />
@@ -341,7 +341,7 @@ export const PhoneKeeperRoster = memo(function PhoneKeeperRoster({
             onClick={() => onSelectKeeper(chief)}
           >
             <span className={cx('ph-roster-av is-chief', agentTone(chief.agent), chief.running && 'is-running')}>
-              <KeeperGlyph agent={chief.agent} size={26} />
+              <KeeperGlyph agent={chief.agent} size={26} showDot={false} />
               <span className={cx('ph-presence', chief.offline ? 'is-off' : chief.waiting ? 'is-busy' : chief.running ? 'is-running' : 'is-on')} />
             </span>
             <span className="ph-roster-copy">
@@ -382,7 +382,7 @@ export const PhoneKeeperRoster = memo(function PhoneKeeperRoster({
                   onClick={() => onSelectKeeper(k)}
                 >
                   <span className={cx('ph-roster-av', agentTone(k.agent), k.running && 'is-running')}>
-                    <KeeperGlyph agent={k.agent} size={22} />
+                    <KeeperGlyph agent={k.agent} size={22} showDot={false} />
                     {k.pendingCount > 0 && (
                       <span className="ph-proj-badge" aria-label={t('projects.today.pendingBadge', { n: k.pendingCount })}>
                         {k.pendingCount > 9 ? '9+' : k.pendingCount}

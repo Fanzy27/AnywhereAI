@@ -43,6 +43,7 @@ import { clientStream } from '../../lib/api/clientStream'
 import {
   applyMarketplaceBundle,
   checkPluginRevocations,
+  confirmPluginLocalExec,
   deleteRegistrySource,
   disablePlugin,
   enablePlugin,
@@ -403,12 +404,13 @@ export function PluginsMarketplace({
     }
   }
 
-  const handleConfirmPreviewInstall = async ({ confirmRisk }: { confirmRisk: boolean }) => {
+  const handleConfirmPreviewInstall = async ({ confirmRisk, confirmLocalExec }: { confirmRisk: boolean; confirmLocalExec?: boolean }) => {
     if (!pendingInstall || !liveOn || busyKey) return
     const capturedKey = activeHubKeyRef.current
     const myKey = 'confirm-install'
     setBusyKey(myKey)
     try {
+      let installedPluginId: string | null = null
       if (pendingInstall.kind === 'catalog') {
         const it = pendingInstall.item
         const res = await installMarketplacePlugin({
@@ -419,6 +421,7 @@ export function PluginsMarketplace({
           installDependencies: true,
         })
         if (!isSameHub(capturedKey)) return
+        installedPluginId = res.plugin.pluginId
         toast(t('plugins.market.toast.installed', { pluginId: res.plugin.pluginId, version: res.plugin.version }), { tone: 'ok' })
       } else if (pendingInstall.kind === 'repo') {
         const res = await sideloadPluginFromRepo({
@@ -426,6 +429,7 @@ export function PluginsMarketplace({
           confirmUntrusted: confirmRisk,
         })
         if (!isSameHub(capturedKey)) return
+        installedPluginId = res.plugin.pluginId
         setRepoSpec('')
         toast(t('plugins.market.toast.installed', { pluginId: res.plugin.pluginId, version: res.plugin.version }), { tone: 'ok' })
       } else {
@@ -434,7 +438,16 @@ export function PluginsMarketplace({
           confirmUntrusted: confirmRisk,
         })
         if (!isSameHub(capturedKey)) return
+        installedPluginId = res.plugin.pluginId
         toast(t('plugins.market.toast.installed', { pluginId: res.plugin.pluginId, version: res.plugin.version }), { tone: 'ok' })
+      }
+      if (confirmLocalExec === true && installedPluginId) {
+        try {
+          await confirmPluginLocalExec(installedPluginId)
+        } catch (localExecErr) {
+          if (isSameHub(capturedKey)) toast(formatErr(localExecErr), { tone: 'danger' })
+        }
+        if (!isSameHub(capturedKey)) return
       }
       setPreviewData(null)
       setPendingInstall(null)

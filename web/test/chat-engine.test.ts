@@ -19,6 +19,11 @@ import {
   summarizeWorkRunOutcome,
 } from '../src/features/chat/engine/toolEngine.ts'
 import { buildResumeTerminalCommand, shellQuote, shellQuotePath } from '../src/features/chat/terminalHandoff.ts'
+import { terminalHandoffErrorText } from '../src/features/live/errors.ts'
+import zhLive from '../src/i18n/zh/live.ts'
+import enLive from '../src/i18n/en/live.ts'
+import zhWorkbench from '../src/i18n/zh/workbench.ts'
+import enWorkbench from '../src/i18n/en/workbench.ts'
 import { extractPartialJsonStringField, finalAnswerIds, foldEvents, latestDockedTodos, toolField, toolPartialField, TranscriptFolder, type AgentEvent, type ToolNode } from '../src/lib/agentEvents.ts'
 
 test('autoscroll: passive programmatic writes preserve following; wheel up detaches cleanly', () => {
@@ -263,6 +268,188 @@ test('terminalHandoff: builds shell-safe resume commands for Claude, Codex, Anti
   assert.equal(buildResumeTerminalCommand({ agentId: 'dev_1:iflow', cwd: '/repo' })?.command, `cd '/repo' && iflow`)
 
   assert.equal(buildResumeTerminalCommand({ agentId: 'dev_1:dsh', engineRef: 'x' }), null)
+})
+
+test('terminalHandoffErrorText: translates legacy Hub 404 no such route, outdated DeviceNode, and CLI/runtime errors cleanly', () => {
+  const makeT = (dict: Record<string, string>) => (k: string, vars?: Record<string, string | number>) => {
+    let v = dict[k] ?? k
+    if (vars) for (const [vk, vv] of Object.entries(vars)) v = v.replaceAll(`{${vk}}`, String(vv))
+    return v
+  }
+  const zhDict: Record<string, string> = { ...zhLive, ...zhWorkbench }
+  const enDict: Record<string, string> = { ...enLive, ...enWorkbench }
+  const tZh = makeT(zhDict)
+  const tEn = makeT(enDict)
+
+  // Legacy Hub (< 0.2.0-dev.4) Fastify 404 `{ code: 'E_NOT_FOUND', message: 'no such route' }`
+  const oldHubZh = terminalHandoffErrorText(tZh, { code: 'E_NOT_FOUND', message: 'no such route', status: 404 })
+  const oldHubEn = terminalHandoffErrorText(tEn, { code: 'E_NOT_FOUND', message: 'no such route', status: 404 })
+  assert.equal(oldHubZh, zhWorkbench['insp.terminal.handoffErrHubOutdated'])
+  assert.equal(oldHubEn, enWorkbench['insp.terminal.handoffErrHubOutdated'])
+  assert.ok(!oldHubZh.includes('no such route'))
+
+  // Structured `no_such_route` & bare reverse-proxy `HTTP 404`
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_NOT_FOUND', message: 'missing', details: { reason: 'no_such_route' } }),
+    zhWorkbench['insp.terminal.handoffErrHubOutdated'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tEn, { code: 'E_NOT_FOUND', message: 'HTTP 404', status: 404 }),
+    enWorkbench['insp.terminal.handoffErrHubOutdated'],
+  )
+
+  // Outdated DeviceNode lacking `node.session.prepare_terminal_handoff` (codec / link / runtime variants)
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_UNSUPPORTED_METHOD', message: 'unknown method', details: { method: 'node.session.prepare_terminal_handoff' } }),
+    zhWorkbench['insp.terminal.handoffErrNodeOutdated'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tEn, { code: 'E_UNSUPPORTED_METHOD', message: 'not handled by this node', details: { method: 'node.session.prepare_terminal_handoff' } }),
+    enWorkbench['insp.terminal.handoffErrNodeOutdated'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_UNSUPPORTED_METHOD', message: 'this runtime does not require device-side terminal handoff preparation' }),
+    zhWorkbench['insp.terminal.handoffErrNodeOutdated'],
+  )
+
+  // CLI / runtime specific codes
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_FORK_UNSUPPORTED', message: 'Antigravity CLI does not support session/fork' }),
+    zhWorkbench['insp.terminal.handoffErrForkUnsupported'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_NO_ENGINE_REF', message: 'session has no engine conversation yet' }),
+    zhWorkbench['insp.terminal.handoffErrNoConversation'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_DEVICE_OFFLINE', message: 'session device is offline' }),
+    zhWorkbench['insp.terminal.handoffErrOffline'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_TIMEOUT', message: 'request timed out' }),
+    zhWorkbench['insp.terminal.handoffErrTimeout'],
+  )
+
+  // Forbidden & archived distinctions
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_FORBIDDEN', message: 'the session is archived' }),
+    zhLive['live.err.E_SESSION_ARCHIVED'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_FORBIDDEN', message: 'isolated Bot sessions cannot be handed off to personal CLI' }),
+    zhWorkbench['insp.terminal.handoffErrBotForbidden'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_FORBIDDEN', message: 'bot token is not allowed on this endpoint' }),
+    zhLive['live.err.E_FORBIDDEN'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_FORBIDDEN', message: 'write scope required' }),
+    zhLive['live.err.E_FORBIDDEN'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_CONFLICT', message: 'the session is archived', details: { reason: 'session_archived' } }),
+    zhLive['live.err.E_SESSION_ARCHIVED'],
+  )
+
+  // Genuine 404s (missing session, device, conversation, or structured details) must NOT be misclassified as old Hub
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_SESSION_NOT_FOUND', message: 'session not found', status: 404 }),
+    zhLive['live.err.E_SESSION_NOT_FOUND'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tEn, { code: 'E_SESSION_NOT_FOUND', message: 'unknown session', status: 404, details: { sessionId: 'ses_1' } }),
+    enLive['live.err.E_SESSION_NOT_FOUND'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_NOT_FOUND', message: 'not found', status: 404 }),
+    zhLive['live.err.E_NOT_FOUND'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_NOT_FOUND', message: 'HTTP 404', status: 404, details: { reason: 'device_not_found' } }),
+    zhLive['live.err.notFound.device'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_NOT_FOUND', message: 'Antigravity conversation conv-1 was not found on disk' }),
+    zhWorkbench['insp.terminal.handoffErrConversationMissing'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_NOT_FOUND', message: 'Forked conversation conv-2 disappeared during export' }),
+    zhWorkbench['insp.terminal.handoffErrConversationMissing'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_NOT_FOUND', message: 'unknown device' }),
+    zhLive['live.err.notFound.device'],
+  )
+
+  // CLI auth vs Hub token auth
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_UNAUTHENTICATED', message: 'Antigravity CLI authentication required' }),
+    zhWorkbench['insp.terminal.handoffErrCliAuth'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_UNAUTHENTICATED', message: 'invalid token' }),
+    zhLive['live.err.E_UNAUTHENTICATED'],
+  )
+
+  // Internal export concurrency / ACP RPC timeout / missing binary (without false positives on generic `... not found`)
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_INTERNAL', message: 'Antigravity conversation files were modified concurrently while exporting; retry handoff' }),
+    zhWorkbench['insp.terminal.handoffErrBusy'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_INTERNAL', message: 'ACP request "session/fork" timed out after 30000 ms' }),
+    zhWorkbench['insp.terminal.handoffErrTimeout'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_INTERNAL', message: 'agy: not found on devcloud' }),
+    zhWorkbench['insp.terminal.handoffErrCliMissing'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tEn, { code: 'E_INTERNAL', message: 'agy: not found on My Dev Box' }),
+    enWorkbench['insp.terminal.handoffErrCliMissing'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_INTERNAL', message: '/usr/local/bin/agy: not found' }),
+    zhWorkbench['insp.terminal.handoffErrCliMissing'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_INTERNAL', message: 'C:\\Program Files\\Antigravity\\agy.exe: not found' }),
+    zhWorkbench['insp.terminal.handoffErrCliMissing'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_INTERNAL', message: 'spawn agy ENOENT' }),
+    zhWorkbench['insp.terminal.handoffErrCliMissing'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_INTERNAL', message: 'Remote Antigravity CLI export failed: file not found' }),
+    zhLive['live.err.E_INTERNAL'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_INTERNAL', message: 'config.json not found' }),
+    zhLive['live.err.E_INTERNAL'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_INTERNAL', message: 'method not found' }),
+    zhLive['live.err.E_INTERNAL'],
+  )
+  assert.equal(
+    terminalHandoffErrorText(tZh, { code: 'E_INTERNAL', message: 'unexpected crash' }),
+    zhLive['live.err.E_INTERNAL'],
+  )
+
+  // Malformed 200 / HTML proxy response parsed by Zod must never leak raw ZodError JSON
+  const zodErr = Object.assign(new Error('[{"code":"invalid_type","expected":"object","path":[],"message":"Invalid input"}]'), {
+    name: 'ZodError',
+    issues: [{ code: 'invalid_type', path: [], message: 'Invalid input' }],
+  })
+  assert.equal(terminalHandoffErrorText(tZh, zodErr), zhLive['live.err.E_INTERNAL'])
+  assert.equal(terminalHandoffErrorText(tEn, zodErr), enLive['live.err.E_INTERNAL'])
+
+  // Plain Error & unknown fallbacks
+  assert.equal(terminalHandoffErrorText(tZh, new Error('no such route')), zhWorkbench['insp.terminal.handoffErrHubOutdated'])
+  assert.equal(terminalHandoffErrorText(tZh, new Error('boom')), 'boom')
+  assert.equal(terminalHandoffErrorText(tZh, null), zhLive['live.err.E_INTERNAL'])
 })
 
 test('TranscriptFolder: O(1) incremental deltas preserve untouched TNode === references and match foldEvents', () => {

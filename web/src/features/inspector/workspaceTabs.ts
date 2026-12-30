@@ -317,7 +317,17 @@ export function sanitizeWorkspaceTabs(
       })
     } else if (kind === 'plugin') {
       if (typeof raw.pluginTabId === 'string' && raw.pluginTabId.trim()) {
-        tabs.push({ id: raw.id, kind: 'plugin', pluginTabId: raw.pluginTabId.trim() })
+        const normalizedId = raw.pluginTabId.trim().replace(/^community\.orca-git:/, 'community.git-worktree:')
+        const replacesCoreTab =
+          raw.replacesCoreTab === 'changes' || normalizedId === 'community.git-worktree:worktree-pr'
+            ? ('changes' as const)
+            : undefined
+        tabs.push({
+          id: raw.id,
+          kind: 'plugin',
+          pluginTabId: normalizedId,
+          ...(replacesCoreTab ? { replacesCoreTab } : {}),
+        })
       }
     } else {
       tabs.push({ id: raw.id, kind })

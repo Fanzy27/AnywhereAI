@@ -124,7 +124,7 @@ test("runtime.mjs slimDesktopRuntime preserves client.node.js, strips nested/arc
     assert.equal(fs.existsSync(path.join(stage, "packages/agents/cordis.patch.yml")), true);
     assert.equal(fs.existsSync(path.join(stage, "packages/agents/runtime/host.mjs")), true);
     assert.equal(fs.existsSync(path.join(stage, "packages/core/migrations")), true);
-    for (const featured of ["community-orca-git", "community-literature"]) {
+    for (const featured of ["community-git-worktree", "community-literature"]) {
       assert.equal(fs.existsSync(path.join(stage, "plugins", featured, "manifest.json")), true, `missing ${featured}/manifest.json`);
       assert.equal(fs.existsSync(path.join(stage, "plugins", featured, "sidecar.mjs")), true, `missing ${featured}/sidecar.mjs`);
       assert.equal(fs.existsSync(path.join(stage, "plugins", featured, "web-dist")), true, `missing ${featured}/web-dist`);
@@ -216,9 +216,9 @@ test("check-runtime.cjs detects stale non-index dist files, missing core/agents 
       "agents/dist/plugin.js": "export const plugin = 1;\n",
       "agents/runtime/host.mjs": "export const host = 1;\n",
       "agents/cordis.patch.yml": "- insert: []\n",
-      "plugins/community-orca-git/manifest.json": '{"id":"community.orca-git","version":"1.0.0"}\n',
-      "plugins/community-orca-git/sidecar.mjs": "export {};\n",
-      "plugins/community-orca-git/web-dist/worktree-diff.html": "<html></html>\n",
+      "plugins/community-git-worktree/manifest.json": '{"id":"community.git-worktree","version":"1.0.0"}\n',
+      "plugins/community-git-worktree/sidecar.mjs": "export {};\n",
+      "plugins/community-git-worktree/web-dist/worktree-diff.html": "<html></html>\n",
       "plugins/community-literature/manifest.json": '{"id":"community.literature","version":"2.0.0"}\n',
       "plugins/community-literature/sidecar.mjs": "export {};\n",
       "plugins/community-literature/web-dist/paper-reader.html": "<html></html>\n",
@@ -235,9 +235,9 @@ test("check-runtime.cjs detects stale non-index dist files, missing core/agents 
       "packages/agents/dist/plugin.js": sharedFiles["agents/dist/plugin.js"],
       "packages/agents/runtime/host.mjs": sharedFiles["agents/runtime/host.mjs"],
       "packages/agents/cordis.patch.yml": sharedFiles["agents/cordis.patch.yml"],
-      "plugins/community-orca-git/manifest.json": sharedFiles["plugins/community-orca-git/manifest.json"],
-      "plugins/community-orca-git/sidecar.mjs": sharedFiles["plugins/community-orca-git/sidecar.mjs"],
-      "plugins/community-orca-git/web-dist/worktree-diff.html": sharedFiles["plugins/community-orca-git/web-dist/worktree-diff.html"],
+      "plugins/community-git-worktree/manifest.json": sharedFiles["plugins/community-git-worktree/manifest.json"],
+      "plugins/community-git-worktree/sidecar.mjs": sharedFiles["plugins/community-git-worktree/sidecar.mjs"],
+      "plugins/community-git-worktree/web-dist/worktree-diff.html": sharedFiles["plugins/community-git-worktree/web-dist/worktree-diff.html"],
       "plugins/community-literature/manifest.json": sharedFiles["plugins/community-literature/manifest.json"],
       "plugins/community-literature/sidecar.mjs": sharedFiles["plugins/community-literature/sidecar.mjs"],
       "plugins/community-literature/web-dist/paper-reader.html": sharedFiles["plugins/community-literature/web-dist/paper-reader.html"],
@@ -317,19 +317,19 @@ test("check-runtime.cjs detects stale non-index dist files, missing core/agents 
     fs.rmSync(broken);
 
     // 5. Missing, stale, extra web-dist file, or symlinked featured plugin -> MUST fail!
-    fs.rmSync(path.join(rt, "plugins/community-orca-git/manifest.json"));
+    fs.rmSync(path.join(rt, "plugins/community-git-worktree/manifest.json"));
     await assert.rejects(
       () => checkRuntime.verifyDesktopRuntime(ctx, { desktopDir: desktop, repoRoot: repo }),
-      /plugins\/community-orca-git\/manifest\.json/i,
+      /plugins\/community-git-worktree\/manifest\.json/i,
     );
-    fs.writeFileSync(path.join(rt, "plugins/community-orca-git/manifest.json"), '{"id":"community.orca-git","version":"0.0.0"}\n');
+    fs.writeFileSync(path.join(rt, "plugins/community-git-worktree/manifest.json"), '{"id":"community.git-worktree","version":"0.0.0"}\n');
     await assert.rejects(
       () => checkRuntime.verifyDesktopRuntime(ctx, { desktopDir: desktop, repoRoot: repo }),
-      /stale.*plugins\/community-orca-git\/manifest\.json/i,
+      /stale.*plugins\/community-git-worktree\/manifest\.json/i,
     );
-    fs.writeFileSync(path.join(rt, "plugins/community-orca-git/manifest.json"), sharedFiles["plugins/community-orca-git/manifest.json"]);
+    fs.writeFileSync(path.join(rt, "plugins/community-git-worktree/manifest.json"), sharedFiles["plugins/community-git-worktree/manifest.json"]);
 
-    const extraWebFile = path.join(rt, "plugins/community-orca-git/web-dist/leftover.html");
+    const extraWebFile = path.join(rt, "plugins/community-git-worktree/web-dist/leftover.html");
     fs.writeFileSync(extraWebFile, "<html>stale</html>\n");
     await assert.rejects(
       () => checkRuntime.verifyDesktopRuntime(ctx, { desktopDir: desktop, repoRoot: repo }),
@@ -337,7 +337,7 @@ test("check-runtime.cjs detects stale non-index dist files, missing core/agents 
     );
     fs.rmSync(extraWebFile);
 
-    const pluginLink = path.join(rt, "plugins/community-orca-git/bad-link");
+    const pluginLink = path.join(rt, "plugins/community-git-worktree/bad-link");
     fs.symlinkSync("manifest.json", pluginLink);
     await assert.rejects(
       () => checkRuntime.verifyDesktopRuntime(ctx, { desktopDir: desktop, repoRoot: repo }),
@@ -470,9 +470,9 @@ test("verify-package.mjs catches version drift, missing URL scheme, leftover fat
       "Contents/Resources/runtime/packages/core/migrations/0001.sql": "SELECT 1;\n",
       "Contents/Resources/runtime/packages/agents/runtime/host.mjs": "export {};\n",
       "Contents/Resources/runtime/packages/agents/cordis.patch.yml": "- insert: []\n",
-      "Contents/Resources/runtime/plugins/community-orca-git/manifest.json": '{"id":"community.orca-git"}\n',
-      "Contents/Resources/runtime/plugins/community-orca-git/sidecar.mjs": "export {};\n",
-      "Contents/Resources/runtime/plugins/community-orca-git/web-dist/worktree-diff.html": "<html></html>\n",
+      "Contents/Resources/runtime/plugins/community-git-worktree/manifest.json": '{"id":"community.git-worktree"}\n',
+      "Contents/Resources/runtime/plugins/community-git-worktree/sidecar.mjs": "export {};\n",
+      "Contents/Resources/runtime/plugins/community-git-worktree/web-dist/worktree-diff.html": "<html></html>\n",
       "Contents/Resources/runtime/plugins/community-literature/manifest.json": '{"id":"community.literature"}\n',
       "Contents/Resources/runtime/plugins/community-literature/sidecar.mjs": "export {};\n",
       "Contents/Resources/runtime/plugins/community-literature/web-dist/paper-reader.html": "<html></html>\n",

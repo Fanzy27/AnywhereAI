@@ -17,6 +17,7 @@ import { FileContextMenu, type FileContextMenuState } from './FileContextMenu'
 import { baseName } from './model'
 import { patchSessionInspectorUi, readSessionInspectorUi } from './fileSessionStore'
 import { classifyFileKind, formatFileBytes, isBinaryViewerKind } from './viewers/fileKind'
+import { InspectorAnnotationOverlay } from './InspectorAnnotationOverlay'
 import type { InspectorStore } from './useInspector'
 
 export const MAX_INLINE_DIFF_CHARS = 200_000
@@ -344,11 +345,17 @@ export function ChangesTab({
                       )
                     }
                     return (
-                      <div className="orca-sc-diff">
-                        <DiffBlock
-                          diffs={item.diffs.map((d) => ({ ...d, oldText: d.oldText ?? null }))}
-                          labels={labels}
-                        />
+                      <div className="orca-sc-diff" data-diff-path={item.path}>
+                        <InspectorAnnotationOverlay
+                          path={item.path}
+                          viewerKind="diff"
+                          deviceId={deviceId}
+                        >
+                          <DiffBlock
+                            diffs={item.diffs.map((d) => ({ ...d, oldText: d.oldText ?? null }))}
+                            labels={labels}
+                          />
+                        </InspectorAnnotationOverlay>
                       </div>
                     )
                   })()}

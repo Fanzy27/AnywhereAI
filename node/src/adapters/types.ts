@@ -218,6 +218,8 @@ export interface OpenOptions {
   modeId?: string | undefined
   /** Isolated per-Bot runtime configuration (`claude` / `codex` Batch 3 Bot executors). */
   botRuntime?: ResolvedBotRuntime | undefined
+  /** Strictly scoped per-session attachment directory (`<attachmentsRoot>/<safeSessionId>`) for read-only attachment inspection. */
+  sessionAttachmentDir?: string | undefined
 }
 
 export interface CommandListResult {

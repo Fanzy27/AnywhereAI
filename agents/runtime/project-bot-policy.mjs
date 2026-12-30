@@ -29,8 +29,10 @@ import {
   syncContractSection,
 } from './policy-core.mjs'
 import {
+  ATTACHMENT_FILE_READ_TOOLS,
   checkSensitiveHostPath,
   extractNativeToolPaths,
+  isAllowedReadAttachmentPath,
   resolveCandidatePath,
   validateBotVaultWriteScope,
   vaultRelativePosix,
@@ -226,6 +228,9 @@ export function enforceProjectBotPolicy({
   omittedAdaptiveTools,
   contractText,
   isUserMcpTool,
+  resolveSessionAttachmentAccess,
+  allowedReadFiles,
+  allowedReadDirs,
 } = {}) {
   const rawPolicyInput = codeWritePolicy !== undefined ? codeWritePolicy : code_write_policy
   const hasExplicitPolicy = rawPolicyInput !== undefined && rawPolicyInput !== null && String(rawPolicyInput).trim() !== ''
@@ -276,6 +281,9 @@ export function enforceProjectBotPolicy({
     const nextOmittedAdaptiveTools = omittedAdaptiveTools !== undefined ? omittedAdaptiveTools : existing.omittedAdaptiveTools
     const nextSetSandboxMode = typeof setSandboxMode === 'function' ? setSandboxMode : existing.setSandboxMode
     const nextSetApprovalPolicy = typeof setApprovalPolicy === 'function' ? setApprovalPolicy : existing.setApprovalPolicy
+    if (typeof resolveSessionAttachmentAccess === 'function') existing.resolveSessionAttachmentAccess = resolveSessionAttachmentAccess
+    if (allowedReadFiles !== undefined) existing.allowedReadFiles = allowedReadFiles
+    if (allowedReadDirs !== undefined) existing.allowedReadDirs = allowedReadDirs
     const docChanged = existing.docPath !== normalizedDocPath
     const cfgChanged = existing.configDocPath !== normalizedConfigDocPath
     const rootChanged = existing.rootPath !== nextRootPath || existing.vault !== nextVault || existing.botId !== nextBotId
@@ -375,6 +383,9 @@ export function enforceProjectBotPolicy({
     approvalPolicy: null,
     contractText: typeof contractText === 'string' ? contractText : '',
     isUserMcpTool: typeof isUserMcpTool === 'function' ? isUserMcpTool : undefined,
+    resolveSessionAttachmentAccess: typeof resolveSessionAttachmentAccess === 'function' ? resolveSessionAttachmentAccess : undefined,
+    allowedReadFiles,
+    allowedReadDirs,
     reapplyRestriction: undefined,
     checkToolAllowed: null,
   }
@@ -433,12 +444,40 @@ export function enforceProjectBotPolicy({
       }
       if (PROJECT_BOT_NATIVE_READ_TOOLS.has(name)) {
         const targets = extractNativeToolPaths(name, rawArgs, 'read')
+        const allowAttachmentRead = ATTACHMENT_FILE_READ_TOOLS.has(name)
+        const dyn = allowAttachmentRead && typeof state.resolveSessionAttachmentAccess === 'function'
+          ? (state.resolveSessionAttachmentAccess(agent) ?? {})
+          : {}
+        const attachmentAccess = allowAttachmentRead
+          ? {
+              allowedReadFiles: [
+                ...(state.allowedReadFiles ? state.allowedReadFiles : []),
+                ...(dyn.allowedReadFiles ? dyn.allowedReadFiles : []),
+              ],
+              allowedReadDirs: [
+                ...(state.allowedReadDirs ? state.allowedReadDirs : []),
+                ...(dyn.allowedReadDirs ? dyn.allowedReadDirs : []),
+              ],
+            }
+          : undefined
         for (const t of targets) {
           const resolved = resolveCandidatePath(t, baseDir)
-          const hostCheck = checkSensitiveHostPath(resolved, { mode: 'read', vaultRoot: state.vault })
+          const isSessionAttachmentRead =
+            allowAttachmentRead
+            && isAllowedReadAttachmentPath(resolved, {
+              mode: 'read',
+              rawPath: t,
+              ...attachmentAccess,
+            })
+          const hostCheck = checkSensitiveHostPath(resolved, {
+            mode: 'read',
+            vaultRoot: state.vault,
+            rawPath: t,
+            ...(isSessionAttachmentRead ? attachmentAccess : {}),
+          })
           if (!hostCheck.ok) return { kind: 'deny', reason: hostCheck.reason }
           const vaultRel = state.vault ? vaultRelativePosix(resolved, state.vault) : null
-          if (state.executionStance === 'delegate_only' && state.vault && vaultRel === null) {
+          if (state.executionStance === 'delegate_only' && state.vault && vaultRel === null && !isSessionAttachmentRead) {
             return {
               kind: 'deny',
               reason: `项目管家当前处于「仅调度不下场（delegate_only）」模式，禁止直接读取非 Vault 项目源码文件（${t}）；请先调 session_list 查历史再通过 agent_send 派给执行会话调研。`,

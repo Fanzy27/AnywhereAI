@@ -346,8 +346,13 @@ interface Rec {
   botId?: string
   /** Last queue revision pushed to Hub for this session (avoids redundant empty queue pushes on every idle prompt). */
   lastPushedQueueRev?: number
-  /** Clean user-visible input text & hidden flag keyed by inputId so pre-turn context envelopes never leak into user_message events. */
-  displayInputs?: Map<string, { text: string; hidden: boolean }>
+  /** Clean user-visible input text, hidden flag, & attached review/quote annotations keyed by inputId so pre-turn context envelopes never leak into user_message events. */
+  displayInputs?: Map<string, {
+    text: string
+    hidden: boolean
+    reviewComments?: ParamsOf<'node.session.send'>['reviewComments']
+    quoteRefs?: ParamsOf<'node.session.send'>['quoteRefs']
+  }>
   /** True once an imported external (`startedBy === 'device'`) session has run a live turn in AnywhereAI (stops auto-sync retry loops because Hub skips auto-import after live turns). */
   liveTakenOver?: boolean
 }
@@ -3992,6 +3997,7 @@ export class DeviceNode {
         ...(r.meta.worker === true ? { worker: true } : {}),
         ...(r.botRuntime ? { botRuntime: r.botRuntime } : {}),
         ...(r.pluginMcp ? { pluginMcp: r.pluginMcp } : {}),
+        sessionAttachmentDir: this.attachments.sessionDir(r.meta.id),
         system: r.botRuntime
           ? (r.botRuntime.systemContract ?? (
             r.botRuntime.executionStance === 'delegate_only'
@@ -4413,12 +4419,16 @@ export class DeviceNode {
       let dispKey = d.inputId
       let disp = dispKey ? r.displayInputs?.get(dispKey) : undefined
       if (disp === undefined && !dispKey && r.displayInputs && r.displayInputs.size > 0 && typeof d.input === 'string') {
+        const hasEnvelope = d.input.startsWith('[Anywhere Pre-Turn Context]')
         const cleaned = stripContextEnvelopePrefix(d.input)
-        for (const [k, v] of r.displayInputs) {
-          if (v.text === cleaned || v.text === d.input) {
-            dispKey = k
-            disp = v
-            break
+        // Guard against empty-text messages without a pre-turn envelope stealing a stale empty-text displayInput entry.
+        if (cleaned !== '' || hasEnvelope) {
+          for (const [k, v] of r.displayInputs) {
+            if (v.text === cleaned || v.text === d.input) {
+              dispKey = k
+              disp = v
+              break
+            }
           }
         }
       }
@@ -4428,7 +4438,12 @@ export class DeviceNode {
           this.setState(r, 'running', undefined)
           return
         }
-        d = { ...d, input: disp.text }
+        d = {
+          ...d,
+          input: disp.text,
+          ...(disp.reviewComments?.length ? { reviewComments: disp.reviewComments } : {}),
+          ...(disp.quoteRefs?.length ? { quoteRefs: disp.quoteRefs } : {}),
+        }
       } else if (typeof d.input === 'string' && d.input.startsWith('[Anywhere Pre-Turn Context]')) {
         d = { ...d, input: stripContextEnvelopePrefix(d.input) }
       }
@@ -5728,33 +5743,48 @@ export class DeviceNode {
             entryText = split.body
           }
         }
-        const trackDisplayInput = contextPrefix !== '' || p.hidden === true
+        const trackDisplayInput =
+          contextPrefix !== ''
+          || p.hidden === true
+          || (p.reviewComments?.length ?? 0) > 0
+          || (p.quoteRefs?.length ?? 0) > 0
         if (trackDisplayInput) {
           r.displayInputs ??= new Map()
           if (r.displayInputs.size >= 200) {
             const oldest = r.displayInputs.keys().next().value
             if (oldest !== undefined) r.displayInputs.delete(oldest)
           }
-          r.displayInputs.set(p.inputId, { text: entryText, hidden: p.hidden === true })
+          r.displayInputs.set(p.inputId, {
+            text: entryText,
+            hidden: p.hidden === true,
+            ...(p.reviewComments?.length ? { reviewComments: p.reviewComments } : {}),
+            ...(p.quoteRefs?.length ? { quoteRefs: p.quoteRefs } : {}),
+          })
         }
         const prevQueueRev = r.queue.rev()
-        const d = await r.queue.deliver(
-          {
-            text: entryText,
-            ...(contextPrefix !== '' ? { contextPrefix } : {}),
-            when: p.when,
-            inputId: p.inputId,
-            ...(p.stopAndSend === true ? { stopAndSend: true } : {}),
-            ...(p.attachments?.length ? { attachments: p.attachments } : {}),
-            ...(p.clientMessageId ? { clientMessageId: p.clientMessageId } : {}),
-            ...(p.origin ? { origin: p.origin } : {}),
-            ...(typeof p.preview === 'string' && p.preview.trim() !== '' ? { preview: p.preview.trim().slice(0, 400) } : {}),
-            ...(p.hidden === true ? { hidden: true } : {}),
-          },
-          s,
-          (atts) => this.attachments.prepare(p.sessionId, atts),
-          { isTurnHeld: () => r.gate.isHeld(), onQueueChanged: () => this.pushQueue(r) },
-        )
+        let d: Awaited<ReturnType<typeof r.queue.deliver>>
+        try {
+          d = await r.queue.deliver(
+            {
+              text: entryText,
+              ...(contextPrefix !== '' ? { contextPrefix } : {}),
+              when: p.when,
+              inputId: p.inputId,
+              ...(p.stopAndSend === true ? { stopAndSend: true } : {}),
+              ...(p.attachments?.length ? { attachments: p.attachments } : {}),
+              ...(p.clientMessageId ? { clientMessageId: p.clientMessageId } : {}),
+              ...(p.origin ? { origin: p.origin } : {}),
+              ...(typeof p.preview === 'string' && p.preview.trim() !== '' ? { preview: p.preview.trim().slice(0, 400) } : {}),
+              ...(p.hidden === true ? { hidden: true } : {}),
+            },
+            s,
+            (atts) => this.attachments.prepare(p.sessionId, atts),
+            { isTurnHeld: () => r.gate.isHeld(), onQueueChanged: () => this.pushQueue(r) },
+          )
+        } catch (err) {
+          if (trackDisplayInput) r.displayInputs?.delete(p.inputId)
+          throw err
+        }
         if (trackDisplayInput && d.landed === 'rejected') {
           r.displayInputs?.delete(p.inputId)
         }

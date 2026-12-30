@@ -14,6 +14,12 @@
 import { z } from 'zod'
 import { looseObject, Id, EpochMs, Seq, AgentPath, Json, LongText, ShortText } from './common.ts'
 import { ApprovalOptionSchema, AppQuestionSchema, PlanEntrySchema, AppRequestKindSchema } from './events.ts'
+import {
+  MESSAGE_QUOTE_REF_LIMIT,
+  MESSAGE_REVIEW_COMMENT_LIMIT,
+  MessageQuoteRefSchema,
+  MessageReviewCommentSchema,
+} from './review-annotations.ts'
 import { FailureClassSchema } from './failure.ts'
 import { SessionStateSchema } from './session.ts'
 import { SlashCommandDeclSchema, AgentModeDeclSchema } from './commands.ts'
@@ -40,6 +46,8 @@ export const AgentEventSchema = z.discriminatedUnion('t', [
   }),
   ev('user', {
     id: Id, text: LongText, from: z.enum(['you', 'chief']).optional(), attachments: z.array(UserAttachmentSchema).optional(), inputId: Id.optional(),
+    reviewComments: z.array(MessageReviewCommentSchema).max(MESSAGE_REVIEW_COMMENT_LIMIT).optional(),
+    quoteRefs: z.array(MessageQuoteRefSchema).max(MESSAGE_QUOTE_REF_LIMIT).optional(),
     /** `automation` = a hub/runtime injection (wake batch, agent message, sub-agent settlement), not the human's own words. */
     origin: looseObject({ kind: z.enum(['user', 'notification', 'automation']), source: z.string().max(200).optional() }).optional(),
   }),

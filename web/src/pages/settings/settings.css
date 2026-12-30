@@ -1903,7 +1903,7 @@ button.settings-dev-head:hover { background: var(--surface-2); }
 .wg-banner.is-warn > svg { color: var(--warn); }
 .wg-banner.is-info {
   border-color: var(--line);
-  background: color-mix(in srgb, var(--bg) 55%, var(--surface));
+  background: var(--tray-bg, var(--surface-2));
 }
 .wg-banner.is-info > svg { color: var(--text-2); }
 
@@ -4561,7 +4561,8 @@ button.settings-dev-head:hover { background: var(--surface-2); }
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding-right: 2px;
+  padding: 2px 3px 3px 2px;
+  margin: -2px -1px -3px -2px;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -4604,7 +4605,7 @@ button.settings-dev-head:hover { background: var(--surface-2); }
 .is-scheme-c .settings-nav-item[aria-current="page"] {
   background: var(--settings-nav-active);
   border-color: transparent;
-  box-shadow: none;
+  box-shadow: var(--nav-active-shadow, none), inset 0 0 0 1px var(--nav-active-border, transparent);
   color: var(--text);
   font-weight: 520;
 }

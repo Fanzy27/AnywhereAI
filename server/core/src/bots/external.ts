@@ -1179,6 +1179,8 @@ export class ExternalBotService {
         evidence: 'acknowledged',
         ...(input.origin ? { origin: input.origin } : {}),
         ...(input.attachments?.length ? { attachments: input.attachments } : {}),
+        ...(input.reviewComments?.length ? { reviewComments: input.reviewComments } : {}),
+        ...(input.quoteRefs?.length ? { quoteRefs: input.quoteRefs } : {}),
         receivedAt: now,
       }])
     }
@@ -1199,7 +1201,21 @@ export class ExternalBotService {
       metadata: {
         inputId,
         ...(input.origin ? { origin: input.origin } : {}),
+        ...(input.attachments?.length
+          ? {
+              attachments: input.attachments.map((a) => ({
+                id: a.id,
+                name: a.name,
+                kind: a.kind,
+                ...(a.mediaType ? { mediaType: a.mediaType } : {}),
+                ...(a.size !== undefined ? { size: a.size } : {}),
+                ...(a.ref ? { ref: a.ref } : {}),
+              })),
+            }
+          : {}),
         ...(jobReferences?.length ? { references: jobReferences } : {}),
+        ...(input.reviewComments?.length ? { reviewComments: input.reviewComments } : {}),
+        ...(input.quoteRefs?.length ? { quoteRefs: input.quoteRefs } : {}),
         ...(input.hidden === true ? { hidden: true } : {}),
       },
     })

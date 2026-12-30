@@ -9,6 +9,7 @@ import { hubClient } from '../../lib/api'
 import type { HubClient } from '../../lib/api/client'
 import type { DocSearchMode } from '../../lib/api/docBackend'
 import { cleanBotDutyText, collectProjectBotIds, findLatestAgentSession, isBot, isBuiltinWorkerBot, isProjectBotAgent } from '../chat/botUi'
+import { isSilentPreviewArtifact } from '../chat/sessionPreview'
 import { sessionTitle } from '../chat/sessionTitle'
 import { getUiContributionsSnapshot, hasActiveTodayWidgets, isPluginEnabled, pluginNavParamOf } from '../../kernel/uiRegistry'
 import { resolvePluginText } from '../../lib/api/plugins'
@@ -227,7 +228,8 @@ export function createLatestSearchGate(): LatestSearchGate {
 /** Privacy guard: never expose or match `lastPreview` when `privacy !== 'normal'`. */
 export function safeSessionPreview(s: Pick<Session, 'privacy' | 'lastPreview'>): string | undefined {
   if (s.privacy && s.privacy !== 'normal') return undefined
-  return s.lastPreview?.trim() ? s.lastPreview : undefined
+  const trimmed = s.lastPreview?.trim()
+  return trimmed && !isSilentPreviewArtifact(trimmed) ? s.lastPreview : undefined
 }
 
 /** Privacy guard: never expose or match `cwd` when `privacy !== 'normal'`. */
@@ -292,7 +294,7 @@ export function parseGlobalSearchResponse(raw: unknown): GlobalSearchResponse {
       privacy,
       lastAt: num(item.lastAt) ?? 0,
       matchField: privacy === 'normal' ? matchField : (matchField === 'agent' ? 'agent' : 'title'),
-      ...(privacy === 'normal' && str(item.lastPreview) ? { lastPreview: item.lastPreview as string } : {}),
+      ...(privacy === 'normal' && str(item.lastPreview) && !isSilentPreviewArtifact(item.lastPreview as string) ? { lastPreview: item.lastPreview as string } : {}),
       ...(privacy === 'normal' && str(item.snippet) ? { snippet: item.snippet as string } : {}),
     })
   }
@@ -947,7 +949,7 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
         const isPrivate = r.privacy !== 'normal'
         const title = sessionTitle(r.title, t)
         const agentName = resolveAgentName(r.agentId, r.deviceId)
-        const safePrev = isPrivate ? undefined : (r.lastPreview?.trim() || undefined)
+        const safePrev = isPrivate ? undefined : (r.lastPreview?.trim() && !isSilentPreviewArtifact(r.lastPreview) ? r.lastPreview.trim() : undefined)
         const safeSnip = isPrivate ? undefined : (r.snippet?.trim() || undefined)
         const subParts = [agentName]
         if (isPrivate) subParts.push(t('inbox.extract.confirm.privateTitle'))

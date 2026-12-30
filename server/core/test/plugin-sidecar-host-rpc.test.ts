@@ -10,7 +10,7 @@
  *  - `compilePromptAsync` (`builderMethod` -> `prompt.build` + `<plugin_instructions>` wrapping + sensitive gate)
  *  - `@anywhereai/plugin-sdk` `definePlugin` + `runStdioSidecar` full-duplex round-trip
  *  - Upgraded `plugins/community-literature/sidecar.mjs` durable collection persistence across restart
- *  - Upgraded `plugins/community-orca-git/sidecar.mjs` real `host.workspaces.*` & `host.device.callVerb` RPC
+ *  - Upgraded `plugins/community-git-worktree/sidecar.mjs` real `host.workspaces.*` & `host.device.callVerb` RPC
  */
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -485,7 +485,7 @@ runStdioSidecar(plugin)
     }
   })
 
-  test('upgraded community.literature and community.orca-git sidecars use real Host RPC storage and workspaces', async () => {
+  test('upgraded community.literature and community.git-worktree sidecars use real Host RPC storage and workspaces', async () => {
     const tmpDir = mkdtempSync(join(tmpdir(), 'aa-flagship-rpc-'))
     const db = createInMemoryPluginDb()
     const records = new Map<string, InstalledPluginRecord>()
@@ -523,7 +523,7 @@ runStdioSidecar(plugin)
     const litManifest = JSON.parse(readFileSync(join(litDir, 'manifest.json'), 'utf8')) as PluginManifest
     litManifest.runtime.core = { ...litManifest.runtime.core!, command: process.execPath, args: [join(litDir, 'sidecar.mjs')] }
 
-    const gitDir = join(REPO_ROOT, 'plugins/community-orca-git')
+    const gitDir = join(REPO_ROOT, 'plugins/community-git-worktree')
     const gitManifest = JSON.parse(readFileSync(join(gitDir, 'manifest.json'), 'utf8')) as PluginManifest
     gitManifest.runtime.core = { ...gitManifest.runtime.core!, command: process.execPath, args: [join(gitDir, 'sidecar.mjs')] }
 
@@ -562,7 +562,7 @@ runStdioSidecar(plugin)
       })) as { paper?: { title?: string } }
       assert.equal(fetched.paper?.title, 'Host RPC Literature Paper')
 
-      // 2. community.orca-git returns REAL branch, aheadBehind, diff & worktrees via Host RPC!
+      // 2. community.git-worktree returns REAL branch, aheadBehind, diff & worktrees via Host RPC!
       const wtOverview = (await sidecars.callMethod(gitManifest.id, 'http.handle', {
         method: 'GET',
         path: 'sessions/ses_git_1/worktree-pr',

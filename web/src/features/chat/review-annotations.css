@@ -1,0 +1,1023 @@
+/* ==========================================================================
+ * Right-Sidebar Review Comments (`评论 C` / `+`) & Inline Quote Chips (`引用 ⌘L`)
+ * 1:1 fidelity with approved interactive UI demo (Obsidian Dark & Silver-Porcelain Light).
+ * ========================================================================== */
+
+:root {
+  --aa-rc-float: #ffffff;
+  --aa-rc-float-sub: #f4f4f6;
+  --aa-rc-float-hover: #eaeaf0;
+  --aa-rc-float-border: rgba(0, 0, 0, 0.10);
+  --aa-rc-inset-bg: #f2f2f5;
+  --aa-rc-blue: #2563eb;
+  --aa-rc-blue-hover: #1d4ed8;
+  --aa-rc-blue-ink: #2556bd;
+  --aa-rc-blue-soft: rgba(37, 99, 235, 0.10);
+  --aa-rc-blue-soft-strong: rgba(37, 99, 235, 0.17);
+  --aa-rc-blue-disabled-bg: #d9e4fb;
+  --aa-rc-blue-disabled-fg: #7294d4;
+  --aa-rc-on-blue: #ffffff;
+  --aa-rc-pending-bg: rgba(37, 99, 235, 0.20);
+  --aa-rc-pending-ring: rgba(37, 99, 235, 0.36);
+  --aa-rc-staged-bg: rgba(37, 99, 235, 0.10);
+  --aa-rc-staged-line: rgba(37, 99, 235, 0.55);
+  --aa-rc-sent-underline: rgba(37, 99, 235, 0.42);
+  --aa-rc-md-icon: #2563eb;
+  --aa-rc-shadow-pill: 0 8px 24px rgba(0, 0, 0, 0.12), 0 1px 3px rgba(0, 0, 0, 0.08);
+  --aa-rc-shadow-float: 0 16px 42px rgba(0, 0, 0, 0.14), 0 3px 10px rgba(0, 0, 0, 0.06);
+  --aa-rc-shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.20), 0 4px 16px rgba(0, 0, 0, 0.08);
+  --aa-rc-scrim: rgba(15, 16, 22, 0.42);
+}
+
+:root[data-theme="dark"] {
+  --aa-rc-float: #191a1f;
+  --aa-rc-float-sub: #22232a;
+  --aa-rc-float-hover: #282933;
+  --aa-rc-float-border: rgba(255, 255, 255, 0.115);
+  --aa-rc-inset-bg: #27282f;
+  --aa-rc-blue: #4d8ef7;
+  --aa-rc-blue-hover: #649efa;
+  --aa-rc-blue-ink: #6fa4f8;
+  --aa-rc-blue-soft: rgba(77, 142, 247, 0.16);
+  --aa-rc-blue-soft-strong: rgba(77, 142, 247, 0.26);
+  --aa-rc-blue-disabled-bg: #294370;
+  --aa-rc-blue-disabled-fg: #8aa5d6;
+  --aa-rc-on-blue: #ffffff;
+  --aa-rc-pending-bg: rgba(46, 98, 184, 0.48);
+  --aa-rc-pending-ring: rgba(77, 142, 247, 0.45);
+  --aa-rc-staged-bg: rgba(77, 142, 247, 0.15);
+  --aa-rc-staged-line: rgba(111, 164, 248, 0.65);
+  --aa-rc-sent-underline: rgba(111, 164, 248, 0.42);
+  --aa-rc-md-icon: #5ea0f8;
+  --aa-rc-shadow-pill: 0 10px 28px rgba(0, 0, 0, 0.62), 0 2px 6px rgba(0, 0, 0, 0.42);
+  --aa-rc-shadow-float: 0 18px 46px rgba(0, 0, 0, 0.72), 0 3px 12px rgba(0, 0, 0, 0.46);
+  --aa-rc-shadow-modal: 0 28px 72px rgba(0, 0, 0, 0.80), 0 4px 16px rgba(0, 0, 0, 0.55);
+  --aa-rc-scrim: rgba(0, 0, 0, 0.62);
+}
+
+/* Crisp Markdown M↓ glyph matching Ref 4/5/6 */
+.aa-rc-md-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--aa-rc-md-icon);
+  flex: none;
+}
+
+/* ==========================================================================
+ * 1. Floating Selection Pill Toolbar (Ref 1: [ 评论 C | 引用 ⌘L ])
+ * ========================================================================== */
+.aa-rc-sel-pill {
+  position: fixed;
+  z-index: 1240;
+  display: inline-flex;
+  align-items: center;
+  height: 38px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--aa-rc-float);
+  border: 1px solid var(--aa-rc-float-border);
+  box-shadow: var(--aa-rc-shadow-pill);
+  user-select: none;
+  -webkit-user-select: none;
+  animation: aaRcPillPop 110ms var(--ease, cubic-bezier(0.2, 0.7, 0.2, 1));
+}
+
+@keyframes aaRcPillPop {
+  from { opacity: 0; transform: translateY(4px) scale(0.96); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.aa-rc-sel-pill-btn {
+  height: 30px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 13.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 100ms;
+}
+.aa-rc-sel-pill-btn:hover {
+  background: rgba(128, 128, 150, 0.14);
+}
+.aa-rc-sel-pill-kbd {
+  color: var(--text-3);
+  font-size: 13px;
+  font-weight: 400;
+  letter-spacing: 0.01em;
+}
+.aa-rc-sel-pill-divider {
+  width: 1px;
+  height: 20px;
+  background: var(--line-strong);
+  margin: 0 2px;
+  flex: none;
+}
+
+/* ==========================================================================
+ * 2. Block Hover `+` Button & Selection Persistence Rects (Ref 2)
+ * ========================================================================== */
+.aa-rc-annotatable {
+  position: relative;
+  flex: 1 0 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.aa-rc-annotatable.is-markdown > .orca-fe-md {
+  padding-right: 42px;
+}
+.aa-rc-annotatable.is-pdf {
+  flex: 1 1 0;
+  min-height: 0;
+  height: 100%;
+}
+
+.aa-rc-block-add-btn {
+  position: absolute;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: var(--aa-rc-blue);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 5;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
+  transition: background 100ms, transform 100ms;
+  user-select: none;
+}
+.aa-rc-block-add-btn:hover {
+  background: var(--aa-rc-blue-hover);
+  transform: scale(1.05);
+}
+
+.aa-rc-pending-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 4;
+}
+.aa-rc-pending-rect {
+  position: absolute;
+  background: var(--aa-rc-pending-bg);
+  border-radius: 3px;
+  box-shadow: 0 0 0 1px var(--aa-rc-pending-ring);
+  mix-blend-mode: multiply;
+}
+:root[data-theme="dark"] .aa-rc-pending-rect {
+  mix-blend-mode: screen;
+}
+.aa-rc-staged-anchor-stripe {
+  position: absolute;
+  left: 0;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--aa-rc-blue);
+  opacity: 0.78;
+  pointer-events: none;
+  z-index: 4;
+}
+.aa-rc-staged-anchor-wash {
+  position: absolute;
+  left: 0;
+  right: 0;
+  background: var(--aa-rc-staged-bg);
+  border-radius: 4px;
+  pointer-events: none;
+  z-index: 3;
+}
+.aa-rc-staged-anchor-pill {
+  position: absolute;
+  right: 8px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--aa-rc-blue) 36%, transparent);
+  background: var(--aa-rc-blue-soft);
+  color: var(--aa-rc-blue-ink);
+  font-family: var(--font);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+  z-index: 5;
+  transition: background 110ms;
+}
+.aa-rc-staged-anchor-pill:hover {
+  background: var(--aa-rc-blue-soft-strong);
+}
+
+/* Already-sent comment subtle dashed anchor + clickable pill (1:1 with Demo hl-sent) */
+.aa-rc-sent-anchor-line {
+  position: absolute;
+  left: 16px;
+  right: 42px;
+  border-bottom: 1.5px dashed var(--aa-rc-sent-underline);
+  pointer-events: none;
+  z-index: 3;
+}
+.aa-rc-sent-anchor-pill {
+  position: absolute;
+  right: 8px;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px dashed var(--aa-rc-sent-underline);
+  background: transparent;
+  color: var(--text-3);
+  font-family: var(--font);
+  font-size: 10.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+  z-index: 4;
+  opacity: 0.72;
+  transition: opacity 110ms, background 110ms, color 110ms, border-color 110ms;
+}
+.aa-rc-sent-anchor-pill:hover {
+  opacity: 1;
+  background: var(--aa-rc-blue-soft);
+  color: var(--aa-rc-blue-ink);
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--aa-rc-blue) 42%, transparent);
+}
+.aa-rc-jump-flash {
+  animation: aaRcJumpFlash 1.45s var(--ease, cubic-bezier(0.2, 0.7, 0.2, 1));
+  border-radius: 6px;
+}
+@keyframes aaRcJumpFlash {
+  0% { background-color: rgba(77, 142, 247, 0.32); }
+  45% { background-color: rgba(77, 142, 247, 0.20); }
+  100% { background-color: transparent; }
+}
+
+/* ==========================================================================
+ * 3. Floating Inline Comment Composer Card (Ref 2)
+ * ========================================================================== */
+.aa-rc-inline-card {
+  position: fixed;
+  z-index: 1250;
+  width: min(416px, calc(100vw - 28px));
+  background: var(--aa-rc-float);
+  border: 1px solid var(--aa-rc-float-border);
+  border-radius: 14px;
+  box-shadow: var(--aa-rc-shadow-float);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  animation: aaRcCardDrop 130ms var(--ease, cubic-bezier(0.2, 0.7, 0.2, 1));
+}
+@keyframes aaRcCardDrop {
+  from { opacity: 0.72; transform: translateY(-3px) scale(0.99); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.aa-rc-inline-textarea {
+  width: 100%;
+  min-height: 44px;
+  max-height: 150px;
+  resize: none;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: var(--aa-rc-inset-bg);
+  color: var(--text);
+  padding: 10px 12px;
+  font-family: var(--font);
+  font-size: 14px;
+  line-height: 1.5;
+  outline: none;
+  transition: border-color 120ms;
+}
+.aa-rc-inline-textarea:focus {
+  border-color: color-mix(in srgb, var(--aa-rc-blue) 45%, transparent);
+}
+.aa-rc-inline-textarea::placeholder {
+  color: var(--text-3);
+}
+
+.aa-rc-inline-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 4px 1px;
+  gap: 8px;
+}
+.aa-rc-inline-cancel {
+  border: 0;
+  background: transparent;
+  color: var(--text-3);
+  font-family: var(--font);
+  font-size: 13.5px;
+  font-weight: 500;
+  padding: 5px 8px;
+  margin-left: -4px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 100ms, color 100ms;
+}
+.aa-rc-inline-cancel:hover {
+  background: rgba(128, 128, 148, 0.13);
+  color: var(--text);
+}
+.aa-rc-inline-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.aa-rc-inline-mic {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 110ms, color 110ms;
+}
+.aa-rc-inline-mic:hover {
+  background: rgba(128, 128, 148, 0.14);
+  color: var(--text);
+}
+.aa-rc-inline-mic.is-recording {
+  background: var(--danger-soft, rgba(240, 123, 117, 0.16));
+  color: var(--danger, #f07b75);
+  animation: aaRcMicPulse 1s infinite;
+}
+@keyframes aaRcMicPulse {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.08); }
+}
+
+.aa-rc-inline-submit {
+  height: 32px;
+  padding: 0 15px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--aa-rc-blue);
+  color: var(--aa-rc-on-blue);
+  font-family: var(--font);
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms, color 120ms;
+}
+.aa-rc-inline-submit:hover:not(:disabled) {
+  background: var(--aa-rc-blue-hover);
+}
+.aa-rc-inline-submit:disabled {
+  background: var(--aa-rc-blue-disabled-bg);
+  color: var(--aa-rc-blue-disabled-fg);
+  cursor: not-allowed;
+}
+
+/* ==========================================================================
+ * 4. Chat Composer Integrated Staged Comments Strip & Popover (Ref 3, 4 & 5)
+ * ========================================================================== */
+.aa-rc-staged-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 14px;
+  margin: 0;
+  border-bottom: 1px solid var(--line);
+}
+.ph-field .aa-rc-staged-bar {
+  margin: 0;
+  padding: 8px 12px;
+}
+
+.aa-rc-staged-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 8px 3px 4px;
+  margin: -3px 0 -3px -4px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--aa-rc-blue-ink);
+  font-family: var(--font);
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms, color 120ms;
+}
+.aa-rc-staged-trigger:hover,
+.aa-rc-staged-trigger.is-open {
+  background: var(--aa-rc-blue-soft);
+  color: var(--aa-rc-blue-hover);
+}
+.aa-rc-staged-trigger svg { flex: none; }
+
+.aa-rc-staged-hint {
+  font-size: 11.5px;
+  color: var(--text-3);
+  user-select: none;
+}
+
+/* Floating Staged Comments Popover anchored directly above `N Comments` (Ref 4 & 5) */
+.aa-rc-popover {
+  position: absolute;
+  left: 4px;
+  bottom: calc(100% + 10px);
+  width: min(360px, calc(100vw - 44px));
+  max-height: 360px;
+  overflow-y: auto;
+  background: var(--aa-rc-float);
+  border: 1px solid var(--aa-rc-float-border);
+  border-radius: 14px;
+  box-shadow: var(--aa-rc-shadow-float);
+  padding: 10px;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  animation: aaRcPopUpIn 130ms var(--ease, cubic-bezier(0.2, 0.7, 0.2, 1));
+}
+/* Invisible hover bridge so moving pointer from `N Comments` to popover never drops */
+.aa-rc-popover::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: 14px;
+}
+@keyframes aaRcPopUpIn {
+  from { opacity: 0; transform: translateY(6px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.aa-rc-pop-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.aa-rc-pop-file-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 4px 2px;
+}
+.aa-rc-pop-file-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  padding: 2px 5px;
+  margin: -2px -5px;
+  border-radius: 6px;
+  cursor: pointer;
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 13.5px;
+  font-weight: 600;
+  transition: background 100ms;
+}
+.aa-rc-pop-file-btn:hover {
+  background: var(--aa-rc-blue-soft);
+}
+.aa-rc-pop-file-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.aa-rc-pop-file-count {
+  flex: none;
+  min-width: 21px;
+  height: 21px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.aa-rc-pop-card {
+  position: relative;
+  background: var(--aa-rc-float-sub);
+  border: 1px solid transparent;
+  border-radius: 10px;
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  cursor: pointer;
+  transition: background 110ms, border-color 110ms;
+}
+.aa-rc-pop-card:hover {
+  background: var(--aa-rc-float-hover);
+  border-color: var(--line-strong);
+}
+
+.aa-rc-pop-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 20px;
+}
+.aa-rc-pop-line {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+  font-weight: 500;
+}
+.aa-rc-pop-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 110ms;
+}
+.aa-rc-pop-card:hover .aa-rc-pop-actions,
+.aa-rc-pop-card:focus-within .aa-rc-pop-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+@media (hover: none) {
+  .aa-rc-pop-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+.aa-rc-pop-act-btn {
+  position: relative;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 100ms, color 100ms;
+}
+.aa-rc-pop-act-btn:hover {
+  background: rgba(128, 128, 148, 0.16);
+  color: var(--text);
+}
+.aa-rc-pop-act-btn.is-delete:hover {
+  background: var(--danger-soft, rgba(240, 123, 117, 0.14));
+  color: var(--danger, #f07b75);
+}
+
+/* Ref 5 floating pill tooltip "编辑评论" right above pencil icon */
+.aa-rc-pop-tip {
+  position: absolute;
+  bottom: calc(100% + 7px);
+  left: 50%;
+  transform: translateX(-50%) translateY(2px);
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--aa-rc-float);
+  border: 1px solid var(--aa-rc-float-border);
+  box-shadow: var(--aa-rc-shadow-pill);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 100ms, transform 100ms;
+  z-index: 95;
+}
+.aa-rc-pop-act-btn:hover .aa-rc-pop-tip,
+.aa-rc-pop-act-btn:focus-visible .aa-rc-pop-tip {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+/* Align rightmost action button tooltip to right edge so overflow-y:auto never clips it horizontally */
+.aa-rc-pop-act-btn:last-child .aa-rc-pop-tip {
+  left: auto;
+  right: 0;
+  transform: translateY(2px);
+}
+.aa-rc-pop-act-btn:last-child:hover .aa-rc-pop-tip,
+.aa-rc-pop-act-btn:last-child:focus-visible .aa-rc-pop-tip {
+  transform: translateY(0);
+}
+
+.aa-rc-pop-body {
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--text);
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+.aa-rc-pop-quote {
+  font-size: 11.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding-left: 7px;
+  border-left: 2px solid var(--line-strong);
+  margin-top: 1px;
+}
+
+.aa-rc-pop-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 2px;
+}
+.aa-rc-pop-edit-ta {
+  width: 100%;
+  min-height: 56px;
+  resize: vertical;
+  border-radius: 8px;
+  border: 1px solid var(--aa-rc-blue);
+  background: var(--aa-rc-inset-bg);
+  color: var(--text);
+  padding: 7px 9px;
+  font-family: var(--font);
+  font-size: 13px;
+  line-height: 1.45;
+  outline: none;
+}
+.aa-rc-pop-edit-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.aa-rc-xs-ghost,
+.aa-rc-xs-primary {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-family: var(--font);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  border: 0;
+}
+.aa-rc-xs-ghost {
+  background: transparent;
+  color: var(--text-3);
+}
+.aa-rc-xs-ghost:hover {
+  background: rgba(128, 128, 148, 0.14);
+  color: var(--text);
+}
+.aa-rc-xs-primary {
+  background: var(--aa-rc-blue);
+  color: var(--aa-rc-on-blue);
+}
+.aa-rc-xs-primary:hover {
+  background: var(--aa-rc-blue-hover);
+}
+
+/* ==========================================================================
+ * 5. Inline Quote Chips Tray (Composer & Sent User Bubbles)
+ * ========================================================================== */
+.aa-rc-quotes-tray {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 14px 0;
+}
+.ph-field .aa-rc-quotes-tray {
+  padding: 8px 12px 0;
+}
+.aa-rc-quote-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  height: 27px;
+  padding: 0 5px 0 8px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--line-strong);
+  font-size: 12px;
+  color: var(--text-2);
+}
+.aa-rc-quote-chip-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+  color: inherit;
+  font-size: inherit;
+  font-family: var(--font);
+}
+.aa-rc-quote-chip-main:hover { color: var(--text); }
+.aa-rc-quote-loc {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--aa-rc-blue-ink);
+  flex: none;
+}
+.aa-rc-quote-excerpt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 200px;
+  color: var(--text-3);
+}
+.aa-rc-quote-rm {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: none;
+}
+.aa-rc-quote-rm:hover {
+  background: rgba(128, 128, 148, 0.18);
+  color: var(--text);
+}
+
+/* ==========================================================================
+ * 6. Sent User Bubble Comments Trigger & Quotes (Ref 6)
+ * ========================================================================== */
+.aa-rc-bubble-trigger {
+  display: flex;
+  width: fit-content;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 7px 2px 3px;
+  margin: -2px 0 6px -3px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--aa-rc-blue-ink);
+  font-family: var(--font);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms, color 120ms;
+}
+.aa-rc-bubble-trigger:hover {
+  background: var(--aa-rc-blue-soft);
+  color: var(--aa-rc-blue-hover);
+}
+.aa-rc-bubble-trigger.is-only {
+  margin-bottom: 0;
+}
+
+.aa-rc-bubble-quotes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 6px;
+}
+.aa-rc-bubble-quotes.is-only {
+  margin-bottom: 0;
+}
+.aa-rc-bubble-quote-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 3px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-card);
+  color: var(--text-2);
+  font-family: var(--font);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 120ms, color 120ms;
+}
+.aa-rc-bubble-quote-btn:hover {
+  border-color: var(--aa-rc-blue);
+  color: var(--text);
+}
+
+/* ==========================================================================
+ * 7. Sent Comments Detail Modal (Ref 6: 评论 · 文件评论)
+ * ========================================================================== */
+.aa-rc-modal-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 1260;
+  background: var(--aa-rc-scrim);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  animation: aaRcFadeIn 130ms var(--ease, cubic-bezier(0.2, 0.7, 0.2, 1));
+}
+@keyframes aaRcFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.aa-rc-modal {
+  width: min(560px, 94vw);
+  max-height: min(82vh, 720px);
+  background: var(--aa-rc-float);
+  border: 1px solid var(--aa-rc-float-border);
+  border-radius: 18px;
+  box-shadow: var(--aa-rc-shadow-modal);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: aaRcModalPop 150ms var(--ease, cubic-bezier(0.2, 0.7, 0.2, 1));
+}
+@keyframes aaRcModalPop {
+  from { opacity: 0; transform: translateY(10px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.aa-rc-modal-head {
+  flex: none;
+  padding: 16px 18px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.aa-rc-modal-title {
+  font-size: 16.5px;
+  font-weight: 600;
+  color: var(--text);
+  margin: 0;
+}
+.aa-rc-modal-close {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 100ms, color 100ms;
+}
+.aa-rc-modal-close:hover {
+  background: rgba(128, 128, 148, 0.14);
+  color: var(--text);
+}
+
+.aa-rc-modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 18px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.aa-rc-modal-sub {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-3);
+  margin: 2px 0 -4px;
+}
+.aa-rc-modal-group {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.aa-rc-modal-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: 0;
+  background: transparent;
+  font-family: var(--font);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+  align-self: flex-start;
+  padding: 2px 5px;
+  margin-left: -5px;
+  border-radius: 6px;
+}
+.aa-rc-modal-file:hover {
+  background: var(--aa-rc-blue-soft);
+}
+
+.aa-rc-modal-item {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.aa-rc-modal-quote-box {
+  width: 100%;
+  text-align: left;
+  background: var(--surface-input);
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  padding: 10px 13px;
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 13.5px;
+  line-height: 1.56;
+  cursor: pointer;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  transition: border-color 120ms, background 120ms;
+}
+.aa-rc-modal-quote-box:hover {
+  border-color: var(--aa-rc-blue);
+  background: var(--aa-rc-float-sub);
+}
+.aa-rc-modal-quote-content {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.aa-rc-modal-quote-side {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-3);
+  padding-top: 2px;
+}
+.aa-rc-modal-quote-jump {
+  color: var(--aa-rc-blue-ink);
+  font-family: var(--font);
+  font-size: 11.5px;
+  display: none;
+}
+.aa-rc-modal-quote-box:hover .aa-rc-modal-quote-loc { display: none; }
+.aa-rc-modal-quote-box:hover .aa-rc-modal-quote-jump { display: inline; }
+
+.aa-rc-modal-comment {
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--chat-ink, var(--text));
+  padding: 0 2px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Inspector workspace tab staged comment count pill */
+.orca-tab-comment-badge {
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--aa-rc-blue-soft);
+  color: var(--aa-rc-blue-ink);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}

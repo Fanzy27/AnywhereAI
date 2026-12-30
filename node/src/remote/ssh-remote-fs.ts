@@ -1657,6 +1657,11 @@ export function buildRemoteDeviceTools(transport: SshTransport, remoteHome: stri
 export function createRemoteAttachmentStager(transport: SshTransport, remoteHome: string): RemoteAttachmentStager {
   const cleanHome = assertRemotePath(remoteHome, 'remoteHome')
   return {
+    sessionDir(sessionId: string): string {
+      const safeSession = sanitizeSegment(sessionId, 80, 'session')
+      return posix.join(cleanHome, '.anywhereai', 'attachments', safeSession)
+    },
+
     async stage(opts): Promise<string> {
       const safeSession = sanitizeSegment(opts.sessionId, 80, 'session')
       const safeId = sanitizeSegment(opts.attachmentId, 80, 'att')

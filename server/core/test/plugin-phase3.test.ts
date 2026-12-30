@@ -24,7 +24,7 @@
  *       `PluginContentPart[]` (`text`, `citation`, `file_ref`) in normal sessions.
  *     - Sensitive sessions hard-block `community.literature` across MCP Gateway, CapabilityRegistry, Plugin API,
  *       Plugin Blob Range, and Plugin Webview routes with `403` and record audit entry without leaking plaintext.
- *  5. Flagship `community.orca-git` v1.0.0 (`replacesCoreTab: "changes"` + Webview Diff + Disable Recovery):
+ *  5. Flagship `community.git-worktree` v1.0.0 (`replacesCoreTab: "changes"` + Webview Diff + Disable Recovery):
  *     - Manifest exposes `replacesCoreTab: "changes"`, serves `web-dist/worktree-diff.html` with strict headers,
  *       blocks path traversal, and cleanly removes `replacesCoreTab` upon disable/uninstall so Core `Changes` recovers!
  */
@@ -36,7 +36,7 @@ import { join } from 'node:path'
 import { ADMIN, makeEnv, stopShared, TestDevice, type Env } from './helpers.ts'
 import type { DailyMigrationResult } from '../src/daily/migrator.ts'
 import { installLiteraturePlugin, LITERATURE_PLUGIN_ID } from '../src/plugins/community-literature/index.ts'
-import { installOrcaGitPlugin, ORCA_GIT_PLUGIN_ID } from '../src/plugins/community-orca-git/index.ts'
+import { installGitWorktreePlugin, GIT_WORKTREE_PLUGIN_ID } from '../src/plugins/community-git-worktree/index.ts'
 
 after(async () => { await stopShared() })
 
@@ -531,12 +531,12 @@ describe('0.2.0 Phase 3: anywhere.inbox, anywhere.daily SQL SSOT + 6-step migrat
     }
   })
 
-  test('community.orca-git v1.0.0 exposes replacesCoreTab: "changes", serves sandboxed Diff webview asset & restores Core Changes on disable', async () => {
+  test('community.git-worktree v1.0.0 exposes replacesCoreTab: "changes", serves sandboxed Diff webview asset & restores Core Changes on disable', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'aa-p3-orca10-'))
     const env = await makeEnv({ AA_DATA_DIR: dataDir })
     try {
-      const installed = await installOrcaGitPlugin(env.hub)
-      assert.equal(installed.record.pluginId, ORCA_GIT_PLUGIN_ID)
+      const installed = await installGitWorktreePlugin(env.hub)
+      assert.equal(installed.record.pluginId, GIT_WORKTREE_PLUGIN_ID)
       assert.equal(installed.record.version, '1.0.0')
       assert.equal(installed.record.trustTier, 'community_local')
       assert.equal(installed.record.builtin, false)
@@ -550,33 +550,33 @@ describe('0.2.0 Phase 3: anywhere.inbox, anywhere.daily SQL SSOT + 6-step migrat
           linkSchemes: Array<{ scheme: string }>
         }
       }).ui
-      const orcaTab = ui1.inspectorTabs.find((t) => t.pluginId === ORCA_GIT_PLUGIN_ID && t.id === 'worktree-pr')
+      const orcaTab = ui1.inspectorTabs.find((t) => t.pluginId === GIT_WORKTREE_PLUGIN_ID && t.id === 'worktree-pr')
       assert.ok(orcaTab)
       assert.equal(orcaTab.replacesCoreTab, 'changes')
       assert.ok(ui1.linkSchemes.some((l) => l.scheme === 'worktree'))
 
       // 2) Static webview diff HTML served with strict security headers; path traversal blocked
-      const htmlRes = await fetch(`${env.base}/api/v1/plugins/${ORCA_GIT_PLUGIN_ID}/web/worktree-diff.html`, {
+      const htmlRes = await fetch(`${env.base}/api/v1/plugins/${GIT_WORKTREE_PLUGIN_ID}/web/worktree-diff.html`, {
         headers: { Authorization: `Bearer ${ADMIN}` },
       })
       assert.equal(htmlRes.status, 200)
       assert.equal(htmlRes.headers.get('x-content-type-options'), 'nosniff')
       assert.match(await htmlRes.text(), /Git &amp; Worktree Diff Viewer/)
 
-      const traversalRes = await fetch(`${env.base}/api/v1/plugins/${ORCA_GIT_PLUGIN_ID}/web/..%2fmanifest.json`, {
+      const traversalRes = await fetch(`${env.base}/api/v1/plugins/${GIT_WORKTREE_PLUGIN_ID}/web/..%2fmanifest.json`, {
         headers: { Authorization: `Bearer ${ADMIN}` },
       })
       assert.ok(traversalRes.status === 403 || traversalRes.status === 404)
       assert.doesNotMatch(await traversalRes.text(), /pluginApiVersion/)
 
-      // 3) Disable community.orca-git -> UI manifest removes replacesCoreTab (Core Changes recovers!) & web asset returns 404
-      const dis = await env.http('POST', `/api/v1/plugins/${ORCA_GIT_PLUGIN_ID}/disable`, { body: {} })
+      // 3) Disable community.git-worktree -> UI manifest removes replacesCoreTab (Core Changes recovers!) & web asset returns 404
+      const dis = await env.http('POST', `/api/v1/plugins/${GIT_WORKTREE_PLUGIN_ID}/disable`, { body: {} })
       assert.equal(dis.status, 200)
       const list2 = await env.http('GET', '/api/v1/plugins')
       const ui2 = (list2.body as { ui: { inspectorTabs: Array<{ pluginId: string; replacesCoreTab?: string }> } }).ui
-      assert.equal(ui2.inspectorTabs.some((t) => t.pluginId === ORCA_GIT_PLUGIN_ID), false)
+      assert.equal(ui2.inspectorTabs.some((t) => t.pluginId === GIT_WORKTREE_PLUGIN_ID), false)
 
-      const htmlAfterDisable = await fetch(`${env.base}/api/v1/plugins/${ORCA_GIT_PLUGIN_ID}/web/worktree-diff.html`, {
+      const htmlAfterDisable = await fetch(`${env.base}/api/v1/plugins/${GIT_WORKTREE_PLUGIN_ID}/web/worktree-diff.html`, {
         headers: { Authorization: `Bearer ${ADMIN}` },
       })
       assert.equal(htmlAfterDisable.status, 404)

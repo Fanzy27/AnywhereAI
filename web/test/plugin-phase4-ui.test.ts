@@ -320,7 +320,7 @@ describe('0.2.0 Phase 4: Adaptive frontend collapse, dynamic ChiefStarterPrompts
 
     // 3) Dynamic third-party plugin starter prompt renders when enabled and disappears when disabled
     const unregister = B.registerStarterPrompt({
-      pluginId: 'community.orca-git',
+      pluginId: 'community.git-worktree',
       id: 'worktree',
       title: { zh: '新建隔离分支', en: 'Open isolated worktree' },
       subtitle: { zh: '在独立 Worktree 中开发', en: 'Develop in a dedicated worktree' },
@@ -328,12 +328,12 @@ describe('0.2.0 Phase 4: Adaptive frontend collapse, dynamic ChiefStarterPrompts
       order: 60,
     })
     B.setPluginsUiState({
-      enabledPluginIds: ['community.orca-git'],
+      enabledPluginIds: ['community.git-worktree'],
       disabledPluginIds: [...ALL_FIVE_OFFICIAL],
       serverManifest: null,
     })
     const withCustomHtml = B.renderChiefStartersHtml('zh')
-    assert.ok(withCustomHtml.includes('data-starter-card="community.orca-git:worktree"'))
+    assert.ok(withCustomHtml.includes('data-starter-card="community.git-worktree:worktree"'))
     assert.ok(withCustomHtml.includes('新建隔离分支'))
     unregister()
   })

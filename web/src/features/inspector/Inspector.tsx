@@ -73,6 +73,7 @@ import { buildArtifactMenuDescriptors, buildWorkspaceTabMenuDescriptors } from '
 import { deriveSessionArtifacts, formatArtifactKindLabel } from './sessionArtifacts'
 import { formatFileBytes } from './viewers/fileKind'
 import { FilesTab } from './FilesTab'
+import { useReviewAnnotationContext } from '../chat/reviewAnnotationContext'
 import { SubagentsTab } from './SubagentsTab'
 import { AcceptanceTab } from './AcceptanceTab'
 import { BotInfoTab, type BotInfoContext } from './BotInfoTab'
@@ -936,6 +937,7 @@ export const Inspector = memo(function Inspector({
   go: PageProps['go']
 }) {
   const t = useT()
+  const reviewCtx = useReviewAnnotationContext()
   const lang = useLang()
   const { toast } = useStore()
   const uiContrib = useUiContributions()
@@ -1321,7 +1323,7 @@ export const Inspector = memo(function Inspector({
   }, [store.fileReq, allowFiles, t])
 
   // Consume deep-link: openDiff from chat TurnDiffRollup.
-  // When an enabled plugin declares `replacesCoreTab: "changes"` (e.g. `community.orca-git` v1.0),
+  // When an enabled plugin declares `replacesCoreTab: "changes"` (e.g. `community.git-worktree` v1.0),
   // seamlessly route to that plugin tab; when disabled/uninstalled, falls back to Core `Changes`.
   useEffect(() => {
     const req = store.diffReq
@@ -1748,7 +1750,7 @@ export const Inspector = memo(function Inspector({
     [wsState.tabs],
   )
 
-  const tabMetaOf = (tab: WorkspaceTab): { label: string; title: string; badge?: number; live?: boolean } => {
+  const tabMetaOf = (tab: WorkspaceTab): { label: string; title: string; badge?: number; commentBadge?: boolean; live?: boolean } => {
     if (tab.kind === 'launcher') {
       const label = t('wb.ws.newTab')
       return { label, title: label }
@@ -1763,7 +1765,13 @@ export const Inspector = memo(function Inspector({
         const openItem = store.files.find((f) => openFileKey(f) === entry.fileKey || f.path === entry.path)
         const label = openItem?.title?.trim() || entry.title?.trim() || baseName(entry.path)
         const tip = openItem?.deviceName ? `${openItem.deviceName} · ${entry.path}` : entry.path
-        return { label, title: tip }
+        const openDevId = openItem?.deviceId ?? deviceId
+        const stagedCount = reviewCtx
+          ? reviewCtx.stagedComments.filter(
+              (c) => c.path === entry.path && (!c.deviceId || !openDevId || c.deviceId === openDevId),
+            ).length
+          : 0
+        return { label, title: tip, ...(stagedCount > 0 ? { badge: stagedCount, commentBadge: true } : {}) }
       }
       const label = t('insp.tab.files')
       return { label, title: label }
@@ -1879,7 +1887,9 @@ export const Inspector = memo(function Inspector({
                 {meta.live ? (
                   <span className="aa-ws-tab-dot is-running" aria-hidden />
                 ) : meta.badge !== undefined && meta.badge > 0 ? (
-                  <span className="aa-ws-tab-badge" aria-hidden>{meta.badge > 99 ? '99+' : meta.badge}</span>
+                  <span className={meta.commentBadge ? 'orca-tab-comment-badge' : 'aa-ws-tab-badge'} aria-hidden>
+                    {meta.badge > 99 ? '99+' : meta.badge}
+                  </span>
                 ) : null}
               </button>
               <button

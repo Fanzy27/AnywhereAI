@@ -121,7 +121,7 @@ export const PLUGIN_SEARCH_KEYWORDS: Readonly<Record<string, string>> = {
   'anywhere.inbox': 'inbox triage archive notifications cards 收件箱 统一收件箱 分流 验收 归档',
   'anywhere.daily': 'daily planner todo calendar caldav feishu schedule reminder 日常管理 待办 日程 日历 双向同步 提醒',
   'community.literature': 'literature paper pdf citation apa ieee bibtex gbt7714 zotero research summary 文献 文献管理 论文 引文 科研 摘要 渲染',
-  'community.orca-git': 'git worktree branch repo guard ssrf hook pr diff credentials 工作树 分支 安全护栏 凭证 清理',
+  'community.git-worktree': 'git worktree branch repo guard ssrf hook pr diff credentials 工作树 分支 安全护栏 凭证 清理',
 }
 
 /** Legacy plugin-owned settings hash params silently redirected to their plugin config or Plugin Store. */

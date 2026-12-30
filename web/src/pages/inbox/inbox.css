@@ -7,32 +7,36 @@
 .inbox-split > .inbox-rail { border-right: 0; }
 .inbox-split > .inbox-stage {
   background: var(--surface);
-  margin: 0 7px 7px 0;
+  margin: 0 8px 8px 0;
   border-radius: 12px;
   border: 1px solid var(--line);
+  box-shadow: var(--sheet-shadow, none);
 }
-.inbox-split:has(> .orca-sidebar:not([aria-hidden="true"]):not(.orca-sidebar-expanded)) > .inbox-stage {
+.inbox-split:has(> .orca-sidebar:not([aria-hidden="true"]):not(.orca-sidebar-expanded):not(.is-drawer-overlay):not(.is-viewport-fullscreen)) > .inbox-stage {
   margin-right: 0;
   border-radius: 12px 0 0 12px;
   border-right: 0;
 }
-.inbox-split > .orca-sidebar:not(.orca-sidebar-expanded) {
+.inbox-split > .orca-sidebar:not(.orca-sidebar-expanded):not(.is-drawer-overlay):not(.is-viewport-fullscreen) {
   background: var(--surface-right);
-  margin: 0 7px 7px 0;
+  margin: 0 8px 8px 0;
   border-radius: 0 12px 12px 0;
   border: 1px solid var(--line);
   border-left: 1px solid var(--line-inner, var(--line));
+  box-shadow: var(--sheet-shadow, none);
+  clip-path: inset(-12px -12px -12px 0);
   overflow: hidden;
 }
-.inbox-split > .orca-sidebar.orca-sidebar-expanded {
+.inbox-split > .orca-sidebar.orca-sidebar-expanded:not(.is-viewport-fullscreen) {
   background: var(--surface-right);
-  margin: 0 7px 7px 0;
+  margin: 0 8px 8px 0;
   border-radius: 12px;
   border: 1px solid var(--line);
+  box-shadow: var(--sheet-shadow, none);
   overflow: hidden;
 }
-.app:not(.app-phone):has(> .topstrip[data-platform="web"]:not(:has(button, a, input, [role="tab"]))) .inbox-split > :is(.inbox-stage, .orca-sidebar) {
-  margin-top: 7px;
+.app:not(.app-phone):has(> .topstrip[data-platform="web"]:not(:has(button, a, input, [role="tab"]))) .inbox-split > :is(.inbox-stage, .orca-sidebar:not(.is-drawer-overlay):not(.is-viewport-fullscreen)) {
+  margin-top: 8px;
 }
 
 /* Left triage rail — Scheme B: View Switcher dropdown + crisp full-width search + dynamic chips + editorial eyebrow cards */
@@ -255,14 +259,14 @@
   content: ""; position: absolute; left: 0; top: 9px; bottom: 9px; width: 3px;
   border-radius: 0 3px 3px 0; background: var(--terra); pointer-events: none;
 }
-.inbox-qrow-wrap:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
+.inbox-qrow-wrap:hover { background: var(--nav-hover-bg, color-mix(in srgb, var(--text) 4%, transparent)); }
 .inbox-qrow-wrap.is-sel {
-  background: var(--surface-card);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, .06), 0 0 0 1px color-mix(in srgb, var(--line-strong) 45%, transparent);
+  background: var(--nav-active-bg, var(--surface-card));
+  box-shadow: var(--nav-active-shadow, 0 1px 3px rgba(0, 0, 0, .05)), inset 0 0 0 1px var(--nav-active-border, var(--line));
 }
 :root[data-theme="dark"] .inbox-qrow-wrap.is-sel {
-  background: var(--surface-card);
-  box-shadow: 0 0 0 1px var(--line-strong);
+  background: var(--nav-active-bg, var(--surface-card));
+  box-shadow: var(--nav-active-shadow, none), inset 0 0 0 1px var(--nav-active-border, var(--line-strong));
 }
 .inbox-qrow-check {
   display: inline-flex; align-items: center; justify-content: center; flex: none; width: 28px; padding-left: 8px;
@@ -434,7 +438,7 @@
 .inbox-stage-inner .pc-impact li {
   padding: 9px 11px;
   border-radius: var(--r-tray-item, 8px);
-  background: color-mix(in srgb, var(--bg) 52%, var(--surface-card));
+  background: var(--tray-bg, var(--surface-2));
   border: 1px solid var(--line);
   font-size: 12.5px;
   color: var(--text);
@@ -1272,7 +1276,7 @@
   opacity: 0;
   transition: opacity var(--t-micro), background var(--t-micro), color var(--t-micro);
 }
-.inbox-qrow-wrap.is-sel .inbox-qrow-more { background: var(--surface-card); }
+.inbox-qrow-wrap.is-sel .inbox-qrow-more { background: var(--nav-active-bg, var(--surface-card)); }
 .inbox-qrow-wrap:hover .inbox-qrow-more,
 .inbox-qrow-wrap:focus-within .inbox-qrow-more {
   opacity: 1;

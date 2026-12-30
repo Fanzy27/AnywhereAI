@@ -105,7 +105,7 @@ async function makeValidStage(arch = "x64", parentDir = null, { realElf = false 
   makePkg(nm, "@vscode/ripgrep");
 
   for (const [pluginName, expectedId] of [
-    ["community-orca-git", "community.orca-git"],
+    ["community-git-worktree", "community.git-worktree"],
     ["community-literature", "community.literature"],
   ]) {
     const pDir = path.join(stage, "plugins", pluginName);
@@ -287,9 +287,9 @@ test("build-server-bundle.mjs restores execute bits for embedded-postgres binari
   // Confirm both flagship featured community plugins are bundled inside the server tarball
   const listing = execFileSync("tar", ["-tzf", res.tarball], { encoding: "utf8" });
   for (const expected of [
-    "plugins/community-orca-git/manifest.json",
-    "plugins/community-orca-git/sidecar.mjs",
-    "plugins/community-orca-git/web-dist/worktree-diff.html",
+    "plugins/community-git-worktree/manifest.json",
+    "plugins/community-git-worktree/sidecar.mjs",
+    "plugins/community-git-worktree/web-dist/worktree-diff.html",
     "plugins/community-literature/manifest.json",
     "plugins/community-literature/sidecar.mjs",
     "plugins/community-literature/web-dist/paper-reader.html",
@@ -303,12 +303,12 @@ test("verifyServerBundleIntegrity fails when bundled flagship featured plugins a
   const { base, stage } = await makeValidStage("x64", null, { realElf: true });
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
 
-  const manifestPath = path.join(stage, "plugins", "community-orca-git", "manifest.json");
+  const manifestPath = path.join(stage, "plugins", "community-git-worktree", "manifest.json");
   const origManifest = fs.readFileSync(manifestPath, "utf8");
   fs.rmSync(manifestPath);
   assert.throws(
     () => verifyServerBundleIntegrity(stage, "x64"),
-    /missing bundled featured plugin asset: plugins\/community-orca-git\/manifest\.json/,
+    /missing bundled featured plugin asset: plugins\/community-git-worktree\/manifest\.json/,
   );
   fs.writeFileSync(manifestPath, origManifest);
 
@@ -334,9 +334,9 @@ test("ops/build-release.mjs stages both flagship community plugins", async (t) =
   t.after(() => fs.rmSync(outRoot, { recursive: true, force: true }));
 
   for (const rel of [
-    "plugins/community-orca-git/manifest.json",
-    "plugins/community-orca-git/sidecar.mjs",
-    "plugins/community-orca-git/web-dist/worktree-diff.html",
+    "plugins/community-git-worktree/manifest.json",
+    "plugins/community-git-worktree/sidecar.mjs",
+    "plugins/community-git-worktree/web-dist/worktree-diff.html",
     "plugins/community-literature/manifest.json",
     "plugins/community-literature/sidecar.mjs",
     "plugins/community-literature/web-dist/paper-reader.html",

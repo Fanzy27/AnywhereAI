@@ -121,7 +121,7 @@ describe('Phase 0 Plugin Kernel Foundation', () => {
       await env.core.projectBotBindings.bind({
         projectId: 'prj_bind_1',
         botId: 'bot_rev_1',
-        templateId: 'community.orca-git:reviewer',
+        templateId: 'community.git-worktree:reviewer',
         cardinality: 'per_project',
         now: 4000,
       })
@@ -129,7 +129,7 @@ describe('Phase 0 Plugin Kernel Foundation', () => {
         () => env.core.projectBotBindings.bind({
           projectId: 'prj_bind_1',
           botId: 'bot_rev_2',
-          templateId: 'community.orca-git:reviewer',
+          templateId: 'community.git-worktree:reviewer',
           cardinality: 'per_project',
           now: 4100,
         }),

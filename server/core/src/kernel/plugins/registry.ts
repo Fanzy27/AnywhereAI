@@ -381,7 +381,7 @@ export const BUILTIN_MARKETPLACE_BUNDLES: readonly MarketplaceBundleItem[] = [
       en: 'Isolated per-session Git worktrees, sandboxed Diff viewer, and inbox review workflow.',
     },
     gradient: 'linear-gradient(135deg, #047857 0%, #4338ca 100%)',
-    pluginIds: ['community.orca-git', 'anywhere.inbox', 'anywhere.docs'],
+    pluginIds: ['community.git-worktree', 'anywhere.inbox', 'anywhere.docs'],
     mode: 'install',
   },
   {
@@ -416,21 +416,51 @@ export interface InstallImpactDependencyItem {
   }
 }
 
+export interface InstallImpactRiskWarningItem {
+  code:
+    | 'sideload_unverified'
+    | 'high_capability'
+    | 'outbound_domains'
+    | 'user_session_injection'
+    | 'local_sidecar_exec'
+    | 'dependency_missing'
+    | 'dependency_risk'
+  severity: 'warn' | 'info'
+  title: LocalizedText
+  detail: LocalizedText
+  meta?: Record<string, string | string[]> | undefined
+}
+
 export interface InstallImpactPreview {
   pluginId: string
   slug: string
   version: string
   displayName: LocalizedText
   description: LocalizedText
+  icon?: string | undefined
+  presentation?: {
+    tagline?: LocalizedText | undefined
+    highlights?: Array<{ title: LocalizedText; description: LocalizedText }> | undefined
+  } | undefined
+  uiSummary?: {
+    navItems: number
+    inspectorTabs: number
+    replacesCoreTabs: string[]
+    draftOptions: number
+    quickSettings: number
+    widgets: number
+  } | undefined
   trustTier: PluginTrustTier
   capabilityTier: PluginCapabilityTier
   origin: 'builtin' | 'featured' | 'registry' | 'sideload_repo' | 'sideload_archive'
   requiresRiskConfirmation: boolean
   riskWarnings: string[]
+  riskWarningItems: InstallImpactRiskWarningItem[]
   requiredDependencies: InstallImpactDependencyItem[]
   tools: Array<{
     name: string
     wireName: string
+    description?: string | undefined
     tier: 'none' | 'read' | 'act'
     taintPolicy: 'strict_confirm' | 'safe_scoped_sink'
     schemaTokens: number
@@ -446,6 +476,10 @@ export interface InstallImpactPreview {
     budgetLimitTools: number
     budgetLimitSchemaTokens: number
     tokenBudgetPercent: number
+    userSessionToolCount?: number | undefined
+    userSessionSchemaTokens?: number | undefined
+    userSessionTokenBudgetPercent?: number | undefined
+    botOnlyToolCount?: number | undefined
   }
   prompts: Array<{
     id: string
@@ -453,6 +487,8 @@ export interface InstallImpactPreview {
     priority: number
     maxTokens: number
     scopes: string[]
+    template?: LocalizedText | undefined
+    semanticTags?: string[] | undefined
   }>
   estimatedPromptTokens: number
   contextProviders: Array<{
@@ -465,11 +501,18 @@ export interface InstallImpactPreview {
   botTemplates: Array<{
     templateId: string
     name: LocalizedText
+    role?: LocalizedText | undefined
     cardinality: string
+    autoProvision?: boolean | undefined
     headless: boolean
+    executionStance?: string | undefined
     declaredNativeToolPolicy: string
     enforcedNativeToolPolicy: BotNativeToolPolicy
     enforcedAllowExternalMcpRelay: boolean
+    triggers?: Array<{ kind: string; eventName?: string | undefined; defaultCron?: string | undefined }> | undefined
+    grantedPluginTools?: string[] | undefined
+    grantedCoreTools?: string[] | undefined
+    promptPreview?: LocalizedText | undefined
   }>
   permissions: {
     raw: PluginPermission[]
@@ -1090,7 +1133,7 @@ export class PluginRegistryService {
     this.onRevokePluginTokens = deps.onRevokePluginTokens
   }
 
-  /** Register a repo-bundled community showcase plugin (e.g. `community.orca-git`, `community.literature`) for Discover. */
+  /** Register a repo-bundled community showcase plugin (e.g. `community.git-worktree`, `community.literature`) for Discover. */
   registerFeaturedPlugin(item: FeaturedPluginCatalogItem): void {
     this.featuredCatalog.set(item.id, item)
   }
@@ -1149,14 +1192,18 @@ export class PluginRegistryService {
     }
 
     // Rehydrate verified web assets dirs (including `keep_data` archived plugins so restore works immediately)
-    // and self-heal bundled `featured-local` plugin paths across release upgrades.
+    // and self-heal bundled `featured-local` plugin paths & manifests across release upgrades.
     const provMap = await this.listProvenance()
     for (const [pluginId, prov] of provMap.entries()) {
-      const rec = this.plugins.getPlugin(pluginId)
+      let rec = this.plugins.getPlugin(pluginId)
       if (!rec || rec.dataState === 'purged') continue
       let effectiveDir = prov.installedDir
       let healedFeaturedDir = false
       const isFeaturedLocal = prov.sourceId === 'featured-local'
+      const existingPlacement = isFeaturedLocal && this.sidecars && rec.runtimeKind === 'out-of-proc-sidecar'
+        ? await this.sidecars.getPlacement(pluginId).catch(() => null)
+        : null
+      const isDevMode = existingPlacement?.meta['devMode'] === true
       if (isFeaturedLocal) {
         const feat = this.featuredCatalog.get(pluginId)
         const featDir = feat?.sourceDir
@@ -1168,6 +1215,17 @@ export class PluginRegistryService {
           effectiveDir = featDir
           healedFeaturedDir = true
         }
+        // Refresh bundled featured manifest in place when upgraded (e.g. slimmed tool surface / post-rename cleanup),
+        // preserving user enabled/config/dataState and never clobbering active `devMode` overrides.
+        if (
+          feat?.manifest
+          && !isDevMode
+          && typeof this.plugins.refreshInstalledManifest === 'function'
+          && JSON.stringify(rec.manifest) !== JSON.stringify(feat.manifest)
+        ) {
+          const refreshed = await this.plugins.refreshInstalledManifest(pluginId, feat.manifest).catch(() => null)
+          if (refreshed) rec = refreshed
+        }
       }
       if (!effectiveDir || !existsSync(effectiveDir)) continue
       if (healedFeaturedDir) {
@@ -1177,10 +1235,9 @@ export class PluginRegistryService {
         ).catch(() => undefined)
       }
       if (isFeaturedLocal && this.sidecars && rec.runtimeKind === 'out-of-proc-sidecar') {
-        const existingPlacement = await this.sidecars.getPlacement(pluginId).catch(() => null)
         if (!existingPlacement) {
           await this.configureInstalledSidecar(rec, effectiveDir).catch(() => undefined)
-        } else if (existingPlacement.meta['devMode'] !== true && existingPlacement.meta['installedDir'] !== effectiveDir) {
+        } else if (!isDevMode && existingPlacement.meta['installedDir'] !== effectiveDir) {
           await this.sidecars.configurePlacement(pluginId, {
             meta: { installedDir: effectiveDir },
           }).catch(() => undefined)
@@ -2541,6 +2598,7 @@ export class PluginRegistryService {
       return {
         name: tool.name,
         wireName,
+        ...(tool.description ? { description: tool.description } : {}),
         tier: tool.tier,
         taintPolicy: tool.taintPolicy ?? 'strict_confirm',
         schemaTokens,
@@ -2562,13 +2620,40 @@ export class PluginRegistryService {
     const estimatedSchemaTokens = tools.reduce((acc, t) => acc + t.schemaTokens, 0)
     const tokenBudgetPercent = Math.min(100, Math.round((estimatedSchemaTokens / MAX_PLUGIN_SCHEMA_TOKENS) * 100))
 
-    const prompts = (manifest.contributes?.prompts ?? []).map((p) => ({
-      id: p.id,
-      slot: p.slot ?? null,
-      priority: p.priority,
-      maxTokens: p.tokenBudget?.maxTokens ?? 0,
-      scopes: p.recommendedTargets?.scopes ?? [],
-    }))
+    const isUserSessionTool = (scopes: readonly string[]): boolean =>
+      scopes.includes('workspace_sessions') || scopes.includes('all_user_sessions')
+    const userSessionTools = tools.filter((t) => isUserSessionTool(t.scopes))
+    const botOnlyToolCount = tools.filter(
+      (t) => !isUserSessionTool(t.scopes) && (t.scopes.includes('plugin_bots') || t.scopes.includes('steward_bots')),
+    ).length
+    const userSessionToolCount = userSessionTools.length
+    const userSessionSchemaTokens = userSessionTools.reduce((acc, t) => acc + t.schemaTokens, 0)
+    const userSessionTokenBudgetPercent = Math.min(
+      100,
+      Math.round((userSessionSchemaTokens / MAX_PLUGIN_SCHEMA_TOKENS) * 100),
+    )
+
+    const truncateLocalized = (val: LocalizedText | undefined, maxLen = 280): LocalizedText | undefined => {
+      if (!val) return undefined
+      if (typeof val === 'string') return val.length > maxLen ? `${val.slice(0, maxLen - 1)}…` : val
+      return {
+        zh: val.zh.length > maxLen ? `${val.zh.slice(0, maxLen - 1)}…` : val.zh,
+        en: val.en.length > maxLen ? `${val.en.slice(0, maxLen - 1)}…` : val.en,
+      }
+    }
+
+    const prompts = (manifest.contributes?.prompts ?? []).map((p) => {
+      const tpl = truncateLocalized(p.template, 280)
+      return {
+        id: p.id,
+        slot: p.slot ?? null,
+        priority: p.priority,
+        maxTokens: p.tokenBudget?.maxTokens ?? 0,
+        scopes: p.recommendedTargets?.scopes ?? [],
+        ...(tpl ? { template: tpl } : {}),
+        ...(Array.isArray(p.semanticTags) && p.semanticTags.length > 0 ? { semanticTags: [...p.semanticTags] } : {}),
+      }
+    })
     const estimatedPromptTokens = prompts.reduce((acc, p) => acc + p.maxTokens, 0)
 
     const contextProviders = (manifest.contributes?.contextProviders ?? []).map((cp) => ({
@@ -2584,14 +2669,35 @@ export class PluginRegistryService {
       const floor = deriveBotTemplateSecurityFloor(tpl, manifest.permissions ?? [], {
         hasUntrustedInput: hasUntrusted,
       })
+      const promptPreview = truncateLocalized(tpl.baseSystemPrompt, 280)
+      const triggers = Array.isArray(tpl.triggers)
+        ? tpl.triggers.map((tr) => ({
+            kind: tr.kind,
+            ...(tr.kind === 'event' && tr.eventName ? { eventName: tr.eventName } : {}),
+            ...(tr.kind === 'schedule' && tr.defaultCron ? { defaultCron: tr.defaultCron } : {}),
+          }))
+        : []
+      const grantedPluginTools = Array.isArray(tpl.defaultToolGrants?.pluginTools)
+        ? [...tpl.defaultToolGrants.pluginTools]
+        : []
+      const grantedCoreTools = Array.isArray(tpl.defaultToolGrants?.coreTools)
+        ? [...tpl.defaultToolGrants.coreTools]
+        : []
       return {
         templateId: `${manifest.id}:${tpl.key}`,
         name: tpl.defaultName,
+        ...(tpl.defaultRole ? { role: tpl.defaultRole } : {}),
         cardinality: tpl.cardinality,
+        autoProvision: Boolean(tpl.autoProvision),
         headless: tpl.headless,
+        ...(tpl.executionStance ? { executionStance: tpl.executionStance } : {}),
         declaredNativeToolPolicy: tpl.nativeToolPolicy,
         enforcedNativeToolPolicy: floor.nativeToolPolicy,
         enforcedAllowExternalMcpRelay: floor.allowExternalMcpRelay,
+        ...(triggers.length > 0 ? { triggers } : {}),
+        ...(grantedPluginTools.length > 0 ? { grantedPluginTools } : {}),
+        ...(grantedCoreTools.length > 0 ? { grantedCoreTools } : {}),
+        ...(promptPreview ? { promptPreview } : {}),
       }
     })
 
@@ -2603,20 +2709,98 @@ export class PluginRegistryService {
       && (defaultPlacement === 'device-pinned' || defaultPlacement === 'device-workspace')
 
     const riskWarnings: string[] = []
+    const riskWarningItems: InstallImpactRiskWarningItem[] = []
     if (opts.origin === 'sideload_repo' || opts.origin === 'sideload_archive') {
       riskWarnings.push('Sideloaded / unverified package: not signed by the official AnywhereAI registry.')
+      riskWarningItems.push({
+        code: 'sideload_unverified',
+        severity: 'warn',
+        title: {
+          zh: '未经官方注册表签名（侧载安装包）',
+          en: 'Unverified sideloaded package',
+        },
+        detail: {
+          zh: '该插件并非来自官方 Ed25519 签名注册表，请在确认来源可信后再安装。',
+          en: 'This package is not signed by the official AnywhereAI registry. Install only if you trust its source.',
+        },
+      })
     }
     if (capabilityTier === 'high_risk_human_gate' && opts.trustTier !== 'official') {
+      const hasHumanGateAct = tools.some((t) => t.tier === 'act' && t.taintPolicy === 'strict_confirm')
       riskWarnings.push('High-capability plugin: declares write/act tools, external network/OAuth, device verbs, or Webview/workspace access.')
+      riskWarningItems.push({
+        code: 'high_capability',
+        severity: 'warn',
+        title: {
+          zh: hasHumanGateAct
+            ? '具备写入或执行能力（高风险操作受人工确认护栏保护）'
+            : '声明扩展权限与高能力接口',
+          en: hasHumanGateAct
+            ? 'Declares write/action tools (human confirmation enforced for high-impact actions)'
+            : 'High-capability plugin permissions',
+        },
+        detail: {
+          zh: hasHumanGateAct
+            ? '插件包含写入、外网或工作区访问能力；其中高影响动作由内核强制要求你二次确认后才会执行。'
+            : '插件声明了写入工具、外网/OAuth、设备动词或沙箱视图等高级能力，安装前请确认符合预期。',
+          en: hasHumanGateAct
+            ? 'Declares write, network, or workspace capabilities; high-impact actions require explicit human confirmation.'
+            : 'Declares write tools, external network/OAuth, device verbs, or sandboxed workspace views.',
+        },
+      })
     }
     if (permsSummary.outboundDomains.length > 0) {
-      riskWarnings.push(`Outbound network domains requested: ${permsSummary.outboundDomains.join(', ')}`)
+      const domainList = permsSummary.outboundDomains.join(', ')
+      riskWarnings.push(`Outbound network domains requested: ${domainList}`)
+      riskWarningItems.push({
+        code: 'outbound_domains',
+        severity: 'info',
+        title: {
+          zh: `仅限连接白名单外网服务（${permsSummary.outboundDomains.length} 个域名）`,
+          en: `Outbound network limited to ${permsSummary.outboundDomains.length} domain(s)`,
+        },
+        detail: {
+          zh: `外网出站白名单锁定为 ${domainList}，内核会阻断向其他域名的访问。`,
+          en: `Outbound requests are restricted to ${domainList}; other external hosts remain blocked.`,
+        },
+        meta: { domains: [...permsSummary.outboundDomains] },
+      })
     }
     if (permsSummary.aiInjectionScopes.includes('ai:inject:user-sessions')) {
       riskWarnings.push('Can inject tools and prompts into regular user CLI/DSH sessions.')
+      riskWarningItems.push({
+        code: 'user_session_injection',
+        severity: 'info',
+        title: {
+          zh: '会在符合条件的常规会话中提供 AI 辅助能力',
+          en: 'Injects AI tools and prompts into matching regular sessions',
+        },
+        detail: {
+          zh: userSessionToolCount > 0
+            ? `向常规会话注入 ${userSessionToolCount} 项工具（约占 ${userSessionTokenBudgetPercent}% 上下文预算）与精简规则提示；隐私会话自动屏蔽。`
+            : '向符合条件的常规会话注入精简规则提示（不额外占用直出工具槽位）；隐私会话自动屏蔽。',
+          en: userSessionToolCount > 0
+            ? `Adds ${userSessionToolCount} tool(s) (~${userSessionTokenBudgetPercent}% context budget) and prompt guidance to regular sessions; blocked in sensitive sessions.`
+            : 'Adds concise prompt guidance to matching regular sessions without extra direct tool slots; blocked in sensitive sessions.',
+        },
+      })
     }
     if (requiresLocalExecConfirmation) {
+      const memTextZh = coreRt?.memoryLimitMb ? `（内存上限 ${coreRt.memoryLimitMb} MB）` : ''
+      const memTextEn = coreRt?.memoryLimitMb ? ` (memory cap ${coreRt.memoryLimitMb} MB)` : ''
       riskWarnings.push('Requests local device sidecar execution; explicit local-execution confirmation will be required before running locally.')
+      riskWarningItems.push({
+        code: 'local_sidecar_exec',
+        severity: 'warn',
+        title: {
+          zh: '需要在本机运行独立隔离进程（Sidecar）',
+          en: 'Runs an isolated local device sidecar process',
+        },
+        detail: {
+          zh: `该插件将在设备工作区以独立子进程运行${memTextZh}，激活前需你明确授权本机执行。`,
+          en: `Executes in an isolated child process on your device${memTextEn}; explicit local-execution confirmation is required before running.`,
+        },
+      })
     }
 
     // Aggregate transitive required dependencies & disclose their permissions/risks before install!
@@ -2653,6 +2837,19 @@ export class PluginRegistryService {
           permissions: { outboundDomains: [], oauthProviders: [], deviceVerbs: [], storage: [], aiInjectionScopes: [] },
         })
         riskWarnings.push(`Required dependency "${depId}" could not be found in built-in, featured, or synced registry sources.`)
+        riskWarningItems.push({
+          code: 'dependency_missing',
+          severity: 'warn',
+          title: {
+            zh: `缺少必需前置依赖：${depId}`,
+            en: `Missing required dependency: ${depId}`,
+          },
+          detail: {
+            zh: `当前已配置的内置插件与注册表源中未找到 "${depId}"，请先添加对应源或安装该依赖。`,
+            en: `"${depId}" could not be found in built-in, featured, or synced registry sources.`,
+          },
+          meta: { pluginId: depId },
+        })
         continue
       }
       const depPerms = extractPermissionsSummary(desc.manifest?.permissions ?? [])
@@ -2691,6 +2888,19 @@ export class PluginRegistryService {
         } else {
           riskWarnings.push(`Auto-installed required dependency "${depId}" (${desc.trustTier}) requires risk confirmation.`)
         }
+        riskWarningItems.push({
+          code: 'dependency_risk',
+          severity: 'warn',
+          title: {
+            zh: `将自动安装社区依赖插件：${depId}`,
+            en: `Auto-installs required dependency: ${depId}`,
+          },
+          detail: {
+            zh: `安装前请同步知晓依赖插件 "${depId}" 声明的权限与信任等级（${desc.trustTier}）。`,
+            en: `Required dependency "${depId}" (${desc.trustTier}) will be installed automatically and requires risk confirmation.`,
+          },
+          meta: { pluginId: depId },
+        })
       }
       requiredDependencies.push({
         pluginId: depId,
@@ -2742,6 +2952,32 @@ export class PluginRegistryService {
       }
     }
 
+    const uiContrib = manifest.contributes?.ui
+    const replacesCoreTabs: string[] = (uiContrib?.inspectorTabs ?? [])
+      .map((tab): string | undefined => tab.replacesCoreTab)
+      .filter((x): x is string => typeof x === 'string' && x.length > 0)
+    const uiSummary = {
+      navItems: uiContrib?.navItems?.length ?? 0,
+      inspectorTabs: uiContrib?.inspectorTabs?.length ?? 0,
+      replacesCoreTabs,
+      draftOptions: uiContrib?.draftSessionOptions?.length ?? 0,
+      quickSettings: uiContrib?.quickSettings?.length ?? 0,
+      widgets: (uiContrib?.homeWidgets?.length ?? 0) + (uiContrib?.mobileWidgets?.length ?? 0),
+    }
+    const presentation = manifest.presentation
+      ? {
+          ...(manifest.presentation.tagline ? { tagline: manifest.presentation.tagline } : {}),
+          ...(Array.isArray(manifest.presentation.highlights) && manifest.presentation.highlights.length > 0
+            ? {
+                highlights: manifest.presentation.highlights.slice(0, 4).map((h) => ({
+                  title: h.title,
+                  description: h.description,
+                })),
+              }
+            : {}),
+        }
+      : undefined
+
     const sensitiveBlocked = opts.trustTier !== 'official'
     return {
       pluginId: manifest.id,
@@ -2749,11 +2985,15 @@ export class PluginRegistryService {
       version: manifest.version,
       displayName: manifest.displayName,
       description: manifest.description,
+      ...(manifest.icon ? { icon: manifest.icon } : {}),
+      ...(presentation ? { presentation } : {}),
+      uiSummary,
       trustTier: opts.trustTier,
       capabilityTier,
       origin: opts.origin,
       requiresRiskConfirmation,
       riskWarnings,
+      riskWarningItems,
       requiredDependencies,
       tools,
       toolBudget: {
@@ -2765,6 +3005,10 @@ export class PluginRegistryService {
         budgetLimitTools: MAX_PLUGIN_TOOLS,
         budgetLimitSchemaTokens: MAX_PLUGIN_SCHEMA_TOKENS,
         tokenBudgetPercent,
+        userSessionToolCount,
+        userSessionSchemaTokens,
+        userSessionTokenBudgetPercent,
+        botOnlyToolCount,
       },
       prompts,
       estimatedPromptTokens,
@@ -3492,7 +3736,7 @@ export class PluginRegistryService {
       })
     }
 
-    // 2. Repo flagship featured community plugins (`community.orca-git`, `community.literature`)
+    // 2. Repo flagship featured community plugins (`community.git-worktree`, `community.literature`)
     for (const feat of this.featuredCatalog.values()) {
       const rec = installedById.get(feat.id)
       const prov = provMap.get(feat.id) ?? null
@@ -4408,7 +4652,7 @@ export class PluginRegistryService {
 
 /** Bundled flagship showcase community plugins (subdir -> expected plugin ID) shipped alongside Core runtimes. */
 export const BUNDLED_FEATURED_PLUGINS: ReadonlyArray<{ subdir: string; expectedId: string }> = Object.freeze([
-  { subdir: 'community-orca-git', expectedId: 'community.orca-git' },
+  { subdir: 'community-git-worktree', expectedId: 'community.git-worktree' },
   { subdir: 'community-literature', expectedId: 'community.literature' },
 ])
 

@@ -376,7 +376,7 @@ function clampWindowBoundsToDisplays(bounds, displays = [], primaryDisplay = nul
   }
 }
 
-function sanitizeTitleBarOverlay(opts, fallback = { color: '#ededed', symbolColor: '#141414' }) {
+function sanitizeTitleBarOverlay(opts, fallback = { color: '#fafafa', symbolColor: '#0a0a0b' }) {
   const rawColor = typeof opts?.color === 'string' ? opts.color.trim() : ''
   const rawSym = typeof opts?.symbolColor === 'string' ? opts.symbolColor.trim() : ''
   const color = HEX_COLOR_RE.test(rawColor) ? rawColor : fallback.color
@@ -1002,7 +1002,7 @@ function startDesktopShell() {
   let desktopPet = null
   let quitting = false
   let pendingActivate = false
-  let overlayTheme = { color: '#ededed', symbolColor: '#141414' }
+  let overlayTheme = { color: '#fafafa', symbolColor: '#0a0a0b' }
   const commandBuffer = createMainWindowCommandBuffer()
   const deepLinks = createDeepLinkCoordinator({
     isAppReady: () => shellReady,

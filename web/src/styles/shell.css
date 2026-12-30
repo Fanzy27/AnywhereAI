@@ -10,7 +10,7 @@
 }
 .app-compact.app-desktop.app-chat:not(.is-rail-collapsed) > .sidebar {
   min-width: 0;
-  border-right-color: color-mix(in srgb, var(--line) calc(var(--chat-rail-ratio, 1) * 100%), transparent);
+  border-right-color: color-mix(in srgb, var(--rail-sep, var(--line)) calc(var(--chat-rail-ratio, 1) * 100%), transparent);
 }
 .app-compact.app-desktop.app-chat:not(.is-rail-collapsed) > .sidebar > * {
   opacity: clamp(0, calc(var(--chat-rail-ratio, 1) * 1.15 - 0.15), 1);
@@ -39,8 +39,8 @@
 .side-item.is-plugins-entry.active { background: color-mix(in srgb, var(--accent) 13%, var(--surface-card)); border-color: color-mix(in srgb, var(--accent) 32%, var(--line)); color: var(--accent); }
 .app-compact .side-item { justify-content: center; padding: 0; width: 36px; height: 36px; min-height: 36px; border-radius: 9px; }
 .app-compact .side-item svg { width: 17px; height: 17px; stroke-width: 1.8; }
-.side-item:hover { background: color-mix(in srgb, var(--text) 5%, transparent); color: var(--text); }
-.side-item.active { background: var(--surface-card); border-color: var(--line-strong); color: var(--text); font-weight: var(--fw-semi); box-shadow: var(--shadow-card); }
+.side-item:hover { background: var(--nav-hover-bg, color-mix(in srgb, var(--text) 4%, transparent)); color: var(--text); }
+.side-item.active { background: var(--nav-active-bg, var(--surface-card)); border-color: var(--nav-active-border, var(--line)); color: var(--text); font-weight: var(--fw-semi); box-shadow: var(--nav-active-shadow, var(--shadow-card)); }
 .side-hint { font-size: 11px; color: var(--text-3); opacity: 0; transition: opacity var(--t-micro); }
 .side-item:hover .side-hint { opacity: 1; }
 .cmdk { display: flex; align-items: center; gap: var(--s3); min-height: 36px; padding: 0 var(--s3); border-radius: 10px; color: var(--text-2); }
@@ -93,7 +93,7 @@
 .side-badge { position: absolute; top: -4px; right: -5px; display: inline-flex; line-height: 0; pointer-events: none; z-index: 1; }
 .side-badge .badge { min-width: 15px; height: 15px; padding: 0 4px; font-size: 9.5px; line-height: 15px; box-shadow: 0 0 0 2px var(--bg); }
 .side-badge-dot { position: absolute; top: 1px; right: 1px; width: 7px; height: 7px; border-radius: 50%; background: var(--terra); box-shadow: 0 0 0 2px var(--bg); pointer-events: none; z-index: 1; }
-.side-item.active .side-badge .badge, .side-item.active .side-badge-dot { box-shadow: 0 0 0 2px var(--surface-3); }
+.side-item.active .side-badge .badge, .side-item.active .side-badge-dot { box-shadow: 0 0 0 2px var(--nav-active-bg, var(--surface-card)); }
 .app-compact .sidebar { gap: 4px; }
 .shell-more { display: flex; flex-direction: column; gap: var(--s2); }
 .shell-more .btn { justify-content: flex-start; min-height: var(--tap); }
@@ -205,26 +205,27 @@
   background: var(--bg);
   border-right: 0;
 }
-.app:not(.app-phone):is([data-page="chat"], [data-page="docs"], [data-page="inbox"]) > .sidebar {
-  border-right: 1px solid var(--line-inner, var(--line));
+.app:not(.app-phone):is([data-page="chat"], [data-page="docs"], [data-page="inbox"]):where(:has(.page-slot[data-active="on"] :is(.chat-list, .docs-side, .inbox-rail))) > .sidebar {
+  border-right: 1px solid var(--rail-sep, var(--line-inner, var(--line)));
 }
 .app:not(.app-phone) .main {
   background: var(--bg);
 }
 .app:not(.app-phone) .page-slot[data-active="on"]:not([data-page="chat"]):not([data-page="docs"]):not([data-page="inbox"]) {
   background: var(--surface);
-  margin: 0 7px 7px 0;
+  margin: 0 8px 8px 0;
   border-radius: 12px;
   border: 1px solid var(--line);
+  box-shadow: var(--sheet-shadow, none);
 }
 .app:not(.app-phone) .page-slot:is([data-page="settings"], [data-page="sources"], [data-page="plugins"]) {
   overflow-x: hidden;
   scrollbar-gutter: stable;
 }
 .app:not(.app-phone).is-rail-collapsed .page-slot[data-active="on"]:not([data-page="chat"]):not([data-page="docs"]):not([data-page="inbox"]) {
-  margin-left: 7px;
+  margin-left: 8px;
 }
-/* Full-screen immersive Settings Space (Scheme C): warm-gray outer shell owns its own borderless left sidebar + elevated rounded white right canvas */
+/* Full-screen immersive Settings Space (Scheme C): unified Cool Mist outer shell + elevated rounded right canvas */
 .app:not(.app-phone).is-settings-immersive > .topstrip,
 .app:not(.app-phone).is-settings-immersive .main {
   background: var(--settings-frame, var(--bg));
@@ -233,12 +234,13 @@
   margin: 0;
   border-radius: 0;
   border: 0;
+  box-shadow: none;
   background: var(--settings-frame, var(--bg));
   overflow: hidden;
   scrollbar-gutter: auto;
 }
 .app:not(.app-phone):has(> .topstrip[data-platform="web"]:not(:has(button, a, input, [role="tab"]))) .page-slot[data-active="on"]:not([data-page="chat"]):not([data-page="docs"]):not([data-page="inbox"]) {
-  margin-top: 7px;
+  margin-top: 8px;
 }
 
 /* ---- Batch 4 G2.1: Global SSE Connection Status Bar across all 8 pages ---- */

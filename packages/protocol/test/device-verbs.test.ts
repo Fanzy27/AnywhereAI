@@ -77,7 +77,7 @@ test('DeviceVerbParamsSchema enforces strict typed whitelist and blocks option i
 })
 
 test('git ref, relative path, remote URL validators & oauthToken redaction block injection/leaks', () => {
-  assert.equal(isSafeGitRef('feat/orca-git-0.9'), true)
+  assert.equal(isSafeGitRef('feat/git-worktree-0.9'), true)
   assert.equal(isSafeGitRef('-u'), false)
   assert.equal(isSafeGitRef('main..evil'), false)
   assert.equal(isSafeGitRef('HEAD@{0}'), false)

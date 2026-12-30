@@ -116,11 +116,14 @@ export function buildAcpPromptBlocks(
   text: string,
   attachments: readonly LocalAttachment[] | undefined,
   supportsImage = true,
+  opts?: { includeAttachmentId?: boolean | undefined },
 ): Array<Record<string, unknown>> {
   let enriched = text
   const images: Array<Record<string, unknown>> = []
+  const withId = opts?.includeAttachmentId === true
   for (const att of attachments ?? []) {
     const effectivePath = att.normalizedLocalPath || att.localPath
+    const idTag = withId && att.id ? ` (attachment_id=${att.id})` : ''
     if (supportsImage && att.base64Image && !att.imageError) {
       const verifiedMime = resolveVerifiedBase64ImageMime(att.base64Image, att.mediaType ?? 'image/png')
       images.push({
@@ -129,11 +132,14 @@ export function buildAcpPromptBlocks(
         data: att.base64Image,
       })
       if (effectivePath) {
-        const note = `[Attached image: ${att.name} at ${effectivePath}]`
+        const note = `[Attached image: ${att.name}${idTag} at ${effectivePath}]`
+        enriched = enriched ? `${enriched}\n${note}` : note
+      } else if (idTag) {
+        const note = `[Attached image: ${att.name}${idTag}]`
         enriched = enriched ? `${enriched}\n${note}` : note
       }
     } else {
-      const note = effectivePath ? `[Attached file: ${att.name} at ${effectivePath}]` : `[Attached file: ${att.name}]`
+      const note = effectivePath ? `[Attached file: ${att.name}${idTag} at ${effectivePath}]` : `[Attached file: ${att.name}${idTag}]`
       enriched = enriched ? `${enriched}\n${note}` : note
     }
   }
@@ -1172,6 +1178,7 @@ class AcpSession implements AdapterSession {
   acpId: string | undefined
   cwd: string | undefined
   botRuntime: ResolvedBotRuntime | undefined
+  sessionAttachmentDir: string | undefined
   mountedAcpMcpServers: readonly string[] = []
   readonly observedNativeTools = new Set<string>()
   dead = false
@@ -1619,7 +1626,8 @@ class AcpSession implements AdapterSession {
         text: `${executorName} does not advertise direct image input; attached image(s) were passed as local file paths.`,
       })
     }
-    const initialBlocks = buildAcpPromptBlocks(text, attachments, supportsImage)
+    const includeAttachmentId = this.botRuntime !== undefined
+    const initialBlocks = buildAcpPromptBlocks(text, attachments, supportsImage, { includeAttachmentId })
     const retryDelays = this.host.transientRetryDelaysMs()
     let mediaFallbackTried = false
 
@@ -1669,7 +1677,7 @@ class AcpSession implements AdapterSession {
       this.turnTailText = ''
       this.calls.clear()
       this.toolCallDescriptions.clear()
-      runAttempt(buildAcpPromptBlocks(text, rebuilt, true), retryIdx, sandboxRecoveryIdx)
+      runAttempt(buildAcpPromptBlocks(text, rebuilt, true, { includeAttachmentId }), retryIdx, sandboxRecoveryIdx)
       return true
     }
 
@@ -5871,6 +5879,7 @@ class AcpHost {
           botHomeDir: s.botRuntime.homeDir,
           botWorkspaceDir: s.botRuntime.workspaceDir,
           botExtraAllowedDirs: resolveBotSafeRuntimeDirs(s.botRuntime),
+          ...(s.sessionAttachmentDir ? { botReadOnlyAttachmentDirs: [s.sessionAttachmentDir] } : {}),
           botKind: s.botRuntime.botKind,
           engine: s.botRuntime.executorEngine,
           permissionMode: s.planMode ? 'read' : s.mode,
@@ -6672,6 +6681,7 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
           : ordinaryNewMcpServers
         const s = new AcpSession(opts.sessionId, activeHost, activeHost.currentProc())
         s.botRuntime = opts.botRuntime
+        s.sessionAttachmentDir = opts.sessionAttachmentDir
         s.cwd = effectiveCwd
         s.mode = opts.botRuntime ? (opts.botRuntime.permissionMode ?? 'full') : (opts.mode ?? 'full')
         let reply: Record<string, unknown> | undefined

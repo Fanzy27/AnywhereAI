@@ -22,7 +22,7 @@ import { useT } from '../../../lib/i18n'
 import { isBinaryText } from '../model'
 import { classifyFileKind, hasSourceToggle, type ViewerKind } from './fileKind'
 import type { FileApiTarget } from './fileLoader'
-import type { PdfRangeSource } from './PdfViewer'
+import type { PdfRangeSource, PdfRevealTarget } from './PdfViewer'
 import { ImageViewer } from './ImageViewer'
 import { MediaViewer } from './MediaViewer'
 import { CsvViewer } from './CsvViewer'
@@ -68,6 +68,8 @@ export interface RichFilePreviewProps {
   onShowSource?: () => void
   /** Incrementing signal from the preview `⋮` menu "Search" action (opens PDF Find / focuses CSV filter). */
   findTriggerTick?: number
+  /** Optional PDF reveal target (e.g. from review comment / quote jump). */
+  pdfRevealTarget?: PdfRevealTarget | null
 }
 
 function CodePreviewWithLine({
@@ -162,6 +164,7 @@ export const RichFilePreview = memo(function RichFilePreview({
   resolveHtmlLocalText,
   onShowSource,
   findTriggerTick = 0,
+  pdfRevealTarget = null,
 }: RichFilePreviewProps) {
   const t = useT()
   const labels = useMemo(
@@ -207,6 +210,7 @@ export const RichFilePreview = memo(function RichFilePreview({
           onRevealInOs={onRevealInOs}
           revealLabel={revealLabel}
           revealHint={revealHint}
+          revealTarget={pdfRevealTarget}
           findTriggerTick={findTriggerTick}
         />
       </Suspense>

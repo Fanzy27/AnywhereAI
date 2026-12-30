@@ -157,6 +157,22 @@ function stripAttachments(attachments) {
   return out.length > 0 ? out : undefined
 }
 
+function sanitizeIpcImageError(err) {
+  if (!err || typeof err !== 'object') return undefined
+  const code = typeof err.code === 'string' && err.code !== '' ? err.code.slice(0, 100) : undefined
+  const reason = typeof err.reason === 'string' && err.reason !== '' ? err.reason.slice(0, 100) : undefined
+  if (!code || !reason) return undefined
+  return {
+    code,
+    reason,
+    ...(typeof err.fileName === 'string' && err.fileName !== '' ? { fileName: err.fileName.slice(0, 500) } : {}),
+    ...(typeof err.declaredMediaType === 'string' && err.declaredMediaType !== '' ? { declaredMediaType: err.declaredMediaType.slice(0, 100) } : {}),
+    ...(typeof err.detectedMediaType === 'string' && err.detectedMediaType !== '' ? { detectedMediaType: err.detectedMediaType.slice(0, 100) } : {}),
+    ...(typeof err.sizeBytes === 'number' && Number.isFinite(err.sizeBytes) ? { sizeBytes: err.sizeBytes } : {}),
+    ...(typeof err.maxBytes === 'number' && Number.isFinite(err.maxBytes) ? { maxBytes: err.maxBytes } : {}),
+  }
+}
+
 function serializeIpcAttachments(attachments) {
   if (!Array.isArray(attachments) || attachments.length === 0) return undefined
   const out = []
@@ -165,6 +181,7 @@ function serializeIpcAttachments(attachments) {
     const id = typeof a.id === 'string' && a.id !== '' ? a.id : undefined
     const name = typeof a.name === 'string' ? a.name : undefined
     if (!id || name === undefined) continue
+    const imageError = sanitizeIpcImageError(a.imageError)
     out.push({
       id,
       name,
@@ -173,7 +190,9 @@ function serializeIpcAttachments(attachments) {
       ...(typeof a.size === 'number' && Number.isFinite(a.size) && a.size >= 0 ? { size: a.size } : {}),
       ...(typeof a.ref === 'string' && a.ref !== '' ? { ref: a.ref } : {}),
       ...(typeof a.localPath === 'string' && a.localPath !== '' ? { localPath: a.localPath } : {}),
+      ...(typeof a.normalizedLocalPath === 'string' && a.normalizedLocalPath !== '' ? { normalizedLocalPath: a.normalizedLocalPath } : {}),
       ...(typeof a.base64Image === 'string' && a.base64Image !== '' ? { base64Image: a.base64Image } : {}),
+      ...(imageError !== undefined ? { imageError } : {}),
     })
   }
   return out.length > 0 ? out : undefined
@@ -670,6 +689,7 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
             ...(opts.planMode!==undefined?{planMode:opts.planMode}:{}),
             ...(opts.modeId!==undefined?{modeId:opts.modeId}:{}),
             ...(opts.pluginMcp?{pluginMcp:opts.pluginMcp}:{}),
+            ...(typeof opts.sessionAttachmentDir==='string'&&opts.sessionAttachmentDir!==''?{sessionAttachmentDir:opts.sessionAttachmentDir}:{}),
             ...botParam,
           })
         } catch(error) { sessions.delete(s.sessionId);throw error }

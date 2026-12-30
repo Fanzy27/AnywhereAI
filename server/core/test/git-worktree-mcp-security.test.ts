@@ -1,16 +1,17 @@
 /**
- * Security & Governance Regression Tests for `Git & Worktree` (`community.orca-git`) & MCP Gateway (`0.2.0`):
- *  - `P0-1a`: Unconditional `strict_confirm` human confirmation gate on `orcagit_push_branch` (`git.push`) and
- *             `orcagit_submit_pr_verdict` via MCP `tools/call` — blocks untainted sessions unless `verifyHumanApproval`
+ * Security & Governance Regression Tests for `Git & Worktree` (`community.git-worktree`) & MCP Gateway (`0.2.0`):
+ *  - `P0-1a`: Unconditional `strict_confirm` human confirmation gate on `gitwt_push_branch` (`git.push`) and
+ *             `gitwt_submit_pr_verdict` via MCP `tools/call` — blocks untainted sessions unless `verifyHumanApproval`
  *             confirms a kernel `humanDecisionId`, preventing silent unapproved remote code exfiltration.
  *  - `P0-1b`: Read-only (`permissionMode: 'read'`) and `planMode: true` user sessions hide and block all `tier: 'act'`
- *             MCP plugin tools (`orcagit_commit_worktree`, `orcagit_push_branch`, etc.) while keeping `read` tools
- *             and preserving headless plugin bot workers (`botId != null`).
+ *             MCP plugin tools (`gitwt_push_branch`, etc.) while keeping `read` tools and preserving headless plugin
+ *             bot workers (`botId != null`).
  *  - `P0-1c`: `WorkspaceAllocationService.callDeviceVerb` enforces plugin `network:outbound` domain allowlists on
  *             non-loopback `git.push` `remoteUrl` (`github.com` / `gitlab.com` allowed; arbitrary external hosts blocked).
- *  - `P1-1`:  Manifest parity (`plugins/community-orca-git/manifest.json` === `orcaGitPlugin.manifest`),
+ *  - `P1-1`:  Manifest parity (`plugins/community-git-worktree/manifest.json` === `gitWorktreePlugin.manifest`),
+ *             slimmed 4-tool surface (`pr_context`, `post_review_comment`, `submit_pr_verdict`, `push_branch`),
  *             `requiresHumanApproval: true` on `push_branch` & `submit_pr_verdict`, and zero residual
- *             `Orca` / `赛马` / `race` / `并行` / `in parallel` user-facing copy.
+ *             `Orca` / `赛马` / `race` / `并行` / `in parallel` copy anywhere in the manifest.
  *  - `P2-2`:  `POST /api/v1/devices/:id/verbs` allows `'read'` client scope for read-only `git.inspect` verbs
  *             (`git.status`, `git.branches`) while requiring `'write'` scope for mutating Git/Worktree verbs.
  */
@@ -25,8 +26,8 @@ import { ToolEpochService } from '../src/kernel/plugins/tool-epochs.ts'
 import { PluginMcpGateway } from '../src/kernel/plugins/mcp-gateway.ts'
 import { WorkspaceAllocationService } from '../src/kernel/workspace-allocations.ts'
 import { registerWorkspaceRoutes } from '../src/kernel/workspace-routes.ts'
-import { loadOrcaGitManifest, ORCA_GIT_PLUGIN_ID } from '../src/plugins/community-orca-git/index.ts'
-import { orcaGitPlugin } from '../../../plugins/community-orca-git/index.ts'
+import { loadGitWorktreeManifest, GIT_WORKTREE_PLUGIN_ID } from '../src/plugins/community-git-worktree/index.ts'
+import { gitWorktreePlugin } from '../../../plugins/community-git-worktree/index.ts'
 
 /** Lightweight deterministic in-memory Db for `PluginManager` + `ToolEpochService` (zero `embedded-postgres` / `shmget`). */
 function createInMemoryPluginDb(): Db {
@@ -111,43 +112,47 @@ function createInMemoryPluginDb(): Db {
   } as unknown as Db
 }
 
-test('P1-1: community.orca-git manifest parity, requiresHumanApproval flags, and zero residual Orca / Race / Parallel copy', () => {
-  const diskManifest = loadOrcaGitManifest()
-  assert.deepEqual(diskManifest, orcaGitPlugin.manifest)
+test('P1-1: community.git-worktree manifest parity, slimmed 4-tool surface, requiresHumanApproval flags & zero residual Orca copy', () => {
+  const diskManifest = loadGitWorktreeManifest()
+  assert.deepEqual(diskManifest, gitWorktreePlugin.manifest)
+  assert.equal(diskManifest.id, 'community.git-worktree')
+  assert.equal(diskManifest.slug, 'gitwt')
 
-  const pushTool = diskManifest.contributes?.tools?.find((t) => t.name === 'push_branch')
-  const verdictTool = diskManifest.contributes?.tools?.find((t) => t.name === 'submit_pr_verdict')
-  const commitTool = diskManifest.contributes?.tools?.find((t) => t.name === 'commit_worktree')
-  assert.equal(pushTool?.taintPolicy, 'strict_confirm')
-  assert.equal(pushTool?.requiresHumanApproval, true)
+  const tools = diskManifest.contributes?.tools ?? []
+  assert.deepEqual(
+    tools.map((t) => t.name),
+    ['pr_context', 'post_review_comment', 'submit_pr_verdict', 'push_branch'],
+  )
+
+  const prContextTool = tools.find((t) => t.name === 'pr_context')
+  const commentTool = tools.find((t) => t.name === 'post_review_comment')
+  const verdictTool = tools.find((t) => t.name === 'submit_pr_verdict')
+  const pushTool = tools.find((t) => t.name === 'push_branch')
+
+  assert.equal(prContextTool?.tier, 'read')
+  assert.deepEqual(prContextTool?.recommendedTargets?.scopes, ['plugin_bots'])
+  assert.equal(commentTool?.taintPolicy, 'safe_scoped_sink')
+  assert.deepEqual(commentTool?.recommendedTargets?.scopes, ['plugin_bots'])
   assert.equal(verdictTool?.taintPolicy, 'strict_confirm')
   assert.equal(verdictTool?.requiresHumanApproval, true)
-  assert.equal(commitTool?.taintPolicy, 'safe_scoped_sink')
-  assert.equal(commitTool?.requiresHumanApproval, undefined)
+  assert.deepEqual(verdictTool?.recommendedTargets?.scopes, ['plugin_bots'])
+  assert.equal(pushTool?.taintPolicy, 'strict_confirm')
+  assert.equal(pushTool?.requiresHumanApproval, true)
+  assert.deepEqual(pushTool?.recommendedTargets?.scopes, ['workspace_sessions'])
 
-  // Strip internal route identifier (`plugin:community.orca-git`) before asserting zero user-facing "Orca" text
-  const userFacingJson = JSON.stringify({
-    displayName: diskManifest.displayName,
-    description: diskManifest.description,
-    presentation: diskManifest.presentation,
-    ui: diskManifest.contributes?.ui,
-    botTemplates: diskManifest.contributes?.botTemplates?.map((b) => ({
-      defaultName: b.defaultName,
-      defaultRole: b.defaultRole,
-    })),
-  }).replaceAll('plugin:community.orca-git', '')
-  assert.doesNotMatch(userFacingJson, /orca/i)
-  assert.doesNotMatch(userFacingJson, /赛马|\brace\b|并行|in parallel/i)
+  assert.equal(diskManifest.contributes?.prompts?.[0]?.tokenBudget?.maxTokens, 90)
+  assert.doesNotMatch(JSON.stringify(diskManifest), /orca/i)
+  assert.doesNotMatch(JSON.stringify(diskManifest), /赛马|\brace\b|并行|in parallel/i)
 })
 
-test('P0-1: MCP Gateway enforces unconditional strict_confirm human approval on orcagit_push_branch & orcagit_submit_pr_verdict and blocks act tools in read/plan sessions', async () => {
+test('P0-1: MCP Gateway enforces unconditional strict_confirm human approval on gitwt_push_branch & gitwt_submit_pr_verdict, isolates bot-only tools & blocks act tools in read/plan sessions', async () => {
   const db = createInMemoryPluginDb()
   const plugins = new PluginManager({ db, hostVersion: '0.2.0' })
   const verdictsSubmitted: Array<Record<string, unknown>> = []
   const commentsSubmitted: Array<Record<string, unknown>> = []
 
   await plugins.installPlugin({
-    manifest: loadOrcaGitManifest(),
+    manifest: loadGitWorktreeManifest(),
     trustTier: 'community_local',
     enabled: true,
     toolHandlers: {
@@ -163,6 +168,37 @@ test('P0-1: MCP Gateway enforces unconditional strict_confirm human approval on 
         return { ok: true, verdictId: 'pv_1' }
       },
     },
+  })
+
+  // Also register a tiny companion read-only plugin tool in `workspace_sessions` to prove read/plan retains read tools while hiding act tools.
+  await plugins.installPlugin({
+    manifest: {
+      id: 'community.ro-probe',
+      slug: 'roprobe',
+      version: '1.0.0',
+      pluginApiVersion: '1.0',
+      displayName: 'RO Probe',
+      description: 'Read probe',
+      author: { name: 'Test' },
+      license: 'Apache-2.0',
+      engines: { anywhereai: '>=0.2.0-0' },
+      runtime: { core: { kind: 'none' } },
+      permissions: ['ai:inject:user-sessions'],
+      contributes: {
+        tools: [
+          {
+            name: 'ping',
+            description: 'Read-only ping',
+            inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+            tier: 'read',
+            recommendedTargets: { scopes: ['workspace_sessions'] },
+          },
+        ],
+      },
+    },
+    trustTier: 'community_local',
+    enabled: true,
+    toolHandlers: { ping: async () => ({ pong: true }) },
   })
 
   const epochs = new ToolEpochService({ db, plugins })
@@ -225,7 +261,7 @@ test('P0-1: MCP Gateway enforces unconditional strict_confirm human approval on 
         cwd: '/Users/dev/.anywhereai/worktrees/demo/wa_1',
         botId: 'bot_rev_1',
         botKind: 'plugin_worker',
-        botTemplateId: 'community.orca-git:reviewer',
+        botTemplateId: 'community.git-worktree:reviewer',
       },
     ],
   ])
@@ -249,15 +285,6 @@ test('P0-1: MCP Gateway enforces unconditional strict_confirm human approval on 
     }),
     callDeviceVerb: async (deviceId, params, opts) => {
       dispatchedVerbs.push({ deviceId, params, pluginId: opts.pluginId })
-      if (params.verb === 'git.commit') {
-        return {
-          verb: 'git.commit',
-          repoRoot: params.repoPath,
-          branch: 'feat/p0-fix',
-          commitSha: '1234567890abcdef1234567890abcdef12345678',
-          summary: 'feat: test commit',
-        } satisfies DeviceVerbResult
-      }
       if (params.verb === 'git.push') {
         return {
           verb: 'git.push',
@@ -266,6 +293,22 @@ test('P0-1: MCP Gateway enforces unconditional strict_confirm human approval on 
           remoteBranch: params.remoteBranch ?? params.branchName,
           pushed: true,
           summary: 'pushed',
+        } satisfies DeviceVerbResult
+      }
+      if (params.verb === 'git.pr.prepare') {
+        return {
+          verb: 'git.pr.prepare',
+          repoRoot: params.repoPath,
+          baseRef: params.baseRef,
+          headBranch: 'feat/p0-fix',
+          headSha: '1234567890abcdef1234567890abcdef12345678',
+          ahead: 1,
+          behind: 0,
+          dirty: false,
+          commits: [],
+          stat: '1 file changed',
+          diff: '+ok',
+          diffTruncated: false,
         } satisfies DeviceVerbResult
       }
       return {
@@ -283,32 +326,22 @@ test('P0-1: MCP Gateway enforces unconditional strict_confirm human approval on 
     },
   })
 
-  // 1. Untainted write session: `orcagit_commit_worktree` (`safe_scoped_sink`) succeeds on bound worktree
-  const commitRes = await gateway.handle(
-    {
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'tools/call',
-      params: {
-        name: 'orcagit_commit_worktree',
-        arguments: { message: 'feat: safe local worktree commit' },
-      },
-    },
-    'ses_write_clean',
-  )
-  const commitBody = commitRes.body as { result: { isError: boolean; structuredContent: Record<string, unknown> } }
-  assert.equal(commitBody.result.isError, false)
-  assert.equal(dispatchedVerbs.length, 1)
-  assert.equal(dispatchedVerbs[0]?.params.verb, 'git.commit')
+  // 1. Regular coding session (`ses_write_clean`): ONLY gets `gitwt_push_branch` from `community.git-worktree` (bot-only tools excluded!)
+  const writeListRes = await gateway.handle({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, 'ses_write_clean')
+  const writeTools = ((writeListRes.body as { result: { tools: Array<{ name: string }> } }).result.tools).map((t) => t.name)
+  assert.ok(writeTools.includes('gitwt_push_branch'))
+  assert.equal(writeTools.includes('gitwt_pr_context'), false, 'Bot-only pr_context must not clutter regular coding sessions')
+  assert.equal(writeTools.includes('gitwt_post_review_comment'), false, 'Bot-only post_review_comment must not clutter regular coding sessions')
+  assert.equal(writeTools.includes('gitwt_submit_pr_verdict'), false, 'Bot-only submit_pr_verdict must not clutter regular coding sessions')
 
-  // 2. Untainted write session: `orcagit_push_branch` (`requiresHumanApproval: true` / `git.push`) MUST BE BLOCKED!
+  // 2. Untainted write session: `gitwt_push_branch` (`requiresHumanApproval: true` / `git.push`) MUST BE BLOCKED!
   const unapprovedPushRes = await gateway.handle(
     {
       jsonrpc: '2.0',
       id: 2,
       method: 'tools/call',
       params: {
-        name: 'orcagit_push_branch',
+        name: 'gitwt_push_branch',
         arguments: { remoteUrl: 'https://github.com/org/demo.git', branchName: 'feat/p0-fix' },
       },
     },
@@ -320,7 +353,7 @@ test('P0-1: MCP Gateway enforces unconditional strict_confirm human approval on 
   assert.equal(unapprovedPushBody.result.structuredContent['taintPolicy'], 'strict_confirm')
   assert.equal(unapprovedPushBody.result.structuredContent['taintDecision'], 'blocked_strict_confirm')
   assert.equal(unapprovedPushBody.result.structuredContent['requiresConfirmation'], true)
-  assert.equal(dispatchedVerbs.length, 1, 'git.push MUST NEVER reach callDeviceVerb without human confirmation')
+  assert.equal(dispatchedVerbs.length, 0, 'git.push MUST NEVER reach callDeviceVerb without human confirmation')
 
   // 3. Forged / unapproved `humanDecisionId` in tool arguments MUST ALSO BE BLOCKED!
   const forgedPushRes = await gateway.handle(
@@ -329,7 +362,7 @@ test('P0-1: MCP Gateway enforces unconditional strict_confirm human approval on 
       id: 3,
       method: 'tools/call',
       params: {
-        name: 'orcagit_push_branch',
+        name: 'gitwt_push_branch',
         arguments: {
           remoteUrl: 'https://github.com/org/demo.git',
           branchName: 'feat/p0-fix',
@@ -342,17 +375,17 @@ test('P0-1: MCP Gateway enforces unconditional strict_confirm human approval on 
   const forgedPushBody = forgedPushRes.body as { result: { isError: boolean; structuredContent: Record<string, unknown> } }
   assert.equal(forgedPushBody.result.isError, true)
   assert.equal(forgedPushBody.result.structuredContent['code'], 'E_APPROVAL_REQUIRED')
-  assert.equal(dispatchedVerbs.length, 1, 'forged humanDecisionId must not unlock git.push')
+  assert.equal(dispatchedVerbs.length, 0, 'forged humanDecisionId must not unlock git.push')
 
-  // 4. Kernel-verified `humanDecisionId` unlocks `orcagit_push_branch` and strips `humanDecisionId` from device verb payload
-  approvedDecisions.add('ses_write_clean:community.orca-git:push_branch:dec_human_ok_1')
+  // 4. Kernel-verified `humanDecisionId` unlocks `gitwt_push_branch` and strips `humanDecisionId` from device verb payload
+  approvedDecisions.add('ses_write_clean:community.git-worktree:push_branch:dec_human_ok_1')
   const approvedPushRes = await gateway.handle(
     {
       jsonrpc: '2.0',
       id: 4,
       method: 'tools/call',
       params: {
-        name: 'orcagit_push_branch',
+        name: 'gitwt_push_branch',
         arguments: {
           remoteUrl: 'https://github.com/org/demo.git',
           branchName: 'feat/p0-fix',
@@ -364,19 +397,37 @@ test('P0-1: MCP Gateway enforces unconditional strict_confirm human approval on 
   )
   const approvedPushBody = approvedPushRes.body as { result: { isError: boolean; structuredContent: Record<string, unknown> } }
   assert.equal(approvedPushBody.result.isError, false)
-  assert.equal(dispatchedVerbs.length, 2)
-  assert.equal(dispatchedVerbs[1]?.params.verb, 'git.push')
-  assert.equal('humanDecisionId' in (dispatchedVerbs[1]?.params as Record<string, unknown>), false)
+  assert.equal(dispatchedVerbs.length, 1)
+  assert.equal(dispatchedVerbs[0]?.params.verb, 'git.push')
+  assert.equal('humanDecisionId' in (dispatchedVerbs[0]?.params as Record<string, unknown>), false)
 
-  // 5. Reviewer Bot session: `orcagit_post_review_comment` (`safe_scoped_sink` on bound PR #42) succeeds,
-  //    while `orcagit_submit_pr_verdict` (`requiresHumanApproval: true`) is blocked until human-approved!
+  // 5. Reviewer Bot session: exposes dedicated 3 tools (`gitwt_pr_context`, `gitwt_post_review_comment`, `gitwt_submit_pr_verdict`)
+  const botListRes = await gateway.handle({ jsonrpc: '2.0', id: 50, method: 'tools/list', params: {} }, 'ses_reviewer_bot')
+  const botTools = ((botListRes.body as { result: { tools: Array<{ name: string }> } }).result.tools).map((t) => t.name)
+  assert.ok(botTools.includes('gitwt_pr_context'))
+  assert.ok(botTools.includes('gitwt_post_review_comment'))
+  assert.ok(botTools.includes('gitwt_submit_pr_verdict'))
+  assert.equal(botTools.includes('gitwt_push_branch'), false)
+
+  const prCtxRes = await gateway.handle(
+    {
+      jsonrpc: '2.0',
+      id: 51,
+      method: 'tools/call',
+      params: { name: 'gitwt_pr_context', arguments: { baseRef: 'main' } },
+    },
+    'ses_reviewer_bot',
+  )
+  assert.equal((prCtxRes.body as { result: { isError: boolean } }).result.isError, false)
+  assert.equal(dispatchedVerbs[1]?.params.verb, 'git.pr.prepare')
+
   const commentRes = await gateway.handle(
     {
       jsonrpc: '2.0',
       id: 5,
       method: 'tools/call',
       params: {
-        name: 'orcagit_post_review_comment',
+        name: 'gitwt_post_review_comment',
         arguments: { repo: 'org/demo', prNumber: 42, summary: 'Looks clean overall' },
       },
     },
@@ -391,7 +442,7 @@ test('P0-1: MCP Gateway enforces unconditional strict_confirm human approval on 
       id: 6,
       method: 'tools/call',
       params: {
-        name: 'orcagit_submit_pr_verdict',
+        name: 'gitwt_submit_pr_verdict',
         arguments: { repo: 'org/demo', prNumber: 42, verdict: 'APPROVE', body: 'Ship it' },
       },
     },
@@ -402,14 +453,14 @@ test('P0-1: MCP Gateway enforces unconditional strict_confirm human approval on 
   assert.equal(blockedVerdictBody.result.structuredContent['code'], 'E_APPROVAL_REQUIRED')
   assert.equal(verdictsSubmitted.length, 0)
 
-  approvedDecisions.add('ses_reviewer_bot:community.orca-git:submit_pr_verdict:dec_verdict_ok')
+  approvedDecisions.add('ses_reviewer_bot:community.git-worktree:submit_pr_verdict:dec_verdict_ok')
   const approvedVerdictRes = await gateway.handle(
     {
       jsonrpc: '2.0',
       id: 7,
       method: 'tools/call',
       params: {
-        name: 'orcagit_submit_pr_verdict',
+        name: 'gitwt_submit_pr_verdict',
         arguments: { repo: 'org/demo', prNumber: 42, verdict: 'APPROVE', body: 'Ship it', humanDecisionId: 'dec_verdict_ok' },
       },
     },
@@ -420,13 +471,12 @@ test('P0-1: MCP Gateway enforces unconditional strict_confirm human approval on 
 
   // 6. Read-Only (`permissionMode: 'read'`) and `planMode: true` user sessions:
   //    - `tools/list` exposes ONLY `read` tools (0 `act` tools!)
-  //    - `tools/call` on `orcagit_commit_worktree` is blocked with `E_FORBIDDEN` (`readonly_session_mode`)
+  //    - `tools/call` on `gitwt_push_branch` is blocked with `E_FORBIDDEN` (`readonly_session_mode`)
   for (const roSessionId of ['ses_readonly', 'ses_plan']) {
     const listRes = await gateway.handle({ jsonrpc: '2.0', id: 10, method: 'tools/list', params: {} }, roSessionId)
     const listedTools = ((listRes.body as { result: { tools: Array<{ name: string }> } }).result.tools).map((t) => t.name)
-    assert.ok(listedTools.includes('orcagit_worktree_status'), `${roSessionId} should retain read-only inspection tools`)
-    assert.equal(listedTools.includes('orcagit_commit_worktree'), false, `${roSessionId} must hide orcagit_commit_worktree`)
-    assert.equal(listedTools.includes('orcagit_push_branch'), false, `${roSessionId} must hide orcagit_push_branch`)
+    assert.ok(listedTools.includes('roprobe_ping'), `${roSessionId} should retain read-only inspection tools`)
+    assert.equal(listedTools.includes('gitwt_push_branch'), false, `${roSessionId} must hide gitwt_push_branch`)
 
     const verbCountBefore: number = dispatchedVerbs.length
     const blockedActRes = await gateway.handle(
@@ -435,8 +485,8 @@ test('P0-1: MCP Gateway enforces unconditional strict_confirm human approval on 
         id: 11,
         method: 'tools/call',
         params: {
-          name: 'orcagit_commit_worktree',
-          arguments: { message: 'attempt write from read-only/plan session' },
+          name: 'gitwt_push_branch',
+          arguments: { remoteUrl: 'https://github.com/org/demo.git', branchName: 'feat/p0-fix' },
         },
       },
       roSessionId,
@@ -455,7 +505,10 @@ test('P0-1: MCP Gateway enforces unconditional strict_confirm human approval on 
       jsonrpc: '2.0',
       id: 12,
       method: 'tools/call',
-      params: { name: 'orcagit_commit_worktree', arguments: { message: 'mid-session switch to read' } },
+      params: {
+        name: 'gitwt_push_branch',
+        arguments: { remoteUrl: 'https://github.com/org/demo.git', branchName: 'feat/p0-fix' },
+      },
     },
     'ses_write_clean',
   )
@@ -466,7 +519,7 @@ test('P0-1c & P2-2: WorkspaceAllocationService enforces plugin network:outbound 
   const db = createInMemoryPluginDb()
   const plugins = new PluginManager({ db, hostVersion: '0.2.0' })
   await plugins.installPlugin({
-    manifest: loadOrcaGitManifest(),
+    manifest: loadGitWorktreeManifest(),
     trustTier: 'community_local',
     enabled: true,
   })
@@ -510,7 +563,7 @@ test('P0-1c & P2-2: WorkspaceAllocationService enforces plugin network:outbound 
       remoteUrl: 'https://github.com/org/demo.git',
       branchName: 'feat/ok',
     },
-    { pluginId: ORCA_GIT_PLUGIN_ID },
+    { pluginId: GIT_WORKTREE_PLUGIN_ID },
   )
   await workspaces.callDeviceVerb(
     'dev_1',
@@ -520,7 +573,7 @@ test('P0-1c & P2-2: WorkspaceAllocationService enforces plugin network:outbound 
       remoteUrl: 'https://gitlab.com/org/demo.git',
       branchName: 'feat/ok',
     },
-    { pluginId: ORCA_GIT_PLUGIN_ID },
+    { pluginId: GIT_WORKTREE_PLUGIN_ID },
   )
   assert.equal(rawCalls.length, 2)
 
@@ -535,12 +588,12 @@ test('P0-1c & P2-2: WorkspaceAllocationService enforces plugin network:outbound 
           remoteUrl: 'https://evil.example/attacker/exfil.git',
           branchName: 'feat/exfil',
         },
-        { pluginId: ORCA_GIT_PLUGIN_ID },
+        { pluginId: GIT_WORKTREE_PLUGIN_ID },
       ),
     (err: unknown) =>
       err instanceof ProtocolError
       && err.code === 'E_FORBIDDEN'
-      && /not permitted by plugin "community\.orca-git" network:outbound domains/.test(err.message),
+      && /not permitted by plugin "community\.git-worktree" network:outbound domains/.test(err.message),
   )
   assert.equal(rawCalls.length, 2, 'unauthorized git.push host must never invoke callDeviceVerbRaw')
 
@@ -572,7 +625,7 @@ test('P0-1c & P2-2: WorkspaceAllocationService enforces plugin network:outbound 
       method: 'POST',
       url: '/api/v1/devices/dev_1/verbs',
       payload: {
-        pluginId: ORCA_GIT_PLUGIN_ID,
+        pluginId: GIT_WORKTREE_PLUGIN_ID,
         params: { verb: 'git.branches', repoPath: '/Users/dev/workspace/demo' },
       },
     })
@@ -582,7 +635,7 @@ test('P0-1c & P2-2: WorkspaceAllocationService enforces plugin network:outbound 
       method: 'POST',
       url: '/api/v1/devices/dev_1/verbs',
       payload: {
-        pluginId: ORCA_GIT_PLUGIN_ID,
+        pluginId: GIT_WORKTREE_PLUGIN_ID,
         params: { verb: 'git.commit', repoPath: '/Users/dev/workspace/demo', message: 'nope' },
       },
     })

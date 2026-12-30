@@ -60,12 +60,12 @@ export const REQUIRED_SERVER_PACKAGES = Object.freeze([
 ])
 
 export const REQUIRED_FEATURED_PLUGINS = Object.freeze([
-  'community-orca-git',
+  'community-git-worktree',
   'community-literature',
 ])
 
 const REQUIRED_FEATURED_PLUGIN_IDS = Object.freeze({
-  'community-orca-git': 'community.orca-git',
+  'community-git-worktree': 'community.git-worktree',
   'community-literature': 'community.literature',
 })
 

@@ -55,7 +55,7 @@ export interface GitWorktreeContextBarProps {
   agent?: Agent
   sessionId?: string
   sessionPrivacy?: 'normal' | 'private' | 'sensitive'
-  /** Draft mode: currently selected pluginOptions map (`community.orca-git`). */
+  /** Draft mode: currently selected pluginOptions map (`community.git-worktree`). */
   draftPluginOptions?: DraftPluginOptionsMap
   /** Draft mode: update pluginOptions map (sets `useWorktree`, `baseRef`, `branchName`, `forkDirty`). */
   onChangeDraftPluginOptions?: (next: DraftPluginOptionsMap) => void

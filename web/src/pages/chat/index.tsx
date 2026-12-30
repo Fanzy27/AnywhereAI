@@ -50,7 +50,7 @@ import { WorkspaceControl } from '../../features/chat/WorkspaceControl'
 import { deepLinkProjectIdOf, draftAgentOf, draftParamOf, draftProjectOf, projectIdOfParam, projectParamOf, resolveImplicitDraftAgent } from '../../features/chat/workspaces'
 import { deriveDraftSessionTitle, isUntitled, sessionTitle } from '../../features/chat/sessionTitle'
 import { resolveSessionAgent } from '../../features/chat/sessionAgent'
-import { computeLivePreviews, isNonNormalPrivacy, stripPreviewText } from '../../features/chat/sessionPreview'
+import { cleanBotPreview, computeLivePreviews, isNonNormalPrivacy, stripPreviewText } from '../../features/chat/sessionPreview'
 import { computeLegacyInitialSeenAt, computeLiveUnreadMap, pendingServerReadWatermark, sessionUnreadAtMs } from '../../features/chat/sessionUnread'
 import { permissionEngineOf, permissionLabel, permissionView } from '../../features/chat/permissionLabel'
 import { BotCreate } from '../../features/chat/BotCreate'
@@ -146,11 +146,34 @@ import { extraChat, reply } from './data'
 // live mode (opt-in, Settings > Server): real hub data through a thin adapter; every branch below is inert while no hub is configured
 import { useDemoMode, useLiveMode, hubClient, useHub, hubKey, getHub, stableHubKey } from '../../lib/api'
 import { ServerRequiredState } from '../../features/live/ServerRequiredState'
-import { toWireAttachments } from '../../lib/api/attachments'
+import { isAttachmentBlobUrlCached, seedAttachmentBlobUrl, toWireAttachments } from '../../lib/api/attachments'
 import { isApiError } from '../../lib/api/client'
 import { clientStream } from '../../lib/api/clientStream'
 import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions, useLiveSession, openLiveSession, fetchLiveSessionMeta, patchAgentPreferences, patchCachedSessionMeta, markLiveSessionRead, recheckAgentAuth, removeCachedBotAgent, removeCachedProject, removeCachedSession, type LiveSendOptions } from '../../features/live/useLive'
+import type { MessageQuoteRef, MessageReviewComment } from '../../lib/api/protocol'
+import {
+  ReviewAnnotationContext,
+  type ActiveJumpFlash,
+  type AddQuoteRefInput,
+  type AddReviewCommentInput,
+  type ReviewAnnotationContextValue,
+} from '../../features/chat/reviewAnnotationContext'
+import { ReviewCommentsModal } from '../../features/chat/ReviewCommentsModal'
+import {
+  annotationFileName,
+  appendUniqueQuoteRef,
+  formatAnnotationLocation,
+  MAX_DRAFT_QUOTE_REFS,
+  MAX_DRAFT_REVIEW_COMMENTS,
+  nextQuoteRefId,
+  nextReviewCommentId,
+  normalizeQuoteRefs,
+  normalizeReviewComments,
+  type InspectorJumpTarget,
+} from '../../features/chat/reviewComments'
 import { apiErrorText, deferredConfigToastText, useDeferredSessionPatch } from '../../features/chat/sessionConfigure'
+import { DEMO_SESSION_REF_SCOPE, getResolvedSessionRef, markSessionRefDeleted, markSessionRefForbidden, syncSessionRefCatalog } from '../../features/chat/sessionRefStore'
+import { openWorkerDrawer } from '../../lib/api/reports'
 import { setupValue, type ScanAgent, type SshRelayStatus } from '../../lib/setup'
 import { useMonitor } from '../../lib/api/monitor'
 import { ConnBadge } from '../../features/live/ConnBadge'
@@ -1111,6 +1134,13 @@ function ChatPageInner({ param, query, go }: PageProps) {
     if (refreshedParamRef.current === param) return
     refreshedParamRef.current = param
     const targetId = param
+    // Instant 0ms hydration when navigating from Inbox / Notifications / another page to a session already resolved by `sessionRefStore`.
+    const cachedRef = hub ? getResolvedSessionRef(targetId, hubKey(hub)) : undefined
+    if (cachedRef?.status === 'found' && cachedRef.session && !cachedRef.worker) {
+      const preHydrated = cachedRef.session
+      setHydratedSessions((cur) => (cur[preHydrated.id] ? cur : { ...cur, [preHydrated.id]: preHydrated }))
+      return
+    }
     setHydratingParam(targetId)
     let cancelled = false
     void fetchLiveSessionMeta(targetId)
@@ -1120,12 +1150,22 @@ function ChatPageInner({ param, query, go }: PageProps) {
           setHydratedSessions((cur) => ({ ...cur, [fetched.id]: fetched }))
           return
         }
-        // Deleted or missing session on desktop: fall back cleanly to Chief instead of stranding on dead-end empty screen.
-        if (!phone && paramRef.current === targetId) go('chat', undefined, { replace: true })
+        // Deleted or missing session: inform user clearly and fall back cleanly instead of stranding on a blank screen.
+        if (liveOn && hub) markSessionRefDeleted(hubKey(hub), targetId)
+        toast(t('chat.sessionRef.notFound'))
+        if (paramRef.current === targetId) go('chat', undefined, { replace: true })
       })
       .catch((e) => {
         if (cancelled) return
-        if (!phone && isApiError(e) && (e.code === 'E_SESSION_NOT_FOUND' || e.code === 'E_NOT_FOUND' || e.status === 404)) {
+        if (isApiError(e) && (e.code === 'E_SESSION_NOT_FOUND' || e.code === 'E_NOT_FOUND' || e.status === 404)) {
+          if (liveOn && hub) markSessionRefDeleted(hubKey(hub), targetId)
+          toast(t('chat.sessionRef.notFound'))
+          if (paramRef.current === targetId) go('chat', undefined, { replace: true })
+          return
+        }
+        if (isApiError(e) && (e.code === 'E_FORBIDDEN' || e.code === 'E_UNAUTHORIZED' || e.status === 401 || e.status === 403)) {
+          if (liveOn && hub) markSessionRefForbidden(hubKey(hub), targetId)
+          toast(t('chat.sessionRef.forbidden'), { tone: 'danger' })
           if (paramRef.current === targetId) go('chat', undefined, { replace: true })
           return
         }
@@ -1135,7 +1175,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
         if (!cancelled) setHydratingParam((cur) => (cur === targetId ? null : cur))
       })
     return () => { cancelled = true }
-  }, [liveOn, activePage, param, bySession, liveSessions, phone, go])
+  }, [liveOn, hub, activePage, param, bySession, liveSessions, phone, go, toast, t])
   // If navigated to `se_chief`, `chief`, Chief's agentId, bare desktop `#/chat` with no Chief session in list, or bare `#/chat` in phone Scheme A ("direct") before Chief has a session, ensure-open Chief's single thread once.
   const autoOpenedChiefRef = useRef<string | null>(null)
   useEffect(() => {
@@ -1268,6 +1308,11 @@ function ChatPageInner({ param, query, go }: PageProps) {
     const sentAt = Date.now()
     const inputId = crypto.randomUUID()
     const wireAttachments = attachments?.length ? toWireAttachments(attachments) : []
+    if (attachments?.length) {
+      for (const att of attachments) {
+        if (att.id && att.ref && att.preview?.startsWith('blob:')) seedAttachmentBlobUrl(att.id, att.preview)
+      }
+    }
     const draftRouteParam = draftParamOf(a.id, start.projectId)
     // A retry after an ambiguous open failure reuses the id: the server treats an existing same-owner id as an
     // idempotent open, so a session that was actually created is not duplicated behind the user's back.
@@ -1531,6 +1576,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
       if (curHub) {
         const hk = hubKey(curHub)
         removeCachedSession(hk, id, `live:${stableHubKey(curHub)}:sessions`)
+        markSessionRefDeleted(hk, id)
         storeDropSession(hk, id)
       }
       setCreatedPending((cur) => (cur?.id === id ? null : cur))
@@ -1886,18 +1932,55 @@ function ChatPageInner({ param, query, go }: PageProps) {
     setProjectModal({ open: true, mode: 'create', initialEnableBot: enableBot })
   }, [liveOn, toast, t])
 
+  useEffect(() => {
+    const scope = liveOn && hub ? hubKey(hub) : DEMO_SESSION_REF_SCOPE
+    syncSessionRefCatalog(scope, sessions, projects)
+  }, [liveOn, hub, sessions, projects])
+
   const handleOpenWorkSession = useCallback((sid: string) => {
+    const scope = liveOn && hub ? hubKey(hub) : DEMO_SESSION_REF_SCOPE
+    const refEntry = getResolvedSessionRef(sid, scope)
+    if (refEntry?.status === 'missing') {
+      toast(t('chat.sessionRef.notFound'))
+      return
+    }
+    if (refEntry?.status === 'forbidden') {
+      toast(t('chat.sessionRef.forbidden'), { tone: 'danger' })
+      return
+    }
+    if (refEntry?.status === 'unavailable' || refEntry?.kind === 'ask-fork') {
+      toast(t('chat.sessionRef.unavailable'))
+      return
+    }
+    if (refEntry?.status === 'found' && refEntry.worker === true) {
+      openWorkerDrawer(sid, { title: refEntry.title || undefined })
+      return
+    }
     setShowNavigation(false)
     setUnattachedAgent(null)
+    const inList = sessions.find((s) => s.id === sid)
+    const target = inList ?? refEntry?.session
+    // Pre-hydrate archived / >100-deep sessions already resolved by `sessionRefStore` for an instant 0ms jump.
+    if (!inList && refEntry?.session) {
+      const hydrated = refEntry.session
+      setHydratedSessions((cur) => (cur[hydrated.id] ? cur : { ...cur, [hydrated.id]: hydrated }))
+    }
     if (!phone) {
-      setLeftTab('projects')
-      const target = sessions.find((s) => s.id === sid)
-      if (target?.projectId) {
-        setRevealProject((cur) => ({ id: target.projectId!, seq: (cur?.seq ?? 0) + 1 }))
+      const targetProjId = target?.projectId ?? refEntry?.projectId ?? undefined
+      const isTargetBot = Boolean(
+        target?.botId
+        || refEntry?.botId
+        || (target && ordered.some((a) => a.id === target.agentId && isBot(a))),
+      )
+      if (targetProjId) {
+        setLeftTab('projects')
+        setRevealProject((cur) => ({ id: targetProjId, seq: (cur?.seq ?? 0) + 1 }))
+      } else if (!isTargetBot) {
+        setLeftTab('projects')
       }
     }
     go('chat', sid)
-  }, [phone, setLeftTab, sessions, go])
+  }, [liveOn, hub, phone, setLeftTab, sessions, ordered, go, toast, t])
 
   const handleOpenProjectSessions = useCallback((project: ProjectView) => {
     setShowNavigation(false)
@@ -2127,6 +2210,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
         const persistKey = `live:${stableHubKey(curHub)}:sessions`
         for (const sid of dropIds) {
           removeCachedSession(hk, sid, persistKey)
+          markSessionRefDeleted(hk, sid)
           storeDropSession(hk, sid)
         }
       }
@@ -3918,7 +4002,9 @@ export const SessionList = memo(function SessionList({
     const sub = el.dataset.dockTipSub || undefined
     const rect = el.getBoundingClientRect()
     const navRight = navRef.current?.getBoundingClientRect().right ?? rect.right
-    setDockTip({ title, sub, left: Math.round(navRight + 10), top: Math.round(rect.top + rect.height / 2) })
+    const left = Math.round(navRight + 10)
+    const top = Math.round(rect.top + rect.height / 2)
+    setDockTip((prev) => (prev && prev.title === title && prev.sub === sub && prev.left === left && prev.top === top ? prev : { title, sub, left, top }))
   }, [dockMode, dockPopover])
 
   const triggerExpandedServerDock = useCallback(() => {
@@ -4498,14 +4584,6 @@ export const SessionList = memo(function SessionList({
   const workAgentsModel = computeFoldedWorkAgentsModel(devices, agents, { projectBotIds })
 
   const projectGroupById = new Map(projectGroups.map((g) => [g.project.id, g]))
-  const cleanBotPreview = (raw?: string | null): string => {
-    if (!raw) return ''
-    return raw
-      .replace(/```[\s\S]*?```/g, ' ')
-      .replace(/[#>*`_]+/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-  }
   const shortProjectRoot = (rootPath?: string | null): string => {
     const raw = (rootPath ?? '').trim()
     if (!raw) return ''
@@ -4660,7 +4738,7 @@ export const SessionList = memo(function SessionList({
               {isUnread && displayState === 'idle' && !awaitingModel && pendingCount === 0 ? (
                 <span className="chat-state-unread" role="img" aria-label={t('cx.unread')} />
               ) : (
-                <span className={cx('chat-bot-dot', dotTone)} title={stateLabel} aria-hidden />
+                <span className={cx('chat-bot-dot', dotTone)} aria-hidden />
               )}
             </span>
             {subtitle && <span className="chat-bot-card-sub">{subtitle}</span>}
@@ -4848,7 +4926,7 @@ export const SessionList = memo(function SessionList({
               {isUnread && displayState === 'idle' && pendingCount === 0 ? (
                 <span className="chat-state-unread" role="img" aria-label={t('cx.unread')} />
               ) : (
-                <span className={cx('chat-bot-dot', dotTone)} title={stateLabel} aria-hidden />
+                <span className={cx('chat-bot-dot', dotTone)} aria-hidden />
               )}
             </span>
             {showReply ? (
@@ -5758,7 +5836,7 @@ export const SessionList = memo(function SessionList({
                                   onClick={openKeeper}
                                 >
                                   <span className={cx('chat-proj-keeper-tile', isKeeperSelected && 'is-sel')} aria-hidden>
-                                    <BotAvatar agent={keeperAvatarAgent} size={18} mono={false} />
+                                    <BotAvatar agent={keeperAvatarAgent} size={18} showDot={false} />
                                     <span className={cx('chat-proj-keeper-dot', keeperDotTone)} />
                                   </span>
                                   <span className="chat-proj-keeper-body">
@@ -5771,7 +5849,7 @@ export const SessionList = memo(function SessionList({
                                       ) : keeperUnread ? (
                                         <span className="chat-proj-keeper-pill is-unread">{t('projects.sidebar.unreadTag')}</span>
                                       ) : (
-                                        <span className="chat-proj-keeper-pill is-pinned" title={t('projects.sidebar.pinnedTag')}>
+                                        <span className="chat-proj-keeper-pill is-pinned">
                                           <Pin size={12} strokeWidth={1.8} aria-hidden />
                                           <span>{t('projects.sidebar.pinnedTag')}</span>
                                         </span>
@@ -6865,6 +6943,8 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   const [sendMark, setSendMark] = useState<{
     text: string
     attachments?: UserAttachment[]
+    reviewComments?: MessageReviewComment[]
+    quoteRefs?: MessageQuoteRef[]
     at: number
     inputId?: string
     turnBase: number
@@ -6942,6 +7022,8 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     if (!sendMark) return false
     const needle = sendMark.text.trim()
     const hasAtt = (sendMark.attachments?.length ?? 0) > 0
+    const hasComments = (sendMark.reviewComments?.length ?? 0) > 0
+    const hasQuotes = (sendMark.quoteRefs?.length ?? 0) > 0
     let startIdx = 0
     if (sendMark.anchorNodeId !== null) {
       const idx = viewNodes.findIndex((n) => n.id === sendMark.anchorNodeId)
@@ -6951,7 +7033,10 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       const n = viewNodes[i]!
       if (n.k !== 'user' || n.from !== 'you') continue
       if (sendMark.inputId && n.id === sendMark.inputId) return true
-      const textMatch = n.text.trim() === needle && (!hasAtt || (n.attachments?.length ?? 0) > 0)
+      const textMatch = n.text.trim() === needle
+        && (!hasAtt || (n.attachments?.length ?? 0) > 0)
+        && (!hasComments || (n.reviewComments?.length ?? 0) > 0)
+        && (!hasQuotes || (n.quoteRefs?.length ?? 0) > 0)
       if (!textMatch) continue
       if (startIdx > 0 || sendMark.anchorNodeId === null || n.at >= sendMark.at - 60_000) return true
     }
@@ -6967,7 +7052,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     revokedMarkAtRef.current = sendMark.at
     if (typeof URL.revokeObjectURL !== 'function') return
     for (const a of sendMark.attachments) {
-      if (a.preview?.startsWith('blob:')) URL.revokeObjectURL(a.preview)
+      if (a.preview?.startsWith('blob:') && !isAttachmentBlobUrlCached(a.preview)) URL.revokeObjectURL(a.preview)
     }
   }, [liveOn, echoed, sendMark])
   useEffect(() => () => {
@@ -6976,7 +7061,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     revokedMarkAtRef.current = cur.at
     if (typeof URL.revokeObjectURL !== 'function') return
     for (const a of cur.attachments) {
-      if (a.preview?.startsWith('blob:')) URL.revokeObjectURL(a.preview)
+      if (a.preview?.startsWith('blob:') && !isAttachmentBlobUrlCached(a.preview)) URL.revokeObjectURL(a.preview)
     }
   }, [liveOn])
   // Resolve the turn number created by this send: prefer `turnBase`, falling back to any new turn or reused
@@ -7058,7 +7143,15 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   // Memoized so every streaming delta does not create a fresh object identity.
   const pendingForTranscript = useMemo(
     () => (sendMark && (showPendingHeader || showPendingBubble)
-      ? { text: sendMark.text, ...(sendMark.attachments?.length ? { attachments: sendMark.attachments } : {}), at: sendMark.at, showHeader: showPendingHeader, showBubble: showPendingBubble }
+      ? {
+          text: sendMark.text,
+          ...(sendMark.attachments?.length ? { attachments: sendMark.attachments } : {}),
+          ...(sendMark.reviewComments?.length ? { reviewComments: sendMark.reviewComments } : {}),
+          ...(sendMark.quoteRefs?.length ? { quoteRefs: sendMark.quoteRefs } : {}),
+          at: sendMark.at,
+          showHeader: showPendingHeader,
+          showBubble: showPendingBubble,
+        }
       : undefined),
     [sendMark, showPendingHeader, showPendingBubble],
   )
@@ -7602,15 +7695,24 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         })
         .catch((e) => {
           setReworkQuote(targetQuote)
-          runs.restoreDraftIfEmpty(sid, { text: trimmedNote, attachments })
+          const savedComments = normalizeReviewComments(opts?.reviewComments ?? draftRef.current.reviewComments)
+          const savedQuotes = normalizeQuoteRefs(opts?.quoteRefs ?? draftRef.current.quoteRefs)
+          runs.restoreDraftIfEmpty(sid, {
+            text: trimmedNote,
+            attachments,
+            ...(savedComments.length ? { reviewComments: savedComments } : {}),
+            ...(savedQuotes.length ? { quoteRefs: savedQuotes } : {}),
+          })
           toast(t('inbox.extract.acceptance.error', { error: isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, errorCodeOf(e)) }), { tone: 'danger' })
         })
       return
     }
     const quote = replyTo ? `> ${replyTo.text.trim().split('\n').map((line) => line).join('\n> ')}\n\n` : ''
     const wireAttachments = liveOn ? toWireAttachments(attachments) : []
+    const reviewComments = normalizeReviewComments(opts?.reviewComments)
+    const quoteRefs = normalizeQuoteRefs(opts?.quoteRefs)
     const body = liveOn ? (quote + text).trim() : quote + (text || attachments.map((a) => a.name).join(', '))
-    if (liveOn && !body && wireAttachments.length === 0) return
+    if (liveOn && !body && wireAttachments.length === 0 && reviewComments.length === 0 && quoteRefs.length === 0) return
     if (replyTo) setReplyTo(null)
 
     // Acquire/renew human lease on real human send in Bot-started execution sessions + clear local human-stop flag + track turns
@@ -7640,6 +7742,11 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     if (liveOn) {
       const sentAt = Date.now()
       const inputId = crypto.randomUUID()
+      if (attachments.length) {
+        for (const att of attachments) {
+          if (att.id && att.ref && att.preview?.startsWith('blob:')) seedAttachmentBlobUrl(att.id, att.preview)
+        }
+      }
       const effectiveWhen = when ?? (foregroundBusy ? 'after_turn' : 'now')
       const markOptimistic = !foregroundBusy && !showPendingHeader && effectiveWhen !== 'after_turn'
       if (markOptimistic) {
@@ -7657,6 +7764,8 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         setSendMark({
           text: body,
           ...(attachments.length ? { attachments } : {}),
+          ...(reviewComments.length ? { reviewComments } : {}),
+          ...(quoteRefs.length ? { quoteRefs } : {}),
           at: sentAt,
           inputId,
           turnBase: lastTurnNumber + 1,
@@ -7666,11 +7775,28 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         })
       }
       const restoreDraftOnFail = () => {
-        runs.restoreDraftIfEmpty(sid, { text: body || text, attachments, ...(opts?.references?.length ? { references: opts.references } : {}) })
+        runs.restoreDraftIfEmpty(sid, {
+          text: body || text,
+          attachments,
+          ...(opts?.references?.length ? { references: opts.references } : {}),
+          ...(reviewComments.length ? { reviewComments } : {}),
+          ...(quoteRefs.length ? { quoteRefs } : {}),
+        })
       }
       const sendOpts: LiveSendOptions | undefined = keepHumanLeaseOnSend
-        ? { ...(opts ?? {}), keepHumanLease: true }
-        : opts
+        ? {
+            ...(opts ?? {}),
+            ...(reviewComments.length ? { reviewComments } : {}),
+            ...(quoteRefs.length ? { quoteRefs } : {}),
+            keepHumanLease: true,
+          }
+        : (opts || reviewComments.length || quoteRefs.length
+            ? {
+                ...(opts ?? {}),
+                ...(reviewComments.length ? { reviewComments } : {}),
+                ...(quoteRefs.length ? { quoteRefs } : {}),
+              }
+            : undefined)
       const sendReq = ls.send(body, effectiveWhen, wireAttachments.length ? wireAttachments : undefined, inputId, sendOpts)
       sendReq.then((r) => {
         if (r.stopAndSent) {
@@ -7701,7 +7827,13 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       return
     }
     if ((opts?.stopAndSend || when === 'interrupt') && running) runs.stop(sid)
-    if (runs.send(sid, body, attachments.length ? attachments : undefined) === 'queued') toast(t('chat.queued.toast'))
+    const demoExtras = reviewComments.length || quoteRefs.length
+      ? {
+          ...(reviewComments.length ? { reviewComments } : {}),
+          ...(quoteRefs.length ? { quoteRefs } : {}),
+        }
+      : undefined
+    if (runs.send(sid, body, attachments.length ? attachments : undefined, demoExtras) === 'queued') toast(t('chat.queued.toast'))
   }
   const executeCommand = async (command: string, args: string, attachments: UserAttachment[], rawText?: string) => {
     const lower = command.replace(/^\/+/, '').trim().toLowerCase()
@@ -7726,7 +7858,19 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         ...(wireAttachments.length ? { attachments: wireAttachments } : {}),
       })
       if (res.handled === false) {
-        send(rawText ?? (args ? `/${command} ${args}` : `/${command}`), attachments)
+        const curComments = normalizeReviewComments(draftRef.current.reviewComments)
+        const curQuotes = normalizeQuoteRefs(draftRef.current.quoteRefs)
+        send(
+          rawText ?? (args ? `/${command} ${args}` : `/${command}`),
+          attachments,
+          undefined,
+          curComments.length || curQuotes.length
+            ? {
+                ...(curComments.length ? { reviewComments: curComments } : {}),
+                ...(curQuotes.length ? { quoteRefs: curQuotes } : {}),
+              }
+            : undefined,
+        )
         return
       }
       if (hk && (res.planMode !== undefined || res.modeId !== undefined)) {
@@ -7909,6 +8053,16 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   const handleComposerDraft = useCallback((d: typeof draft) => {
     runs.setDraft(sid, d)
     if (!isBotConversation && d.text.trim().length > 0) {
+      acquireOrRenewHumanLease('typing')
+    }
+  }, [runs, sid, isBotConversation, acquireOrRenewHumanLease])
+  const handleComposerTextFlush = useCallback((nextText: string, nextRefs?: MessageMentionRef[]) => {
+    runs.updateDraft(sid, (cur) => ({
+      ...cur,
+      text: nextText,
+      ...(nextRefs?.length ? { references: nextRefs } : { references: undefined }),
+    }))
+    if (!isBotConversation && nextText.trim().length > 0) {
       acquireOrRenewHumanLease('typing')
     }
   }, [runs, sid, isBotConversation, acquireOrRenewHumanLease])
@@ -8384,7 +8538,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     return next
   }, [viewNodes, sendMark, echoed, queue])
   const composer = (
-      <Composer name={isBotAgent ? agent.name : sessionTitle(session.title, t)} agentLabel={agent.name} cli={cli} engineId={engine.id} sessionId={sid} liveUpload={liveOn} draft={draft} onDraft={handleComposerDraft} prefs={prefs}
+      <Composer name={isBotAgent ? agent.name : sessionTitle(session.title, t)} agentLabel={agent.name} cli={cli} engineId={engine.id} sessionId={sid} liveUpload={liveOn} draft={draft} onDraft={handleComposerDraft} onDraftTextFlush={handleComposerTextFlush} prefs={prefs}
         sentHistory={sentHistory}
         mentionAgents={allAgents}
         mentionSessions={mentionSessionsForComposer}
@@ -8482,6 +8636,175 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     })
   }, [sid, sessionPrivacy, handleComposerDraft])
   const effectiveConn = !online && liveConn === 'live' ? 'offline' : liveConn
+  const [reviewModalComments, setReviewModalComments] = useState<readonly MessageReviewComment[] | null>(null)
+  const [popoverOpenTick, setPopoverOpenTick] = useState(0)
+  const [jumpFlash, setJumpFlash] = useState<ActiveJumpFlash | null>(null)
+  const jumpFlashSeqRef = useRef(0)
+  useEffect(() => {
+    setReviewModalComments(null)
+    setJumpFlash(null)
+  }, [sid])
+  const addReviewComment = useCallback((input: AddReviewCommentInput) => {
+    if (isArchived) return
+    const comment = input.comment.trim()
+    if (!comment || !input.path.trim()) return
+    const prev = normalizeReviewComments(draftRef.current.reviewComments)
+    if (prev.length >= MAX_DRAFT_REVIEW_COMMENTS) {
+      toast(t('wb.rc.commentLimitToast', { max: MAX_DRAFT_REVIEW_COMMENTS }), { tone: 'danger' })
+      return
+    }
+    const nextItem: MessageReviewComment = {
+      id: nextReviewCommentId(),
+      path: input.path.trim().slice(0, 1_000),
+      fileName: annotationFileName(input.path, input.fileName),
+      ...(input.lineStart !== undefined ? { lineStart: input.lineStart } : {}),
+      ...(input.lineEnd !== undefined && input.lineEnd !== input.lineStart ? { lineEnd: input.lineEnd } : {}),
+      ...(input.page !== undefined ? { page: input.page } : {}),
+      quote: input.quote.trim().slice(0, 2_000),
+      comment: comment.slice(0, 2_500),
+      ...(input.deviceId ? { deviceId: input.deviceId } : {}),
+    }
+    const nextMirror = normalizeReviewComments([...prev, nextItem])
+    draftRef.current = { ...draftRef.current, reviewComments: nextMirror }
+    runs.updateDraft(sid, (cur) => {
+      const existing = normalizeReviewComments(cur.reviewComments)
+      if (existing.length >= MAX_DRAFT_REVIEW_COMMENTS) return cur
+      return { ...cur, reviewComments: normalizeReviewComments([...existing, nextItem]) }
+    })
+    toast(t('wb.rc.addedToast', { n: nextMirror.length }))
+  }, [isArchived, runs, sid, toast, t])
+  const updateReviewComment = useCallback((id: string, nextComment: string) => {
+    const trimmed = nextComment.trim().slice(0, 2_500)
+    if (!trimmed) return
+    const nextMirror = normalizeReviewComments(draftRef.current.reviewComments).map((c) => (c.id === id ? { ...c, comment: trimmed } : c))
+    draftRef.current = { ...draftRef.current, reviewComments: nextMirror.length ? nextMirror : undefined }
+    runs.updateDraft(sid, (cur) => {
+      const next = normalizeReviewComments(cur.reviewComments).map((c) => (c.id === id ? { ...c, comment: trimmed } : c))
+      return { ...cur, reviewComments: next.length ? next : undefined }
+    })
+  }, [runs, sid])
+  const removeReviewComment = useCallback((id: string) => {
+    const nextMirror = normalizeReviewComments(draftRef.current.reviewComments).filter((c) => c.id !== id)
+    draftRef.current = { ...draftRef.current, reviewComments: nextMirror.length ? nextMirror : undefined }
+    runs.updateDraft(sid, (cur) => {
+      const next = normalizeReviewComments(cur.reviewComments).filter((c) => c.id !== id)
+      return { ...cur, reviewComments: next.length ? next : undefined }
+    })
+  }, [runs, sid])
+  const addQuoteRef = useCallback((input: AddQuoteRefInput) => {
+    if (isArchived) return
+    const quote = input.quote.trim()
+    if (!quote || !input.path.trim()) return
+    const item: MessageQuoteRef = {
+      id: nextQuoteRefId(),
+      path: input.path.trim().slice(0, 1_000),
+      fileName: annotationFileName(input.path, input.fileName),
+      ...(input.lineStart !== undefined ? { lineStart: input.lineStart } : {}),
+      ...(input.lineEnd !== undefined && input.lineEnd !== input.lineStart ? { lineEnd: input.lineEnd } : {}),
+      ...(input.page !== undefined ? { page: input.page } : {}),
+      quote: quote.slice(0, 2_000),
+      ...(input.deviceId ? { deviceId: input.deviceId } : {}),
+    }
+    const prev = normalizeQuoteRefs(draftRef.current.quoteRefs)
+    const dup = prev.some(
+      (q) => q.path === item.path && q.lineStart === item.lineStart && q.lineEnd === item.lineEnd && q.page === item.page && q.quote === item.quote,
+    )
+    if (!dup && prev.length >= MAX_DRAFT_QUOTE_REFS) {
+      toast(t('wb.rc.quoteLimitToast', { max: MAX_DRAFT_QUOTE_REFS }), { tone: 'danger' })
+      return
+    }
+    const nextMirror = appendUniqueQuoteRef(prev, item)
+    draftRef.current = { ...draftRef.current, quoteRefs: nextMirror }
+    runs.updateDraft(sid, (cur) => {
+      const existing = normalizeQuoteRefs(cur.quoteRefs)
+      const isDup = existing.some(
+        (q) => q.path === item.path && q.lineStart === item.lineStart && q.lineEnd === item.lineEnd && q.page === item.page && q.quote === item.quote,
+      )
+      if (!isDup && existing.length >= MAX_DRAFT_QUOTE_REFS) return cur
+      return { ...cur, quoteRefs: appendUniqueQuoteRef(existing, item) }
+    })
+    const loc = formatAnnotationLocation(item)
+    const label = loc ? `${item.fileName ?? annotationFileName(item.path)}:${loc}` : (item.fileName ?? annotationFileName(item.path))
+    toast(t('wb.rc.quotedToast', { label }))
+    window.setTimeout(() => {
+      const el = document.querySelector<HTMLTextAreaElement>('.chat-conv textarea.chat-input')
+      el?.focus()
+    }, 20)
+  }, [isArchived, runs, sid, toast, t])
+  const removeQuoteRef = useCallback((id: string) => {
+    const nextMirror = normalizeQuoteRefs(draftRef.current.quoteRefs).filter((q) => q.id !== id)
+    draftRef.current = { ...draftRef.current, quoteRefs: nextMirror.length ? nextMirror : undefined }
+    runs.updateDraft(sid, (cur) => {
+      const next = normalizeQuoteRefs(cur.quoteRefs).filter((q) => q.id !== id)
+      return { ...cur, quoteRefs: next.length ? next : undefined }
+    })
+  }, [runs, sid])
+  const jumpToAnnotation = useCallback((target: InspectorJumpTarget) => {
+    handleOpenChatFile({
+      path: target.path,
+      ...(target.line !== undefined ? { line: target.line } : {}),
+      ...(target.deviceId ? { deviceId: target.deviceId } : {}),
+    })
+    jumpFlashSeqRef.current += 1
+    setJumpFlash({
+      seq: jumpFlashSeqRef.current,
+      path: target.path,
+      ...(target.line !== undefined ? { line: target.line } : {}),
+      ...(target.page !== undefined ? { page: target.page } : {}),
+      ...(target.quote ? { quote: target.quote } : {}),
+      ...(target.deviceId ? { deviceId: target.deviceId } : {}),
+    })
+  }, [handleOpenChatFile])
+  const requestOpenStagedPopover = useCallback(() => {
+    setPopoverOpenTick((n) => n + 1)
+  }, [])
+  const openSentCommentsModal = useCallback((comments: readonly MessageReviewComment[]) => {
+    if (comments.length > 0) setReviewModalComments(comments)
+  }, [])
+  const stagedReviewComments = useMemo(() => normalizeReviewComments(draft.reviewComments), [draft.reviewComments])
+  const stagedQuoteRefs = useMemo(() => normalizeQuoteRefs(draft.quoteRefs), [draft.quoteRefs])
+  const sentReviewBatches = useMemo(() => {
+    const out: Array<{ turnId: string; comments: readonly MessageReviewComment[] }> = []
+    for (const n of viewNodes) {
+      if (n.k === 'user' && n.reviewComments?.length) {
+        out.push({ turnId: n.id, comments: n.reviewComments })
+      }
+    }
+    return out
+  }, [viewNodes])
+  const reviewAnnotationCtx = useMemo<ReviewAnnotationContextValue>(() => ({
+    sessionId: sid,
+    readOnly: isArchived,
+    stagedComments: stagedReviewComments,
+    quoteRefs: stagedQuoteRefs,
+    sentBatches: sentReviewBatches,
+    popoverOpenTick,
+    jumpFlash,
+    addReviewComment,
+    updateReviewComment,
+    removeReviewComment,
+    addQuoteRef,
+    removeQuoteRef,
+    jumpToAnnotation,
+    requestOpenStagedPopover,
+    openSentCommentsModal,
+  }), [
+    sid,
+    isArchived,
+    stagedReviewComments,
+    stagedQuoteRefs,
+    sentReviewBatches,
+    popoverOpenTick,
+    jumpFlash,
+    addReviewComment,
+    updateReviewComment,
+    removeReviewComment,
+    addQuoteRef,
+    removeQuoteRef,
+    jumpToAnnotation,
+    requestOpenStagedPopover,
+    openSentCommentsModal,
+  ])
   const botBreakerOpen = Boolean(liveOn && isBotAgent && isBotCircuitOpen(liveBotReg))
   const botBreakerDockEl = botBreakerOpen && liveBotReg ? (
     <BotCircuitBreakerBanner
@@ -8496,7 +8819,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     />
   ) : null
   return (
-    <>
+    <ReviewAnnotationContext.Provider value={reviewAnnotationCtx}>
     {showDesktopBotPill && (
       <WindowBarContent slot="title">
         <button
@@ -8935,6 +9258,12 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         go={go}
       />
     )}
-    </>
+    <ReviewCommentsModal
+      open={Boolean(reviewModalComments?.length)}
+      comments={reviewModalComments ?? []}
+      onClose={() => setReviewModalComments(null)}
+      onJump={jumpToAnnotation}
+    />
+    </ReviewAnnotationContext.Provider>
   )
 }

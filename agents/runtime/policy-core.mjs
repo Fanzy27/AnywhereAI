@@ -12,9 +12,11 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isBuiltinWorkerBotName } from './bot-host.mjs'
 import {
+  ATTACHMENT_FILE_READ_TOOLS,
   canonicalPath,
   checkSensitiveHostPath,
   extractNativeToolPaths,
+  isAllowedReadAttachmentPath,
   isPathWithin,
   resolveCandidatePath,
   validateBotVaultWriteScope,
@@ -1038,11 +1040,29 @@ export function syncContractSection(agent, contractText, label = 'anywhere: plat
   return true
 }
 
+function resolvePolicyAttachmentAccess(state, agent) {
+  const dyn = typeof state?.resolveSessionAttachmentAccess === 'function'
+    ? (state.resolveSessionAttachmentAccess(agent) ?? {})
+    : {}
+  const allowedReadFiles = [
+    ...(state?.allowedReadFiles ? state.allowedReadFiles : []),
+    ...(dyn?.allowedReadFiles ? dyn.allowedReadFiles : []),
+  ]
+  const allowedReadDirs = [
+    ...(state?.allowedReadDirs ? state.allowedReadDirs : []),
+    ...(dyn?.allowedReadDirs ? dyn.allowedReadDirs : []),
+  ]
+  return {
+    ...(allowedReadFiles.length > 0 ? { allowedReadFiles } : {}),
+    ...(allowedReadDirs.length > 0 ? { allowedReadDirs } : {}),
+  }
+}
+
 // ── Chief & Custom Subordinate Bot 3-layer policy enforcers ──────────────────────────────────────────────────
 
 const chiefStates = new WeakMap()
 
-export function enforceChiefPolicy({ agent, rootTools, vault = null, docsEnabled, contractText, isUserMcpTool, browserPlugin, executionStance, nativeCapabilities, excludedMcpTools, omittedAdaptiveTools, isBuiltinWorkerTarget, isManagedProjectBotTarget, resolveProjectWritePolicy, now = Date.now } = {}) {
+export function enforceChiefPolicy({ agent, rootTools, vault = null, docsEnabled, contractText, isUserMcpTool, browserPlugin, executionStance, nativeCapabilities, excludedMcpTools, omittedAdaptiveTools, isBuiltinWorkerTarget, isManagedProjectBotTarget, resolveProjectWritePolicy, resolveSessionAttachmentAccess, allowedReadFiles, allowedReadDirs, now = Date.now } = {}) {
   if (!agent || !agent.ctx) {
     return { alreadyApplied: false, updated: false, allowedGlobal: [], deniedGlobal: [], guarded: false, promptOverridden: false, promptFiltered: false }
   }
@@ -1059,6 +1079,7 @@ export function enforceChiefPolicy({ agent, rootTools, vault = null, docsEnabled
     const nextWorkerTarget = typeof isBuiltinWorkerTarget === 'function' ? isBuiltinWorkerTarget : existing.isBuiltinWorkerTarget
     const nextProjectBotTarget = typeof isManagedProjectBotTarget === 'function' ? isManagedProjectBotTarget : existing.isManagedProjectBotTarget
     const nextResolveProjectPolicy = typeof resolveProjectWritePolicy === 'function' ? resolveProjectWritePolicy : existing.resolveProjectWritePolicy
+    const nextResolveAttachmentAccess = typeof resolveSessionAttachmentAccess === 'function' ? resolveSessionAttachmentAccess : existing.resolveSessionAttachmentAccess
     const mcpChanged =
       nextUserMcp !== existing.isUserMcpTool ||
       nextBrowser !== existing.browserPlugin ||
@@ -1077,6 +1098,9 @@ export function enforceChiefPolicy({ agent, rootTools, vault = null, docsEnabled
     existing.isBuiltinWorkerTarget = nextWorkerTarget
     existing.isManagedProjectBotTarget = nextProjectBotTarget
     existing.resolveProjectWritePolicy = nextResolveProjectPolicy
+    existing.resolveSessionAttachmentAccess = nextResolveAttachmentAccess
+    if (allowedReadFiles !== undefined) existing.allowedReadFiles = allowedReadFiles
+    if (allowedReadDirs !== undefined) existing.allowedReadDirs = allowedReadDirs
     if (typeof now === 'function') existing.now = now
     registerSessionLlmToolFilter(agent, existing.checkToolAllowed, 'anywhere: chief llm tool filter')
     if (mcpChanged && typeof existing.reapplyRestriction === 'function') existing.reapplyRestriction()
@@ -1096,6 +1120,9 @@ export function enforceChiefPolicy({ agent, rootTools, vault = null, docsEnabled
     isBuiltinWorkerTarget: typeof isBuiltinWorkerTarget === 'function' ? isBuiltinWorkerTarget : undefined,
     isManagedProjectBotTarget: typeof isManagedProjectBotTarget === 'function' ? isManagedProjectBotTarget : undefined,
     resolveProjectWritePolicy: typeof resolveProjectWritePolicy === 'function' ? resolveProjectWritePolicy : undefined,
+    resolveSessionAttachmentAccess: typeof resolveSessionAttachmentAccess === 'function' ? resolveSessionAttachmentAccess : undefined,
+    allowedReadFiles,
+    allowedReadDirs,
     now: typeof now === 'function' ? now : Date.now,
     lastHumanUserAt: 0,
     messageBotSends: new Map(),
@@ -1138,12 +1165,26 @@ export function enforceChiefPolicy({ agent, rootTools, vault = null, docsEnabled
         const rawArgs = exec?.input ?? exec?.args ?? exec?.arguments ?? exec?.params
         const baseDir = exec?.cwd ?? agent?.session?.cwd ?? state.vault ?? process.cwd()
         const targets = extractNativeToolPaths(name, rawArgs, mode)
+        const allowAttachmentRead = mode === 'read' && ATTACHMENT_FILE_READ_TOOLS.has(name)
+        const attachmentAccess = allowAttachmentRead ? resolvePolicyAttachmentAccess(state, agent) : undefined
         for (const t of targets) {
           const resolved = resolveCandidatePath(t, baseDir)
-          const hostCheck = checkSensitiveHostPath(resolved, { mode, vaultRoot: state.vault })
+          const isSessionAttachmentRead =
+            allowAttachmentRead
+            && isAllowedReadAttachmentPath(resolved, {
+              mode: 'read',
+              rawPath: t,
+              ...attachmentAccess,
+            })
+          const hostCheck = checkSensitiveHostPath(resolved, {
+            mode,
+            vaultRoot: state.vault,
+            rawPath: t,
+            ...(isSessionAttachmentRead ? attachmentAccess : {}),
+          })
           if (!hostCheck.ok) return { kind: 'deny', reason: hostCheck.reason }
           const relPosix = state.vault ? vaultRelativePosix(resolved, state.vault) : null
-          if (state.executionStance === 'delegate_only' && state.vault && relPosix === null) {
+          if (state.executionStance === 'delegate_only' && state.vault && relPosix === null && !isSessionAttachmentRead) {
             return {
               kind: 'deny',
               reason: `总管当前处于「仅调度不下场（delegate_only）」模式，禁止直接读取或修改非 Vault 代码目录（${t}）；请通过 project_dispatch / agent_send 派发给对应执行会话处理。`,
@@ -1237,6 +1278,9 @@ export function enforceSubordinateBotPolicy({
   isBuiltinWorkerTarget,
   isManagedProjectBotTarget,
   resolveProjectWritePolicy,
+  resolveSessionAttachmentAccess,
+  allowedReadFiles,
+  allowedReadDirs,
   now = Date.now,
 } = {}) {
   if (!agent || !agent.ctx) {
@@ -1257,6 +1301,7 @@ export function enforceSubordinateBotPolicy({
     const nextWorkerTarget = typeof isBuiltinWorkerTarget === 'function' ? isBuiltinWorkerTarget : existing.isBuiltinWorkerTarget
     const nextProjectBotTarget = typeof isManagedProjectBotTarget === 'function' ? isManagedProjectBotTarget : existing.isManagedProjectBotTarget
     const nextResolveProjectPolicy = typeof resolveProjectWritePolicy === 'function' ? resolveProjectWritePolicy : existing.resolveProjectWritePolicy
+    const nextResolveAttachmentAccess = typeof resolveSessionAttachmentAccess === 'function' ? resolveSessionAttachmentAccess : existing.resolveSessionAttachmentAccess
     const changed =
       nextUserMcp !== existing.isUserMcpTool ||
       nextDispatch !== existing.allowProjectDispatch ||
@@ -1278,6 +1323,9 @@ export function enforceSubordinateBotPolicy({
     existing.isBuiltinWorkerTarget = nextWorkerTarget
     existing.isManagedProjectBotTarget = nextProjectBotTarget
     existing.resolveProjectWritePolicy = nextResolveProjectPolicy
+    existing.resolveSessionAttachmentAccess = nextResolveAttachmentAccess
+    if (allowedReadFiles !== undefined) existing.allowedReadFiles = allowedReadFiles
+    if (allowedReadDirs !== undefined) existing.allowedReadDirs = allowedReadDirs
     if (typeof now === 'function') existing.now = now
     registerSessionLlmToolFilter(agent, existing.checkToolAllowed, 'anywhere: subordinate-bot llm tool filter')
     if (changed && typeof existing.reapplyRestriction === 'function') existing.reapplyRestriction()
@@ -1299,6 +1347,9 @@ export function enforceSubordinateBotPolicy({
     isBuiltinWorkerTarget: typeof isBuiltinWorkerTarget === 'function' ? isBuiltinWorkerTarget : undefined,
     isManagedProjectBotTarget: typeof isManagedProjectBotTarget === 'function' ? isManagedProjectBotTarget : undefined,
     resolveProjectWritePolicy: typeof resolveProjectWritePolicy === 'function' ? resolveProjectWritePolicy : undefined,
+    resolveSessionAttachmentAccess: typeof resolveSessionAttachmentAccess === 'function' ? resolveSessionAttachmentAccess : undefined,
+    allowedReadFiles,
+    allowedReadDirs,
     now: typeof now === 'function' ? now : Date.now,
     lastHumanUserAt: 0,
     messageBotSends: new Map(),
@@ -1342,12 +1393,26 @@ export function enforceSubordinateBotPolicy({
         const rawArgs = exec?.input ?? exec?.args ?? exec?.arguments ?? exec?.params
         const baseDir = exec?.cwd ?? agent?.session?.cwd ?? state.vault ?? process.cwd()
         const targets = extractNativeToolPaths(name, rawArgs, mode)
+        const allowAttachmentRead = mode === 'read' && ATTACHMENT_FILE_READ_TOOLS.has(name)
+        const attachmentAccess = allowAttachmentRead ? resolvePolicyAttachmentAccess(state, agent) : undefined
         for (const t of targets) {
           const resolved = resolveCandidatePath(t, baseDir)
-          const hostCheck = checkSensitiveHostPath(resolved, { mode, vaultRoot: state.vault })
+          const isSessionAttachmentRead =
+            allowAttachmentRead
+            && isAllowedReadAttachmentPath(resolved, {
+              mode: 'read',
+              rawPath: t,
+              ...attachmentAccess,
+            })
+          const hostCheck = checkSensitiveHostPath(resolved, {
+            mode,
+            vaultRoot: state.vault,
+            rawPath: t,
+            ...(isSessionAttachmentRead ? attachmentAccess : {}),
+          })
           if (!hostCheck.ok) return { kind: 'deny', reason: hostCheck.reason }
           const relPosix = state.vault ? vaultRelativePosix(resolved, state.vault) : null
-          if (state.executionStance === 'delegate_only' && state.vault && relPosix === null) {
+          if (state.executionStance === 'delegate_only' && state.vault && relPosix === null && !isSessionAttachmentRead) {
             return {
               kind: 'deny',
               reason: `总管当前处于「仅调度不下场（delegate_only）」模式，禁止直接读取或修改非 Vault 代码目录（${t}）；请通过 project_dispatch / agent_send 派发给对应执行会话处理。`,

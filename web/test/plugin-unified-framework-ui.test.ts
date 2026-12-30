@@ -279,11 +279,11 @@ describe('Unified Plugin Framework Frontend (0.2.0)', () => {
         },
       ],
       {
-        'community.orca-git': { useWorktree: true, baseRef: 'main' },
+        'community.git-worktree': { useWorktree: true, baseRef: 'main' },
       },
-      ['community.orca-git'],
+      ['community.git-worktree'],
     )
-    assert.deepEqual(merged['community.orca-git'], { useWorktree: true, baseRef: 'main' })
+    assert.deepEqual(merged['community.git-worktree'], { useWorktree: true, baseRef: 'main' })
     assert.deepEqual(merged['community.custom'], { mode: 'fast' })
 
     // 4. CommandPalette includes enabled pluginNavItems

@@ -316,8 +316,9 @@ test('server-side SQL copyForkTimeline preserves lastPreview across silent [NO_R
     { ...ev('src_sql_fast', 'text_delta', 3, { text: 'visible answer 1' }), receivedAt: 1020 },
     { ...ev('src_sql_fast', 'turn_ended', 4, { outcome: { kind: 'completed' } }), receivedAt: 1030 },
     { ...ev('src_sql_fast', 'turn_started', 5), receivedAt: 2000 },
-    { ...ev('src_sql_fast', 'text_delta', 6, { text: '[NO_REPLY]' }), receivedAt: 2010 },
-    { ...ev('src_sql_fast', 'turn_ended', 7, { outcome: { kind: 'completed' } }), receivedAt: 2020 },
+    { ...ev('src_sql_fast', 'text_delta', 6, { text: '[' }), receivedAt: 2005 },
+    { ...ev('src_sql_fast', 'text_delta', 7, { text: 'NO_REPLY]' }), receivedAt: 2010 },
+    { ...ev('src_sql_fast', 'turn_ended', 8, { outcome: { kind: 'completed' } }), receivedAt: 2020 },
   ])
   // Seed pre-existing source digest entries so copyForkDigest fast-path executes cleanly
   await env.core.chief.digest.extractImportedSession('src_sql_fast', { truncated: false })

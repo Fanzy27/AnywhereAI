@@ -216,7 +216,7 @@ describe('0.2.0 Phase 4: @anywhereai/plugin-sdk v1.0.0 frozen contract & Phase 4
 
     // 5. Flagship community plugins in repo both target pluginApiVersion '1.0' and declare valid migration contracts
     const repoRoot = resolve(sdkRoot, '..', '..')
-    for (const dir of ['community-orca-git', 'community-literature']) {
+    for (const dir of ['community-git-worktree', 'community-literature']) {
       const m = JSON.parse(readFileSync(resolve(repoRoot, 'plugins', dir, 'manifest.json'), 'utf8'))
       assert.equal(m.pluginApiVersion, '1.0', `${dir} must target pluginApiVersion 1.0`)
       assert.ok(m.migration && typeof m.migration === 'object', `${dir} must declare symmetric migration contract`)

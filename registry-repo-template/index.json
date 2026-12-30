@@ -8,6 +8,45 @@
     {
       "capabilityTier": "high_risk_human_gate",
       "categories": [
+        "devtools",
+        "agent"
+      ],
+      "channels": {
+        "prerelease": "1.0.0",
+        "stable": "1.0.0"
+      },
+      "detailSha256": "3655f2707f642292338299f787346557aaf7c5ec9f48c68980c2afef0e1a0438",
+      "detailSize": 2009,
+      "engines": {
+        "anywhereai": ">=0.2.0-0"
+      },
+      "id": "community.git-worktree",
+      "latestVersion": "1.0.0",
+      "localization": {
+        "en": {
+          "name": "Git & Worktree",
+          "summary": "Isolated per-session Git worktrees, SVG branch & commit DAG, inline-annotated Diff inspector, hardened Git verbs, and per-project PR Reviewer Bot."
+        },
+        "zh": {
+          "name": "Git & Worktree 工作流",
+          "summary": "每会话隔离 Git Worktree、SVG 分支与提交图、行级批注 Diff 检查器、六层加固 Git 动词与每项目 PR 审查 Bot。"
+        }
+      },
+      "metaPath": "plugins/community.git-worktree.json",
+      "reviewed": true,
+      "slug": "gitwt",
+      "tags": [
+        "git",
+        "worktree",
+        "pr-review",
+        "github",
+        "gitlab"
+      ],
+      "trustTier": "verified"
+    },
+    {
+      "capabilityTier": "high_risk_human_gate",
+      "categories": [
         "research",
         "knowledge"
       ],
@@ -41,45 +80,6 @@
         "citations",
         "research",
         "zotero"
-      ],
-      "trustTier": "verified"
-    },
-    {
-      "capabilityTier": "high_risk_human_gate",
-      "categories": [
-        "devtools",
-        "agent"
-      ],
-      "channels": {
-        "prerelease": "1.0.0",
-        "stable": "1.0.0"
-      },
-      "detailSha256": "eee074d8689e0ea81a9b22ad829c7476fcf5ef8e75e014733df635f45362fc71",
-      "detailSize": 1997,
-      "engines": {
-        "anywhereai": ">=0.2.0-0"
-      },
-      "id": "community.orca-git",
-      "latestVersion": "1.0.0",
-      "localization": {
-        "en": {
-          "name": "Git & Worktree",
-          "summary": "Isolated per-session Git worktrees, SVG branch & commit DAG, inline-annotated Diff inspector, hardened Git verbs, and per-project PR Reviewer Bot."
-        },
-        "zh": {
-          "name": "Git & Worktree 工作流",
-          "summary": "每会话隔离 Git Worktree、SVG 分支与提交图、行级批注 Diff 检查器、六层加固 Git 动词与每项目 PR 审查 Bot。"
-        }
-      },
-      "metaPath": "plugins/community.orca-git.json",
-      "reviewed": true,
-      "slug": "orcagit",
-      "tags": [
-        "git",
-        "worktree",
-        "pr-review",
-        "github",
-        "gitlab"
       ],
       "trustTier": "verified"
     }

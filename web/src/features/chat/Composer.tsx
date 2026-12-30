@@ -1,5 +1,5 @@
 /** Composer: draft that survives reload, attachments (picker / paste / drop), slash commands, per-session model/effort/permission, queue-while-busy. */
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
   Activity,
@@ -39,13 +39,14 @@ import {
   extractFilesFromDataTransfer,
   fetchAttachmentBlobUrl,
   inferAttachmentMediaType,
+  isAttachmentBlobUrlCached,
   isImageAttachment,
   isImageFile,
   normalizeAttachmentName,
   uploadAttachment,
 } from '../../lib/api/attachments'
 import { ApiError, isApiError } from '../../lib/api/client'
-import type { AgentModeDecl, MessageMentionRef, SlashCommandDecl } from '../../lib/api/protocol'
+import type { AgentModeDecl, MessageMentionRef, MessageQuoteRef, MessageReviewComment, SlashCommandDecl } from '../../lib/api/protocol'
 import type { Agent, ProjectView, Session } from '../../data/types'
 import { ATTACHMENT_LIMITS } from '../../../../packages/protocol/src/limits.ts'
 import { errText, formatBytes } from '../live/errors'
@@ -79,6 +80,9 @@ import { shouldEnterInsertNewline, shouldSubmitOnEnterKey } from './composerKeys
 import { useComposerHistory } from './useComposerHistory'
 import { usePrefs } from '../../kernel/prefs'
 import { VoiceBar } from './VoiceBar'
+import { ComposerQuoteRefsTray, ComposerReviewCommentsBar } from './ComposerReviewBar'
+import { useReviewAnnotationContext } from './reviewAnnotationContext'
+import { normalizeQuoteRefs, normalizeReviewComments } from './reviewComments'
 import {
   insertVoiceTranscript,
   prepareVoiceModel,
@@ -244,11 +248,13 @@ export function reconcileComposerDraft(input: {
   return { nextText: propText, nextPrevPropText: propText, nextPendingFlushed: [], externalSync: true }
 }
 
-export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUpload, draft, onDraft, prefs, onPrefs, busy, monitoring = false, canSteer = false, canCompact, disabled, disabledReason, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, permissionTier, permissionEngine, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand, hidePhoneOptions = false, openOptionsSeq = 0, botMinimal = false, botMinimalHint, botPlusMenu, mentionAgents, mentionSessions, mentionProjects, sentHistory }: {
+export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUpload, draft, onDraft, onDraftTextFlush, prefs, onPrefs, busy, monitoring = false, canSteer = false, canCompact, disabled, disabledReason, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, permissionTier, permissionEngine, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand, hidePhoneOptions = false, openOptionsSeq = 0, botMinimal = false, botMinimalHint, botPlusMenu, mentionAgents, mentionSessions, mentionProjects, sentHistory }: {
   name: string; agentLabel?: string; cli: boolean; engineId?: string; sessionId?: string; liveUpload?: boolean; draft: Draft; onDraft: (d: Draft) => void
+  /** Optional atomic text-only flush callback so debounced typing never clobbers concurrently added reviewComments/quoteRefs. */
+  onDraftTextFlush?: (text: string, references?: MessageMentionRef[]) => void
   prefs: SessionPrefs; onPrefs: (p: Partial<SessionPrefs>) => void
   busy: boolean; monitoring?: boolean; canSteer?: boolean; canCompact?: boolean; disabled: boolean; disabledReason?: string; notes: string[]
-  onSend: (text: string, attachments: UserAttachment[], when?: 'now' | 'after_turn' | 'interrupt', opts?: { mode?: 'interrupt' | 'queue'; stopAndSend?: boolean; references?: MessageMentionRef[] }) => void
+  onSend: (text: string, attachments: UserAttachment[], when?: 'now' | 'after_turn' | 'interrupt', opts?: { mode?: 'interrupt' | 'queue'; stopAndSend?: boolean; references?: MessageMentionRef[]; reviewComments?: MessageReviewComment[]; quoteRefs?: MessageQuoteRef[] }) => void
   onStop: () => void; onCommand: (c: SlashCmd['id']) => void
   usage?: { used: number; window: number; real?: boolean }
   /** When set, the attachment button, drag-drop, paste-of-files, and long text paste (>2000 chars → card) are disabled with this string as the tooltip/reason. */
@@ -298,6 +304,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
 }) {
   const t = useT()
   const { toast, agents: storeAgents, sessions: storeSessions, lang } = useStore()
+  const reviewCtx = useReviewAnnotationContext()
   const agents = mentionAgents ?? storeAgents
   const sessions = mentionSessions ?? storeSessions
   const { voiceInput } = usePrefs()
@@ -431,8 +438,22 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   const text = reconciled.nextText
   const references = reconcileMentionReferences(text, activeRefs)
   const sessionRefs = useMemo(() => references.filter((r) => r.kind === 'session'), [references])
-  const draftRef = useRef<Draft>({ text, attachments, ...(references.length ? { references } : {}) })
-  draftRef.current = { text, attachments, ...(references.length ? { references } : {}) }
+  const reviewComments = useMemo(() => normalizeReviewComments(draft.reviewComments), [draft.reviewComments])
+  const quoteRefs = useMemo(() => normalizeQuoteRefs(draft.quoteRefs), [draft.quoteRefs])
+  const draftRef = useRef<Draft>({
+    text,
+    attachments,
+    ...(references.length ? { references } : {}),
+    ...(reviewComments.length ? { reviewComments } : {}),
+    ...(quoteRefs.length ? { quoteRefs } : {}),
+  })
+  draftRef.current = {
+    text,
+    attachments,
+    ...(references.length ? { references } : {}),
+    ...(reviewComments.length ? { reviewComments } : {}),
+    ...(quoteRefs.length ? { quoteRefs } : {}),
+  }
   sessionDraftsRef.current.set(sessionKey, { draft: draftRef.current, onDraft })
   const rawBlobs = useRef(new Map<string, { blob: Blob; kind: 'image' | 'file' | 'paste'; name: string; mediaType?: string; isFile?: File }>())
   const ownedBlobUrls = useRef(new Set<string>())
@@ -453,6 +474,8 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     list.push(mentionRefsFingerprint(refs))
     if (list.length > 8) list.splice(0, list.length - 8)
   }
+  const onDraftTextFlushRef = useRef(onDraftTextFlush)
+  onDraftTextFlushRef.current = onDraftTextFlush
   const flushDraftNow = () => {
     cancelPendingDraftFlush()
     if (!dirtyTextRef.current) return
@@ -461,16 +484,24 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     recordPendingFlush(snap.text, false)
     recordPendingRefFlush(snap.references)
     sessionDraftsRef.current.set(sessionKey, { draft: snap, onDraft: onDraftRef.current })
-    onDraftRef.current(snap)
+    if (onDraftTextFlushRef.current) {
+      onDraftTextFlushRef.current(snap.text, snap.references)
+    } else {
+      onDraftRef.current(snap)
+    }
   }
   const commitDraft = (nextDraft: Draft) => {
     cancelPendingDraftFlush()
     dirtyTextRef.current = false
     const nextRefs = reconcileMentionReferences(nextDraft.text, nextDraft.references)
+    const nextReviewComments = normalizeReviewComments(nextDraft.reviewComments)
+    const nextQuoteRefs = normalizeQuoteRefs(nextDraft.quoteRefs)
     const cleanDraft: Draft = {
       text: nextDraft.text,
       attachments: nextDraft.attachments,
       ...(nextRefs.length ? { references: nextRefs } : {}),
+      ...(nextReviewComments.length ? { reviewComments: nextReviewComments } : {}),
+      ...(nextQuoteRefs.length ? { quoteRefs: nextQuoteRefs } : {}),
     }
     draftRef.current = cleanDraft
     recordPendingFlush(cleanDraft.text, true)
@@ -565,7 +596,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       lastHeightRef.current = nextH
     }
   }
-  useEffect(fit, [text])
+  useLayoutEffect(fit, [text])
   // Selecting “reply” puts the caret straight back in the composer; Backspace can then drop the quote immediately.
   useEffect(() => { if (quote) ta.current?.focus() }, [quote?.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -1004,7 +1035,9 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       }
       sessionDraftsRef.current.delete(activeKey)
       if (typeof URL.revokeObjectURL === 'function') {
-        for (const u of ownedBlobUrls.current) URL.revokeObjectURL(u)
+        for (const u of ownedBlobUrls.current) {
+          if (!isAttachmentBlobUrlCached(u)) URL.revokeObjectURL(u)
+        }
       }
       ownedBlobUrls.current.clear()
     }
@@ -1202,7 +1235,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     void deleteDraftBlob(att.id)
     if (att.preview && att.preview.startsWith('blob:') && typeof URL.revokeObjectURL === 'function') {
       ownedBlobUrls.current.delete(att.preview)
-      URL.revokeObjectURL(att.preview)
+      if (!isAttachmentBlobUrlCached(att.preview)) URL.revokeObjectURL(att.preview)
     }
     const cur = draftRef.current
     commitDraft({ ...cur, attachments: cur.attachments.filter((x) => x.id !== att.id) })
@@ -1275,6 +1308,25 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     }
   }, [phone, sessionKey]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  const handleUpdateReviewComment = (id: string, nextComment: string) => {
+    if (reviewCtx) { reviewCtx.updateReviewComment(id, nextComment); return }
+    const cur = draftRef.current
+    const next = normalizeReviewComments(cur.reviewComments).map((c) => (c.id === id ? { ...c, comment: nextComment } : c))
+    commitDraft({ ...cur, reviewComments: next.length ? next : undefined })
+  }
+  const handleDeleteReviewComment = (id: string) => {
+    if (reviewCtx) { reviewCtx.removeReviewComment(id); return }
+    const cur = draftRef.current
+    const next = normalizeReviewComments(cur.reviewComments).filter((c) => c.id !== id)
+    commitDraft({ ...cur, reviewComments: next.length ? next : undefined })
+  }
+  const handleRemoveQuoteRef = (id: string) => {
+    if (reviewCtx) { reviewCtx.removeQuoteRef(id); return }
+    const cur = draftRef.current
+    const next = normalizeQuoteRefs(cur.quoteRefs).filter((q) => q.id !== id)
+    commitDraft({ ...cur, quoteRefs: next.length ? next : undefined })
+  }
+
   const run = (e: Entry) => { e.run() }
   const isLiteralCompact = (s: string) => /^\/compact$/i.test(s.trim())
   const hasUploading = attachments.some((a) => a.status === 'uploading')
@@ -1325,7 +1377,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
         }
         // Unrecognized multi-line prompts (e.g. a pasted single-segment path `/tmp\n...`) or unrecognized
         // `/word` messages carrying attachments are sent as normal user messages instead of slash commands.
-        const treatAsPlainMessage = !matched && !isBuiltinCmd && (/[\r\n]/.test(v) || attachments.length > 0)
+        const treatAsPlainMessage = !matched && !isBuiltinCmd && (/[\r\n]/.test(v) || attachments.length > 0 || reviewComments.length > 0 || quoteRefs.length > 0)
         if (!isSkillCmd && !treatAsPlainMessage) {
           if (onExecuteCommand) {
             const canAttach = matched?.acceptsAttachments === true && attachments.length > 0
@@ -1333,7 +1385,12 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
             const passed = canAttach ? attachments : []
             if (canAttach) {
               releaseSentAttachments(passed)
-              commitDraft({ text: '', attachments: [] })
+              commitDraft({
+                text: '',
+                attachments: [],
+                ...(reviewComments.length ? { reviewComments } : {}),
+                ...(quoteRefs.length ? { quoteRefs } : {}),
+              })
             } else {
               set({ text: '' })
             }
@@ -1348,7 +1405,9 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
         }
       }
     }
-    if (!v && !attachments.length) return
+    const sentReviewComments = normalizeReviewComments(draftRef.current.reviewComments)
+    const sentQuoteRefs = normalizeQuoteRefs(draftRef.current.quoteRefs)
+    if (!v && !attachments.length && !sentReviewComments.length && !sentQuoteRefs.length) return
     if (disabled) {
       toast(disabledReason || notes[0] || t('live.conn.offline.hint'))
       return
@@ -1362,21 +1421,26 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     savedHistoryDraftRefsRef.current = EMPTY_MENTION_REFS
     if (v) history.recordSent(v)
     else history.resetBrowse()
+    const extraOpts = {
+      ...(sentRefs.length ? { references: sentRefs } : {}),
+      ...(sentReviewComments.length ? { reviewComments: sentReviewComments } : {}),
+      ...(sentQuoteRefs.length ? { quoteRefs: sentQuoteRefs } : {}),
+    }
     if (busy) {
       if (when === 'interrupt' && canSteer) {
-        onSend(v, attachments, 'interrupt', { mode: 'interrupt', ...(sentRefs.length ? { references: sentRefs } : {}) })
+        onSend(v, attachments, 'interrupt', { mode: 'interrupt', ...extraOpts })
       } else {
-        onSend(v, attachments, 'after_turn', { mode: 'queue', ...(sentRefs.length ? { references: sentRefs } : {}) })
+        onSend(v, attachments, 'after_turn', { mode: 'queue', ...extraOpts })
       }
     } else {
-      onSend(v, attachments, when, sentRefs.length ? { references: sentRefs } : undefined)
+      onSend(v, attachments, when, Object.keys(extraOpts).length ? extraOpts : undefined)
     }
     setMentionCaret(undefined)
     setExpandMentionAgents(false)
     setDismissedMentionKey(null)
     commitDraft({ text: '', attachments: [] })
   }
-  const canSend = !disabled && !hasUploading && !hasUploadError && !hasUnreadyAttachment && (isAcceptanceRework ? !!text.trim() : (!!text.trim() || attachments.length > 0))
+  const canSend = !disabled && !hasUploading && !hasUploadError && !hasUnreadyAttachment && (isAcceptanceRework ? !!text.trim() : (!!text.trim() || attachments.length > 0 || reviewComments.length > 0 || quoteRefs.length > 0))
 
   /* Live model / reasoning-effort seats. The catalogue is the only source of options (contract §5.1): when the device reports
      none, the seat degrades to a read-only label instead of inventing models; `runtime` only reports the current value. */
@@ -1919,6 +1983,18 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
             }}
           />
           {planActive && hidePhoneOptions && <span className="cx-plan-pill" data-plan-mode="true">{t('cx.pref.plan')}</span>}
+          <ComposerReviewCommentsBar
+            comments={reviewComments}
+            openTick={reviewCtx?.popoverOpenTick ?? 0}
+            onUpdate={handleUpdateReviewComment}
+            onDelete={handleDeleteReviewComment}
+            onJump={reviewCtx?.jumpToAnnotation}
+          />
+          <ComposerQuoteRefsTray
+            quotes={quoteRefs}
+            onRemove={handleRemoveQuoteRef}
+            onJump={reviewCtx?.jumpToAnnotation}
+          />
           {quoteAndFiles}
           {input}
           {voiceBar}
@@ -2100,6 +2176,18 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     >
       {lists}
       <div className={cx('chat-box', text && 'has-text', drag && 'cx-drop', voicePhase !== 'idle' && 'has-voice', botMinimal && 'is-bot-minimal')}>
+        <ComposerReviewCommentsBar
+          comments={reviewComments}
+          openTick={reviewCtx?.popoverOpenTick ?? 0}
+          onUpdate={handleUpdateReviewComment}
+          onDelete={handleDeleteReviewComment}
+          onJump={reviewCtx?.jumpToAnnotation}
+        />
+        <ComposerQuoteRefsTray
+          quotes={quoteRefs}
+          onRemove={handleRemoveQuoteRef}
+          onJump={reviewCtx?.jumpToAnnotation}
+        />
         {quoteAndFiles}
         {input}
         {voiceBar}

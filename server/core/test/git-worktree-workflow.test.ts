@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url'
 import { FEATURES, type DeviceVerbParams } from '@anywhereai/protocol'
 import { GitVerbExecutor } from '../../../node/src/git-verbs.ts'
 import { makeEnv, stopShared, TestDevice } from './helpers.ts'
-import { installOrcaGitPlugin, ORCA_GIT_PLUGIN_ID } from '../src/plugins/community-orca-git/index.ts'
+import { installGitWorktreePlugin, GIT_WORKTREE_PLUGIN_ID } from '../src/plugins/community-git-worktree/index.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const repoRootDir = resolve(here, '../../..')
@@ -66,7 +66,7 @@ function makeGitSandbox() {
 
 describe('Scheme C Git & Worktree Full Workflow & De-Orca Rebranding', () => {
   test('De-Orca branding: user-facing manifest, webview title, and registry localization contain zero "Orca" brand strings', () => {
-    const manifest = JSON.parse(readFileSync(join(repoRootDir, 'plugins/community-orca-git/manifest.json'), 'utf8'))
+    const manifest = JSON.parse(readFileSync(join(repoRootDir, 'plugins/community-git-worktree/manifest.json'), 'utf8'))
     assert.equal(manifest.displayName.zh, 'Git & Worktree 工作流')
     assert.equal(manifest.displayName.en, 'Git & Worktree')
     assert.doesNotMatch(JSON.stringify(manifest.displayName), /orca/i)
@@ -77,10 +77,10 @@ describe('Scheme C Git & Worktree Full Workflow & De-Orca Rebranding', () => {
     assert.equal(tab.title.zh, 'Git')
     assert.equal(tab.title.en, 'Git')
 
-    const html = readFileSync(join(repoRootDir, 'plugins/community-orca-git/web-dist/worktree-diff.html'), 'utf8')
+    const html = readFileSync(join(repoRootDir, 'plugins/community-git-worktree/web-dist/worktree-diff.html'), 'utf8')
     assert.doesNotMatch(html, /orca/i)
 
-    const regEntry = JSON.parse(readFileSync(join(repoRootDir, 'registry-repo-template/plugins/community.orca-git.json'), 'utf8'))
+    const regEntry = JSON.parse(readFileSync(join(repoRootDir, 'registry-repo-template/plugins/community.git-worktree.json'), 'utf8'))
     assert.doesNotMatch(JSON.stringify(regEntry.localization), /orca/i)
   })
 
@@ -92,7 +92,7 @@ describe('Scheme C Git & Worktree Full Workflow & De-Orca Rebranding', () => {
     const td = new TestDevice(env, dev.token, 'dev-gw-c')
 
     try {
-      await installOrcaGitPlugin(env.hub, { enabled: true })
+      await installGitWorktreePlugin(env.hub, { enabled: true })
       td.features = [FEATURES.eventsAfter, FEATURES.lease, FEATURES.deliver, FEATURES.pluginsV1, FEATURES.botTemplatesV1, FEATURES.deviceVerbsGitV1]
       td.paths = {
         home: { path: gitFx.aaHome, source: 'default' },
@@ -120,7 +120,7 @@ describe('Scheme C Git & Worktree Full Workflow & De-Orca Rebranding', () => {
         body: {
           deviceId: dev.deviceId,
           projectId,
-          pluginId: ORCA_GIT_PLUGIN_ID,
+          pluginId: GIT_WORKTREE_PLUGIN_ID,
           branchName: 'feat/scheme-c-flow',
           baseRef: 'main',
           meta: { raceGroupId: 'race_1', agentName: 'Claude Code' },
@@ -152,7 +152,7 @@ describe('Scheme C Git & Worktree Full Workflow & De-Orca Rebranding', () => {
       writeFileSync(join(alloc.worktreePath, 'worktree-file.ts'), 'export const shipped = 1\n', 'utf8')
       const commitRes = await env.http('POST', `/api/v1/devices/${encodeURIComponent(dev.deviceId)}/verbs`, {
         body: {
-          pluginId: ORCA_GIT_PLUGIN_ID,
+          pluginId: GIT_WORKTREE_PLUGIN_ID,
           projectId,
           params: {
             verb: 'git.commit',
@@ -202,7 +202,7 @@ describe('Scheme C Git & Worktree Full Workflow & De-Orca Rebranding', () => {
         body: {
           deviceId: dev.deviceId,
           projectId,
-          pluginId: ORCA_GIT_PLUGIN_ID,
+          pluginId: GIT_WORKTREE_PLUGIN_ID,
           branchName: 'feat/sens-blocked',
           sessionId: sensitiveSessionId,
         },
@@ -215,7 +215,7 @@ describe('Scheme C Git & Worktree Full Workflow & De-Orca Rebranding', () => {
         body: {
           deviceId: dev.deviceId,
           projectId,
-          pluginId: ORCA_GIT_PLUGIN_ID,
+          pluginId: GIT_WORKTREE_PLUGIN_ID,
           branchName: 'main',
           existingBranch: true,
         },
@@ -247,7 +247,7 @@ describe('Scheme C Git & Worktree Full Workflow & De-Orca Rebranding', () => {
       assert.equal(mergeDenied.body.error.code, 'E_APPROVAL_REQUIRED')
 
       // 4. Disable plugin -> merge & meta & git verbs fail closed with E_PLUGIN_DISABLED!
-      await env.hub.plugins.disable(ORCA_GIT_PLUGIN_ID)
+      await env.hub.plugins.disable(GIT_WORKTREE_PLUGIN_ID)
       const mergeWhileDisabled = await env.http('POST', `/api/v1/workspaces/allocations/${encodeURIComponent(alloc.id)}/merge`, {
         body: { targetBranch: 'main', confirmMerge: true },
       })
@@ -255,7 +255,7 @@ describe('Scheme C Git & Worktree Full Workflow & De-Orca Rebranding', () => {
       assert.equal(mergeWhileDisabled.body.error.code, 'E_PLUGIN_DISABLED')
 
       // Re-enable plugin -> confirmed merge succeeds & stamps meta.merged = true!
-      await env.hub.plugins.enable(ORCA_GIT_PLUGIN_ID)
+      await env.hub.plugins.enable(GIT_WORKTREE_PLUGIN_ID)
       const mergeOk = await env.http('POST', `/api/v1/workspaces/allocations/${encodeURIComponent(alloc.id)}/merge`, {
         body: { targetBranch: 'main', confirmMerge: true },
       })
@@ -292,7 +292,7 @@ describe('Scheme C Git & Worktree Full Workflow & De-Orca Rebranding', () => {
         body: {
           deviceId: dev.deviceId,
           projectId,
-          pluginId: ORCA_GIT_PLUGIN_ID,
+          pluginId: GIT_WORKTREE_PLUGIN_ID,
           branchName: 'feat/scheme-c-flow',
           existingBranch: true,
         },

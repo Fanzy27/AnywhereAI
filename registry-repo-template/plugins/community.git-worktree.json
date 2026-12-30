@@ -1,8 +1,8 @@
 {
   "$schema": "../schemas/plugin-entry.schema.json",
-  "id": "community.orca-git",
-  "slug": "orcagit",
-  "repo": "Fanzy27/anywhereai-plugin-orca-git",
+  "id": "community.git-worktree",
+  "slug": "gitwt",
+  "repo": "Fanzy27/anywhereai-plugin-git-worktree",
   "githubRepoId": 894123456,
   "githubOwnerId": 41234567,
   "trustTier": "verified",
@@ -15,7 +15,7 @@
       "githubUserId": 41234567
     }
   ],
-  "homepage": "https://github.com/Fanzy27/anywhereai-plugin-orca-git",
+  "homepage": "https://github.com/Fanzy27/anywhereai-plugin-git-worktree",
   "license": "Apache-2.0",
   "releaseChannel": {
     "tagPattern": "^v\\d+\\.\\d+\\.\\d+$",
@@ -43,7 +43,7 @@
         "anywhereai": ">=0.2.0-0",
         "protocolFeatures": ["plugins.v1", "bot.templates.v1", "device.verbs.git.v1"]
       },
-      "assetUrl": "https://github.com/Fanzy27/anywhereai-plugin-orca-git/releases/download/v1.0.0/orcagit-1.0.0.aaplug",
+      "assetUrl": "https://github.com/Fanzy27/anywhereai-plugin-git-worktree/releases/download/v1.0.0/gitwt-1.0.0.aaplug",
       "assetSha256": "4f8d2b6c1a9e7f3051c8d4a2b6e90f1234567890abcdef1234567890abcdef12",
       "manifestSha256": "9c3e1a7b5d2f80461a9e7f3051c8d4a2b6e90f1234567890abcdef1234567890",
       "releaseTag": "v1.0.0",

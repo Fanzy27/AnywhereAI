@@ -328,6 +328,63 @@ export class PluginManager {
   }
 
   /**
+   * Refresh the persisted & in-memory manifest of an already-installed bundled featured plugin
+   * across app upgrades (e.g. tool slimming or neutral plugin rename), strictly preserving user
+   * `enabled`, `config_json`, `data_state`, `trust_tier`, and `installed_at`, and retiring stale
+   * active `session_tool_epochs` when the declared tool surface changed.
+   */
+  async refreshInstalledManifest(pluginId: string, manifest: PluginManifest): Promise<InstalledPluginRecord | null> {
+    const existing = this.records.get(pluginId)
+    if (!existing || existing.builtin || existing.dataState === 'purged') return null
+    const sanitizedManifest: PluginManifest = {
+      ...manifest,
+      ...(manifest.distribution && typeof manifest.distribution === 'object'
+        ? { distribution: { ...manifest.distribution, builtin: false } }
+        : {}),
+    }
+    if (sanitizedManifest.id !== pluginId) return null
+    validatePluginManifest(sanitizedManifest, existing.trustTier, { ...(this.hostVersion ? { hostVersion: this.hostVersion } : {}) })
+    for (const other of this.records.values()) {
+      if (other.slug === sanitizedManifest.slug && other.pluginId !== pluginId) return null
+    }
+    const prevToolsJson = JSON.stringify(existing.manifest.contributes?.tools ?? [])
+    const nextToolsJson = JSON.stringify(sanitizedManifest.contributes?.tools ?? [])
+    const runtimeKind: BackendRuntimeKind = sanitizedManifest.runtime.core?.kind ?? existing.runtimeKind
+    const now = this.now()
+    const upd = await this.db.query<InstalledPluginRow>(
+      `UPDATE installed_plugins
+          SET slug = $2,
+              version = $3,
+              runtime_kind = $4,
+              manifest_json = $5::jsonb,
+              updated_at = $6
+        WHERE plugin_id = $1
+        RETURNING *`,
+      [pluginId, sanitizedManifest.slug, sanitizedManifest.version, runtimeKind, JSON.stringify(sanitizedManifest), now],
+    )
+    const row = upd.rows[0]
+    if (!row) return null
+    const nextRec = rowToRecord(row, false)
+    this.records.set(pluginId, nextRec)
+    if (nextRec.installed) {
+      this.registerSidecarDeclarativeProviders(nextRec)
+    }
+    if (prevToolsJson !== nextToolsJson) {
+      await this.db.query(
+        `UPDATE session_tool_epochs
+            SET active = FALSE
+          WHERE active = TRUE
+            AND (
+              direct_plugin_tools_json::text LIKE $1
+              OR folded_readonly_tools_json::text LIKE $1
+            )`,
+        [`%"${pluginId}"%`],
+      ).catch(() => undefined)
+    }
+    return nextRec
+  }
+
+  /**
    * Hydrate persisted `installed_plugins` rows, seed registered Tier 0 builtins (preserving user
    * disabled/uninstalled state across restarts), warm `plugin_context_snapshots`, and invoke
    * `onEnable()` for active builtins.

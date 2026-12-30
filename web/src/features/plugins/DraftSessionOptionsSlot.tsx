@@ -1,7 +1,7 @@
 /**
  * `ui.draftSessionOptions` Plugin Extension Slot (`0.2.0` Phase 2B).
  *
- * Renders option groups contributed by enabled plugins (e.g., `community.orca-git` isolated Git Worktree
+ * Renders option groups contributed by enabled plugins (e.g., `community.git-worktree` isolated Git Worktree
  * toggle, base branch, and dirty fork switch) inside `DraftSession`. Gracefully disappears with zero errors
  * when the contributing plugin is disabled or uninstalled.
  */

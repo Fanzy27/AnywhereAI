@@ -22,7 +22,7 @@ const assertNoSymlinks = (dir) => {
     if (ent.isDirectory()) assertNoSymlinks(full)
   }
 }
-for (const pluginName of ['community-orca-git', 'community-literature']) {
+for (const pluginName of ['community-git-worktree', 'community-literature']) {
   const srcPlugin = join(platform, 'plugins', pluginName)
   if (!existsSync(srcPlugin) || lstatSync(srcPlugin).isSymbolicLink()) {
     throw new Error(`Missing or symlinked flagship plugin directory: plugins/${pluginName}`)

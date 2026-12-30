@@ -431,7 +431,7 @@ button.today-pill-plain:hover { color: var(--text); text-decoration: underline; 
   transition: background 140ms var(--ease);
 }
 .wb-sch-card:hover {
-  background: color-mix(in srgb, var(--bg) 52%, var(--surface-card));
+  background: var(--tray-bg, var(--surface-2));
 }
 :root[data-theme="dark"] .wb-sch-card:hover {
   background: var(--surface-2);
@@ -527,7 +527,7 @@ button.today-pill-plain:hover { color: var(--text); text-decoration: underline; 
 }
 .wb-pulse-row:not(.is-static):hover,
 .wb-pulse-row.is-active {
-  background: color-mix(in srgb, var(--bg) 52%, var(--surface-card));
+  background: var(--tray-bg, var(--surface-2));
 }
 :root[data-theme="dark"] .wb-pulse-row:not(.is-static):hover,
 :root[data-theme="dark"] .wb-pulse-row.is-active {
@@ -1293,7 +1293,7 @@ button.wb-pill-plain:hover { color: var(--text); text-decoration: underline; tex
 .tb-filters { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex: 1; min-width: 0; }
 .tb-search-wrap {
   display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px;
-  border-radius: var(--r-control, 8px); background: color-mix(in srgb, var(--bg) 56%, var(--surface-card)); color: var(--text-3);
+  border-radius: var(--r-control, 8px); background: var(--tray-bg, var(--surface-2)); color: var(--text-3);
   border: 1px solid var(--line); flex: 0 1 220px; min-width: 140px;
 }
 :root[data-theme="dark"] .tb-search-wrap { background: var(--surface-2); }
@@ -1309,7 +1309,7 @@ button.wb-pill-plain:hover { color: var(--text); text-decoration: underline; tex
 .tb-source-doc-btn:hover { background: var(--surface-2); color: var(--text); border-color: var(--line-strong); }
 .tb-mode-seg {
   display: inline-flex; align-items: center; gap: 2px; padding: 3px; border-radius: var(--r-control, 8px);
-  background: color-mix(in srgb, var(--bg) 56%, var(--surface-card)); border: 1px solid var(--line);
+  background: var(--tray-bg, var(--surface-2)); border: 1px solid var(--line);
 }
 :root[data-theme="dark"] .tb-mode-seg { background: var(--surface-2); }
 .tb-mode-btn {
@@ -1344,10 +1344,9 @@ button.wb-pill-plain:hover { color: var(--text); text-decoration: underline; tex
 /* Concentric outer tray (R16, pad 8) wrapping inner card (R8) */
 .tb-col {
   display: flex; flex-direction: column; gap: var(--tray-pad, 8px); padding: var(--tray-pad, 8px);
-  border-radius: var(--r-tray, 16px); background: color-mix(in srgb, var(--bg) 52%, var(--surface-card)); border: 1px solid var(--line);
+  border-radius: var(--r-tray, 16px); background: var(--tray-bg, var(--surface-2)); border: 1px solid var(--line-inner, var(--line));
   min-height: 220px; transition: border-color var(--t-micro), background var(--t-micro);
 }
-:root[data-theme="dark"] .tb-col { background: var(--surface-2); }
 .tb-col.is-drop-target {
   border-color: var(--accent); border-style: dashed;
   background: color-mix(in srgb, var(--surface-2) 88%, var(--accent) 12%);
@@ -1397,7 +1396,7 @@ button.wb-pill-plain:hover { color: var(--text); text-decoration: underline; tex
 .tb-card-proj > svg { flex: none; opacity: .72; }
 .tb-col-tag {
   display: inline-flex; align-items: center; height: 20px; padding: 0 6px;
-  border-radius: var(--r-tag, 6px); background: color-mix(in srgb, var(--bg) 56%, var(--surface-card));
+  border-radius: var(--r-tag, 6px); background: var(--surface-2);
   color: var(--text-3); font-size: 10.5px; font-weight: 500; white-space: nowrap; flex: none;
 }
 :root[data-theme="dark"] .tb-col-tag { background: var(--surface-2); }

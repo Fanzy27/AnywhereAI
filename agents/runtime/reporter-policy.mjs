@@ -13,8 +13,10 @@ import {
   syncContractSection,
 } from './policy-core.mjs'
 import {
+  ATTACHMENT_FILE_READ_TOOLS,
   checkSensitiveHostPath,
   extractNativeToolPaths,
+  isAllowedReadAttachmentPath,
   resolveCandidatePath,
   validateBotVaultWriteScope,
   vaultRelativePosix,
@@ -102,7 +104,7 @@ const guardedAgents = new WeakMap()
  * Lock one reporter bot agent scope to Vault-only native read + scoped Vault write + its granted `mcp__anywhere__*` tools.
  * Idempotent per agent instance so repeated `open`/`bind`/`refresh` passes never stack listeners or prompt sections.
  */
-export function enforceReporterPolicy({ agent, rootTools, setSandboxMode, setApprovalPolicy, vault, botId = null, contractText } = {}) {
+export function enforceReporterPolicy({ agent, rootTools, setSandboxMode, setApprovalPolicy, vault, botId = null, contractText, resolveSessionAttachmentAccess, allowedReadFiles, allowedReadDirs } = {}) {
   if (!agent || !agent.ctx) {
     return { alreadyApplied: false, allowedGlobal: [], deniedGlobal: [], sandboxConfigured: false, guarded: false, promptOverridden: false }
   }
@@ -113,6 +115,9 @@ export function enforceReporterPolicy({ agent, rootTools, setSandboxMode, setApp
   if (existing) {
     if (normalizedVault) existing.vault = normalizedVault
     if (normalizedBotId) existing.botId = normalizedBotId
+    if (typeof resolveSessionAttachmentAccess === 'function') existing.resolveSessionAttachmentAccess = resolveSessionAttachmentAccess
+    if (allowedReadFiles !== undefined) existing.allowedReadFiles = allowedReadFiles
+    if (allowedReadDirs !== undefined) existing.allowedReadDirs = allowedReadDirs
     if (typeof setApprovalPolicy === 'function' && existing.approvalPolicy !== 'never') {
       setApprovalPolicy(agent, 'never')
       existing.approvalPolicy = 'never'
@@ -120,7 +125,14 @@ export function enforceReporterPolicy({ agent, rootTools, setSandboxMode, setApp
     const promptOverridden = syncContractSection(agent, contractText, 'anywhere: reporter platform contract')
     return { alreadyApplied: true, allowedGlobal: [], deniedGlobal: [], sandboxConfigured: true, guarded: true, promptOverridden }
   }
-  const state = { vault: normalizedVault, botId: normalizedBotId, approvalPolicy: null }
+  const state = {
+    vault: normalizedVault,
+    botId: normalizedBotId,
+    approvalPolicy: null,
+    resolveSessionAttachmentAccess: typeof resolveSessionAttachmentAccess === 'function' ? resolveSessionAttachmentAccess : undefined,
+    allowedReadFiles,
+    allowedReadDirs,
+  }
   guardedAgents.set(agent, state)
 
   const { allowedGlobal, deniedGlobal } = attachGlobalToolRestriction(agent, {
@@ -150,11 +162,39 @@ export function enforceReporterPolicy({ agent, rootTools, setSandboxMode, setApp
       const baseDir = exec?.cwd ?? agent?.session?.cwd ?? state.vault ?? process.cwd()
       if (REPORTER_NATIVE_READ_TOOLS.has(name)) {
         const targets = extractNativeToolPaths(name, rawArgs, 'read')
+        const allowAttachmentRead = ATTACHMENT_FILE_READ_TOOLS.has(name)
+        const dyn = allowAttachmentRead && typeof state.resolveSessionAttachmentAccess === 'function'
+          ? (state.resolveSessionAttachmentAccess(agent) ?? {})
+          : {}
+        const attachmentAccess = allowAttachmentRead
+          ? {
+              allowedReadFiles: [
+                ...(state.allowedReadFiles ? state.allowedReadFiles : []),
+                ...(dyn.allowedReadFiles ? dyn.allowedReadFiles : []),
+              ],
+              allowedReadDirs: [
+                ...(state.allowedReadDirs ? state.allowedReadDirs : []),
+                ...(dyn.allowedReadDirs ? dyn.allowedReadDirs : []),
+              ],
+            }
+          : undefined
         for (const t of targets) {
           const resolved = resolveCandidatePath(t, baseDir)
-          const hostCheck = checkSensitiveHostPath(resolved, { mode: 'read', vaultRoot: state.vault })
+          const isSessionAttachmentRead =
+            allowAttachmentRead
+            && isAllowedReadAttachmentPath(resolved, {
+              mode: 'read',
+              rawPath: t,
+              ...attachmentAccess,
+            })
+          const hostCheck = checkSensitiveHostPath(resolved, {
+            mode: 'read',
+            vaultRoot: state.vault,
+            rawPath: t,
+            ...(isSessionAttachmentRead ? attachmentAccess : {}),
+          })
           if (!hostCheck.ok) return { kind: 'deny', reason: hostCheck.reason }
-          if (state.vault && vaultRelativePosix(resolved, state.vault) === null) {
+          if (state.vault && vaultRelativePosix(resolved, state.vault) === null && !isSessionAttachmentRead) {
             return { kind: 'deny', reason: `简报Bot 仅允许读取 Vault 文档库内的公开文档，禁止读取越界路径（${t}）。` }
           }
         }

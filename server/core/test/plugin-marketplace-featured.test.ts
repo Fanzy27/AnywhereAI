@@ -1,5 +1,5 @@
 /**
- * Regression suite for flagship community plugins (`community.orca-git`, `community.literature`)
+ * Regression suite for flagship community plugins (`community.git-worktree`, `community.literature`)
  * visibility, packaging path resolution, Electron & Linux VPS sidecar spawn, restart/upgrade
  * self-healing (incl. `keep_data` & `devMode`), featured->registry upgrade continuity,
  * prerelease SemVer/expired-index registry merge protection, `/preview` sourceId routing,
@@ -23,7 +23,7 @@ import {
 import { registerPluginKernelRoutes } from '../src/kernel/plugins/routes.ts'
 import { satisfiesHostEngine } from '../src/kernel/plugins/semver.ts'
 import { resolveSidecarSpawnCommand } from '../src/kernel/plugins/sidecar.ts'
-import { resolveOrcaGitPluginDir } from '../src/plugins/community-orca-git/index.ts'
+import { resolveGitWorktreePluginDir } from '../src/plugins/community-git-worktree/index.ts'
 import { resolveLiteraturePluginDir } from '../src/plugins/community-literature/index.ts'
 import type { Db } from '../src/db/pool.ts'
 import type { PluginManager } from '../src/kernel/plugins/manager.ts'
@@ -59,7 +59,7 @@ function writeStubManifest(dir: string, id: string, slug: string, version: strin
   )
 }
 
-describe('Plugin Marketplace featured flagship plugins (community.orca-git & community.literature)', () => {
+describe('Plugin Marketplace featured flagship plugins (community.git-worktree & community.literature)', () => {
   test('resolveFeaturedPluginDir resolves across monorepo, Linux server bundle, Electron packaged Desktop, and env override while blocking traversal, symlinks & CWD planting', () => {
     const tmp = mkdtempSync(join(tmpdir(), 'aa-featured-paths-'))
     try {
@@ -75,7 +75,7 @@ describe('Plugin Marketplace featured flagship plugins (community.orca-git & com
       const desktopRt = join(tmp, 'desktop-app', 'Contents', 'Resources', 'runtime')
       const desktopCoreDist = join(desktopRt, 'node_modules', '@anywhereai', 'core', 'dist')
       mkdirSync(desktopCoreDist, { recursive: true })
-      writeStubManifest(join(desktopRt, 'plugins', 'community-orca-git'), 'community.orca-git', 'orcagit', '1.0.0')
+      writeStubManifest(join(desktopRt, 'plugins', 'community-git-worktree'), 'community.git-worktree', 'gitwt', '1.0.0')
       writeStubManifest(join(desktopRt, 'plugins', 'community-literature'), 'community.literature', 'lit', '2.0.0')
 
       for (const subdir of BUNDLED_FEATURED_PLUGIN_DIRS) {
@@ -87,9 +87,9 @@ describe('Plugin Marketplace featured flagship plugins (community.orca-git & com
       const srvRoot = join(tmp, 'opt-anywhereai', 'current')
       const srvCoreDist = join(srvRoot, 'packages', 'core', 'dist')
       mkdirSync(srvCoreDist, { recursive: true })
-      writeStubManifest(join(srvRoot, 'plugins', 'community-orca-git'), 'community.orca-git', 'orcagit', '1.0.0')
-      const srvRes = resolveFeaturedPluginDir('community-orca-git', { moduleDir: srvCoreDist, envDir: '' })
-      assert.equal(srvRes.resolvedDir, join(srvRoot, 'plugins', 'community-orca-git'))
+      writeStubManifest(join(srvRoot, 'plugins', 'community-git-worktree'), 'community.git-worktree', 'gitwt', '1.0.0')
+      const srvRes = resolveFeaturedPluginDir('community-git-worktree', { moduleDir: srvCoreDist, envDir: '' })
+      assert.equal(srvRes.resolvedDir, join(srvRoot, 'plugins', 'community-git-worktree'))
 
       // 4. Explicit absolute AA_FEATURED_PLUGINS_DIR override works; relative/traversal envDir is ignored
       const customDir = join(tmp, 'custom-featured')
@@ -139,9 +139,9 @@ describe('Plugin Marketplace featured flagship plugins (community.orca-git & com
       assert.equal(loadFeaturedManifestFromDir(badBuiltin), null)
 
       const goodDir = join(tmp, 'good-expected')
-      writeStubManifest(goodDir, 'community.orca-git', 'orcagit', '1.0.0')
+      writeStubManifest(goodDir, 'community.git-worktree', 'gitwt', '1.0.0')
       assert.equal(loadFeaturedManifestFromDir(goodDir, { expectedId: 'community.literature' }), null)
-      assert.ok(loadFeaturedManifestFromDir(goodDir, { expectedId: 'community.orca-git' }))
+      assert.ok(loadFeaturedManifestFromDir(goodDir, { expectedId: 'community.git-worktree' }))
 
       const badSchema = join(tmp, 'bad-schema')
       mkdirSync(badSchema, { recursive: true })
@@ -155,7 +155,7 @@ describe('Plugin Marketplace featured flagship plugins (community.orca-git & com
 
       // 7. Core bridge directory resolvers & BUNDLED_FEATURED_PLUGINS mapping
       assert.equal(BUNDLED_FEATURED_PLUGINS.length, 2)
-      assert.ok(readFileSync(join(resolveOrcaGitPluginDir(), 'manifest.json'), 'utf8').includes('community.orca-git'))
+      assert.ok(readFileSync(join(resolveGitWorktreePluginDir(), 'manifest.json'), 'utf8').includes('community.git-worktree'))
       assert.ok(readFileSync(join(resolveLiteraturePluginDir(), 'manifest.json'), 'utf8').includes('community.literature'))
     } finally {
       rmSync(tmp, { recursive: true, force: true })
@@ -165,7 +165,7 @@ describe('Plugin Marketplace featured flagship plugins (community.orca-git & com
   test('buildDiscoverCatalog exposes both flagship plugins, blocks expired/incompatible registry hijack, and strips stale manifest on version bump', async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'aa-featured-discover-'))
     try {
-      const orcaFeat = loadFeaturedManifestFromDir(join(REPO_ROOT, 'plugins', 'community-orca-git'), { expectedId: 'community.orca-git' })
+      const orcaFeat = loadFeaturedManifestFromDir(join(REPO_ROOT, 'plugins', 'community-git-worktree'), { expectedId: 'community.git-worktree' })
       const litFeat = loadFeaturedManifestFromDir(join(REPO_ROOT, 'plugins', 'community-literature'), { expectedId: 'community.literature' })
       assert.ok(orcaFeat && litFeat, 'both flagship featured manifests must load')
       assert.equal(satisfiesHostEngine('0.2.0-dev.2', orcaFeat.manifest.engines?.anywhereai), true)
@@ -228,9 +228,9 @@ describe('Plugin Marketplace featured flagship plugins (community.orca-git & com
       // 1. Offline / unsynced registry: both flagship plugins MUST appear in Discover!
       const offline = await reg.buildDiscoverCatalog({})
       const ids = offline.items.map((i) => i.id)
-      assert.ok(ids.includes('community.orca-git'), 'community.orca-git must be visible in Discover')
+      assert.ok(ids.includes('community.git-worktree'), 'community.git-worktree must be visible in Discover')
       assert.ok(ids.includes('community.literature'), 'community.literature must be visible in Discover')
-      for (const id of ['community.orca-git', 'community.literature']) {
+      for (const id of ['community.git-worktree', 'community.literature']) {
         const it = offline.items.find((x) => x.id === id)!
         assert.equal(it.origin, 'featured')
         assert.equal(it.sourceId, 'featured-local')
@@ -267,7 +267,7 @@ describe('Plugin Marketplace featured flagship plugins (community.orca-git & com
       assert.equal(expiredMerge.items.find((x) => x.id === 'community.literature')!.origin, 'featured')
 
       // 3. Fresh Official Registry index:
-      //    - incompatible `>=0.2.0` entry must NOT degrade compatible featured `community.orca-git`
+      //    - incompatible `>=0.2.0` entry must NOT degrade compatible featured `community.git-worktree`
       //    - compatible same-version `2.0.0` promotes `community.literature` AND preserves manifest presentation & homepage
       //    - compatible version-bumped `3.0.0` promotes WITHOUT inheriting stale `2.0.0` manifest (P1-2)
       officialIndex = {
@@ -278,14 +278,14 @@ describe('Plugin Marketplace featured flagship plugins (community.orca-git & com
         keyId: 'aa-reg-2026-v1',
         plugins: [
           {
-            id: 'community.orca-git',
-            slug: 'orcagit',
+            id: 'community.git-worktree',
+            slug: 'gitwt',
             trustTier: 'verified',
             capabilityTier: 'high_risk_human_gate',
             latestVersion: '1.0.0',
             channels: { stable: '1.0.0', prerelease: '1.0.0' },
             reviewed: true,
-            metaPath: 'plugins/community.orca-git.json',
+            metaPath: 'plugins/community.git-worktree.json',
             detailSha256: '0'.repeat(64),
             detailSize: 100,
             categories: ['devtools'],
@@ -311,7 +311,7 @@ describe('Plugin Marketplace featured flagship plugins (community.orca-git & com
       }
 
       const merged = await reg.buildDiscoverCatalog({})
-      const gitAfter = merged.items.find((x) => x.id === 'community.orca-git')!
+      const gitAfter = merged.items.find((x) => x.id === 'community.git-worktree')!
       assert.equal(gitAfter.origin, 'featured')
       assert.equal(gitAfter.compatibleWithHost, true)
 
@@ -350,11 +350,11 @@ describe('Plugin Marketplace featured flagship plugins (community.orca-git & com
       assert.equal(featPrevRes.statusCode, 200)
       assert.equal(featPrevRes.json().preview.origin, 'featured')
 
-      // Explicit `sourceId: 'official'` for `community.orca-git` (whose discover origin is 'featured') MUST NOT silently preview featured-local
+      // Explicit `sourceId: 'official'` for `community.git-worktree` (whose discover origin is 'featured') MUST NOT silently preview featured-local
       const officialExplicitRes = await app.inject({
         method: 'POST',
         url: '/api/v1/plugins/marketplace/preview',
-        payload: { pluginId: 'community.orca-git', sourceId: 'official' },
+        payload: { pluginId: 'community.git-worktree', sourceId: 'official' },
       })
       assert.notEqual(officialExplicitRes.statusCode, 200, 'explicit sourceId=official must route to registry verifier, not silently preview featured-local')
       await app.close()
@@ -367,7 +367,7 @@ describe('Plugin Marketplace featured flagship plugins (community.orca-git & com
     const tmp = mkdtempSync(join(tmpdir(), 'aa-featured-upgrade-'))
     try {
       let currentProv: Record<string, unknown> | null = {
-        plugin_id: 'community.orca-git',
+        plugin_id: 'community.git-worktree',
         source_type: 'registry',
         source_id: 'featured-local',
         repo: 'Fanzy27/anywhereai-plugins',
@@ -401,9 +401,9 @@ describe('Plugin Marketplace featured flagship plugins (community.orca-git & com
         hostVersion: '0.2.0',
       })
       const detail = {
-        id: 'community.orca-git',
-        slug: 'orcagit',
-        repo: 'Fanzy27/anywhereai-plugin-orca-git',
+        id: 'community.git-worktree',
+        slug: 'gitwt',
+        repo: 'Fanzy27/anywhereai-plugin-git-worktree',
         githubRepoId: 894123456,
         githubOwnerId: 41234567,
         trustTier: 'verified' as const,
@@ -413,7 +413,7 @@ describe('Plugin Marketplace featured flagship plugins (community.orca-git & com
           {
             version: '1.0.1',
             pluginApiVersion: '1.0',
-            assetUrl: 'https://github.com/Fanzy27/anywhereai-plugin-orca-git/releases/download/v1.0.1/orcagit-1.0.1.aaplug',
+            assetUrl: 'https://github.com/Fanzy27/anywhereai-plugin-git-worktree/releases/download/v1.0.1/gitwt-1.0.1.aaplug',
             assetSha256: 'a'.repeat(64),
             releaseAuthorUserId: 41234567,
             reviewed: true,
@@ -425,7 +425,7 @@ describe('Plugin Marketplace featured flagship plugins (community.orca-git & com
       await assert.doesNotReject(() =>
         (reg as unknown as {
           assertImmutableOwnershipContinuity: (id: string, d: typeof detail, v: (typeof detail.versions)[0]) => Promise<void>
-        }).assertImmutableOwnershipContinuity('community.orca-git', detail, detail.versions[0]!),
+        }).assertImmutableOwnershipContinuity('community.git-worktree', detail, detail.versions[0]!),
       )
 
       // 2. Once pinned to Official Registry provenance, repo rename/drift MUST STILL fail closed with E_OWNERSHIP_CHANGED!
@@ -441,7 +441,7 @@ describe('Plugin Marketplace featured flagship plugins (community.orca-git & com
         () =>
           (reg as unknown as {
             assertImmutableOwnershipContinuity: (id: string, d: typeof detail, v: (typeof detail.versions)[0]) => Promise<void>
-          }).assertImmutableOwnershipContinuity('community.orca-git', detail, detail.versions[0]!),
+          }).assertImmutableOwnershipContinuity('community.git-worktree', detail, detail.versions[0]!),
         (err: { code?: string }) => err.code === 'E_OWNERSHIP_CHANGED',
       )
     } finally {
@@ -453,9 +453,9 @@ describe('Plugin Marketplace featured flagship plugins (community.orca-git & com
     const tmp = mkdtempSync(join(tmpdir(), 'aa-featured-heal-'))
     try {
       const newLitDir = join(tmp, 'release-new', 'plugins', 'community-literature')
-      const newGitDir = join(tmp, 'release-new', 'plugins', 'community-orca-git')
+      const newGitDir = join(tmp, 'release-new', 'plugins', 'community-git-worktree')
       writeStubManifest(newLitDir, 'community.literature', 'lit', '2.0.0')
-      writeStubManifest(newGitDir, 'community.orca-git', 'orcagit', '1.0.0')
+      writeStubManifest(newGitDir, 'community.git-worktree', 'gitwt', '1.0.0')
       const litFeat = loadFeaturedManifestFromDir(newLitDir)!
       const gitFeat = loadFeaturedManifestFromDir(newGitDir)!
       const missingOldDir = join(tmp, 'release-old-deleted', 'plugins', 'community-literature')
@@ -516,7 +516,7 @@ describe('Plugin Marketplace featured flagship plugins (community.orca-git & com
                 },
                 // 2) Active plugin running in `devMode: true` -> sidecar placement MUST NOT be overwritten
                 {
-                  plugin_id: 'community.orca-git',
+                  plugin_id: 'community.git-worktree',
                   source_type: 'registry',
                   source_id: 'featured-local',
                   repo: null,
@@ -558,9 +558,9 @@ describe('Plugin Marketplace featured flagship plugins (community.orca-git & com
               manifest: litFeat.manifest,
             }
           }
-          if (id === 'community.orca-git') {
+          if (id === 'community.git-worktree') {
             return {
-              pluginId: 'community.orca-git',
+              pluginId: 'community.git-worktree',
               version: '1.0.0',
               installed: true,
               dataState: 'active',
@@ -581,7 +581,7 @@ describe('Plugin Marketplace featured flagship plugins (community.orca-git & com
         stop: async () => undefined,
         getPlacement: async (id: string) => {
           if (id === 'community.literature') return null // missing placement row
-          if (id === 'community.orca-git') return { meta: { devDir: '/dev/orca-git', devMode: true } }
+          if (id === 'community.git-worktree') return { meta: { devDir: '/dev/git-worktree', devMode: true } }
           return null
         },
         configurePlacement: async (id: string, input: { meta?: Record<string, unknown> }) => {
@@ -608,7 +608,7 @@ describe('Plugin Marketplace featured flagship plugins (community.orca-git & com
         'missing placement for featured-local plugin must be recreated',
       )
       assert.equal(
-        configuredPlacements.some((c) => c.id === 'community.orca-git'),
+        configuredPlacements.some((c) => c.id === 'community.git-worktree'),
         false,
         'devMode: true placement must NOT be clobbered by bootstrap self-healing',
       )
@@ -617,8 +617,187 @@ describe('Plugin Marketplace featured flagship plugins (community.orca-git & com
     }
   })
 
+  test('P1-4: PluginRegistryService.bootstrap refreshes stale featured-local manifests on upgrade without clobbering devMode or user config', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'aa-featured-manifest-refresh-'))
+    try {
+      const gitDir = join(tmp, 'plugins', 'community-git-worktree')
+      writeStubManifest(gitDir, 'community.git-worktree', 'gitwt', '1.0.0')
+      const litDir = join(tmp, 'plugins', 'community-literature')
+      writeStubManifest(litDir, 'community.literature', 'lit', '2.0.0')
+      const gitFeat = loadFeaturedManifestFromDir(gitDir)!
+      const litFeat = loadFeaturedManifestFromDir(litDir)!
+
+      const staleGitManifest = {
+        ...gitFeat.manifest,
+        description: { zh: '旧版 9 工具清单', en: 'Legacy 9-tool manifest' },
+      }
+      const staleLitManifest = {
+        ...litFeat.manifest,
+        description: { zh: 'devMode 本地覆盖清单', en: 'devMode local override' },
+      }
+      const refreshedCalls: Array<{ id: string; descEn: string }> = []
+
+      const mockDb = {
+        async query(sql: string) {
+          if (sql.includes('SELECT * FROM plugin_registry_sources WHERE source_id = $1')) {
+            return {
+              rows: [
+                {
+                  source_id: DEFAULT_REGISTRY_SOURCE_ID,
+                  name: 'Official',
+                  base_url: 'https://registry.anywhereai.dev/v1/',
+                  public_keys_json: {},
+                  mirror_urls_json: [],
+                  enabled: true,
+                  is_default: true,
+                  last_index_serial: 0,
+                  last_revoked_serial: 0,
+                  last_revoked_etag: null,
+                  last_revoked_json: null,
+                  last_revoked_expires_at: null,
+                  last_index_json: null,
+                  last_synced_at: null,
+                  last_error: null,
+                  created_at: 1,
+                  updated_at: 1,
+                },
+              ],
+            }
+          }
+          if (sql.includes('SELECT * FROM plugin_provenance')) {
+            return {
+              rows: [
+                {
+                  plugin_id: 'community.git-worktree',
+                  source_type: 'registry',
+                  source_id: 'featured-local',
+                  repo: null,
+                  github_repo_id: null,
+                  github_owner_id: null,
+                  maintainer_user_ids_json: [],
+                  installed_version: '1.0.0',
+                  asset_sha256: null,
+                  detail_sha256: null,
+                  manifest_sha256: null,
+                  capability_tier: 'high_risk_human_gate',
+                  reviewed_version: '1.0.0',
+                  sideloaded: false,
+                  installed_dir: gitDir,
+                  installed_at: 1,
+                  updated_at: 1,
+                },
+                {
+                  plugin_id: 'community.literature',
+                  source_type: 'registry',
+                  source_id: 'featured-local',
+                  repo: null,
+                  github_repo_id: null,
+                  github_owner_id: null,
+                  maintainer_user_ids_json: [],
+                  installed_version: '2.0.0',
+                  asset_sha256: null,
+                  detail_sha256: null,
+                  manifest_sha256: null,
+                  capability_tier: 'high_risk_human_gate',
+                  reviewed_version: '2.0.0',
+                  sideloaded: false,
+                  installed_dir: litDir,
+                  installed_at: 1,
+                  updated_at: 1,
+                },
+              ],
+            }
+          }
+          return { rows: [] }
+        },
+      } as unknown as Db
+
+      const mockPlugins = {
+        getPlugin: (id: string) => {
+          if (id === 'community.git-worktree') {
+            return {
+              pluginId: 'community.git-worktree',
+              version: '1.0.0',
+              installed: true,
+              enabled: false,
+              dataState: 'active',
+              trustTier: 'community_local',
+              builtin: false,
+              runtimeKind: 'out-of-proc-sidecar',
+              config: { baseBranch: 'develop' },
+              manifest: staleGitManifest,
+            }
+          }
+          if (id === 'community.literature') {
+            return {
+              pluginId: 'community.literature',
+              version: '2.0.0',
+              installed: true,
+              enabled: true,
+              dataState: 'active',
+              trustTier: 'community_local',
+              builtin: false,
+              runtimeKind: 'out-of-proc-sidecar',
+              config: {},
+              manifest: staleLitManifest,
+            }
+          }
+          return undefined
+        },
+        refreshInstalledManifest: async (id: string, manifest: typeof gitFeat.manifest) => {
+          const descEn = typeof manifest.description === 'string' ? manifest.description : manifest.description.en
+          refreshedCalls.push({ id, descEn })
+          return {
+            pluginId: id,
+            version: manifest.version,
+            installed: true,
+            enabled: false,
+            dataState: 'active',
+            trustTier: 'community_local',
+            builtin: false,
+            runtimeKind: 'out-of-proc-sidecar',
+            config: { baseBranch: 'develop' },
+            manifest,
+          }
+        },
+        setPluginWebAssetsDir: () => undefined,
+      } as unknown as PluginManager
+
+      const mockSidecars = {
+        stop: async () => undefined,
+        getPlacement: async (id: string) => {
+          if (id === 'community.git-worktree') return { meta: { installedDir: gitDir, devMode: false } }
+          if (id === 'community.literature') return { meta: { devDir: '/dev/lit', devMode: true } }
+          return null
+        },
+        configurePlacement: async () => undefined,
+      } as unknown as SidecarHostManager
+
+      const reg = new PluginRegistryService({
+        db: mockDb,
+        plugins: mockPlugins,
+        storage: {} as PluginStorageService,
+        sidecars: mockSidecars,
+        dataDir: tmp,
+        hostVersion: '0.2.0',
+      })
+      reg.registerFeaturedPlugin(gitFeat)
+      reg.registerFeaturedPlugin(litFeat)
+      await reg.bootstrap()
+
+      assert.equal(refreshedCalls.length, 1, 'only non-devMode stale featured plugin should refresh')
+      assert.equal(refreshedCalls[0]!.id, 'community.git-worktree')
+      const expectedDescEn = typeof gitFeat.manifest.description === 'string'
+        ? gitFeat.manifest.description
+        : gitFeat.manifest.description.en
+      assert.equal(refreshedCalls[0]!.descEn, expectedDescEn)
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
   test('P1-1: resolveSidecarSpawnCommand resolves node/node.exe to process.execPath on both Linux VPS and Electron', () => {
-    const baseEnv = { AA_PLUGIN_ID: 'community.orca-git' }
+    const baseEnv = { AA_PLUGIN_ID: 'community.git-worktree' }
     const electronRes = resolveSidecarSpawnCommand('node', baseEnv, {
       execPath: '/Applications/AnywhereAI.app/Contents/Frameworks/AnywhereAI Helper.app/Contents/MacOS/AnywhereAI Helper',
       isElectron: true,

@@ -713,6 +713,18 @@
   text-decoration-color: var(--info);
 }
 
+.aa-notif-arrival a.cx-session-pill:is([data-session-ref-state="missing"], [data-session-ref-state="forbidden"], [data-session-ref-state="unavailable"]),
+.aa-notif-popover a.cx-session-pill:is([data-session-ref-state="missing"], [data-session-ref-state="forbidden"], [data-session-ref-state="unavailable"]),
+.aa-notif-inline-links a.cx-session-pill:is([data-session-ref-state="missing"], [data-session-ref-state="forbidden"], [data-session-ref-state="unavailable"]) {
+  font-family: var(--mono);
+  font-size: 0.9em;
+  font-weight: 400;
+  color: var(--text-3);
+  background: var(--surface-2);
+  text-decoration: none;
+  cursor: default;
+}
+
 .aa-notif-arrival a.cx-user-link,
 .aa-notif-popover a.cx-user-link,
 .aa-notif-inline-links a.cx-user-link {

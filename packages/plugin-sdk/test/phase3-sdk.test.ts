@@ -5,7 +5,7 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { definePlugin, validatePluginManifest } from '../src/index.ts'
 import { literaturePlugin } from '../../../plugins/community-literature/index.ts'
-import { orcaGitPlugin } from '../../../plugins/community-orca-git/index.ts'
+import { gitWorktreePlugin } from '../../../plugins/community-git-worktree/index.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(here, '../../..')
@@ -33,22 +33,32 @@ describe('0.2.0 Phase 3 Plugin SDK & flagship community plugins', () => {
     }
   })
 
-  test('community.orca-git v1.0.0 upgrades to sandboxed-webview Diff with replacesCoreTab: "changes" & SDUI fallback', () => {
-    const diskManifest = JSON.parse(readFileSync(resolve(repoRoot, 'plugins/community-orca-git/manifest.json'), 'utf8'))
-    assert.deepEqual(diskManifest, orcaGitPlugin.manifest)
-    assert.equal(orcaGitPlugin.trustTier, 'community_local')
-    assert.equal(orcaGitPlugin.manifest.id, 'community.orca-git')
-    assert.equal(orcaGitPlugin.manifest.version, '1.0.0')
-    assert.equal(orcaGitPlugin.manifest.distribution?.builtin, false)
-    assert.equal(orcaGitPlugin.manifest.engines?.anywhereai, '>=0.2.0-0')
-    assert.equal(orcaGitPlugin.manifest.runtime.web?.tier, 'sandboxed-webview')
-    const tab = orcaGitPlugin.manifest.contributes.ui?.inspectorTabs?.find((t) => t.id === 'worktree-pr')
+  test('community.git-worktree v1.0.0 upgrades to sandboxed-webview Diff with replacesCoreTab: "changes", SDUI fallback & slimmed 4-tool surface', () => {
+    const diskManifest = JSON.parse(readFileSync(resolve(repoRoot, 'plugins/community-git-worktree/manifest.json'), 'utf8'))
+    assert.deepEqual(diskManifest, gitWorktreePlugin.manifest)
+    assert.equal(gitWorktreePlugin.trustTier, 'community_local')
+    assert.equal(gitWorktreePlugin.manifest.id, 'community.git-worktree')
+    assert.equal(gitWorktreePlugin.manifest.slug, 'gitwt')
+    assert.equal(gitWorktreePlugin.manifest.version, '1.0.0')
+    assert.equal(gitWorktreePlugin.manifest.distribution?.builtin, false)
+    assert.equal(gitWorktreePlugin.manifest.engines?.anywhereai, '>=0.2.0-0')
+    assert.equal(gitWorktreePlugin.manifest.runtime.web?.tier, 'sandboxed-webview')
+    const tab = gitWorktreePlugin.manifest.contributes.ui?.inspectorTabs?.find((t) => t.id === 'worktree-pr')
     assert.ok(tab)
     assert.equal(tab.replacesCoreTab, 'changes')
     assert.equal(tab.view?.tier, 'sandboxed-webview')
     assert.equal(tab.view?.entry, 'worktree-diff.html')
     assert.ok(tab.view?.mobileFallback, 'must preserve closed 16-primitive sdui/1 mobileFallback')
-    assert.equal(orcaGitPlugin.manifest.contributes.ui?.linkSchemes?.[0]?.scheme, 'worktree')
+    assert.equal(gitWorktreePlugin.manifest.contributes.ui?.linkSchemes?.[0]?.scheme, 'worktree')
+    const tools = gitWorktreePlugin.manifest.contributes.tools ?? []
+    assert.deepEqual(
+      tools.map((t) => t.name),
+      ['pr_context', 'post_review_comment', 'submit_pr_verdict', 'push_branch'],
+    )
+    for (const tool of tools) {
+      const wire = `mcp__aa__${gitWorktreePlugin.manifest.slug}_${tool.name}`
+      assert.ok(wire.length <= 64, `wire tool name ${wire} exceeds 64 chars`)
+    }
   })
 
   test('SDK validatePluginManifest rejects dangerous linkSchemes and webview path traversal', () => {

@@ -786,21 +786,51 @@ export interface InstallImpactDependencyView {
   }
 }
 
+export interface InstallImpactRiskWarningItemView {
+  code:
+    | 'sideload_unverified'
+    | 'high_capability'
+    | 'outbound_domains'
+    | 'user_session_injection'
+    | 'local_sidecar_exec'
+    | 'dependency_missing'
+    | 'dependency_risk'
+  severity: 'warn' | 'info'
+  title: LocalizedText
+  detail: LocalizedText
+  meta?: Record<string, string | string[]>
+}
+
 export interface InstallImpactPreviewView {
   pluginId: string
   slug: string
   version: string
   displayName: LocalizedText
   description: LocalizedText
+  icon?: string
+  presentation?: {
+    tagline?: LocalizedText
+    highlights?: Array<{ title: LocalizedText; description: LocalizedText }>
+  }
+  uiSummary?: {
+    navItems: number
+    inspectorTabs: number
+    replacesCoreTabs: string[]
+    draftOptions: number
+    quickSettings: number
+    widgets: number
+  }
   trustTier: PluginTrustTier
   capabilityTier: PluginCapabilityTier
   origin: 'builtin' | 'featured' | 'registry' | 'sideload_repo' | 'sideload_archive'
   requiresRiskConfirmation: boolean
   riskWarnings: string[]
+  riskWarningItems?: InstallImpactRiskWarningItemView[]
   requiredDependencies?: InstallImpactDependencyView[]
   tools: Array<{
     name: string
     wireName: string
+    description?: string
     tier: 'none' | 'read' | 'act'
     taintPolicy: 'strict_confirm' | 'safe_scoped_sink'
     schemaTokens: number
@@ -816,6 +846,10 @@ export interface InstallImpactPreviewView {
     budgetLimitTools: number
     budgetLimitSchemaTokens: number
     tokenBudgetPercent: number
+    userSessionToolCount?: number
+    userSessionSchemaTokens?: number
+    userSessionTokenBudgetPercent?: number
+    botOnlyToolCount?: number
   }
   prompts: Array<{
     id: string
@@ -823,6 +857,8 @@ export interface InstallImpactPreviewView {
     priority: number
     maxTokens: number
     scopes: string[]
+    template?: LocalizedText
+    semanticTags?: string[]
   }>
   estimatedPromptTokens: number
   contextProviders: Array<{
@@ -835,11 +871,18 @@ export interface InstallImpactPreviewView {
   botTemplates: Array<{
     templateId: string
     name: LocalizedText
+    role?: LocalizedText
     cardinality: string
+    autoProvision?: boolean
     headless: boolean
+    executionStance?: string
     declaredNativeToolPolicy: string
     enforcedNativeToolPolicy: string
     enforcedAllowExternalMcpRelay: boolean
+    triggers?: Array<{ kind: string; eventName?: string; defaultCron?: string }>
+    grantedPluginTools?: string[]
+    grantedCoreTools?: string[]
+    promptPreview?: LocalizedText
   }>
   permissions: {
     raw: unknown[]

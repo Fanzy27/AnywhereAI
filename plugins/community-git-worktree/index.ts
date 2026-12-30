@@ -1,5 +1,5 @@
 /**
- * Flagship Community Plugin: `community.orca-git` v1.0.0 (Sandboxed Webview Diff + `replacesCoreTab: "changes"` + SDUI Fallback).
+ * Flagship Community Plugin: `community.git-worktree` v1.0.0 (Sandboxed Webview Diff + `replacesCoreTab: "changes"` + SDUI Fallback).
  *
  * Built strictly with `@anywhereai/plugin-sdk` (`definePlugin` + closed 16-primitive `sdui` builders).
  * Distinct from Tier 0 official built-in plugins (`trustTier: 'community_local'`, `builtin: false`):
@@ -9,9 +9,10 @@
  *    and declares `replacesCoreTab: "changes"` (Core `Changes` tab seamlessly recovers when disabled/uninstalled!)
  *  - Contributes `ui.workspaceViewers` (`worktree-diff`) & `ui.linkSchemes` (`worktree://`)
  *  - Contributes `ui.draftSessionOptions` ("Isolated Git Worktree" toggle, base ref, branch name, read-only dirty fork)
- *  - Contributes per-project headless `PR Reviewer` Bot template (`community.orca-git:reviewer`)
- *  - Contributes read-only Git inspection tools, `safe_scoped_sink` tools (`commit_worktree`, `post_review_comment`),
- *    and `strict_confirm` tools (`create_worktree`, `remove_worktree`, `push_branch`, `submit_pr_verdict`)
+ *  - Contributes per-project headless `PR Reviewer` Bot template (`community.git-worktree:reviewer`)
+ *  - Slimmed 4-tool MCP surface (zero redundant bash-replaceable git wrappers in regular coding sessions):
+ *      - Regular coding sessions (`workspace_sessions`): 1 managed human-confirmed push tool (`push_branch`)
+ *      - Headless readonly-sandbox Reviewer Bot (`plugin_bots`): 3 dedicated tools (`pr_context`, `post_review_comment`, `submit_pr_verdict`)
  */
 import {
   PLUGIN_API_VERSION,
@@ -24,13 +25,13 @@ import {
   type SduiViewSpec,
 } from '@anywhereai/plugin-sdk'
 
-export const ORCA_GIT_PLUGIN_ID = 'community.orca-git' as const
-export const ORCA_GIT_PLUGIN_SLUG = 'orcagit' as const
-export const ORCA_GIT_VERSION = '1.0.0' as const
-export const ORCA_GIT_REVIEWER_TEMPLATE_ID = `${ORCA_GIT_PLUGIN_ID}:reviewer` as const
+export const GIT_WORKTREE_PLUGIN_ID = 'community.git-worktree' as const
+export const GIT_WORKTREE_PLUGIN_SLUG = 'gitwt' as const
+export const GIT_WORKTREE_VERSION = '1.0.0' as const
+export const GIT_WORKTREE_REVIEWER_TEMPLATE_ID = `${GIT_WORKTREE_PLUGIN_ID}:reviewer` as const
 
 /** Closed 16-primitive `sdui/1` view for the independent `Worktree & PR` Inspector tab. */
-export const ORCA_GIT_WORKTREE_PR_VIEW: SduiViewSpec = sdui.view(
+export const GIT_WORKTREE_PR_VIEW: SduiViewSpec = sdui.view(
   sdui.tabs([
     {
       id: 'status',
@@ -204,12 +205,12 @@ export const ORCA_GIT_WORKTREE_PR_VIEW: SduiViewSpec = sdui.view(
   { dataEndpoint: 'sessions/:sessionId/worktree-pr' },
 )
 
-export const orcaGitPlugin = definePlugin({
+export const gitWorktreePlugin = definePlugin({
   trustTier: 'community_local',
   manifest: {
-    id: ORCA_GIT_PLUGIN_ID,
-    slug: ORCA_GIT_PLUGIN_SLUG,
-    version: ORCA_GIT_VERSION,
+    id: GIT_WORKTREE_PLUGIN_ID,
+    slug: GIT_WORKTREE_PLUGIN_SLUG,
+    version: GIT_WORKTREE_VERSION,
     pluginApiVersion: PLUGIN_API_VERSION,
     displayName: { zh: 'Git & Worktree 工作流', en: 'Git & Worktree' },
     description: {
@@ -382,11 +383,11 @@ export const orcaGitPlugin = definePlugin({
             replacesCoreTab: 'changes',
             when: { surfaces: ['chat'], workspaceContains: ['.git'] },
             keepMounted: false,
-            sdui: ORCA_GIT_WORKTREE_PR_VIEW,
+            sdui: GIT_WORKTREE_PR_VIEW,
             view: {
               tier: 'sandboxed-webview',
               entry: 'worktree-diff.html',
-              mobileFallback: ORCA_GIT_WORKTREE_PR_VIEW,
+              mobileFallback: GIT_WORKTREE_PR_VIEW,
             },
           },
         ],
@@ -401,7 +402,7 @@ export const orcaGitPlugin = definePlugin({
             view: {
               tier: 'sandboxed-webview',
               entry: 'worktree-diff.html',
-              mobileFallback: ORCA_GIT_WORKTREE_PR_VIEW,
+              mobileFallback: GIT_WORKTREE_PR_VIEW,
             },
           },
         ],
@@ -421,7 +422,7 @@ export const orcaGitPlugin = definePlugin({
             accentColor: '#059669',
             kind: 'tile',
             order: 40,
-            targetSection: 'plugin:community.orca-git',
+            targetSection: 'plugin:community.git-worktree',
             configToggleKey: 'autoWorktree',
           },
         ],
@@ -442,86 +443,27 @@ export const orcaGitPlugin = definePlugin({
           allowExternalMcpRelay: false,
           sessionMode: 'ephemeral_worker',
           baseSystemPrompt: {
-            zh: '你是严格的代码审查员。通过 {{tool:worktree_status}} / {{tool:worktree_diff}} / {{tool:prepare_pr}} 检查变更，仅使用 {{tool:post_review_comment}} 对当前绑定 PR 发表结构化评审意见（批准/合并须由人工显式确认）。',
-            en: 'You are a strict PR reviewer. Inspect diffs via {{tool:worktree_status}} / {{tool:worktree_diff}} / {{tool:prepare_pr}} and post structured review comments via {{tool:post_review_comment}} (approvals require explicit human confirmation).',
+            zh: '你是严格的代码审查员。通过 {{tool:pr_context}} 一次性获取当前绑定分支的状态、提交历史与 Diff 变更，使用 {{tool:post_review_comment}} 对当前绑定 PR 发表结构化评审意见；批准或要求修改须经 {{tool:submit_pr_verdict}} 由人工显式确认。',
+            en: 'You are a strict PR reviewer. Inspect bound branch status, commits, and diffs via {{tool:pr_context}}, post structured review comments via {{tool:post_review_comment}}, and use {{tool:submit_pr_verdict}} only with explicit human confirmation.',
           },
           defaultToolGrants: {
-            pluginTools: ['worktree_status', 'worktree_diff', 'prepare_pr', 'post_review_comment'],
+            pluginTools: ['pr_context', 'post_review_comment', 'submit_pr_verdict'],
             optionalCapabilityTools: [{ capability: 'inbox.cards', tools: ['review_request'] }],
           },
-          triggers: [{ kind: 'manual' }, { kind: 'event', eventName: 'orcagit:pr.opened' }],
+          triggers: [{ kind: 'manual' }, { kind: 'event', eventName: 'gitwt:pr.opened' }],
         }),
       ],
       tools: [
         defineTool({
-          name: 'worktree_status',
-          description: 'Inspect current session git worktree branch, ahead/behind counts, and dirty files.',
-          inputSchema: { type: 'object', properties: { repoPath: { type: 'string' } }, additionalProperties: false },
-          tier: 'read',
-          executor: { kind: 'device_verb', verb: 'git.status' },
-          recommendedTargets: {
-            scopes: ['workspace_sessions', 'plugin_bots'],
-            botTemplates: [ORCA_GIT_REVIEWER_TEMPLATE_ID],
-            workspaceContains: ['.git'],
-          },
-        }),
-        defineTool({
-          name: 'worktree_diff',
-          description: 'Inspect unified diff and diffstat of the current session git worktree.',
-          inputSchema: {
-            type: 'object',
-            properties: {
-              repoPath: { type: 'string' },
-              baseRef: { type: 'string' },
-              staged: { type: 'boolean' },
-            },
-            additionalProperties: false,
-          },
-          tier: 'read',
-          executor: { kind: 'device_verb', verb: 'git.diff' },
-          recommendedTargets: {
-            scopes: ['workspace_sessions', 'plugin_bots'],
-            botTemplates: [ORCA_GIT_REVIEWER_TEMPLATE_ID],
-            workspaceContains: ['.git'],
-          },
-        }),
-        defineTool({
-          name: 'list_worktrees',
-          description: 'List git worktrees attached to the current repository.',
-          inputSchema: { type: 'object', properties: { repoPath: { type: 'string' } }, additionalProperties: false },
-          tier: 'read',
-          stewardControlPlane: true,
-          executor: { kind: 'device_verb', verb: 'git.worktree.list' },
-          recommendedTargets: {
-            scopes: ['workspace_sessions', 'plugin_bots'],
-            botTemplates: [ORCA_GIT_REVIEWER_TEMPLATE_ID],
-            workspaceContains: ['.git'],
-          },
-        }),
-        defineTool({
-          name: 'list_branches',
-          description: 'List local and optional remote git branches.',
-          inputSchema: {
-            type: 'object',
-            properties: { repoPath: { type: 'string' }, includeRemote: { type: 'boolean' } },
-            additionalProperties: false,
-          },
-          tier: 'read',
-          executor: { kind: 'device_verb', verb: 'git.branches' },
-          recommendedTargets: {
-            scopes: ['workspace_sessions'],
-            workspaceContains: ['.git'],
-          },
-        }),
-        defineTool({
-          name: 'prepare_pr',
-          description: 'Collect commits, diffstat, and bounded unified diff against baseRef to prepare a PR.',
+          name: 'pr_context',
+          description: 'Collect bound worktree status, commits, diffstat, and bounded unified diff against baseRef for PR review.',
           inputSchema: {
             type: 'object',
             properties: {
               repoPath: { type: 'string' },
               baseRef: { type: 'string' },
               headBranch: { type: 'string' },
+              maxDiffBytes: { type: 'integer', minimum: 1024, maximum: 1048576 },
             },
             required: ['baseRef'],
             additionalProperties: false,
@@ -529,38 +471,8 @@ export const orcaGitPlugin = definePlugin({
           tier: 'read',
           executor: { kind: 'device_verb', verb: 'git.pr.prepare' },
           recommendedTargets: {
-            scopes: ['workspace_sessions', 'plugin_bots'],
-            botTemplates: [ORCA_GIT_REVIEWER_TEMPLATE_ID],
-            workspaceContains: ['.git'],
-          },
-        }),
-        defineTool({
-          name: 'commit_worktree',
-          description: 'Stage and commit changes strictly inside the session-bound isolated git worktree.',
-          inputSchema: {
-            type: 'object',
-            properties: {
-              repoPath: { type: 'string' },
-              branchName: { type: 'string' },
-              message: { type: 'string', minLength: 1 },
-              stageAll: { type: 'boolean' },
-              paths: { type: 'array' },
-              force: { type: 'boolean' },
-            },
-            required: ['message'],
-            additionalProperties: false,
-          },
-          tier: 'act',
-          taintPolicy: 'safe_scoped_sink',
-          taintScope: {
-            boundary: 'bound_worktree',
-            pathArgKeys: ['repoPath'],
-            branchArgKeys: ['branchName'],
-            forbidTrueArgKeys: ['force'],
-          },
-          executor: { kind: 'device_verb', verb: 'git.commit' },
-          recommendedTargets: {
-            scopes: ['workspace_sessions'],
+            scopes: ['plugin_bots'],
+            botTemplates: [GIT_WORKTREE_REVIEWER_TEMPLATE_ID],
             workspaceContains: ['.git'],
           },
         }),
@@ -591,8 +503,32 @@ export const orcaGitPlugin = definePlugin({
           idempotent: true,
           executor: { kind: 'sidecar_mcp', toolName: 'post_review_comment' },
           recommendedTargets: {
-            scopes: ['plugin_bots', 'workspace_sessions'],
-            botTemplates: [ORCA_GIT_REVIEWER_TEMPLATE_ID],
+            scopes: ['plugin_bots'],
+            botTemplates: [GIT_WORKTREE_REVIEWER_TEMPLATE_ID],
+          },
+        }),
+        defineTool({
+          name: 'submit_pr_verdict',
+          description: 'Submit APPROVE or REQUEST_CHANGES verdict on a PR (always requires explicit human confirmation).',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              repo: { type: 'string' },
+              prNumber: { type: 'integer', minimum: 1 },
+              verdict: { type: 'string', enum: ['APPROVE', 'REQUEST_CHANGES'] },
+              body: { type: 'string' },
+            },
+            required: ['prNumber', 'verdict'],
+            additionalProperties: false,
+          },
+          tier: 'act',
+          taintPolicy: 'strict_confirm',
+          requiresHumanApproval: true,
+          idempotent: true,
+          executor: { kind: 'sidecar_mcp', toolName: 'submit_pr_verdict' },
+          recommendedTargets: {
+            scopes: ['plugin_bots'],
+            botTemplates: [GIT_WORKTREE_REVIEWER_TEMPLATE_ID],
           },
         }),
         defineTool({
@@ -619,30 +555,6 @@ export const orcaGitPlugin = definePlugin({
             workspaceContains: ['.git'],
           },
         }),
-        defineTool({
-          name: 'submit_pr_verdict',
-          description: 'Submit APPROVE or REQUEST_CHANGES verdict on a PR (always requires explicit human confirmation).',
-          inputSchema: {
-            type: 'object',
-            properties: {
-              repo: { type: 'string' },
-              prNumber: { type: 'integer', minimum: 1 },
-              verdict: { type: 'string', enum: ['APPROVE', 'REQUEST_CHANGES'] },
-              body: { type: 'string' },
-            },
-            required: ['prNumber', 'verdict'],
-            additionalProperties: false,
-          },
-          tier: 'act',
-          taintPolicy: 'strict_confirm',
-          requiresHumanApproval: true,
-          idempotent: true,
-          executor: { kind: 'sidecar_mcp', toolName: 'submit_pr_verdict' },
-          recommendedTargets: {
-            scopes: ['plugin_bots', 'workspace_sessions'],
-            botTemplates: [ORCA_GIT_REVIEWER_TEMPLATE_ID],
-          },
-        }),
       ],
       prompts: [
         definePrompt({
@@ -650,14 +562,14 @@ export const orcaGitPlugin = definePlugin({
           channel: 'static_system',
           priority: 120,
           semanticTags: ['git_workflow', 'worktree'],
-          tokenBudget: { maxTokens: 180, overflow: 'truncate' },
+          tokenBudget: { maxTokens: 90, overflow: 'truncate' },
           recommendedTargets: {
             scopes: ['workspace_sessions'],
             workspaceContains: ['.git'],
           },
           template: {
-            zh: 'Git & Worktree 插件已启用：在独立 Git Worktree 分支中开发时，通过 {{tool:worktree_status}} 与 {{tool:worktree_diff}} 核对改动，禁止强推 main/master，完成后通过 {{tool:prepare_pr}} 准备 PR 审查。',
-            en: 'Git & Worktree active: inspect changes via {{tool:worktree_status}} and {{tool:worktree_diff}}, never force-push main/master, and prepare PRs via {{tool:prepare_pr}}.',
+            zh: 'Git & Worktree 插件已启用：当前处于独立隔离分支，使用原生 git 检查状态、Diff 与本地提交；严禁强推 main/master；需要托管 OAuth 推送远端时调用 {{tool:push_branch}}（需人工确认）。',
+            en: 'Git & Worktree active: use native git for status, diff, and local commits in this isolated worktree; never force-push main/master; use {{tool:push_branch}} (human-confirmed) for managed remote pushes.',
           },
         }),
       ],
@@ -692,4 +604,4 @@ export const orcaGitPlugin = definePlugin({
   },
 })
 
-export const ORCA_GIT_MANIFEST = orcaGitPlugin.manifest
+export const GIT_WORKTREE_MANIFEST = gitWorktreePlugin.manifest

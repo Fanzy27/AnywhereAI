@@ -2081,6 +2081,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
               onOpenDoc={(path) => openDocQuickPreview({ path })}
               onPreviewDoc={handlePreviewAcceptanceDoc}
               onOpenLink={hasBrowserSidebar ? inspector.openUrl : undefined}
+              onOpenSession={(sid) => go('chat', sid)}
             />
             <div className="row gap-2">
               <Button variant="primary" size="sm" onClick={() => void decideReview(entry.review, 'accept')}>{t('inbox.review.accept')}</Button>
@@ -2985,6 +2986,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                     onOpenDoc={(path) => openDocQuickPreview({ path })}
                     onPreviewDoc={handlePreviewAcceptanceDoc}
                     onOpenLink={hasBrowserSidebar ? inspector.openUrl : undefined}
+                    onOpenSession={(sid) => go('chat', sid)}
                   />
                   <div className="row gap-2">
                     <Button variant="primary" size="sm" onClick={() => void decideReview(activeEntry.review, 'accept')}>{t('inbox.review.accept')}</Button>
@@ -3335,6 +3337,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                         muted
                         onOpenDoc={(path) => openDocQuickPreview({ path })}
                         onPreviewDoc={handlePreviewAcceptanceDoc}
+                        onOpenSession={(sid) => go('chat', sid)}
                       />
                       <div className="row gap-2">
                         <Button variant="primary" size="sm" onClick={() => void decideReview(n, 'accept')}>{t('inbox.review.accept')}</Button>

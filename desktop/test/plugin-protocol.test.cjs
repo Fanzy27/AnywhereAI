@@ -45,7 +45,7 @@ describe('Desktop hardened aa-plugin:// protocol', () => {
     assert.notEqual(h1, h2)
 
     const o1 = buildPluginOrigin('lit', h1)
-    const o2 = buildPluginOrigin('orcagit', h1)
+    const o2 = buildPluginOrigin('gitwt', h1)
     const o3 = buildPluginOrigin('lit', h2)
     assert.notEqual(o1, o2)
     assert.notEqual(o1, o3)
@@ -65,7 +65,7 @@ describe('Desktop hardened aa-plugin:// protocol', () => {
     const hubHash = computeHubOriginHash('https://hub.example.com')
     const otherHubHash = computeHubOriginHash('https://other-hub.example.com')
     const mount = store.issue('community.literature', 'lit', hubHash)
-    const otherMount = store.issue('community.orca-git', 'orcagit', hubHash)
+    const otherMount = store.issue('community.git-worktree', 'gitwt', hubHash)
 
     // Legitimate initial iframe load of static HTML
     const navOk = verifyPluginRequestAntiCsrf({
@@ -98,7 +98,7 @@ describe('Desktop hardened aa-plugin:// protocol', () => {
     })
     assert.equal(apiOk.ok, true)
 
-    // Cross-plugin CSRF attempt: orca-git tries to hit lit origin with orca-git's origin
+    // Cross-plugin CSRF attempt: git-worktree tries to hit lit origin with git-worktree's origin
     const crossPluginOrigin = verifyPluginRequestAntiCsrf({
       method: 'POST',
       pathname: '/api/papers/1',
@@ -115,7 +115,7 @@ describe('Desktop hardened aa-plugin:// protocol', () => {
     assert.equal(crossPluginOrigin.ok, false)
     assert.equal(crossPluginOrigin.status, 403)
 
-    // Cross-plugin CSRF attempt: orca-git's nonce replayed against lit origin
+    // Cross-plugin CSRF attempt: git-worktree's nonce replayed against lit origin
     const crossPluginNonce = verifyPluginRequestAntiCsrf({
       method: 'POST',
       pathname: '/api/papers/1',

@@ -10,7 +10,7 @@
  *  7. Third-party `botTemplates` (`GET /api/v1/bots/templates` & `POST /api/v1/bots/registry` with `templateId` + cardinality + security floor)
  *  8. Host RPC `host.notifications.send` (permission-checked)
  *  9. Custom `draftSessionOptions` -> sidecar `session.beforeOpen` hook
- * 10. Upgraded flagship `community.literature` & `community.orca-git` sidecars persisting durably in Core `plugin_collections`
+ * 10. Upgraded flagship `community.literature` & `community.git-worktree` sidecars persisting durably in Core `plugin_collections`
  * 11. Manifest validation parity (`requiresHumanApproval: true` + `safe_scoped_sink` rejected in Core too)
  */
 import { after, describe, test } from 'node:test'
@@ -352,7 +352,7 @@ describe('Unified Plugin Framework (0.2.0) — Third-Party Full Parity E2E', () 
         headers: { authorization: `Bearer ${ADMIN}` },
       })
       assert.equal(usageRes.statusCode, 200)
-      const usage = usageRes.json() as { kvEntries: number; collectionDocs: number; blobCount: number; blobBytes: number }
+      const { usage } = usageRes.json() as { usage: { kvEntries: number; collectionDocs: number; blobCount: number; blobBytes: number } }
       assert.ok(usage.kvEntries >= 1)
       assert.ok(usage.collectionDocs >= 1)
       assert.equal(usage.blobCount, 1)
@@ -463,8 +463,23 @@ describe('Unified Plugin Framework (0.2.0) — Third-Party Full Parity E2E', () 
       const pair = await env.pairDevice('e2e-dev')
       const dev = new TestDevice(env, pair.token, 'e2e-dev')
       dev.agents = [{ id: 'claude', kind: 'cli', state: 'ready', engine: { runtime: 'claude' }, capabilities: { fork: 'none', ask: ['digest'], steer: true, queue: { supported: true, durable: false }, withdraw: true, discover: false } }]
-      dev.handlers.set('node.lease.acquire', () => ({ leaseId: 'ls_1' }))
-      dev.handlers.set('node.session.open', (p: { sessionId: string }) => ({ sessionId: p.sessionId, engineRef: 'ref_1' }))
+      dev.handlers.set('node.lease.acquire', (p: { cwd: string; sessionId: string }) => ({
+        lease: { leaseId: 'ls_1', deviceId: pair.deviceId, cwd: p.cwd, sessionId: p.sessionId, acquiredAt: Date.now() },
+      }))
+      dev.handlers.set('node.lease.release', () => ({ released: true }))
+      dev.handlers.set('node.session.open', (p: { sessionId: string; agentId: string; title?: string; startedBy?: string; writes?: boolean; cwd?: string }) => ({
+        session: {
+          id: p.sessionId,
+          agentId: p.agentId,
+          title: p.title ?? '',
+          state: 'idle',
+          startedBy: p.startedBy ?? 'you',
+          writes: p.writes ?? true,
+          cwd: p.cwd ?? '/tmp/proj',
+          engineRef: 'ref_1',
+        },
+        engineRef: 'ref_1',
+      }))
       await dev.connect()
       try {
         const opened = await env.hub.openSession({
@@ -484,7 +499,13 @@ describe('Unified Plugin Framework (0.2.0) — Third-Party Full Parity E2E', () 
         let sentPayload: Record<string, unknown> | undefined
         dev.handlers.set('node.session.send', (params: Record<string, unknown>) => {
           sentPayload = params
-          return { accepted: true }
+          return {
+            sessionId: String(params['sessionId'] ?? sid),
+            inputId: String(params['inputId'] ?? '00000000-0000-4000-8000-000000000001'),
+            landed: 'prompt',
+            queued: false,
+            mode: 'interrupt',
+          }
         })
         await env.hub.deliver(sid, { text: 'Check live context', when: 'now' })
         const deliveredText = String(sentPayload?.['text'] ?? '')

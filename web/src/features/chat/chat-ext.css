@@ -289,7 +289,7 @@
 .cx-att-chip.is-error { border-color: var(--danger, #d64545); color: var(--danger, #d64545); background: var(--danger-soft, transparent); }
 .cx-att-pct { font-size: var(--fs-xs); color: var(--text-3); font-variant-numeric: tabular-nums; flex: none; }
 .cx-att-retry { color: var(--text); }
-button.cx-att-link { cursor: pointer; font: inherit; }
+button.cx-att-link { cursor: pointer; font-family: inherit; }
 button.cx-att-link:hover { border-color: var(--line-strong); background: var(--surface-2); }
 .cx-att-lightbox { display: block; max-width: 100%; max-height: 75vh; margin: 0 auto; border-radius: var(--r2, 8px); object-fit: contain; }
 .cx-att-draft { padding: var(--s2) var(--s3) 0; }
@@ -1244,7 +1244,8 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
   width: fit-content;
   min-width: min(260px, 100%);
   max-width: min(calc(100% - 68px), 88%, var(--dsh-chat-content-width));
-  border-radius: 4px 18px 18px 18px;
+  min-height: 38px;
+  border-radius: 4px var(--r-msg, 16px) var(--r-msg, 16px) var(--r-msg, 16px);
   border: 1px solid var(--line);
   background: color-mix(in srgb, var(--bg) 52%, var(--surface-card));
   box-shadow: var(--shadow-card);
@@ -1258,7 +1259,7 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
 .page.chat .chat-msgs > .cx-turn-header[data-pending-working].is-bot-pending:has(+ .cx-bot-turn:not(.is-empty)),
 .page.chat .chat-msgs > .cx-turn-header[data-pending-working].is-bot-pending:has(+ .cx-vrow > .cx-bot-turn:not(.is-empty)) {
   width: min(calc(100% - 68px), 88%, var(--dsh-chat-content-width));
-  border-radius: 4px 18px 0 0;
+  border-radius: 4px var(--r-msg, 16px) 0 0;
   border-bottom-color: var(--line);
   box-shadow: none;
 }
@@ -1267,7 +1268,7 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
   width: min(calc(100% - 68px), 88%, var(--dsh-chat-content-width));
   margin-top: 0;
   border-top: 0;
-  border-radius: 0 0 18px 18px;
+  border-radius: 0 0 var(--r-msg, 16px) var(--r-msg, 16px);
 }
 .page.chat .chat-msgs > .cx-turn-header[data-pending-working].is-bot-pending + .cx-vrow:has(> .cx-bot-turn:not(.is-empty)) {
   margin-top: 0;
@@ -1301,6 +1302,19 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
 .page.chat .chat-msgs.is-virtual > .cx-vrow:has(> .cx-process-seat:empty:only-child),
 .page.chat .chat-msgs.is-virtual > .cx-vrow:has(> .cx-response-seat:empty:only-child),
 .page.chat .chat-msgs.is-virtual > .cx-vrow:has(> .cx-bot-turn.is-empty:only-child) { padding-bottom: 0; }
+/* Match optimistic user bubble & pending working header spacing to `.cx-vrow` so virtualized echo causes 0px shift. */
+.page.chat .chat-msgs.is-virtual > .chat-msg-you[data-pending-send] { margin-top: 0 !important; padding-bottom: 16px; }
+.page.chat .chat-msgs.is-virtual > .chat-msg-you[data-pending-send]:has(> .cx-user-actions) { padding-bottom: 4px; }
+.page.chat .chat-msgs.is-virtual > .chat-msg-you[data-pending-send] + .cx-turn-header[data-pending-working],
+.page.chat .chat-msgs.is-virtual > .chat-msg-you[data-pending-send]:has(> .cx-user-actions) + .cx-turn-header[data-pending-working],
+.page.chat .chat-msgs.is-virtual > .cx-vrow:has(> .chat-msg-you) + .cx-turn-header[data-pending-working],
+.page.chat .chat-msgs.is-virtual > .cx-vrow:has(> .chat-msg-you > .cx-user-actions) + .cx-turn-header[data-pending-working],
+.page.chat .chat-msgs.is-virtual > .chat-msg-you[data-pending-send] + .cx-turn-header[data-pending-working].is-bot-pending,
+.page.chat .chat-msgs.is-virtual > .chat-msg-you[data-pending-send]:has(> .cx-user-actions) + .cx-turn-header[data-pending-working].is-bot-pending,
+.page.chat .chat-msgs.is-virtual > .cx-vrow:has(> .chat-msg-you) + .cx-turn-header[data-pending-working].is-bot-pending,
+.page.chat .chat-msgs.is-virtual > .cx-vrow:has(> .chat-msg-you > .cx-user-actions) + .cx-turn-header[data-pending-working].is-bot-pending { margin-top: 0; }
+.page.chat .chat-msgs.is-virtual > .cx-turn-header[data-pending-working] { margin-bottom: 12px; }
+.page.chat .chat-msgs.is-virtual > .cx-turn-header[data-pending-working].is-bot-pending:has(+ .cx-vrow > .cx-bot-turn:not(.is-empty)) { margin-bottom: 0; }
 .cx-turn-header {
   box-sizing: border-box; display: flex; align-items: center; width: 100%;
   min-width: 0; height: calc(33px + var(--dsh-content-font-delta, 0px));
@@ -1722,10 +1736,13 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
   .chat-session-actions { --acts-bg: var(--bg); }
   .page.chat:not(.chat-phone) .chat-session-item .chat-session-time { opacity: 0; }
 }
+.chat-session-item {
+  cursor: pointer;
+}
 .chat-session-item:hover > .chat-session-row:not(.is-sel),
 .chat-session-item:has(.chat-session-act:focus-visible) > .chat-session-row:not(.is-sel),
 .chat-session-item:has(.chat-session-menu) > .chat-session-row:not(.is-sel) {
-  background: color-mix(in srgb, var(--text) 4.5%, transparent);
+  background: var(--nav-hover-bg, color-mix(in srgb, var(--text) 3.6%, transparent));
   color: var(--text);
 }
 .chat-session-item:hover .chat-session-actions,
@@ -1738,6 +1755,18 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
   pointer-events: auto;
   display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0;
   border: 0; border-radius: 5px; background: none; color: var(--dsw-alias-label-tertiary, var(--text-muted)); cursor: pointer;
+}
+.chat-session-actions .chat-session-act {
+  pointer-events: none;
+}
+.chat-session-item:hover .chat-session-actions .chat-session-act,
+.chat-session-item:has(.chat-session-act:focus-visible) .chat-session-actions .chat-session-act,
+.chat-session-item:has(.chat-session-menu) .chat-session-actions .chat-session-act,
+.chat-session-item.is-menu-open .chat-session-actions .chat-session-act {
+  pointer-events: auto;
+}
+@media (hover: none) and (pointer: coarse) {
+  .chat-session-actions .chat-session-act { pointer-events: auto; }
 }
 .chat-session-act:hover { background: var(--dsw-alias-bg-layer-2, var(--surface-2)); color: var(--dsw-alias-label-primary, var(--text)); }
 .chat-session-act:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary, var(--accent)); outline-offset: 1px; }
@@ -1760,7 +1789,7 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
 
 /* Session row: state mark at the left, time at the right; hover reveals the actions at the far right over the time. */
 .chat-session-item .chat-session-row { padding-right: 6px; }
-.chat-session-row.is-sel + .chat-session-actions { background: linear-gradient(90deg, transparent 0, var(--surface-3) 20px, var(--surface-3) 100%); }
+.chat-session-row.is-sel + .chat-session-actions { background: linear-gradient(90deg, transparent 0, var(--nav-active-bg, var(--surface-card)) 20px, var(--nav-active-bg, var(--surface-card)) 100%); }
 .chat-session-act { width: 21px; height: 21px; }
 .chat-session-act:hover { background: var(--surface-3); }
 .chat-session-row.is-sel + .chat-session-actions .chat-session-act:hover { background: color-mix(in srgb, var(--text) 8%, transparent); }
@@ -1776,7 +1805,7 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
 .page.chat .chat-conv.is-hidden-by-inspector { display: none; }
 .page.chat .cx-inspector.orca-sidebar-expanded { flex: 1 1 auto; width: auto; min-width: 0; border-left: 0; }
 .chat-resizer { flex: none; width: 10px; margin: 0 -5px; position: relative; z-index: 6; cursor: col-resize; touch-action: none; background: transparent; }
-.chat-resizer::after { content: ''; position: absolute; top: 10px; bottom: 16px; left: 5px; width: 1px; background: transparent; transition: background .12s ease; }
+.chat-resizer::after { content: ''; position: absolute; top: 14px; bottom: 22px; left: 5px; width: 1px; background: transparent; transition: background .12s ease; }
 .chat-resizer::before { content: ''; position: absolute; top: 50%; left: 3px; width: 4px; height: 34px; transform: translateY(-50%); border-radius: 999px; background: var(--line-strong); opacity: 0; transition: opacity .14s ease, height .14s ease, background .14s ease; }
 .chat-resizer:hover::after, .chat-resizer.is-dragging::after { background: var(--line-strong); }
 .chat-resizer:hover::before, .chat-resizer.is-dragging::before { opacity: .88; height: 48px; background: var(--text-3); }
@@ -2379,10 +2408,27 @@ body.is-pane-resizing object { pointer-events: none !important; }
 
 .cx-terminal-handoff { display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: #1c2028; border-bottom: 1px solid rgba(255,255,255,.08); font-size: 12px; color: #cbd5e1; }
 .cx-terminal-handoff-cmd { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #94a3b8; }
-.cx-terminal-handoff-btn { flex: none; padding: 4px 10px; border-radius: 6px; border: 1px solid rgba(255,255,255,.18); background: rgba(255,255,255,.08); color: #f8fafc; font-size: 11px; font-weight: 400; cursor: pointer; }
+.cx-terminal-handoff-btn { flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 4px 10px; border-radius: 6px; border: 1px solid rgba(255,255,255,.18); background: rgba(255,255,255,.08); color: #f8fafc; font-size: 11px; font-weight: 400; cursor: pointer; }
 .cx-terminal-handoff-btn:hover:not(:disabled) { background: rgba(255,255,255,.16); }
 .cx-terminal-handoff-btn:disabled { opacity: .6; cursor: wait; }
-.cx-terminal-handoff-err { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 6px 10px; background: rgba(185, 28, 28, .22); border-bottom: 1px solid rgba(248, 113, 113, .3); font-size: 11px; color: #fecaca; }
+.cx-terminal-handoff-err { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; padding: 7px 10px; background: #231a1c; border-bottom: 1px solid rgba(248, 113, 113, .18); box-shadow: inset 2px 0 0 rgba(248, 113, 113, .65); font-size: 11.5px; color: #f3c6c6; }
+.cx-terminal-handoff-err-msg { flex: 1 1 200px; min-width: 0; line-height: 1.45; overflow-wrap: anywhere; }
+.cx-terminal-handoff-err-acts { display: inline-flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px; flex: 0 1 auto; max-width: 100%; margin-left: auto; }
+.cx-terminal-handoff-act { padding: 3px 9px; border-radius: 5px; border: 1px solid rgba(255, 255, 255, .14); background: rgba(255, 255, 255, .06); color: #e2e8f0; font-size: 11px; line-height: 1.35; white-space: nowrap; max-width: 100%; cursor: pointer; transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease; }
+.cx-terminal-handoff-act:hover:not(:disabled) { background: rgba(255, 255, 255, .13); border-color: rgba(255, 255, 255, .24); color: #ffffff; }
+.cx-terminal-handoff-act.is-primary { border-color: rgba(255, 255, 255, .22); background: rgba(255, 255, 255, .11); color: #f8fafc; }
+.cx-terminal-handoff-act.is-primary:hover:not(:disabled) { background: rgba(255, 255, 255, .19); border-color: rgba(255, 255, 255, .3); }
+.cx-terminal-handoff-act:disabled { opacity: .5; cursor: wait; }
+.cx-terminal-handoff-dismiss { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: rgba(243, 198, 198, .65); cursor: pointer; transition: background-color 120ms ease, color 120ms ease; }
+.cx-terminal-handoff-dismiss:hover:not(:disabled) { background: rgba(255, 255, 255, .1); color: #fecaca; }
+.cx-terminal-handoff-dismiss:disabled { opacity: .45; cursor: wait; }
+.cx-terminal-handoff-btn:focus-visible,
+.cx-terminal-handoff-act:focus-visible,
+.cx-terminal-handoff-dismiss:focus-visible { outline: 2px solid rgba(147, 197, 253, .78); outline-offset: 1px; }
+@media (max-width: 719px) {
+  .cx-terminal-handoff-act { min-height: 28px; padding: 4px 10px; }
+  .cx-terminal-handoff-dismiss { width: 28px; height: 28px; }
+}
 
 /* Approval reply box (decisionCards ApprovalPrompt) and the reply shown under a resolved approval */
 .cx-decision-reply { display: flex; flex-direction: column; gap: 5px; margin: 10px 0 8px; }

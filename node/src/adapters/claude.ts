@@ -288,6 +288,7 @@ class ClaudeSession implements AdapterSession {
   private readonly pendingContextRequests = new Set<string>()
   /** Isolated per-Bot runtime configuration (Batch 3). Keeps native tools enabled while enforcing sensitive-path & MCP allowlist guards. */
   private botRuntime: ResolvedBotRuntime | undefined
+  private sessionAttachmentDir: string | undefined
   /** Temporary 0o600 MCP config file written for incremental `aa` plugin gateway mounting on CLI sessions. */
   private ephemeralPluginMcpPath: string | undefined
   private readonly onToolsUpdated: ((tools: readonly string[]) => void) | undefined
@@ -532,6 +533,7 @@ class ClaudeSession implements AdapterSession {
 
   private async doStart(opts: OpenOptions): Promise<void> {
     this.botRuntime = opts.botRuntime
+    this.sessionAttachmentDir = opts.sessionAttachmentDir
     this.mode = opts.botRuntime ? (opts.botRuntime.permissionMode ?? 'full') : (opts.mode ?? 'full')
     this.cwd = opts.botRuntime ? resolveBotWorkingDir(opts.botRuntime, opts.cwd) : opts.cwd
     this.effort = opts.effort
@@ -1229,6 +1231,7 @@ class ClaudeSession implements AdapterSession {
             hostHomeDir: this.botRuntime.hostHomeDir,
             botHomeDir: this.botRuntime.homeDir,
             botWorkspaceDir: this.botRuntime.workspaceDir,
+            ...(this.sessionAttachmentDir ? { botReadOnlyAttachmentDirs: [this.sessionAttachmentDir] } : {}),
             botKind: this.botRuntime.botKind,
             engine: 'claude',
             permissionMode: this.planMode ? 'read' : this.mode,
@@ -1382,7 +1385,7 @@ class ClaudeSession implements AdapterSession {
       this.running = true
       this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
       this.emitter.emit({ kind: 'turn_started' })
-      this.send({ type: 'user', message: { role: 'user', content: buildClaudeUserContent(arg, attachments) } })
+      this.send({ type: 'user', message: { role: 'user', content: buildClaudeUserContent(arg, attachments, { includeAttachmentId: this.botRuntime !== undefined }) } })
       return
     }
     this.steeredPending = false
@@ -1407,7 +1410,7 @@ class ClaudeSession implements AdapterSession {
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
     // The turn boundary is a fact of the engine (print mode starts one per user message).
     this.emitter.emit({ kind: 'turn_started' })
-    this.send({ type: 'user', message: { role: 'user', content: buildClaudeUserContent(text, attachments) } })
+    this.send({ type: 'user', message: { role: 'user', content: buildClaudeUserContent(text, attachments, { includeAttachmentId: this.botRuntime !== undefined }) } })
   }
 
   async setModel(model: string | null | undefined): Promise<void> {
@@ -1620,7 +1623,7 @@ class ClaudeSession implements AdapterSession {
     this.cancelRequested = false
     const wireAtts = stripLocalAttachments(attachments)
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
-    this.send({ type: 'user', priority: 'now', message: { role: 'user', content: buildClaudeUserContent(text, attachments) } })
+    this.send({ type: 'user', priority: 'now', message: { role: 'user', content: buildClaudeUserContent(text, attachments, { includeAttachmentId: this.botRuntime !== undefined }) } })
     return Promise.resolve(true)
   }
 

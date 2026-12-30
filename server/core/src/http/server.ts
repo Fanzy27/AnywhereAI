@@ -17,7 +17,7 @@ import fastifyWebsocket from '@fastify/websocket'
 import { z } from 'zod'
 import { terminalRoutes } from './terminals.ts'
 import {
-  ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, ATTACHMENT_LIMITS, ATTACHMENT_RETENTION_LIMITS, MESSAGE_MENTION_LIMIT, MessageMentionRefSchema, DeliverWhenSchema, DeliveryModeSchema, AskModeSchema, deliveryCapabilitiesOf, PairParamsSchema, TokenScopeSchema, DEFAULT_TOKEN_SCOPE, LongText, InputAttachmentSchema, InputOriginSchema, BotCreateParamsSchema, TaskStateSchema, SessionPrivacySchema,
+  ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, ATTACHMENT_LIMITS, ATTACHMENT_RETENTION_LIMITS, MESSAGE_MENTION_LIMIT, MessageMentionRefSchema, MESSAGE_REVIEW_COMMENT_LIMIT, MessageReviewCommentSchema, MESSAGE_QUOTE_REF_LIMIT, MessageQuoteRefSchema, DeliverWhenSchema, DeliveryModeSchema, AskModeSchema, deliveryCapabilitiesOf, PairParamsSchema, TokenScopeSchema, DEFAULT_TOKEN_SCOPE, LongText, InputAttachmentSchema, InputOriginSchema, BotCreateParamsSchema, TaskStateSchema, SessionPrivacySchema,
   AgentScanParamsSchema, AgentSetEnabledParamsSchema,
   FILE_CHUNK_DEFAULT_BYTES, FILE_CHUNK_MAX_BYTES, FILE_RAW_MAX_BYTES, FILE_DOWNLOAD_MAX_BYTES, fileMimeTypeForPath, normalizePairingPublicUrl,
   type AgentCapabilities, type ErrorObject, type JsonValue, type ResultOf, type StreamMsg,
@@ -99,10 +99,12 @@ const MessageBody = z.object({
   inputId: z.uuid().optional(),
   attachments: z.array(InputAttachmentSchema).max(ATTACHMENT_LIMITS.maxCount).optional(),
   references: z.array(MessageMentionRefSchema).max(MESSAGE_MENTION_LIMIT).optional(),
+  reviewComments: z.array(MessageReviewCommentSchema).max(MESSAGE_REVIEW_COMMENT_LIMIT).optional(),
+  quoteRefs: z.array(MessageQuoteRefSchema).max(MESSAGE_QUOTE_REF_LIMIT).optional(),
   origin: InputOriginSchema.optional(),
   keepHumanLease: z.boolean().optional(),
-}).refine((v) => v.text.trim().length > 0 || (v.attachments?.length ?? 0) > 0, {
-  message: 'text or attachments must be non-empty',
+}).refine((v) => v.text.trim().length > 0 || (v.attachments?.length ?? 0) > 0 || (v.reviewComments?.length ?? 0) > 0 || (v.quoteRefs?.length ?? 0) > 0, {
+  message: 'text, attachments, reviewComments, or quoteRefs must be non-empty',
 })
 const HumanLeaseActionBody = z.object({
   action: z.enum(['observe', 'acquire', 'heartbeat', 'degrade', 'release', 'handback']),
@@ -2098,6 +2100,8 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       ...(b.inputId !== undefined ? { inputId: b.inputId } : {}),
       ...(b.attachments !== undefined ? { attachments: b.attachments } : {}),
       ...(b.references?.length ? { references: b.references } : {}),
+      ...(b.reviewComments?.length ? { reviewComments: b.reviewComments } : {}),
+      ...(b.quoteRefs?.length ? { quoteRefs: b.quoteRefs } : {}),
       ...(b.keepHumanLease !== undefined ? { keepHumanLease: b.keepHumanLease } : {}),
       origin: b.origin ?? { kind: 'user' },
     })

@@ -16,13 +16,14 @@ import type { PendingRequestSummary } from '../../../../packages/protocol/src/re
 import { mapAgent, mapDevice, mapProjectBoard, mapSession, parseProjectsResponse, parseTasks, wireAgentId, type HubAgent, type HubDevice, type MappedSession, type MappedTask } from '../../lib/api/mappers'
 import { isVisibleLiveSession, patchCachedSessionMeta, removeCachedSession, sessionAnswerKey, stripHeavySessionListFields } from './liveSessionHelpers'
 export { isVisibleLiveSession, patchCachedSessionMeta, removeCachedSession, sessionAnswerKey, stripHeavySessionListFields }
-import type { DeliverResult, MessageMentionRef, SessionEvent, SessionMeta, SessionQueueState } from '../../lib/api/protocol'
+import type { DeliverResult, MessageMentionRef, MessageQuoteRef, MessageReviewComment, SessionEvent, SessionMeta, SessionQueueState } from '../../lib/api/protocol'
 import type { InputAttachment } from '../../../../packages/protocol/src/deliver.ts'
 import type { ConnState } from '../../lib/api/stream'
 import { clientStream, type ClientStreamState } from '../../lib/api/clientStream'
 import { reconnectAll } from './reconnect'
 import { onNativeAppState } from '../../lib/native'
 import { ensureOpeningBlock, ensureSnapshot, hydrateFromCache, revealOlder, storeEnsure, storeGet, storeOptimisticQueue, storeSetMeta, storeSetQueue, storeView, subscribeSession } from './sessionStore'
+import { applySessionRefMeta, markSessionRefDeleted } from '../chat/sessionRefStore'
 import { usePluginEnabled } from '../../kernel/uiRegistry'
 
 const REFRESH_DEGRADED_MS = 15_000
@@ -411,9 +412,11 @@ export function useLiveSessions(): LiveList<Session> {
       const m = frame.msg
       if (m.type === 'session_deleted') {
         removeCachedSession(hk!, m.sessionId, persistKey)
+        markSessionRefDeleted(hk!, m.sessionId)
         return
       }
       if (m.type === 'meta') {
+        applySessionRefMeta(hk!, m.session)
         const patched = patchCachedSessionMeta(hk!, m.session, persistKey)
         if (!patched) schedule()
         return
@@ -623,6 +626,8 @@ export interface LiveSendOptions {
   stopAndSend?: boolean
   keepHumanLease?: boolean
   references?: MessageMentionRef[]
+  reviewComments?: MessageReviewComment[]
+  quoteRefs?: MessageQuoteRef[]
 }
 
 export interface LiveSession {
@@ -874,14 +879,27 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
     const inputId = providedInputId ?? crypto.randomUUID()
     const itemKey = queueItemKey(hk, id, inputId)
     const isQueueIntent = when === 'after_turn' || when === 'when_idle' || opts?.mode === 'queue'
+    const optimisticPreview = (() => {
+      const trimmed = text.trim()
+      if (trimmed) return trimmed.slice(0, 200)
+      if (opts?.reviewComments?.length) {
+        return opts.reviewComments.length === 1 ? '1 Comment' : `${opts.reviewComments.length} Comments`
+      }
+      if (opts?.quoteRefs?.length) {
+        const first = opts.quoteRefs[0]!
+        const fn = first.fileName || first.path.split('/').filter(Boolean).pop() || first.path
+        return `[${fn}] ${first.quote.replace(/\s+/g, ' ').trim()}`.slice(0, 200)
+      }
+      return ''
+    })()
     const buildOptimisticItem = (position: number) => ({
       inputId,
       status: 'queued' as const,
       position,
       when,
-      preview: text.trim().slice(0, 200),
+      preview: optimisticPreview,
       ...(text.length >= 200 && text.length <= 40_000 ? { text } : {}),
-      ...(text.length > 40_000 ? { textTruncated: true } : {}),
+      ...(text.length > 40_000 || (text.trim() === '' && Boolean(opts?.reviewComments?.length || opts?.quoteRefs?.length)) ? { textTruncated: true } : {}),
       origin: { kind: 'user' as const },
       cancellable: true,
       enqueuedAt: Date.now(),
@@ -904,6 +922,8 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
       origin: { kind: 'user' },
       ...(attachments?.length ? { attachments } : {}),
       ...(opts?.references?.length ? { references: opts.references } : {}),
+      ...(opts?.reviewComments?.length ? { reviewComments: opts.reviewComments } : {}),
+      ...(opts?.quoteRefs?.length ? { quoteRefs: opts.quoteRefs } : {}),
     }, { idempotentRetry: true, retries: 2 })
     if (isQueueIntent) {
       const outcome = req.then<'queued' | 'not_queued', 'not_queued'>(

@@ -43,8 +43,8 @@ test('registry-repo-template passes static validation, deterministic index build
   try {
     cpSync(TEMPLATE_DIR, scratch, { recursive: true })
     // Modify a plugin file without rebuilding index.json -> Merkle detailSha256 mismatch
-    const orcaPath = join(scratch, 'plugins/community.orca-git.json')
-    writeFileSync(orcaPath, readFileSync(orcaPath, 'utf8') + '\n', 'utf8')
+    const wtPath = join(scratch, 'plugins/community.git-worktree.json')
+    writeFileSync(wtPath, readFileSync(wtPath, 'utf8') + '\n', 'utf8')
     const merkleFail = validateMod.validateRegistryDirectory(scratch)
     assert.equal(merkleFail.ok, false)
     assert.ok(merkleFail.errors.some((e: string) => /detailSha256|detailSize/.test(e)))
@@ -152,7 +152,7 @@ test('red-team registry scripts: structural wildcard rejection, symlink/stray-fi
           keyId: 'aa-reg-2026-v1',
           revocations: [
             {
-              pluginId: 'community.orca-git',
+              pluginId: 'community.git-worktree',
               affectedVersions: badRange,
               assetSha256: 'a'.repeat(64),
               severity: 'disable',
@@ -182,15 +182,15 @@ test('red-team registry scripts: structural wildcard rejection, symlink/stray-fi
     rmSync(join(scratch, 'plugins/evil.json'))
 
     // 3. high_risk_human_gate + releaseChannel.indexingPolicy=auto_index_low_risk_delayed_24h rejected
-    const orcaPath = join(scratch, 'plugins/community.orca-git.json')
-    const orcaOrig = JSON.parse(readFileSync(orcaPath, 'utf8'))
+    const wtPath = join(scratch, 'plugins/community.git-worktree.json')
+    const wtOrig = JSON.parse(readFileSync(wtPath, 'utf8'))
     writeFileSync(
-      orcaPath,
+      wtPath,
       JSON.stringify(
         {
-          ...orcaOrig,
+          ...wtOrig,
           releaseChannel: {
-            ...(orcaOrig.releaseChannel ?? {}),
+            ...(wtOrig.releaseChannel ?? {}),
             indexingPolicy: 'auto_index_low_risk_delayed_24h',
           },
         },
@@ -203,24 +203,24 @@ test('red-team registry scripts: structural wildcard rejection, symlink/stray-fi
     assert.ok(polFail.errors.some((e: string) => /high_risk_human_gate/i.test(e)))
 
     // 4. build-index selects highest SemVer (1.10.0 over 1.2.0) for channels.stable & refreshes revoked.json
-    const multiVer = structuredClone(orcaOrig)
+    const multiVer = structuredClone(wtOrig)
     multiVer.latestVersion = '1.10.0'
     multiVer.versions = [
-      { ...orcaOrig.versions[0], version: '1.2.0', engines: { anywhereai: '>=0.2.0' } },
-      { ...orcaOrig.versions[0], version: '1.10.0', engines: { anywhereai: '>=0.2.1' } },
-      { ...orcaOrig.versions[0], version: '1.11.0-beta.1', engines: { anywhereai: '>=0.2.2' } },
+      { ...wtOrig.versions[0], version: '1.2.0', engines: { anywhereai: '>=0.2.0' } },
+      { ...wtOrig.versions[0], version: '1.10.0', engines: { anywhereai: '>=0.2.1' } },
+      { ...wtOrig.versions[0], version: '1.11.0-beta.1', engines: { anywhereai: '>=0.2.2' } },
     ]
-    writeFileSync(orcaPath, JSON.stringify(multiVer, null, 2))
+    writeFileSync(wtPath, JSON.stringify(multiVer, null, 2))
     const built = buildMod.buildDeterministicIndex({
       dir: scratch,
       serial: 2,
       keyId: 'aa-reg-2026-v1',
       generatedAt: '2026-12-21T00:00:00Z',
     })
-    const orcaEntry = built.plugins.find((p: { id: string }) => p.id === 'community.orca-git')
-    assert.equal(orcaEntry.channels.stable, '1.10.0')
-    assert.equal(orcaEntry.channels.prerelease, '1.11.0-beta.1')
-    assert.equal(orcaEntry.engines.anywhereai, '>=0.2.1')
+    const wtEntry = built.plugins.find((p: { id: string }) => p.id === 'community.git-worktree')
+    assert.equal(wtEntry.channels.stable, '1.10.0')
+    assert.equal(wtEntry.channels.prerelease, '1.11.0-beta.1')
+    assert.equal(wtEntry.engines.anywhereai, '>=0.2.1')
 
     const refreshedRev = buildMod.refreshRevokedDocument({
       revokedPath: join(scratch, 'revoked.json'),

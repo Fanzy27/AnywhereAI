@@ -38,7 +38,7 @@ export type RegisteredWorkspaceViewer = PluginWorkspaceViewerView
 export type RegisteredLinkSchemeContribution = PluginLinkSchemeView
 
 export interface RegisteredInspectorTab {
-  /** Unique qualified id, e.g. `community.orca-git:worktree-diff` or `demo:notes`. */
+  /** Unique qualified id, e.g. `community.git-worktree:worktree-diff` or `demo:notes`. */
   id: string
   pluginId: string
   trustTier?: PluginTrustTier
@@ -527,7 +527,7 @@ function isEnabledInSnapshot(pluginId: string, snap: UiContributionSnapshot): bo
 }
 
 /**
- * Resolve whether an enabled plugin replaces a core Inspector tab (e.g. `community.orca-git` v1.0 replacing `"changes"`).
+ * Resolve whether an enabled plugin replaces a core Inspector tab (e.g. `community.git-worktree` v1.0 replacing `"changes"`).
  * Merges and deterministically orders code-registered + manifest-declared candidates by `(order, qualifiedId)`.
  * Automatically returns `null` when the plugin is disabled/uninstalled OR in a `sensitive` session for non-official plugins,
  * OR when `when.workspaceContains` / `when.botTemplates` / platform webview gates do not match,

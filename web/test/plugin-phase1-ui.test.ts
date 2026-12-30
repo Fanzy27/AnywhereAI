@@ -181,6 +181,19 @@ describe('Phase 1 Frontend Open Base & Microkernel UI', () => {
     const restored = B.sanitizeWorkspaceTabs(converted.state, { sessionId: 'ses_ui_1', allowedTabs: ['files', 'terminal'] })
     assert.equal(restored.tabs[0]?.kind, 'plugin')
     assert.equal(restored.tabs[0]?.pluginTabId, 'community.lit:citations')
+
+    // Legacy `community.orca-git:worktree-pr` persisted in localStorage migrates cleanly to `community.git-worktree:worktree-pr`
+    // and preserves `replacesCoreTab: 'changes'` for cold-reload fallback when disabled.
+    const legacySaved = {
+      activeId: 't_git',
+      seq: 2,
+      browserSeq: 0,
+      tabs: [{ id: 't_git', kind: 'plugin', pluginTabId: 'community.orca-git:worktree-pr' }],
+    }
+    const migratedGit = B.sanitizeWorkspaceTabs(legacySaved, { sessionId: 'ses_ui_1', allowedTabs: ['files', 'terminal'] })
+    assert.equal(migratedGit.tabs[0]?.kind, 'plugin')
+    assert.equal(migratedGit.tabs[0]?.pluginTabId, 'community.git-worktree:worktree-pr')
+    assert.equal(migratedGit.tabs[0]?.replacesCoreTab, 'changes')
   })
 
   test('KernelWorkerRunsDrawer stays functional in microkernel even when anywhere.reports is disabled', () => {
@@ -196,10 +209,10 @@ describe('Phase 1 Frontend Open Base & Microkernel UI', () => {
     // Generic plugin worker opens drawer directly
     B.openKernelWorkerDrawer('ses_worker_git_1', {
       title: 'PR Reviewer #42',
-      tags: ['community.orca-git:reviewer'],
+      tags: ['community.git-worktree:reviewer'],
     })
     assert.equal(B.getKernelWorkerDrawerTarget()?.sessionId, 'ses_worker_git_1')
-    assert.deepEqual(B.getKernelWorkerDrawerTarget()?.tags, ['community.orca-git:reviewer'])
+    assert.deepEqual(B.getKernelWorkerDrawerTarget()?.tags, ['community.git-worktree:reviewer'])
 
     // Legacy `openWorkerDrawer` wrapper delegates seamlessly to kernel drawer
     B.openWorkerDrawer('ses_worker_rep_2', { title: 'Daily Digest' })

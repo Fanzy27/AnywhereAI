@@ -1,13 +1,13 @@
 /**
  * Shared constants, microkernel enablement gates, and lightweight navigation bus
- * for the `Git & Worktree` flagship plugin (wire ID `community.orca-git`, backward-compatible).
+ * for the `Git & Worktree` flagship plugin (`community.git-worktree`).
  */
 import { useUiContributions, type UiContributionSnapshot } from '../../kernel/uiRegistry'
 import { onHubChange } from '../../lib/api/hub'
 
-/** Wire plugin ID preserved for backward compatibility with existing DB rows, manifests, and tests. */
-export const GIT_WORKTREE_PLUGIN_ID = 'community.orca-git' as const
-export const GIT_WORKTREE_INSPECTOR_TAB_ID = 'community.orca-git:worktree-pr' as const
+/** Wire plugin ID for the flagship Git & Worktree plugin. */
+export const GIT_WORKTREE_PLUGIN_ID = 'community.git-worktree' as const
+export const GIT_WORKTREE_INSPECTOR_TAB_ID = 'community.git-worktree:worktree-pr' as const
 
 export type GitInspectorSubTab = 'diff' | 'graph' | 'worktrees'
 

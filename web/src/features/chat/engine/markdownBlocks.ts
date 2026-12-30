@@ -145,7 +145,7 @@ export class IncrementalMarkdownBlocks {
   private settledSegments: MarkdownBlockSegment[] = []
   private lastResult: MarkdownBlockSegment[] = []
   private hasRefDef = false
-  private prevTransform: ((block: string) => string) | undefined
+  private prevTransform: ((block: string, streamingTail?: boolean) => string) | undefined
 
   reset(): void {
     this.prevSource = ''
@@ -160,7 +160,7 @@ export class IncrementalMarkdownBlocks {
   update(
     source: string,
     streaming: boolean,
-    transform?: (block: string) => string,
+    transform?: (block: string, streamingTail?: boolean) => string,
   ): MarkdownBlockSegment[] {
     if (!source) {
       this.reset()
@@ -193,7 +193,7 @@ export class IncrementalMarkdownBlocks {
       this.settledSegments = []
       this.prevSource = source
       this.prevStreaming = streaming
-      const full = transform ? transform(source) : source
+      const full = transform ? transform(source, streaming) : source
       this.lastResult = [{
         key: 'b0',
         content: streaming ? safeRemend(full) : full,
@@ -219,7 +219,7 @@ export class IncrementalMarkdownBlocks {
     for (let i = 0; i < maxSettle; i++) {
       const b = scanned[i]!
       if (!b.closed) break
-      const content = transform ? transform(b.raw) : b.raw
+      const content = transform ? transform(b.raw, false) : b.raw
       this.settledSegments.push({
         key: `b${this.settledSegments.length}`,
         content,
@@ -238,11 +238,12 @@ export class IncrementalMarkdownBlocks {
     for (let i = settledNew; i < scanned.length; i++) {
       const b = scanned[i]!
       const isLast = i === scanned.length - 1
-      const rawContent = transform ? transform(b.raw) : b.raw
+      const isStreamingTail = streaming && isLast
+      const rawContent = transform ? transform(b.raw, isStreamingTail) : b.raw
       out.push({
         key: `b${out.length}`,
-        content: streaming && isLast ? safeRemend(rawContent) : rawContent,
-        settled: !streaming || !isLast,
+        content: isStreamingTail ? safeRemend(rawContent) : rawContent,
+        settled: !isStreamingTail,
       })
     }
     this.lastResult = out

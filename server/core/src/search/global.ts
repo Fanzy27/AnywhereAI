@@ -14,6 +14,7 @@ import type { Config } from '../config.ts'
 import { findFirstMatchLine, searchDocs, type DegradedReason } from '../docs/query.ts'
 import type { EmbeddingClient } from '../docs/embeddings.ts'
 import type { Tokenizer } from '../docs/tokenize.ts'
+import { isSilentPreviewArtifact } from '../store/rows.ts'
 import { scrubText } from '../util/scrub.ts'
 import { resolveMonitorBot } from '../extract/worker.ts'
 import { resolveReporterBot } from '../reports/runner.ts'
@@ -401,11 +402,11 @@ export async function runGlobalSearch(
       )
     ).rows
 
-    return rows.map((r) => {
+    return rows.flatMap((r): GlobalSearchSessionHit[] => {
       if (r.privacy !== 'normal') {
         const matchField: GlobalSearchSessionHit['matchField'] =
           !r.title.toLowerCase().includes(ql) && r.agent_id.toLowerCase().includes(ql) ? 'agent' : 'title'
-        return {
+        return [{
           id: r.id,
           agentId: r.agent_id,
           deviceId: r.device_id,
@@ -414,10 +415,10 @@ export async function runGlobalSearch(
           privacy: r.privacy,
           lastAt: Number(r.last_at),
           matchField,
-        }
+        }]
       }
-      const preview = r.last_preview ? scrubText(r.last_preview).text : undefined
-      let matchField: GlobalSearchSessionHit['matchField'] = 'title'
+      const preview = r.last_preview && !isSilentPreviewArtifact(r.last_preview) ? scrubText(r.last_preview).text : undefined
+      let matchField: GlobalSearchSessionHit['matchField'] | null = null
       let rawSnippet: string | undefined
       if (r.title.toLowerCase().includes(ql) || r.id === q) {
         matchField = 'title'
@@ -425,7 +426,7 @@ export async function runGlobalSearch(
       } else if (preview && preview.toLowerCase().includes(ql)) {
         matchField = 'preview'
         rawSnippet = extractSnippet(preview, q)
-      } else if (r.digest_snippet) {
+      } else if (r.digest_snippet && !isSilentPreviewArtifact(r.digest_snippet)) {
         matchField = 'digest'
         rawSnippet = extractSnippet(scrubText(r.digest_snippet).text, q)
       } else if (r.cwd && r.cwd.toLowerCase().includes(ql)) {
@@ -435,7 +436,8 @@ export async function runGlobalSearch(
         matchField = 'agent'
         rawSnippet = preview
       }
-      return {
+      if (!matchField) return []
+      return [{
         id: r.id,
         agentId: r.agent_id,
         deviceId: r.device_id,
@@ -446,7 +448,7 @@ export async function runGlobalSearch(
         ...(preview ? { lastPreview: preview } : {}),
         matchField,
         ...(rawSnippet ? { snippet: rawSnippet } : {}),
-      }
+      }]
     })
   }
 

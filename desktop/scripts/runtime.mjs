@@ -27,7 +27,7 @@ export const WORKSPACE_PACKAGES = Object.freeze([
 ]);
 
 export const FEATURED_PLUGIN_DIRS = Object.freeze([
-  "community-orca-git",
+  "community-git-worktree",
   "community-literature",
 ]);
 

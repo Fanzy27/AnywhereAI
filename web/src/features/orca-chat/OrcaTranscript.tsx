@@ -26,7 +26,7 @@ import {
   type TouchEvent as ReactTouchEvent,
   type WheelEvent as ReactWheelEvent,
 } from 'react'
-import { useVirtualizer } from '@tanstack/react-virtual'
+import { elementScroll, useVirtualizer } from '@tanstack/react-virtual'
 import { AlertCircle, ChevronDown, ChevronUp, CircleHelp, Copy, ExternalLink, Eye, FolderOpen, Loader2, ShieldQuestion } from 'lucide-react'
 import { Check, Search, X } from '../../ui/icons'
 import { MarkdownDelegateProvider, StateDot, type MarkdownFileMentions, type MarkdownMenuTarget } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -57,6 +57,7 @@ import type { PageProps } from '../../App'
 import { cx } from '../../ui'
 import { answerLabel } from '../chat/questionPresentation'
 import { docPathFromHref, extractAcceptanceIdFromText, formatFriendlyNotice, friendlyNoticeKey, sessionIdFromHref, workerSessionFromHref } from '../chat/wikilinks'
+import { activateSessionRef } from '../chat/sessionRefStore'
 import { isPluginEnabled } from '../../kernel/uiRegistry'
 import { openWorkerDrawer } from '../../lib/api/reports'
 import { openDocQuickPreview } from '../docs/docQuickPreview'
@@ -596,13 +597,14 @@ interface RenderBlockProps {
   onOpenUrl?: (url: string) => void
   onOpenWorkSession?: (sessionId: string) => void
   onOpenAcceptance?: (acceptanceId?: string) => void
+  currentSessionId?: string
   sessions?: Session[]
   go: PageProps['go']
 }
 
 const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
   const t = useT()
-  const { b, headerTurn, turnMeta, closure, turnAcceptances, foldable, collapsed, tailId, keepBodyWhenCollapsed, flatBotTimeline, chiefSession, running, canResult, onResult, onForkMessage, onReplyMessage, onToggleTurn, onOpenFile, cwd, knownPaths, fileMentions, onOpenSubagent, onOpenDiff, onOpenTerminal, onOpenUrl, onOpenWorkSession, onOpenAcceptance, sessions, go } = p
+  const { b, headerTurn, turnMeta, closure, turnAcceptances, foldable, collapsed, tailId, keepBodyWhenCollapsed, flatBotTimeline, chiefSession, running, canResult, onResult, onForkMessage, onReplyMessage, onToggleTurn, onOpenFile, cwd, knownPaths, fileMentions, onOpenSubagent, onOpenDiff, onOpenTerminal, onOpenUrl, onOpenWorkSession, onOpenAcceptance, currentSessionId, sessions, go } = p
 
   const header = headerTurn !== undefined && turnMeta !== undefined ? (
     <TurnHeader turn={headerTurn} meta={turnMeta} foldable={foldable} open={!collapsed} onToggle={() => onToggleTurn(headerTurn)} />
@@ -625,6 +627,7 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
             nodes={b.nodes}
             live={running && p.isLastBlock}
             flatBotTimeline={flatBotTimeline}
+            cwd={cwd}
             onOpenFile={onOpenFile}
             onOpenSubagent={onOpenSubagent}
             onOpenDiff={onOpenDiff}
@@ -647,12 +650,12 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
       return header ? (
         <div className="cx-process-seat" data-orca-key={b.key} data-orca-gidx={p.groupIndex}>
           {header}
-          <HubRow n={n} sessions={sessions} go={go} onOpenWorkSession={onOpenWorkSession} onOpenAcceptance={onOpenAcceptance} />
+          <HubRow n={n} sessions={sessions} currentSessionId={currentSessionId} go={go} onOpenWorkSession={onOpenWorkSession} onOpenAcceptance={onOpenAcceptance} />
         </div>
       ) : (
-        <HubRow n={n} sessions={sessions} go={go} onOpenWorkSession={onOpenWorkSession} onOpenAcceptance={onOpenAcceptance} anchorKey={b.key} groupIndex={p.groupIndex} />
+        <HubRow n={n} sessions={sessions} currentSessionId={currentSessionId} go={go} onOpenWorkSession={onOpenWorkSession} onOpenAcceptance={onOpenAcceptance} anchorKey={b.key} groupIndex={p.groupIndex} />
       )
-    case 'user': return <UserMsg n={n} groupIndex={p.groupIndex} anchorKey={b.key} onOpenUrl={onOpenUrl} onOpenWorkSession={onOpenWorkSession} />
+    case 'user': return <UserMsg n={n} groupIndex={p.groupIndex} anchorKey={b.key} currentSessionId={currentSessionId} onOpenUrl={onOpenUrl} onOpenWorkSession={onOpenWorkSession} />
     case 'assistant': {
       const isTail = tailId === n.id
       const showBody = !collapsed || isTail || keepBodyWhenCollapsed
@@ -665,6 +668,7 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
               tail={isTail}
               turnMeta={turnMeta}
               chiefSession={chiefSession}
+              currentSessionId={currentSessionId}
               canResult={canResult}
               onResult={onResult}
               onForkMessage={onForkMessage}
@@ -1520,6 +1524,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   // Orca reader-intent autoscroll
   const progMarks = useMemo(() => createProgrammaticScrollMarks(), [])
   const prevDistRef = useRef(0)
+  const smoothJumpingRef = useRef(false)
 
   // Engage Flow-Spacer virtualization only for genuinely long transcripts (160+ groups) and never toggle modes
   // mid-prepend while detached (still allow initial hydration before `landed` engages virtualization).
@@ -1537,6 +1542,23 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     anchorTo: 'end',
     followOnAppend: false,
     getItemKey: (index) => renderGroups[index]?.[0]?.key ?? index,
+    scrollToFn: (offset, options, instance) => {
+      const el = instance.scrollElement
+      if (!el) return
+      // Flow-spacer `.cx-vrow` items already occupy their real DOM height in `scrollHeight`; while pinned at the tail
+      // (`stick.current`), TanStack's `anchorTo: 'end'` estimate-to-actual `adjustments` (< 0 when actual < 96px)
+      // would otherwise pull `scrollTop` backward away from the bottom for 1-2 frames on every new tail row.
+      if (options.adjustments && stick.current && !touchActive.current && !smoothJumpingRef.current) {
+        const bottom = Math.max(0, el.scrollHeight - el.clientHeight)
+        if (Math.abs(el.scrollTop - bottom) > 0.5) {
+          progMarks.mark(bottom)
+          el.scrollTop = bottom
+        }
+        prevDistRef.current = 0
+        return
+      }
+      elementScroll(offset, options, instance)
+    },
   })
   const virtualItems = useVirtual ? virtualizer.getVirtualItems() : []
   const topSpacerPx = useVirtual && virtualItems.length > 0 ? virtualItems[0]!.start : 0
@@ -1672,6 +1694,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
 
   const cancelJumpToBottom = useCallback(() => {
     jumpingToBottom.current = false
+    smoothJumpingRef.current = false
     if (jumpSettleFrame.current) {
       cancelAnimationFrame(jumpSettleFrame.current)
       jumpSettleFrame.current = 0
@@ -1754,6 +1777,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     if (wantSmooth) {
       const target = Math.max(0, el.scrollHeight - el.clientHeight)
       jumpingToBottom.current = true
+      smoothJumpingRef.current = true
       jumpLastScrollTop.current = el.scrollTop
       jumpDeadline.current = Date.now() + 900
       progMarks.mark(target)
@@ -1762,15 +1786,20 @@ export const OrcaTranscript = memo(function OrcaTranscript({
       const settleSmooth = () => {
         jumpSettleFrame.current = 0
         const s = scroller.current
-        if (!s || !stick.current || !jumpingToBottom.current) return
+        if (!s || !stick.current || !jumpingToBottom.current) {
+          smoothJumpingRef.current = false
+          return
+        }
         const d = distanceFromBottom(geometryOf(s))
         if (d <= 4) {
           jumpingToBottom.current = false
+          smoothJumpingRef.current = false
           return
         }
         framesLeft--
         if (framesLeft <= 0 || Date.now() >= jumpDeadline.current) {
           jumpingToBottom.current = false
+          smoothJumpingRef.current = false
           const finalTarget = Math.max(0, s.scrollHeight - s.clientHeight)
           progMarks.mark(finalTarget)
           s.scrollTop = s.scrollHeight
@@ -2556,6 +2585,28 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     }
 
     const v = view.current
+    if (
+      sc
+      && inn
+      && stick.current
+      && landed.current
+      && !touchActive.current
+      && !smoothJumpingRef.current
+      && !restoringRef.current
+      && !restoringOlderRef.current
+      && activePageRef.current
+      && hasMeasurableViewport(sc)
+    ) {
+      // Pin synchronously before paint whenever tail content grows (optimistic send, echo, Bot turn handoff, streaming)
+      // so the newly committed bubble never paints clipped below the fold for 1-3 frames before ResizeObserver rAF catches up.
+      const maxTop = Math.max(0, sc.scrollHeight - sc.clientHeight)
+      if (maxTop - sc.scrollTop > 0.5) {
+        progMarks.mark(maxTop)
+        sc.scrollTop = maxTop
+        prevDistRef.current = 0
+      }
+      return
+    }
     if (!sc || !inn || !v || stick.current || restoringRef.current || restoringOlderRef.current || !activePageRef.current || !hasMeasurableViewport(sc)) return
 
     // Fast path while scrolled up in virtualized mode during pure tail streaming:
@@ -2662,7 +2713,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
       persistCurrentPosition(false)
     }
     remember()
-  }, [renderGroups, loadingHistory, collapsedTurns, expandedTurns, cancelSnapBack, persistCurrentPosition, progMarks, remember, useVirtual, virtualizer])
+  }, [renderGroups, loadingHistory, collapsedTurns, expandedTurns, pendingSend?.at, showPendingBubble, showPendingHeader, cancelSnapBack, persistCurrentPosition, progMarks, remember, useVirtual, virtualizer])
 
   // Content height growth (streaming tokens, image load, above-viewport child disclosure toggle)
   useEffect(() => {
@@ -2747,7 +2798,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
 
   // Track newly completed unread agent replies at the tail (never count raw mid-turn events, streaming deltas,
   // silent `[NO_REPLY]` turns, or prepended history; only auto-scroll on a NEW user message from `'you'`).
-  useEffect(() => {
+  useLayoutEffect(() => {
     const sc = scroller.current
     const awayFromBottom = (activePageRef.current && hasMeasurableViewport(sc) && !restoringRef.current && !restoringOlderRef.current)
       ? shouldShowJumpToLatest(stick.current, geometryOf(sc))
@@ -2766,7 +2817,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     if (res.newTailUser) toBottom()
   }, [nodes, turns, running, toBottom])
 
-  useEffect(() => { if (pendingSend) toBottom() }, [pendingSend?.at, toBottom]) // eslint-disable-line react-hooks/exhaustive-deps
+  useLayoutEffect(() => { if (pendingSend) toBottom() }, [pendingSend?.at, toBottom]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const prevSubagentNamesRef = useRef<Map<string, string>>(new Map())
   const prevSubagentToolLinksRef = useRef<Map<string, string>>(new Map())
@@ -2980,6 +3031,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
         onOpenUrl={stableOpenUrl}
         onOpenWorkSession={stableOpenWorkSession}
         onOpenAcceptance={stableOpenAcceptance}
+        currentSessionId={sessionId}
         sessions={b.k === 'node' && b.n.k === 'hub' ? sessions : undefined}
         go={stableGo}
       />
@@ -2995,6 +3047,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
             run={b}
             groupIndex={gi}
             sessions={sessions}
+            cwd={cwd}
             go={stableGo}
             onBeforeExpand={prepareSilentExpand}
             onOpenFile={stableOpenFile}
@@ -3064,7 +3117,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
           break
         }
       }
-      liveHeadline = botStepHeadline(activeNode ?? procNodes[procNodes.length - 1]!, t)
+      liveHeadline = botStepHeadline(activeNode ?? procNodes[procNodes.length - 1]!, t, cwd)
     }
     const streamingReply = isRunningTurn && liveTails.has(turn)
 
@@ -3293,7 +3346,18 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     }
     if (pendingBreak !== undefined) items.push(<ChatTimeDivider key="pending-break" at={pendingBreak} />)
     if (showPendingBubble && pendingSend) {
-      items.push(<OptimisticBubble key={`pending-bubble:${pendingSend.at}`} text={pendingSend.text} attachments={pendingSend.attachments} />)
+      items.push(
+        <OptimisticBubble
+          key={`pending-bubble:${pendingSend.at}`}
+          text={pendingSend.text}
+          attachments={pendingSend.attachments}
+          reviewComments={pendingSend.reviewComments}
+          quoteRefs={pendingSend.quoteRefs}
+          currentSessionId={sessionId}
+          onOpenUrl={stableOpenUrl}
+          onOpenSession={stableOpenWorkSession}
+        />,
+      )
     }
     if (pendingHeaderEl && !placedPendingHeader && pendingHeaderGroupIndex < 0) {
       items.push(pendingHeaderEl)
@@ -3317,8 +3381,17 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     const targetSessionId = sessionIdFromHref(href)
     if (targetSessionId !== undefined) {
       e.preventDefault()
-      if (openWorkSessionRef.current) openWorkSessionRef.current(targetSessionId)
-      else go('chat', targetSessionId)
+      if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+      activateSessionRef(targetSessionId, {
+        currentSessionId: sessionId,
+        label: target?.textContent?.trim() || undefined,
+        toast,
+        t,
+        onNavigate: (sid) => {
+          if (openWorkSessionRef.current) openWorkSessionRef.current(sid)
+          else go('chat', sid)
+        },
+      })
       return
     }
     const docPath = docPathFromHref(href)

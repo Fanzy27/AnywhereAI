@@ -1,6 +1,6 @@
 /**
  * Typed frontend API & reactive store for `Git & Worktree` backed by hardened kernel endpoints
- * (`/api/v1/workspaces/allocations*` & `/api/v1/devices/:id/verbs` gated by `pluginId: 'community.orca-git'`).
+ * (`/api/v1/workspaces/allocations*` & `/api/v1/devices/:id/verbs` gated by `pluginId: 'community.git-worktree'`).
  *
  * Strictly zero direct domain persistence in Core — every call fails closed when the plugin is
  * disabled/uninstalled (`E_PLUGIN_DISABLED`) or device is offline/unupgraded.

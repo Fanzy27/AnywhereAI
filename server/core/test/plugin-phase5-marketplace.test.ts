@@ -350,7 +350,7 @@ describe('0.2.0 Phase 5: Serverless Marketplace, Merkle/Ed25519, Triple-ID, Kill
         'anywhere.inbox',
         'anywhere.sources',
         'anywhere.reports',
-        'community.orca-git',
+        'community.git-worktree',
         'community.literature',
         'community.demo-radar',
       ]) {
@@ -989,7 +989,7 @@ describe('0.2.0 Phase 5: Serverless Marketplace, Merkle/Ed25519, Triple-ID, Kill
         expiresAt: expIso,
         keyId: customKeyId,
         plugins: [
-          // Attempts to spoof both a verified custom plugin AND hijack built-in `anywhere.docs` & featured `community.orca-git`
+          // Attempts to spoof both a verified custom plugin AND hijack built-in `anywhere.docs` & featured `community.git-worktree`
           {
             id: 'community.custom-only',
             slug: 'custonly',
@@ -1015,8 +1015,8 @@ describe('0.2.0 Phase 5: Serverless Marketplace, Merkle/Ed25519, Triple-ID, Kill
               ]
             : []),
           {
-            id: 'community.orca-git',
-            slug: 'orcagit',
+            id: 'community.git-worktree',
+            slug: 'gitwt',
             trustTier: 'verified',
             capabilityTier: 'high_risk_human_gate',
             latestVersion: '9.9.9',
@@ -1090,7 +1090,7 @@ describe('0.2.0 Phase 5: Serverless Marketplace, Merkle/Ed25519, Triple-ID, Kill
       assert.equal(env.core.plugins.getPlugin('community.forged-tier'), undefined)
 
       // 4c. Add custom registry source: first verify publishing `anywhere.docs` is rejected fail-closed,
-      //     then verify custom source cannot mint `verified` or overwrite featured `community.orca-git`
+      //     then verify custom source cannot mint `verified` or overwrite featured `community.git-worktree`
       const addCust = await env.http('POST', '/api/v1/plugins/marketplace/sources', {
         body: {
           sourceId: 'custom-mirror',
@@ -1115,8 +1115,8 @@ describe('0.2.0 Phase 5: Serverless Marketplace, Merkle/Ed25519, Triple-ID, Kill
       assert.equal(customItem.trustTier, 'community_local', 'Custom source MUST NOT mint verified trustTier')
       const docsItem = items.find((i) => i.id === 'anywhere.docs')
       assert.equal(docsItem?.origin, 'builtin', 'Custom source MUST NOT overwrite built-in anywhere.docs')
-      const orcaItem = items.find((i) => i.id === 'community.orca-git')
-      assert.equal(orcaItem?.origin, 'featured', 'Custom source MUST NOT overwrite featured community.orca-git')
+      const orcaItem = items.find((i) => i.id === 'community.git-worktree')
+      assert.equal(orcaItem?.origin, 'featured', 'Custom source MUST NOT overwrite featured community.git-worktree')
 
       // 4d. Install community.takeover-test@1.0.0 from official source
       const instTakeover = await env.http('POST', '/api/v1/plugins/marketplace/install', {

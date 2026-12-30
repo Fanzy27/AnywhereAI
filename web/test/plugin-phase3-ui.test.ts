@@ -1,7 +1,7 @@
 /**
  * Phase 3 (0.2.0) Frontend Verification Suite:
  *  - `UiContributionRegistry`: `workspaceViewers`, `linkSchemes`, `replacesCoreTab: "changes"` &
- *    automatic graceful Core `Changes` fallback when `community.orca-git` v1.0.0 is disabled/uninstalled
+ *    automatic graceful Core `Changes` fallback when `community.git-worktree` v1.0.0 is disabled/uninstalled
  *    or inside a `sensitive` session.
  *  - Bidirectional `Selection <-> Reveal` bus (Viewer -> Chat citation -> Viewer reveal) & `session.privacy === 'sensitive'` hard gate.
  *  - `ui.linkSchemes` XSS blocklist (`javascript:`, `data:`, `vbscript:`, `file:`, control-char smuggling) & safe `paper://` / `worktree://` dispatch.
@@ -144,20 +144,20 @@ describe('Phase 3 Web UI: companion viewers, Selection<->Reveal, linkSchemes, PD
     B.resetSelectionRevealBusForTest()
   })
 
-  test('replacesCoreTab: "changes" replaces Core Changes when community.orca-git is enabled and gracefully restores Core Changes on disable/sensitive', () => {
-    const orcaManifest = JSON.parse(readFileSync(resolve(repoRoot, 'plugins/community-orca-git/manifest.json'), 'utf8'))
+  test('replacesCoreTab: "changes" replaces Core Changes when community.git-worktree is enabled and gracefully restores Core Changes on disable/sensitive', () => {
+    const orcaManifest = JSON.parse(readFileSync(resolve(repoRoot, 'plugins/community-git-worktree/manifest.json'), 'utf8'))
     const tab = orcaManifest.contributes.ui.inspectorTabs[0]
 
     B.setPluginsUiState({
-      enabledPluginIds: ['anywhere.reports', 'anywhere.sources', 'anywhere.inbox', 'anywhere.daily', 'community.orca-git'],
+      enabledPluginIds: ['anywhere.reports', 'anywhere.sources', 'anywhere.inbox', 'anywhere.daily', 'community.git-worktree'],
       disabledPluginIds: [],
       serverManifest: {
-        enabledPluginIds: ['anywhere.reports', 'anywhere.sources', 'anywhere.inbox', 'anywhere.daily', 'community.orca-git'],
+        enabledPluginIds: ['anywhere.reports', 'anywhere.sources', 'anywhere.inbox', 'anywhere.daily', 'community.git-worktree'],
         disabledPluginIds: [],
         settingsSections: [],
         inspectorTabs: [{
-          pluginId: 'community.orca-git',
-          slug: 'orcagit',
+          pluginId: 'community.git-worktree',
+          slug: 'gitwt',
           trustTier: 'community_local',
           ...tab,
         }],
@@ -166,27 +166,27 @@ describe('Phase 3 Web UI: companion viewers, Selection<->Reveal, linkSchemes, PD
       },
     })
 
-    // Normal chat session -> community.orca-git replaces Core Changes
+    // Normal chat session -> community.git-worktree replaces Core Changes
     const active = B.resolveCoreTabReplacement('changes', { surface: 'chat', hasProject: true, sessionPrivacy: 'normal' })
     assert.ok(active)
-    assert.equal(active.qualifiedId, 'community.orca-git:worktree-pr')
-    assert.equal(active.pluginId, 'community.orca-git')
+    assert.equal(active.qualifiedId, 'community.git-worktree:worktree-pr')
+    assert.equal(active.pluginId, 'community.git-worktree')
 
     // Sensitive session -> non-official plugin CANNOT replace Core Changes (falls back to Core!)
     const inSensitive = B.resolveCoreTabReplacement('changes', { surface: 'chat', hasProject: true, sessionPrivacy: 'sensitive' })
     assert.equal(inSensitive, null)
 
-    // Disable / uninstall community.orca-git -> returns null -> Core Changes automatically restored!
+    // Disable / uninstall community.git-worktree -> returns null -> Core Changes automatically restored!
     B.setPluginsUiState({
       enabledPluginIds: ['anywhere.reports', 'anywhere.sources', 'anywhere.inbox', 'anywhere.daily'],
-      disabledPluginIds: ['community.orca-git'],
+      disabledPluginIds: ['community.git-worktree'],
       serverManifest: {
         enabledPluginIds: ['anywhere.reports', 'anywhere.sources', 'anywhere.inbox', 'anywhere.daily'],
-        disabledPluginIds: ['community.orca-git'],
+        disabledPluginIds: ['community.git-worktree'],
         settingsSections: [],
         inspectorTabs: [{
-          pluginId: 'community.orca-git',
-          slug: 'orcagit',
+          pluginId: 'community.git-worktree',
+          slug: 'gitwt',
           trustTier: 'community_local',
           ...tab,
         }],
@@ -613,7 +613,7 @@ describe('Phase 3 Web UI: companion viewers, Selection<->Reveal, linkSchemes, PD
     assert.match(hardened, /connect-src 'none'/)
 
     // 5) Static audit of flagship webview HTMLs: strict parent source + MessagePort + no sessionId overwrite
-    const diffHtml = readFileSync(resolve(repoRoot, 'plugins/community-orca-git/web-dist/worktree-diff.html'), 'utf8')
+    const diffHtml = readFileSync(resolve(repoRoot, 'plugins/community-git-worktree/web-dist/worktree-diff.html'), 'utf8')
     const paperHtml = readFileSync(resolve(repoRoot, 'plugins/community-literature/web-dist/paper-reader.html'), 'utf8')
     for (const html of [diffHtml, paperHtml]) {
       assert.match(html, /ev\.source !== window\.parent/)
@@ -679,16 +679,16 @@ describe('Phase 3 Web UI: companion viewers, Selection<->Reveal, linkSchemes, PD
     assert.equal(B.isDangerousLinkUri('anywhereai://pair?code=1'), true)
 
     // 10) replacesCoreTab respects workspaceContains:['.git'] and WorkspaceTab persists replacesCoreTab
-    const orcaManifest = JSON.parse(readFileSync(resolve(repoRoot, 'plugins/community-orca-git/manifest.json'), 'utf8'))
+    const orcaManifest = JSON.parse(readFileSync(resolve(repoRoot, 'plugins/community-git-worktree/manifest.json'), 'utf8'))
     const tab = orcaManifest.contributes.ui.inspectorTabs[0]
     B.setPluginsUiState({
-      enabledPluginIds: ['community.orca-git'],
+      enabledPluginIds: ['community.git-worktree'],
       disabledPluginIds: [],
       serverManifest: {
-        enabledPluginIds: ['community.orca-git'],
+        enabledPluginIds: ['community.git-worktree'],
         disabledPluginIds: [],
         settingsSections: [],
-        inspectorTabs: [{ pluginId: 'community.orca-git', slug: 'orcagit', trustTier: 'community_local', ...tab }],
+        inspectorTabs: [{ pluginId: 'community.git-worktree', slug: 'gitwt', trustTier: 'community_local', ...tab }],
         draftSessionOptions: [],
         homeWidgets: [],
       },
@@ -706,7 +706,7 @@ describe('Phase 3 Web UI: companion viewers, Selection<->Reveal, linkSchemes, PD
       { tabs: [{ id: 'wt_1', kind: 'launcher' }], activeId: 'wt_1', seq: 1, browserSeq: 0 },
       'wt_1',
       'ses_1',
-      { kind: 'plugin', pluginTabId: 'community.orca-git:worktree-pr', replacesCoreTab: 'changes' },
+      { kind: 'plugin', pluginTabId: 'community.git-worktree:worktree-pr', replacesCoreTab: 'changes' },
     )
     assert.equal(conv.state.tabs[0]?.replacesCoreTab, 'changes')
   })

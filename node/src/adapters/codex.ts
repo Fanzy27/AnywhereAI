@@ -55,6 +55,7 @@ export function buildCodexUserInputs(
   text: string,
   attachments?: readonly LocalAttachment[],
   skills?: readonly CodexSkillEntry[],
+  opts?: { includeAttachmentId?: boolean | undefined },
 ): Array<Record<string, unknown>> {
   let enriched = text
   const skillInputs: Array<Record<string, unknown>> = []
@@ -72,18 +73,20 @@ export function buildCodexUserInputs(
     }
   }
   const images: Array<Record<string, unknown>> = []
+  const withId = opts?.includeAttachmentId === true
   for (const att of attachments ?? []) {
     const effectivePath = att.normalizedLocalPath || att.localPath
+    const idTag = withId && att.id ? ` (attachment_id=${att.id})` : ''
     const mt = att.mediaType?.toLowerCase()
     const isSafeImg = !att.imageError
       && mt !== 'image/svg+xml'
       && (att.kind === 'image' || mt?.startsWith('image/') === true)
     if (isSafeImg && effectivePath) {
       images.push({ type: 'localImage', path: effectivePath })
-      const note = `[Attached image: ${att.name} at ${effectivePath}]`
+      const note = `[Attached image: ${att.name}${idTag} at ${effectivePath}]`
       enriched = enriched ? `${enriched}\n${note}` : note
     } else {
-      const note = effectivePath ? `[Attached file: ${att.name} at ${effectivePath}]` : `[Attached file: ${att.name}]`
+      const note = effectivePath ? `[Attached file: ${att.name}${idTag} at ${effectivePath}]` : `[Attached file: ${att.name}${idTag}]`
       enriched = enriched ? `${enriched}\n${note}` : note
     }
   }
@@ -389,6 +392,7 @@ class CodexSession implements AdapterSession {
   server: PooledCodexServer | undefined
   /** Isolated per-Bot runtime configuration: dedicated CODEX_HOME, strict MCP allowlist, and sensitive-path guards on approvals. */
   botRuntime: ResolvedBotRuntime | undefined
+  sessionAttachmentDir: string | undefined
   private readonly host: CodexHost
   private readonly idWaiters: Array<(id: string | undefined) => void> = []
   private idleTimer: NodeJS.Timeout | undefined
@@ -481,7 +485,7 @@ class CodexSession implements AdapterSession {
         return
       }
       const reply = (await this.host.peer(this).request('turn/start', {
-        threadId: this.threadId, input: buildCodexUserInputs(promptText, attachments, skills),
+        threadId: this.threadId, input: buildCodexUserInputs(promptText, attachments, skills, { includeAttachmentId: this.botRuntime !== undefined }),
         // Effort is a per-turn override in the real TurnStartParams; the model is fixed by the thread.
         ...(this.effort !== undefined ? { effort: this.effort } : {}),
         ...(collab !== undefined ? { collaborationMode: collab } : {}),
@@ -508,7 +512,7 @@ class CodexSession implements AdapterSession {
     if (this.turnId === undefined) return false
     try {
       const skills = text.trimStart().startsWith('/') ? await this.host.listSkills(this.cwd) : undefined
-      await this.host.peer(this).request('turn/steer', { threadId: this.threadId, expectedTurnId: this.turnId, input: buildCodexUserInputs(text, attachments, skills) }, { timeout: 15_000 })
+      await this.host.peer(this).request('turn/steer', { threadId: this.threadId, expectedTurnId: this.turnId, input: buildCodexUserInputs(text, attachments, skills, { includeAttachmentId: this.botRuntime !== undefined }) }, { timeout: 15_000 })
       const wireAtts = stripLocalAttachments(attachments)
       this.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
       return true
@@ -2167,6 +2171,7 @@ class CodexHost {
         hostHomeDir: activeBotRt.hostHomeDir,
         botHomeDir: activeBotRt.homeDir,
         botWorkspaceDir: activeBotRt.workspaceDir,
+        ...(t.rootSession().sessionAttachmentDir ? { botReadOnlyAttachmentDirs: [t.rootSession().sessionAttachmentDir!] } : {}),
         botKind: activeBotRt.botKind,
         engine: 'codex',
         permissionMode: t.planMode ? 'read' : (tierForNativeMode('codex', t.modeId) ?? activeBotRt.permissionMode),
@@ -2622,6 +2627,7 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
       const rpc = await targetHost.ensure({ allowDraining: false })
       const s = new CodexSession(opts.sessionId, targetHost, idleMs)
       s.botRuntime = opts.botRuntime
+      s.sessionAttachmentDir = opts.sessionAttachmentDir
       targetHost.trackThread(s)
       const effectiveCwd = opts.botRuntime ? resolveBotWorkingDir(opts.botRuntime, opts.cwd) : opts.cwd
       if (!opts.botRuntime) lastSessionCwd = opts.cwd

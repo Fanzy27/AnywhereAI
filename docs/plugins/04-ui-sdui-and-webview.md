@@ -45,7 +45,7 @@ const panel = sdui.view(
 
 ## 2. Draft Session Options (`ui.draftSessionOptions`)
 
-Plugins like `community.orca-git` can inject structured controls directly into the new-session Draft composer (conditioned on `when.workspaceContains` or `when.hasProject`). Submitted options arrive in `POST /api/v1/sessions` under `pluginOptions[pluginId]`, with undeclared keys automatically pruned and reserved `kernel` keys stripped.
+Plugins like `community.git-worktree` can inject structured controls directly into the new-session Draft composer (conditioned on `when.workspaceContains` or `when.hasProject`). Submitted options arrive in `POST /api/v1/sessions` under `pluginOptions[pluginId]`, with undeclared keys automatically pruned and reserved `kernel` keys stripped.
 
 ## 3. Tier B: Sandboxed Webview & 1:1 Workspace Viewers (`ui.workspaceViewers`)
 
@@ -82,4 +82,4 @@ Register `ui.linkSchemes` (e.g. `paper://vaswani2017#p=4`) so clicking links in 
 
 ## 5. Replacing Core Inspector Tabs Safely (`replacesCoreTab`)
 
-A plugin may declare `replacesCoreTab: 'changes'` on a chat Inspector tab (as `community.orca-git` does). When the plugin is disabled, uninstalled, or blocked in a `sensitive` session, the microkernel automatically restores the core `Changes` tab with zero dead UI states.
+A plugin may declare `replacesCoreTab: 'changes'` on a chat Inspector tab (as `community.git-worktree` does). When the plugin is disabled, uninstalled, or blocked in a `sensitive` session, the microkernel automatically restores the core `Changes` tab with zero dead UI states.

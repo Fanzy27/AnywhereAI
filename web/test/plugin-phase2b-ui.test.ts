@@ -2,7 +2,7 @@
  * Phase 2B (0.2.0) Frontend Verification Suite:
  *  - `ui.draftSessionOptions` registration, `serverManifest.draftSessionOptions` hydration, context matching,
  *    default merging / payload filtering, and clean disappearance when a plugin is disabled or uninstalled.
- *  - `community.orca-git` v0.9.0 pure `sdui/1` `Worktree & PR` Inspector tab passes strict 16-primitive client
+ *  - `community.git-worktree` v0.9.0 pure `sdui/1` `Worktree & PR` Inspector tab passes strict 16-primitive client
  *    validation with zero custom Webview and zero `replacesCoreTab` override.
  *  - `DraftSession`, `useLive`, `pages/chat`, and `Inspector` wire `pluginOptions` & `projectId` cleanly.
  */
@@ -105,7 +105,7 @@ async function loadBundle(): Promise<Bundle> {
   return import('data:text/javascript;base64,' + Buffer.from(out.outputFiles[0]!.text).toString('base64')) as Promise<Bundle>
 }
 
-describe('Phase 2B Frontend ui.draftSessionOptions & community.orca-git v0.9 Pure SDUI', () => {
+describe('Phase 2B Frontend ui.draftSessionOptions & community.git-worktree v0.9 Pure SDUI', () => {
   before(async () => {
     B = await loadBundle()
   })
@@ -115,15 +115,15 @@ describe('Phase 2B Frontend ui.draftSessionOptions & community.orca-git v0.9 Pur
   })
 
   test('ui.draftSessionOptions hydrates from serverManifest, filters by context, and vanishes cleanly when disabled', () => {
-    const manifest = JSON.parse(readFileSync(resolve(repoRoot, 'plugins/community-orca-git/manifest.json'), 'utf8'))
+    const manifest = JSON.parse(readFileSync(resolve(repoRoot, 'plugins/community-git-worktree/manifest.json'), 'utf8'))
     const serverOpt = { pluginId: manifest.id, ...manifest.contributes.ui.draftSessionOptions[0] }
 
     // 1) Enabled plugin surfaces option in uiRegistry snapshot
     B.setPluginsUiState({
-      enabledPluginIds: ['anywhere.reports', 'anywhere.sources', 'community.orca-git'],
+      enabledPluginIds: ['anywhere.reports', 'anywhere.sources', 'community.git-worktree'],
       disabledPluginIds: [],
       serverManifest: {
-        enabledPluginIds: ['anywhere.reports', 'anywhere.sources', 'community.orca-git'],
+        enabledPluginIds: ['anywhere.reports', 'anywhere.sources', 'community.git-worktree'],
         disabledPluginIds: [],
         settingsSections: [],
         inspectorTabs: [],
@@ -133,7 +133,7 @@ describe('Phase 2B Frontend ui.draftSessionOptions & community.orca-git v0.9 Pur
     })
     const snapEnabled = B.getUiContributionsSnapshot()
     assert.equal(snapEnabled.draftSessionOptions.length, 1)
-    assert.equal(snapEnabled.draftSessionOptions[0]!.pluginId, 'community.orca-git')
+    assert.equal(snapEnabled.draftSessionOptions[0]!.pluginId, 'community.git-worktree')
     assert.equal(snapEnabled.draftSessionOptions[0]!.id, 'worktree-opts')
 
     // Context matching (`workspaceContains: ['.git']`)
@@ -148,20 +148,20 @@ describe('Phase 2B Frontend ui.draftSessionOptions & community.orca-git v0.9 Pur
 
     // Defaults merging preserves explicit user false toggles and strips empty fields
     const defaults = B.mergeDraftSessionOptionDefaults(snapEnabled.draftSessionOptions, {})
-    assert.equal(defaults['community.orca-git']?.['useWorktree'], false)
-    assert.equal(defaults['community.orca-git']?.['baseRef'], 'HEAD')
-    assert.equal(defaults['community.orca-git']?.['forkDirty'], false)
+    assert.equal(defaults['community.git-worktree']?.['useWorktree'], false)
+    assert.equal(defaults['community.git-worktree']?.['baseRef'], 'HEAD')
+    assert.equal(defaults['community.git-worktree']?.['forkDirty'], false)
 
     const userEnabled = B.mergeDraftSessionOptionDefaults(snapEnabled.draftSessionOptions, {
-      'community.orca-git': { useWorktree: true, baseRef: 'main', branchName: 'feat/x', forkDirty: true, staleKey: 'drop-me' },
+      'community.git-worktree': { useWorktree: true, baseRef: 'main', branchName: 'feat/x', forkDirty: true, staleKey: 'drop-me' },
     })
-    assert.equal('staleKey' in (userEnabled['community.orca-git'] ?? {}), false, 'undeclared keys must be pruned')
+    assert.equal('staleKey' in (userEnabled['community.git-worktree'] ?? {}), false, 'undeclared keys must be pruned')
     const payload = B.buildActiveDraftPluginOptionsPayload(snapEnabled.draftSessionOptions, userEnabled, {
       hasProject: true,
       workspaceHints: ['.git'],
     })
     assert.deepEqual(payload, {
-      'community.orca-git': { useWorktree: true, baseRef: 'main', branchName: 'feat/x', forkDirty: true },
+      'community.git-worktree': { useWorktree: true, baseRef: 'main', branchName: 'feat/x', forkDirty: true },
     })
     // Non-matching workspace context strips pluginOptions completely!
     assert.equal(
@@ -172,13 +172,13 @@ describe('Phase 2B Frontend ui.draftSessionOptions & community.orca-git v0.9 Pur
       undefined,
     )
 
-    // 2) Disabling `community.orca-git` immediately removes its draftSessionOptions and strips its payload!
+    // 2) Disabling `community.git-worktree` immediately removes its draftSessionOptions and strips its payload!
     B.setPluginsUiState({
       enabledPluginIds: ['anywhere.reports', 'anywhere.sources'],
-      disabledPluginIds: ['community.orca-git'],
+      disabledPluginIds: ['community.git-worktree'],
       serverManifest: {
         enabledPluginIds: ['anywhere.reports', 'anywhere.sources'],
-        disabledPluginIds: ['community.orca-git'],
+        disabledPluginIds: ['community.git-worktree'],
         settingsSections: [],
         inspectorTabs: [],
         draftSessionOptions: [serverOpt],
@@ -190,9 +190,9 @@ describe('Phase 2B Frontend ui.draftSessionOptions & community.orca-git v0.9 Pur
     assert.equal(B.buildActiveDraftPluginOptionsPayload(snapDisabled.draftSessionOptions, userEnabled), undefined)
   })
 
-  test('community.orca-git v1.0 Worktree & PR tab validates cleanly as closed 16-primitive sdui/1 fallback & declares replacesCoreTab', () => {
-    const manifest = JSON.parse(readFileSync(resolve(repoRoot, 'plugins/community-orca-git/manifest.json'), 'utf8'))
-    assert.equal(manifest.id, 'community.orca-git')
+  test('community.git-worktree v1.0 Worktree & PR tab validates cleanly as closed 16-primitive sdui/1 fallback & declares replacesCoreTab', () => {
+    const manifest = JSON.parse(readFileSync(resolve(repoRoot, 'plugins/community-git-worktree/manifest.json'), 'utf8'))
+    assert.equal(manifest.id, 'community.git-worktree')
     assert.equal(manifest.version, '1.0.0')
     assert.equal(manifest.runtime.web.tier, 'sandboxed-webview')
 

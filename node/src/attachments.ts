@@ -23,6 +23,7 @@ const DEFAULT_DOWNLOAD_TIMEOUT_MS = 300_000
 
 export interface RemoteAttachmentStager {
   stage(opts: { sessionId: string; attachmentId: string; fileName: string; data: Buffer }): Promise<string>
+  sessionDir?(sessionId: string): string
   cleanupSession?(sessionId: string): Promise<void>
 }
 
@@ -115,6 +116,19 @@ export class AttachmentCache {
     this.maxBytes = opts.maxBytes ?? ATTACHMENT_LIMITS.maxBytes
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS
     this.remoteStager = opts.remoteStager
+  }
+
+  /** Return the strictly scoped per-session attachment directory (`<rootDir>/<safeSessionId>`, or remote equivalent). */
+  sessionDir(sessionId: string): string {
+    if (this.remoteStager?.sessionDir) {
+      return this.remoteStager.sessionDir(sessionId)
+    }
+    const safeSession = sanitizeSegment(sessionId, 80, 'session')
+    const dir = resolve(join(this.rootDir, safeSession))
+    if (!dir.startsWith(this.rootDir + sep)) {
+      throw new ProtocolError('E_FORBIDDEN', 'attachment cache path escapes root directory')
+    }
+    return dir
   }
 
   private resolveSafePath(sessionId: string, attId: string, fileName: string): string {

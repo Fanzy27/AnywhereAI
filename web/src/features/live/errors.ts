@@ -372,3 +372,88 @@ export function fileReadErrorText(t: TFn, code: string, details?: unknown, messa
   }
   return errText(t, code, details, message)
 }
+
+/**
+ * User-facing error text for `POST /api/v1/sessions/:id/terminal-handoff` (e.g. "Fork in Antigravity CLI").
+ * Translates legacy Hub 404 (`no such route`), outdated DeviceNode (`E_UNSUPPORTED_METHOD`), and CLI/runtime
+ * failures into actionable guidance rather than surfacing raw protocol strings.
+ */
+export function terminalHandoffErrorText(t: TFn, reason: unknown): string {
+  const errObj = reason && typeof reason === 'object' ? (reason as Record<string, unknown>) : undefined
+  const code = typeof errObj?.code === 'string' ? errObj.code : undefined
+  const rawMsg = typeof errObj?.message === 'string'
+    ? errObj.message.trim()
+    : (reason instanceof Error ? reason.message.trim() : '')
+  const details = errObj?.details
+
+  if (code) {
+    if (
+      isUnsupportedRouteError({ code, message: rawMsg, details })
+      || (code === 'E_NOT_FOUND' && details === undefined && /^HTTP 404$/i.test(rawMsg))
+    ) {
+      return t('insp.terminal.handoffErrHubOutdated')
+    }
+    if (code === 'E_UNSUPPORTED_METHOD') {
+      return t('insp.terminal.handoffErrNodeOutdated')
+    }
+    if (code === 'E_FORK_UNSUPPORTED') {
+      return t('insp.terminal.handoffErrForkUnsupported')
+    }
+    if (code === 'E_NO_ENGINE_REF') {
+      return t('insp.terminal.handoffErrNoConversation')
+    }
+    if (code === 'E_DEVICE_OFFLINE') {
+      return t('insp.terminal.handoffErrOffline')
+    }
+    if (code === 'E_TIMEOUT') {
+      return t('insp.terminal.handoffErrTimeout')
+    }
+    if (code === 'E_FORBIDDEN') {
+      if (/\barchived\b/i.test(rawMsg)) return t('live.err.E_SESSION_ARCHIVED')
+      if (/\bisolated\s+bot\b|\bbot\s+sessions?\b/i.test(rawMsg)) return t('insp.terminal.handoffErrBotForbidden')
+      return errText(t, code, details, rawMsg)
+    }
+    if (code === 'E_NOT_FOUND') {
+      if (/not found on disk|conversation\s+\S+\s+(?:(?:was\s+)?not found|disappeared)/i.test(rawMsg)) {
+        return t('insp.terminal.handoffErrConversationMissing')
+      }
+      if (/^(?:unknown device|device not found)$/i.test(rawMsg)) {
+        return t('live.err.notFound.device')
+      }
+      return errText(t, code, details, rawMsg)
+    }
+    if (code === 'E_UNAUTHENTICATED') {
+      if (/antigravity|\bagy\b/i.test(rawMsg)) {
+        return t('insp.terminal.handoffErrCliAuth')
+      }
+      return errText(t, code, details, rawMsg)
+    }
+    if (code === 'E_INTERNAL') {
+      if (/concurrently while exporting/i.test(rawMsg)) {
+        return t('insp.terminal.handoffErrBusy')
+      }
+      if (/\btimed?\s*out\b/i.test(rawMsg)) {
+        return t('insp.terminal.handoffErrTimeout')
+      }
+      if (
+        /\bspawn\b.*\bENOENT\b/i.test(rawMsg)
+        || /\b(?:agy|antigravity(?:-cli)?)(?:\.exe|\.cmd)?:\s*not found\b/i.test(rawMsg)
+        || (
+          /^(?:[A-Za-z]:)?[^\s:]+:\s*not found(?:\s+on\s+\S.*)?$/i.test(rawMsg)
+          && !/^(?:error|session|file|method|conversation|route|device):/i.test(rawMsg)
+        )
+      ) {
+        return t('insp.terminal.handoffErrCliMissing')
+      }
+    }
+    return errText(t, code, details, rawMsg)
+  }
+
+  if (errObj?.name === 'ZodError' && Array.isArray(errObj?.issues)) {
+    return errText(t, 'E_INTERNAL')
+  }
+  if (/^no such route$/i.test(rawMsg)) {
+    return t('insp.terminal.handoffErrHubOutdated')
+  }
+  return rawMsg || errText(t, 'E_INTERNAL')
+}

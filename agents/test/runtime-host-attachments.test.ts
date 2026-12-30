@@ -1,11 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 // @ts-expect-error production runtime is plain ESM
-import { buildCommandSubmittedAttachments, buildPromptContent, formatAttachmentReference, isUnsupportedImageError, mapDshCommandErrorCode, resolveRasterImage, sendPromptWithAttachments, sniffImageMagic, sniffRasterMime } from '../runtime/host-attachments.mjs'
+import { HOST_ATTACHMENT_NOTE_PREFIX, buildCommandSubmittedAttachments, buildPromptContent, formatAttachmentReference, formatModelImageFallbackNote, isModelDoesNotSupportImagesError, isUnsupportedImageError, mapDshCommandErrorCode, resolveRasterImage, sendPromptWithAttachments, sniffImageMagic, sniffRasterMime } from '../runtime/host-attachments.mjs'
+// @ts-expect-error production runtime is plain ESM
+import { DshProjector } from '../runtime/projector.mjs'
 
 async function collectStream(iterable: AsyncIterable<Uint8Array> | Iterable<Uint8Array>): Promise<Buffer> {
   const chunks: Buffer[] = []
@@ -354,10 +356,15 @@ test('sendPromptWithAttachments degrades cleanly across image -> file -> text-pa
     })
     assert.deepEqual(res1, { accepted: true })
     assert.equal(calls1.length, 2)
-    assert.deepEqual(calls1[1]!.content, [
+    assert.equal(calls1[1]!.content.length, 3)
+    assert.deepEqual(calls1[1]!.content.slice(0, 2), [
       { type: 'text', text: '把截图转给 Mac 上的 Claude' },
       { type: 'text', text: `[Attached image: shot.png (image/png, attachment_id=att_abc123) at ${pngPath}]` },
     ])
+    assert.equal(calls1[1]!.content[2]!.type, 'text')
+    assert.ok(calls1[1]!.content[2]!.text?.startsWith(HOST_ATTACHMENT_NOTE_PREFIX))
+    assert.ok(calls1[1]!.content[2]!.text?.includes('att_abc123'))
+    assert.ok(calls1[1]!.content[2]!.text?.includes('Settings › Agents & models'))
 
     // Case 2: Tier 1 fails with missing sharp / INVALID_IMAGE, Tier 2 file receipt fails with FILE_NOT_STAGED -> Tier 3 pure text-path succeeds
     const { ctx: okUploadCtx } = makeMockCtx()
@@ -479,6 +486,189 @@ test('sniffImageMagic & resolveRasterImage guard non-raster formats, imageError,
     assert.ok(resolved)
     assert.equal(resolved.mediaType, 'image/png')
     assert.equal(resolved.data, pngBytes.toString('base64'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('MODEL_DOES_NOT_SUPPORT_IMAGES degradation records exact allowed paths, injects modality guidance note, and projector strips it from user bubbles', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-host-att-degrade-'))
+  try {
+    const rawPath = join(dir, 'attachments', 'ses_1', 'att_shot_1_photo.webp')
+    const normPath = `${rawPath}.norm.png`
+    const stagedHostPath = join(dir, 'dsh', 'attachments', 'v1', 'files', 'abcd1234', 'photo.webp')
+    mkdirSync(join(dir, 'attachments', 'ses_1'), { recursive: true })
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])
+    writeFileSync(rawPath, Buffer.from('RIFFxxxxWEBP'))
+    writeFileSync(normPath, pngBytes)
+
+    const { ctx: baseCtx } = makeMockCtx()
+    const ctx = {
+      get(name: string) {
+        if (name === 'attachments') {
+          return {
+            fileHostPath: () => stagedHostPath,
+          }
+        }
+        return baseCtx.get(name)
+      },
+    }
+
+    const allowedPaths: string[] = []
+    const promptCalls: Array<{ content: any[] }> = []
+    const controller = {
+      async prompt(req: { content: any[] }) {
+        promptCalls.push(req)
+        if (promptCalls.length === 1) {
+          throw Object.assign(new Error('Model "deepseek-chat" does not support image input.'), {
+            details: { reason: 'MODEL_DOES_NOT_SUPPORT_IMAGES' },
+          })
+        }
+        return { accepted: true }
+      },
+    }
+
+    assert.equal(isModelDoesNotSupportImagesError({ details: { reason: 'MODEL_DOES_NOT_SUPPORT_IMAGES' } }), true)
+
+    await sendPromptWithAttachments({
+      ctx,
+      controller,
+      sessionId: 'dsh-chief',
+      requestId: 'req-mod-1',
+      text: '帮我看下这张报错截图',
+      attachments: [
+        {
+          id: 'att_shot_1',
+          name: 'photo.webp',
+          kind: 'image',
+          mediaType: 'image/png',
+          localPath: rawPath,
+          normalizedLocalPath: normPath,
+        },
+      ],
+      onAllowedReadPath: (p: string) => allowedPaths.push(p),
+    })
+
+    assert.equal(promptCalls.length, 2)
+    assert.ok(allowedPaths.includes(rawPath), 'must register raw localPath')
+    assert.ok(allowedPaths.includes(normPath), 'must register normalizedLocalPath')
+    assert.ok(allowedPaths.includes(stagedHostPath), 'must register DSH fileHostPath')
+
+    const tier2Content = promptCalls[1]!.content
+    const lastPart = tier2Content[tier2Content.length - 1]
+    assert.equal(lastPart.type, 'text')
+    assert.ok(lastPart.text.startsWith(HOST_ATTACHMENT_NOTE_PREFIX))
+    assert.ok(lastPart.text.includes('att_shot_1'))
+    assert.ok(lastPart.text.includes('Settings › Agents & models'))
+    assert.equal(
+      tier2Content.some((p: any) => p.type === 'text' && p.text.includes(`at ${normPath}`)),
+      true,
+      'degraded reference must prefer normalizedLocalPath when readable',
+    )
+
+    // Verify DshProjector strips BOTH trailing [Anywhere attachment note: ...] and [Attached image: ...] cleanly
+    const emitted: any[] = []
+    const projector = new DshProjector((e: any) => emitted.push(e))
+    projector.event({
+      type: 'user/message',
+      data: {
+        id: 'm_mod_1',
+        source: { kind: 'user' },
+        content: [
+          { type: 'text', text: '帮我看下这张报错截图' },
+          { type: 'text', text: `[Attached image: photo.webp (image/png, attachment_id=att_shot_1) at ${normPath}]` },
+          { type: 'text', text: formatModelImageFallbackNote([{ id: 'att_shot_1', kind: 'image', mediaType: 'image/png' }]) },
+        ],
+      },
+    })
+    const userMsg = emitted.find((e) => e.kind === 'user_message')
+    assert.ok(userMsg)
+    assert.equal(userMsg.input, '帮我看下这张报错截图', 'host attachment note must not leak into UI user bubble')
+    assert.equal(userMsg.attachments?.[0]?.id, 'att_shot_1')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('host-attachments tags onAllowedReadPath source (local vs staged) and DshProjector prevents false-positive stripping and false-negative leaks', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-host-att-proj-'))
+  try {
+    const rawPath = join(dir, 'attachments', 'ses_1', 'att_1_doc.pdf')
+    const stagedHostPath = join(dir, 'dsh', 'attachments', 'v1', 'files', 'abcd', 'doc.pdf')
+    mkdirSync(join(dir, 'attachments', 'ses_1'), { recursive: true })
+    writeFileSync(rawPath, Buffer.from('%PDF-1.4\n'))
+
+    const { ctx: baseCtx } = makeMockCtx()
+    const ctx = {
+      get(name: string) {
+        if (name === 'attachments') return { fileHostPath: () => stagedHostPath }
+        return baseCtx.get(name)
+      },
+    }
+
+    const recorded: Array<{ path: string; source: string | undefined }> = []
+    await buildCommandSubmittedAttachments({
+      ctx,
+      sessionId: 'dsh-1',
+      attachments: [{ id: 'att_1', name: 'doc.pdf', kind: 'file', mediaType: 'application/pdf', localPath: rawPath }],
+      onAllowedReadPath: (p: string, src?: string) => recorded.push({ path: p, source: src }),
+    })
+    assert.deepEqual(recorded, [
+      { path: rawPath, source: 'local' },
+      { path: stagedHostPath, source: 'staged' },
+    ])
+
+    // 1. False-positive guard: user typing a message starting with `[Anywhere attachment note:` with NO attachments MUST stay intact
+    const emitted1: any[] = []
+    const p1 = new DshProjector((e: any) => emitted1.push(e))
+    const userNoteText = '[Anywhere attachment note: The current model does not declare image input capability, why did I see this?]'
+    p1.event({
+      type: 'user/message',
+      data: {
+        id: 'm_fp_1',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: userNoteText }],
+      },
+    })
+    assert.equal(emitted1.find((e) => e.kind === 'user_message')?.input, userNoteText)
+
+    // 2. False-positive guard: user typing `[Anywhere attachment note: ...]` WITH an attachment (preceding `[Attached image: ...]`) MUST NOT be stripped!
+    const emitted2: any[] = []
+    const p2 = new DshProjector((e: any) => emitted2.push(e))
+    p2.event({
+      type: 'user/message',
+      data: {
+        id: 'm_fp_2',
+        source: { kind: 'user' },
+        content: [
+          { type: 'text', text: userNoteText },
+          { type: 'image', mediaType: 'image/png', data: 'iVBORw0KGgo=' },
+          { type: 'text', text: `[Attached image: shot.png (image/png, attachment_id=att_fp2) at ${rawPath}]` },
+        ],
+      },
+    })
+    const msg2 = emitted2.find((e) => e.kind === 'user_message')
+    assert.equal(msg2?.input, userNoteText, 'user prose before attachment refs must never be stripped')
+    assert.equal(msg2?.attachments?.[0]?.id, 'att_fp2')
+
+    // 3. False-negative guard: replay with native file block + real host fallback note (even without `[Attached ...]` text line) MUST strip the host note
+    const emitted3: any[] = []
+    const p3 = new DshProjector((e: any) => emitted3.push(e))
+    p3.event({
+      type: 'user/message',
+      data: {
+        id: 'm_fn_1',
+        source: { kind: 'user' },
+        content: [
+          { type: 'text', text: '看看这个' },
+          { type: 'file', attachment: { attachmentId: 'dsh-f-1', name: 'shot.png', bytes: 123 } },
+          { type: 'text', text: formatModelImageFallbackNote([{ id: 'att_fn1', kind: 'image', mediaType: 'image/png' }]) },
+        ],
+      },
+    })
+    const msg3 = emitted3.find((e) => e.kind === 'user_message')
+    assert.equal(msg3?.input, '看看这个', 'host fallback note must be stripped even when only native file block is present')
+    assert.equal(msg3?.attachments?.length, 1)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

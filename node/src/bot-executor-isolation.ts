@@ -15,7 +15,7 @@
 import { randomBytes } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, normalize, relative, resolve, sep, win32 } from 'node:path'
 import { nativeModeForTier, type BotExecutionStance, type BotKind, type ParamsOf } from '@anywhereai/protocol'
 
 /**
@@ -287,6 +287,7 @@ export function isAllowedAcpBotMcpTool(
 // ── Native-Tool-Friendly Bot Security Boundary (Strict MCP Allowlist + Sensitive Host Path Guard) ───────────
 
 const CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform === 'win32'
+const realpathNative = realpathSync.native ?? realpathSync
 
 /** Sensitive credential, config, and shell-rc paths under host HOME that Bot native tools MUST NEVER touch. */
 export const BOT_SENSITIVE_HOME_REL_PATHS: readonly string[] = [
@@ -333,31 +334,82 @@ export const BOT_SENSITIVE_SYSTEM_PATHS: readonly string[] = [
 ]
 
 const BOT_PROC_SECRET_RE = /^\/proc\/(?:\d+|self|thread-self)\/(?:environ|mem|maps|pagemap|fd(?:\/|$)|root(?:\/|$))/
+
+/** Single-file read tools eligible for strictly scoped per-session read-only attachment access (never glob/ls/write/bash). */
+export const BOT_ATTACHMENT_FILE_READ_TOOLS = new Set([
+  'read',
+  'read_file',
+  'view_file',
+  'read_image',
+])
+
+/** System/server secret roots that may NEVER be exempted even if misconfigured into an attachment allowlist. */
+const BOT_NEVER_EXEMPT_SYSTEM_PATHS: readonly string[] = [
+  '/etc/anywhereai',
+  '/etc/shadow',
+  '/etc/gshadow',
+  '/etc/sudoers',
+  '/etc/sudoers.d',
+  '/etc/ssl/private',
+  '/var/lib/anywhereai/data',
+]
 const BOT_COMMAND_SENSITIVE_HOME_RE = /(?:^|[\s"'=:(;,])(?:~|\$HOME|\$\{HOME\}|\/Users\/[^/\s"'`]+|\/home\/[^/\s"'`]+)[\\/]\.(?:ssh|aws|gnupg|kube|docker|azure|gcloud|netrc|npmrc|pypirc|git-credentials|pgpass|claude|codex|codex-gw|dsh|anywhereai|bashrc|bash_profile|bash_login|zshrc|zprofile|zlogin|zshenv|profile)(?:$|[\s"'`/:;)])/i
 const BOT_COMMAND_SENSITIVE_SUBPATH_RE = /(?:^|[\s"'=:(;,])(?:~|\$HOME|\$\{HOME\}|\/Users\/[^/\s"'`]+|\/home\/[^/\s"'`]+)[\\/](?:\.config[\\/]gcloud|\.gemini[\\/]antigravity|Library[\\/]Keychains)(?:$|[\s"'`/:;)])/i
 const BOT_COMMAND_SENSITIVE_SYS_RE = /(?:^|[\s"'=:(;,])(?:\/etc\/(?:shadow|gshadow|sudoers(?:\.d)?|ssl\/private|anywhereai)|\/var\/lib\/(?:anywhereai\/data|anywhereai-chief)|\/proc\/(?:\d+|self|thread-self)\/(?:environ|mem|maps|pagemap|fd|root))(?:$|[\s"'`/:;)])/i
 
+function isWinDrivePath(p: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(p)
+}
+
+function isWinDriveRelativePath(p: string): boolean {
+  return /^[A-Za-z]:(?![\\/])/.test(p)
+}
+
+function hasBotUncPrefix(p: string): boolean {
+  return /^[/\\]{2}/.test(p) || /^\\\?\?[\\/]/.test(p)
+}
+
+function resolveBotAbsPath(p: string): string {
+  if (isWinDrivePath(p)) return win32.normalize(p)
+  return normalize(resolve(p))
+}
+
+function dirnameBotPath(p: string): string {
+  return isWinDrivePath(p) ? win32.dirname(p) : dirname(p)
+}
+
 function normPathKey(p: string): string {
+  if (isWinDrivePath(p)) {
+    const n = win32.normalize(p).replace(/\\/g, '/').replace(/\/+$/, '')
+    return (/^[A-Za-z]:$/.test(n) ? `${n}/` : n).toLowerCase()
+  }
   const n = normalize(p).replace(/[\\/]+$/, '') || sep
   return CASE_INSENSITIVE_FS ? n.toLowerCase() : n
 }
 
 function pathWithin(candidate: string, root: string): boolean {
   if (!candidate || !root) return false
+  const cWin = isWinDrivePath(candidate)
+  const rWin = isWinDrivePath(root)
+  if (cWin !== rWin) return false
   const c = normPathKey(candidate)
   const r = normPathKey(root)
   if (c === r) return true
-  const prefix = r.endsWith(sep) ? r : r + sep
+  const s = cWin ? '/' : sep
+  const prefix = r.endsWith(s) ? r : r + s
   return c.startsWith(prefix)
 }
 
 function canonicalizeBotPath(absPath: string): string {
+  if (isWinDrivePath(absPath) && process.platform !== 'win32') {
+    return win32.normalize(absPath)
+  }
   const resolved = resolve(absPath)
   let cur = resolved
   const tail: string[] = []
   for (;;) {
     try {
-      const real = realpathSync(cur)
+      const real = realpathNative(cur)
       return tail.length === 0 ? real : resolve(real, ...tail.reverse())
     } catch {
       const parent = dirname(cur)
@@ -373,11 +425,15 @@ function expandPathVariants(paths: Iterable<string>): string[] {
   const out = new Set<string>()
   for (const p of paths) {
     if (!p || !p.trim()) continue
-    const abs = resolve(p.trim())
+    const abs = resolveBotAbsPath(p.trim())
     out.add(abs)
     try { out.add(canonicalizeBotPath(abs)) } catch { /* ignore */ }
   }
   return [...out]
+}
+
+function joinBotPath(base: string, rel: string): string {
+  return isWinDrivePath(base) ? win32.join(base, rel) : join(base, rel)
 }
 
 export interface BotSensitivePathCheckOptions {
@@ -388,6 +444,220 @@ export interface BotSensitivePathCheckOptions {
   readonly botWorkspaceDir?: string | undefined
   /** Additional strictly-scoped non-credential runtime dirs owned by this Bot (e.g. Antigravity's own `aa-bot-<id>/{mcp,brain}`, never covering `antigravity-oauth-token`). */
   readonly botExtraAllowedDirs?: readonly string[] | undefined
+  /** Strictly-scoped per-session read-only attachment directories (`.../attachments/<safeSessionId>`). NEVER exempted for writes, listings, or shell commands. */
+  readonly botReadOnlyAttachmentDirs?: readonly string[] | undefined
+  /** Access mode for path inspection (`read` only enables `botReadOnlyAttachmentDirs` exemption). */
+  readonly mode?: 'read' | 'write' | 'exec' | undefined
+}
+
+function splitBotPathSegments(p: string): string[] {
+  return p.split(/[\\/]+/).filter(Boolean)
+}
+
+function hasBotWindowsAdsColon(p: string): boolean {
+  if (process.platform !== 'win32' && !isWinDrivePath(p) && !isWinDriveRelativePath(p)) return false
+  const rest = isWinDrivePath(p) ? p.slice(2) : p
+  return rest.includes(':')
+}
+
+function hasBotWindowsShortNameSegment(p: string): boolean {
+  if (process.platform !== 'win32' && !isWinDrivePath(p) && !isWinDriveRelativePath(p)) return false
+  return splitBotPathSegments(p).some((seg) => /~\d+(?:\.|$)/.test(seg))
+}
+
+function hasBotUnsafeDotOrTrailingSegment(p: string): boolean {
+  const winLike = process.platform === 'win32' || isWinDrivePath(p) || isWinDriveRelativePath(p)
+  for (const seg of splitBotPathSegments(p)) {
+    if (seg === '..' || /^\.{2,}[. ]*$/.test(seg)) return true
+    if (winLike && /[. ]$/.test(seg)) return true
+  }
+  return false
+}
+
+const FORBIDDEN_BOT_ATTACHMENT_ANCESTOR_SEGMENTS = new Set([
+  '.ssh',
+  '.aws',
+  '.gnupg',
+  '.kube',
+  '.docker',
+  '.azure',
+  '.gcloud',
+  '.claude',
+  '.codex',
+  '.codex-gw',
+  '.gemini',
+  'bot-executors',
+  'worktrees',
+  'sealed',
+])
+
+function hasForbiddenBotAttachmentAncestor(segs: readonly string[], attIdx: number): boolean {
+  for (let i = 0; i < attIdx; i++) {
+    const cur = segs[i]?.toLowerCase() ?? ''
+    const next = i + 1 < attIdx ? (segs[i + 1]?.toLowerCase() ?? '') : ''
+    if (FORBIDDEN_BOT_ATTACHMENT_ANCESTOR_SEGMENTS.has(cur)) return true
+    if (cur === 'library' && next === 'keychains') return true
+    if (cur === '.config' && next === 'gcloud') return true
+    if ((cur === '.anywhereai' || cur === 'anywhereai-chief') && next === 'node') return true
+  }
+  return false
+}
+
+function botSegmentsEqual(a: readonly string[], b: readonly string[], caseInsensitive: boolean): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    const left = caseInsensitive ? a[i]!.toLowerCase() : a[i]!
+    const right = caseInsensitive ? b[i]!.toLowerCase() : b[i]!
+    if (left !== right) return false
+  }
+  return true
+}
+
+function hasForbiddenBotAttachmentLexicalSyntax(raw: string): boolean {
+  if (!raw || raw.includes('\0') || /[\r\n]/.test(raw)) return true
+  if (hasBotUncPrefix(raw) || isWinDriveRelativePath(raw)) return true
+  if (hasBotWindowsAdsColon(raw) || hasBotWindowsShortNameSegment(raw)) return true
+  if (hasBotUnsafeDotOrTrailingSegment(raw)) return true
+  return false
+}
+
+function hasBotSymlinkOrNonDirInExistingLocalDir(dirPath: string): boolean {
+  if (isWinDrivePath(dirPath) && process.platform !== 'win32') return false
+  try {
+    const st = lstatSync(dirPath)
+    return !st.isDirectory()
+  } catch (err) {
+    const code = err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false
+    return true
+  }
+}
+
+function hitsBotNeverExemptSystemPath(candidate: string): boolean {
+  if (BOT_PROC_SECRET_RE.test(candidate.replace(/\\/g, '/'))) return true
+  const denied = expandPathVariants(BOT_NEVER_EXEMPT_SYSTEM_PATHS)
+  for (const root of denied) {
+    if (pathWithin(candidate, root)) return true
+  }
+  return false
+}
+
+/**
+ * Structural fail-closed check for a per-session attachment directory (`.../attachments/<safeSessionId>`).
+ * Refuses `.anywhereai`, `/var/lib/anywhereai-chief`, `/var/lib/anywhereai/data`, sensitive credential ancestors
+ * (`.ssh`, `.aws`, `.anywhereai/node`, `sealed`, ...), the parent `attachments/` directory itself, UNC/NT/ADS/8.3
+ * prefixes, symlinked `attachments/` or `<sid>/`, and DSH's shared `attachments/v1` store root.
+ */
+export function isSafeBotSessionAttachmentDir(rawDir: string): boolean {
+  const trimmed = rawDir.trim()
+  if (hasForbiddenBotAttachmentLexicalSyntax(trimmed)) return false
+  if (!isAbsolute(trimmed) && !isWinDrivePath(trimmed)) return false
+  const lex = resolveBotAbsPath(trimmed)
+  const canon = canonicalizeBotPath(lex)
+  const lexSegs = splitBotPathSegments(lex)
+  const canonSegs = splitBotPathSegments(canon)
+  for (const [c, segs] of [[lex, lexSegs], [canon, canonSegs]] as const) {
+    if (hasForbiddenBotAttachmentLexicalSyntax(c) || hitsBotNeverExemptSystemPath(c)) return false
+    if (segs.length < 2) return false
+    const attIdx = segs.length - 2
+    const parent = segs[attIdx]?.toLowerCase()
+    const leaf = segs[segs.length - 1]
+    if (parent !== 'attachments') return false
+    if (!leaf || leaf === '.' || leaf === '..' || leaf.toLowerCase() === 'v1' || /[. ]$/.test(leaf)) return false
+    if (hasForbiddenBotAttachmentAncestor(segs, attIdx)) return false
+  }
+  const ci = CASE_INSENSITIVE_FS || isWinDrivePath(lex)
+  if (!botSegmentsEqual(lexSegs.slice(-2), canonSegs.slice(-2), ci)) return false
+  // Refuse symlinked `<sid>` or `attachments/` directories (while allowing OS ancestor symlinks like `/var` -> `/private/var`).
+  if (hasBotSymlinkOrNonDirInExistingLocalDir(lex)) return false
+  if (hasBotSymlinkOrNonDirInExistingLocalDir(dirnameBotPath(lex))) return false
+  return true
+}
+
+function hasForbiddenBotExistingFileType(filePath: string): boolean {
+  if (isWinDrivePath(filePath) && process.platform !== 'win32') return false
+  try {
+    const st = lstatSync(filePath)
+    if (!st.isFile()) return true // blocks symlinks, directories, FIFOs, sockets, devices
+    if (typeof st.nlink === 'number' && st.nlink > 1) return true // blocks hardlink escapes to sensitive files
+    return false
+  } catch (err) {
+    const code = err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false
+    return true // fail closed on ELOOP, EACCES, etc.
+  }
+}
+
+function isAllowedBotReadAttachmentCandidates(
+  rawPath: string,
+  lexicalTargets: readonly string[],
+  candidates: ReadonlySet<string>,
+  allowedDirs?: readonly string[] | undefined,
+): boolean {
+  if (!Array.isArray(allowedDirs) || allowedDirs.length === 0 || candidates.size === 0 || lexicalTargets.length === 0) return false
+  const rawTrimmed = rawPath.trim()
+  const winRaw = process.platform === 'win32' || isWinDrivePath(rawTrimmed) || isWinDriveRelativePath(rawTrimmed)
+  if (winRaw && /[. ]$/.test(rawPath)) return false
+  if (hasForbiddenBotAttachmentLexicalSyntax(rawTrimmed)) return false
+  for (const lex of lexicalTargets) {
+    if (hasForbiddenBotAttachmentLexicalSyntax(lex) || hasForbiddenBotExistingFileType(lex)) return false
+  }
+  for (const c of candidates) {
+    if (hasForbiddenBotAttachmentLexicalSyntax(c) || hasForbiddenBotExistingFileType(c) || hitsBotNeverExemptSystemPath(c)) return false
+  }
+  const validDirPairs: Array<{ lex: string; canon: string; lexKey: string; canonKey: string }> = []
+  for (const rawDir of allowedDirs) {
+    if (typeof rawDir !== 'string' || !isSafeBotSessionAttachmentDir(rawDir)) continue
+    const lex = resolveBotAbsPath(rawDir.trim())
+    const canon = canonicalizeBotPath(lex)
+    validDirPairs.push({ lex, canon, lexKey: normPathKey(lex), canonKey: normPathKey(canon) })
+  }
+  if (validDirPairs.length === 0) return false
+  const allCandidates = [...candidates]
+  // Require ONE single safe session dir `d` to contain EVERY candidate as a flat 1-level direct child
+  // (blocks directory root, nested subdirs, prefix collisions, and cross-dir mixing).
+  return validDirPairs.some((d) =>
+    allCandidates.every((c) => {
+      const ck = normPathKey(c)
+      const parentKey = normPathKey(dirnameBotPath(c))
+      return (parentKey === d.canonKey && ck !== d.canonKey) || (parentKey === d.lexKey && ck !== d.lexKey)
+    }),
+  )
+}
+
+export function isBotPathWithinAllowedReadAttachments(
+  rawPath: string,
+  opts: BotSensitivePathCheckOptions,
+): boolean {
+  const trimmed = rawPath.trim()
+  if (!trimmed || trimmed.includes('\0') || /[\r\n]/.test(trimmed)) return false
+  if (!Array.isArray(opts.botReadOnlyAttachmentDirs) || opts.botReadOnlyAttachmentDirs.length === 0) return false
+  const hostHome = opts.hostHomeDir?.trim() || homedir()
+  const baseCwd = opts.cwd?.trim() || opts.botWorkspaceDir?.trim() || process.cwd()
+  const expandedTargets: string[] = []
+  const tildeMatch = /^~(?:[\\/](.*))?$/.exec(trimmed)
+  const envHomeMatch = /^\$(?:HOME|\{HOME\})(?:[\\/](.*))?$/.exec(trimmed)
+  if (tildeMatch || envHomeMatch) {
+    const rest = (tildeMatch?.[1] ?? envHomeMatch?.[1] ?? '').trim()
+    for (const h of new Set([hostHome, homedir()].filter(Boolean))) {
+      expandedTargets.push(rest ? join(h, rest) : h)
+    }
+  } else if (isAbsolute(trimmed) || isWinDrivePath(trimmed) || hasBotUncPrefix(trimmed)) {
+    expandedTargets.push(trimmed)
+  } else {
+    expandedTargets.push(resolve(baseCwd, trimmed))
+  }
+  const lexicalTargets: string[] = []
+  const candidates = new Set<string>()
+  for (const target of expandedTargets) {
+    const lexical = hasBotUncPrefix(target) ? target : resolveBotAbsPath(target)
+    lexicalTargets.push(lexical)
+    candidates.add(lexical)
+    if (!hasBotUncPrefix(target)) {
+      try { candidates.add(canonicalizeBotPath(lexical)) } catch { /* ignore */ }
+    }
+  }
+  return isAllowedBotReadAttachmentCandidates(rawPath, lexicalTargets, candidates, opts.botReadOnlyAttachmentDirs)
 }
 
 /**
@@ -428,6 +698,9 @@ export function checkBotSensitiveHostPath(
     return { ok: false, reason: 'invalid path syntax' }
   }
   const hostHome = opts.hostHomeDir?.trim() || homedir()
+  if (isWinDriveRelativePath(trimmed) && (process.platform === 'win32' || isWinDrivePath(hostHome) || /[\\/]/.test(trimmed))) {
+    return { ok: false, reason: `blocked ambiguous Windows drive-relative path "${trimmed}"` }
+  }
   const baseCwd = opts.cwd?.trim() || process.cwd()
 
   // Expand `~/` or `$HOME/` against BOTH hostHome and process homedir to prevent sandbox HOME bypasses.
@@ -439,17 +712,29 @@ export function checkBotSensitiveHostPath(
     for (const h of new Set([hostHome, homedir()].filter(Boolean))) {
       expandedTargets.push(rest ? join(h, rest) : h)
     }
-  } else if (isAbsolute(trimmed)) {
+  } else if (isAbsolute(trimmed) || isWinDrivePath(trimmed) || hasBotUncPrefix(trimmed)) {
     expandedTargets.push(trimmed)
   } else {
     expandedTargets.push(resolve(baseCwd, trimmed))
   }
 
+  const lexicalTargets: string[] = []
   const candidates = new Set<string>()
   for (const target of expandedTargets) {
-    const lexical = normalize(resolve(target))
+    const lexical = hasBotUncPrefix(target) ? target : resolveBotAbsPath(target)
+    lexicalTargets.push(lexical)
     candidates.add(lexical)
-    try { candidates.add(canonicalizeBotPath(lexical)) } catch { /* ignore */ }
+    if (!hasBotUncPrefix(target)) {
+      try { candidates.add(canonicalizeBotPath(lexical)) } catch { /* ignore */ }
+    }
+    // Also inspect the underlying drive path of Windows extended/device/NT prefixes (`\\?\C:\...`, `\\.\C:\...`, `\??\C:\...`)
+    // so `hands_on` tools cannot smuggle sensitive paths past `BOT_SENSITIVE_HOME_REL_PATHS`.
+    const winExtMatch = /^(?:[/\\]{2}[?.]|\\\?\?)[/\\]([A-Za-z]:[\\/].*)$/.exec(target)
+    if (winExtMatch?.[1]) {
+      const inner = resolveBotAbsPath(winExtMatch[1])
+      candidates.add(inner)
+      try { candidates.add(canonicalizeBotPath(inner)) } catch { /* ignore */ }
+    }
   }
 
   // 1. /proc process secret paths
@@ -461,9 +746,10 @@ export function checkBotSensitiveHostPath(
 
   // Exempt paths whose lexical AND symlink-canonical targets all remain strictly inside THIS Bot's own
   // isolated workspace or safe non-credential runtime subdirs (e.g. `/var/lib/anywhereai-chief/node/bot-executors/<bot>/<engine>/workspace`
-  // or `/var/lib/anywhereai-chief/home/.gemini/aa-bot-<id>/{mcp,brain}` on Linux servers).
-  // Sibling credential files (such as `aa-bot-<id>/antigravity-oauth-token`), symlink escapes, or `..` traversals
-  // out of these roots produce a candidate outside `safeBotRoots`, so they are NOT exempted and remain strictly blocked below.
+  // or `/var/lib/anywhereai-chief/home/.gemini/aa-bot-<id>/{mcp,brain}` on Linux servers), OR (for strict
+  // single-file read-only calls only) strictly inside THIS session's own attachment directory.
+  // Sibling credential files (such as `aa-bot-<id>/antigravity-oauth-token`), cross-session attachments,
+  // symlink escapes, or `..` traversals out of these roots produce a candidate outside allowed roots and remain strictly blocked.
   const rawSafeDirs = [
     ...(opts.botWorkspaceDir?.trim() ? [opts.botWorkspaceDir] : []),
     ...(opts.botExtraAllowedDirs ?? []),
@@ -473,8 +759,11 @@ export function checkBotSensitiveHostPath(
     safeBotRoots.length > 0
     && candidates.size > 0
     && [...candidates].every((c) => safeBotRoots.some((wr) => pathWithin(c, wr)))
+  const withinSessionReadOnlyAttachment =
+    opts.mode === 'read'
+    && isAllowedBotReadAttachmentCandidates(rawPath, lexicalTargets, candidates, opts.botReadOnlyAttachmentDirs)
 
-  if (!withinBotOwnSafeDir) {
+  if (!withinBotOwnSafeDir && !withinSessionReadOnlyAttachment) {
     // 2. Host system secret paths
     const sysDenied = expandPathVariants(BOT_SENSITIVE_SYSTEM_PATHS)
     for (const c of candidates) {
@@ -488,8 +777,21 @@ export function checkBotSensitiveHostPath(
     // 3. Host home credential dirs, personal agent config dirs, and shell rc files
     const homeRoots = expandPathVariants([hostHome, homedir()])
     for (const h of homeRoots) {
+      const hSegs = splitBotPathSegments(normPathKey(h))
+      for (const c of candidates) {
+        if ((process.platform === 'win32' || isWinDrivePath(c)) && pathWithin(c, h)) {
+          const cSegs = splitBotPathSegments(normPathKey(c))
+          const rel = cSegs.slice(hSegs.length)
+          if (rel.length > 0 && /~\d+(?:\.|$)/.test(rel[0]!)) {
+            return { ok: false, reason: `blocked Windows 8.3 short-name home path "${trimmed}"` }
+          }
+          if (rel.length > 1 && (rel[0] === '.config' || rel[0] === 'library' || rel[0] === '.gemini') && /~\d+(?:\.|$)/.test(rel[1]!)) {
+            return { ok: false, reason: `blocked Windows 8.3 short-name home path "${trimmed}"` }
+          }
+        }
+      }
       for (const rel of BOT_SENSITIVE_HOME_REL_PATHS) {
-        const deniedRoot = join(h, rel)
+        const deniedRoot = joinBotPath(h, rel)
         for (const c of candidates) {
           if (pathWithin(c, deniedRoot)) {
             return { ok: false, reason: `blocked sensitive host path "${rel}"` }
@@ -549,7 +851,11 @@ export function extractBotToolInspectableInputs(
   const paths: string[] = []
   const commands: string[] = []
   const addPath = (v: unknown): void => {
-    if (typeof v === 'string' && v.trim() !== '') paths.push(v.trim())
+    if (typeof v !== 'string') return
+    const trimmed = v.trim()
+    if (trimmed === '') return
+    const winLike = process.platform === 'win32' || isWinDrivePath(trimmed) || isWinDriveRelativePath(trimmed)
+    paths.push(winLike ? v.trimStart() : trimmed)
   }
   const addCmd = (v: unknown): void => {
     if (typeof v === 'string' && v.trim() !== '') {
@@ -682,8 +988,10 @@ export function checkBotCommandSensitivePaths(
       || tok === '~'
       || tok.startsWith('$HOME/')
       || tok.startsWith('${HOME}/')
+      || isWinDrivePath(tok)
+      || hasBotUncPrefix(tok)
     ) {
-      const chk = checkBotSensitiveHostPath(tok, opts)
+      const chk = checkBotSensitiveHostPath(tok, { ...opts, mode: 'exec', botReadOnlyAttachmentDirs: undefined })
       if (!chk.ok) return chk
     }
   }
@@ -730,6 +1038,7 @@ export interface BotToolPermissionDecision {
 const BOT_READ_ONLY_NATIVE_TOOLS = new Set([
   'read',
   'read_file',
+  'read_image',
   'view_file',
   'view_file_outline',
   'view_code_item',
@@ -861,9 +1170,17 @@ export function evaluateBotToolPermission(
   }
 
   // 2. Native executor tool: block sensitive host paths/commands in ALL permission modes.
+  //    Single-file read-only tools (`read`, `read_file`, `view_file`, `read_image`, with no shell commands)
+  //    may read strictly inside THIS session's own attachment directory (`botReadOnlyAttachmentDirs`);
+  //    writes, edits, directory listings, shell commands, cross-session attachments, and all credentials stay blocked.
   const { paths, commands } = extractBotToolInspectableInputs(clean, rawInput)
+  const isSingleFileAttachmentReadTool = BOT_ATTACHMENT_FILE_READ_TOOLS.has(clean.toLowerCase()) && commands.length === 0
   for (const p of paths) {
-    const res = checkBotSensitiveHostPath(p, opts)
+    const res = checkBotSensitiveHostPath(p, {
+      ...opts,
+      mode: isSingleFileAttachmentReadTool ? 'read' : 'write',
+      ...(isSingleFileAttachmentReadTool ? {} : { botReadOnlyAttachmentDirs: undefined }),
+    })
     if (!res.ok) {
       return {
         allowed: false,
@@ -874,7 +1191,7 @@ export function evaluateBotToolPermission(
     }
   }
   for (const cmd of commands) {
-    const res = checkBotCommandSensitivePaths(cmd, opts)
+    const res = checkBotCommandSensitivePaths(cmd, { ...opts, mode: 'exec', botReadOnlyAttachmentDirs: undefined })
     if (!res.ok) {
       return {
         allowed: false,
@@ -884,6 +1201,12 @@ export function evaluateBotToolPermission(
       }
     }
   }
+  const allPathsAreAllowedSessionAttachments =
+    isSingleFileAttachmentReadTool
+    && paths.length > 0
+    && Array.isArray(opts.botReadOnlyAttachmentDirs)
+    && opts.botReadOnlyAttachmentDirs.length > 0
+    && paths.every((p) => isBotPathWithinAllowedReadAttachments(p, opts))
 
   // 2a. Kernel-enforced `bot.templates.v1` `nativeToolPolicy`, `scoped_mcp_only`, and ADR-1 `vault_only -> read_only` floor
   //     (independent of hardcoded `botKind` literals so plugin template Bots are enforced uniformly!).
@@ -924,7 +1247,7 @@ export function evaluateBotToolPermission(
       !isInteractiveAsk
       && commands.length === 0
       && isReadOnlyFileTool
-      && (paths.length === 0 || paths.every((p) => isBotPathWithinWorkspace(p, opts)))
+      && (paths.length === 0 || paths.every((p) => isBotPathWithinWorkspace(p, opts) || (isSingleFileAttachmentReadTool && isBotPathWithinAllowedReadAttachments(p, opts))))
     ) {
       return { allowed: true, action: 'allow', category: 'native_tool' }
     }
@@ -953,7 +1276,7 @@ export function evaluateBotToolPermission(
         reason: `Headless project_scoped worker blocked web tool "${clean}".`,
       }
     }
-    if (paths.length > 0 && !paths.every((p) => isBotPathWithinWorkspace(p, opts))) {
+    if (paths.length > 0 && !paths.every((p) => isBotPathWithinWorkspace(p, opts) || (isSingleFileAttachmentReadTool && isBotPathWithinAllowedReadAttachments(p, opts)))) {
       return {
         allowed: false,
         action: 'deny',
@@ -981,15 +1304,21 @@ export function evaluateBotToolPermission(
       return { allowed: true, action: 'allow', category: 'native_tool' }
     }
     const isLocalFileRead =
-      (lowerStewardTool === 'read'
-        || lowerStewardTool === 'read_file'
-        || lowerStewardTool === 'view_file'
-        || lowerStewardTool === 'list_dir'
-        || lowerStewardTool === 'ls')
-      && commands.length === 0
-      && paths.length > 0
-      && Boolean(opts.botWorkspaceDir)
-      && paths.every((p) => isBotPathWithinWorkspace(p, { hostHomeDir: opts.hostHomeDir, cwd: opts.botWorkspaceDir, botWorkspaceDir: opts.botWorkspaceDir }))
+      allPathsAreAllowedSessionAttachments
+      || (
+        (lowerStewardTool === 'read'
+          || lowerStewardTool === 'read_file'
+          || lowerStewardTool === 'read_image'
+          || lowerStewardTool === 'view_file'
+          || lowerStewardTool === 'list_dir'
+          || lowerStewardTool === 'ls')
+        && commands.length === 0
+        && paths.length > 0
+        && paths.every((p) =>
+          (Boolean(opts.botWorkspaceDir) && isBotPathWithinWorkspace(p, { hostHomeDir: opts.hostHomeDir, cwd: opts.botWorkspaceDir, botWorkspaceDir: opts.botWorkspaceDir }))
+          || (isSingleFileAttachmentReadTool && isBotPathWithinAllowedReadAttachments(p, opts)),
+        )
+      )
     if (isLocalFileRead) {
       return { allowed: true, action: 'allow', category: 'native_tool' }
     }

@@ -25,7 +25,7 @@ const REQUIRED_RUNTIME_PACKAGES = Object.freeze([
 ]);
 
 const FEATURED_PLUGIN_DIRS = Object.freeze([
-  "community-orca-git",
+  "community-git-worktree",
   "community-literature",
 ]);
 

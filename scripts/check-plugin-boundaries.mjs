@@ -476,7 +476,7 @@ if (existsSync(webHotUpdaterPath)) {
 // =========================================================================
 // 6. Unified community plugin framework anti-hardcoding & SQL isolation guard
 // =========================================================================
-const LEGACY_SHOWCASE_COMMUNITY_IDS = new Set(['community.orca-git', 'community.literature'])
+const LEGACY_SHOWCASE_COMMUNITY_IDS = new Set(['community.git-worktree', 'community.literature'])
 const COMMUNITY_ID_LITERAL_RE = /['"`](community\.[a-z0-9][a-z0-9._-]{1,60})['"`]/g
 
 for (const file of walkTs(CORE_SRC)) {

@@ -235,7 +235,7 @@ export class DeviceLink {
       }
       case 'core.events.append': {
         const p = params as ParamsOf<'core.events.append'>
-        return hub.store.append(this.dev(), p.sessionId, p.events as SessionEventDraft[])
+        return hub.store.append(this.dev(), p.sessionId, hub.enrichDeviceEvents(p.sessionId, p.events as SessionEventDraft[]))
       }
       case 'core.events.after': {
         const p = params as ParamsOf<'core.events.after'>

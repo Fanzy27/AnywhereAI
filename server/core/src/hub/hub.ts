@@ -45,7 +45,7 @@ import type { Config } from '../config.ts'
 import type { AuthService } from '../auth/service.ts'
 import type { SessionStore } from '../store/sessions.ts'
 import { AgentPreferencesStore, type AgentPreference, type AgentPreferencePatch } from '../store/agent-preferences.ts'
-import { rowToMeta, type SessionRow } from '../store/rows.ts'
+import { isSilentPreviewArtifact, rowToMeta, type SessionRow } from '../store/rows.ts'
 import type { Fanout } from './fanout.ts'
 import { isCollabFlagEnabled, recordCollabMetric } from '../chief/collab-flags.ts'
 import {
@@ -64,6 +64,7 @@ import { resolveReporterBot } from '../reports/runner.ts'
 import { KeyedQueue } from '../util/sync.ts'
 import { isPathWithinRoot, normalizeProjectPath, pickDeepestProject } from '../projects/paths.ts'
 import { dedupeMentionRefs, mergePreTurnContextBlocks, resolveMentionRefs } from './mention-refs.ts'
+import { formatReviewAnnotationsContext, sanitizeQuoteRefs, sanitizeReviewComments } from './review-annotations.ts'
 
 const IMPORT_MAX_PAGES = 400
 const IMPORT_RPC_TIMEOUT_MS = 90_000
@@ -270,6 +271,10 @@ export interface DeliverInput {
   attachments?: DeliverParams['attachments'] | undefined
   /** Optional structured `@` mention references (exact `sessionId` / `agentId`) attached by the composer. */
   references?: DeliverParams['references'] | undefined
+  /** Optional batched file review comments anchored to right-sidebar passages. */
+  reviewComments?: DeliverParams['reviewComments'] | undefined
+  /** Optional inline file quote chips (`引用 ⌘L`). */
+  quoteRefs?: DeliverParams['quoteRefs'] | undefined
   /** User opted out of implicit soft-lease release (`[保持独占]`) when messaging Project Bot/Chief. */
   keepHumanLease?: boolean | undefined
 }
@@ -335,7 +340,7 @@ export interface OpenSessionInput {
   lazy?: boolean | undefined
   /** Optional pre-allocated worktree id (`workspace_allocations.id`) to bind this session to. */
   allocationId?: string | undefined
-  /** Optional per-plugin DraftSession options (e.g. `{ 'community.orca-git': { useWorktree: true, baseRef: 'main', forkDirty: true } }`). */
+  /** Optional per-plugin DraftSession options (e.g. `{ 'community.git-worktree': { useWorktree: true, baseRef: 'main', forkDirty: true } }`). */
   pluginOptions?: Record<string, Record<string, unknown>> | undefined
 }
 
@@ -586,6 +591,12 @@ export class Hub {
   private readonly pendingOutboxReconcile = new Map<string, Set<string>>()
   /** Bounded set of recently permanently-deleted session IDs so late offline device `core.session.upsert` frames never resurrect them. */
   private readonly deletedSessionIds = new Set<string>()
+  /** Bounded TTL cache of recent reviewComments/quoteRefs keyed by `sessionId\0inputId` so legacy nodes that omit them on `user_message` echo still persist them durably. */
+  private readonly pendingReviewAnnotations = new Map<string, {
+    reviewComments?: NonNullable<DeliverParams['reviewComments']>
+    quoteRefs?: NonNullable<DeliverParams['quoteRefs']>
+    createdAt: number
+  }>()
   /** Digest store (core.digest.push + imported session summary extraction); set by boot, undefined in unit setups that do not need it. */
   digest: {
     push(deviceId: string, p: ParamsOf<'core.digest.push'>): Promise<number>
@@ -1895,8 +1906,19 @@ export class Hub {
     const s = await this.store.require(sessionId)
     if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived')
     const mentionRefs = dedupeMentionRefs(input.references)
+    const reviewComments = sanitizeReviewComments(input.reviewComments)
+    const quoteRefs = sanitizeQuoteRefs(input.quoteRefs)
+    if (input.text.trim() === '' && !input.attachments?.length && reviewComments.length === 0 && quoteRefs.length === 0) {
+      throw new ProtocolError('E_VALIDATION', 'message must have non-empty text, attachments, reviewComments, or quoteRefs')
+    }
+    const reviewAnnotationsBlock = formatReviewAnnotationsContext(reviewComments, quoteRefs)
     if (s.bot_id && s.executor_kind === 'external-mcp' && this.externalBots) {
-      const extInput: DeliverInput = mentionRefs.length > 0 ? { ...input, references: mentionRefs } : input
+      const extInput: DeliverInput = {
+        ...input,
+        ...(mentionRefs.length > 0 ? { references: mentionRefs } : {}),
+        ...(reviewComments.length > 0 ? { reviewComments } : {}),
+        ...(quoteRefs.length > 0 ? { quoteRefs } : {}),
+      }
       let extConsumedIds: number[] = []
       let extConsumedHandled = false
       const extPreTurnBlocks: string[] = []
@@ -1920,6 +1942,7 @@ export class Hub {
         ? await resolveMentionRefs(this.db, mentionRefs, { targetSession: s }).catch(() => ({ text: '', references: [] }))
         : { text: '', references: [] }
       if (resolvedExtMentions.text) extPreTurnBlocks.push(resolvedExtMentions.text)
+      if (reviewAnnotationsBlock) extPreTurnBlocks.push(reviewAnnotationsBlock)
       const extPreTurnContext = mergePreTurnContextBlocks(extPreTurnBlocks)
       try {
         const extRes = await this.externalBots.deliverToSession(
@@ -2002,6 +2025,18 @@ export class Hub {
     }
     const inputId = input.inputId ?? randomUUID()
     const cmid = input.clientMessageId ?? inputId
+    const fallbackPreview = (() => {
+      if (input.preview !== undefined && input.preview.trim() !== '') return input.preview.trim().slice(0, 400)
+      if (input.text.trim() !== '') return undefined
+      if (reviewComments.length > 0) return reviewComments.length === 1 ? '1 Comment' : `${reviewComments.length} Comments`
+      if (quoteRefs.length > 0) {
+        const first = quoteRefs[0]!
+        const fn = first.fileName || first.path.split('/').filter(Boolean).pop() || first.path
+        const snippet = first.quote.replace(/\s+/g, ' ').trim().slice(0, 48)
+        return `[${fn}] ${snippet}`.slice(0, 400)
+      }
+      return undefined
+    })()
     const params: DeliverParams = {
       sessionId,
       inputId,
@@ -2010,8 +2045,10 @@ export class Hub {
       ...(input.stopAndSend === true ? { stopAndSend: true } : {}),
       ...(input.attachments ? { attachments: input.attachments } : {}),
       ...(mentionRefs.length > 0 ? { references: mentionRefs } : {}),
+      ...(reviewComments.length > 0 ? { reviewComments } : {}),
+      ...(quoteRefs.length > 0 ? { quoteRefs } : {}),
       ...(input.origin ? { origin: input.origin } : {}),
-      ...(input.preview !== undefined && input.preview.trim() !== '' ? { preview: input.preview.trim().slice(0, 400) } : {}),
+      ...(fallbackPreview !== undefined ? { preview: fallbackPreview } : {}),
       ...(input.hidden === true ? { hidden: true } : {}),
       clientMessageId: cmid,
     }
@@ -2021,8 +2058,10 @@ export class Hub {
       ...(input.stopAndSend === true ? { s: true } : {}),
       a: input.attachments ?? null,
       ...(mentionRefs.length > 0 ? { r: mentionRefs } : {}),
+      ...(reviewComments.length > 0 ? { rc: reviewComments } : {}),
+      ...(quoteRefs.length > 0 ? { qr: quoteRefs } : {}),
       o: input.origin ?? null,
-      ...(input.preview !== undefined && input.preview.trim() !== '' ? { p: input.preview.trim().slice(0, 400) } : {}),
+      ...(fallbackPreview !== undefined ? { p: fallbackPreview } : {}),
       ...(input.hidden === true ? { h: true } : {}),
       i: input.inputId ?? null,
     })).digest('hex')
@@ -2034,8 +2073,10 @@ export class Hub {
       when: input.when,
       ...(input.attachments ? { attachments: input.attachments } : {}),
       ...(mentionRefs.length > 0 ? { references: mentionRefs } : {}),
+      ...(reviewComments.length > 0 ? { reviewComments } : {}),
+      ...(quoteRefs.length > 0 ? { quoteRefs } : {}),
       ...(input.origin ? { origin: input.origin } : {}),
-      ...(input.preview !== undefined && input.preview.trim() !== '' ? { preview: input.preview.trim().slice(0, 400) } : {}),
+      ...(fallbackPreview !== undefined ? { preview: fallbackPreview } : {}),
       ...(input.hidden === true ? { hidden: true } : {}),
     }
     const ins = await this.db.query(
@@ -2057,6 +2098,7 @@ export class Hub {
     }
 
     let consumedReportIds: number[] = []
+    let pendingAnnotationKey: string | undefined
     try {
       let preparedReceiptId: string | undefined
       let pendingInjectionState: { contractHash: string; sectionHashes: Record<string, string> } | undefined
@@ -2130,6 +2172,30 @@ export class Hub {
         if (resolvedMentions.text) {
           extraPreTurnSections.push({ kind: 'mentioned_sessions', sourceKind: 'anywhere-mention-ref', text: resolvedMentions.text })
         }
+      }
+      if (reviewAnnotationsBlock) {
+        extraPreTurnSections.push({
+          kind: 'review_annotations',
+          sourceKind: 'anywhere-review-annotations',
+          text: reviewAnnotationsBlock,
+        })
+      }
+      if (reviewComments.length > 0 || quoteRefs.length > 0) {
+        const nowAnn = Date.now()
+        for (const [k, v] of this.pendingReviewAnnotations) {
+          if (nowAnn - v.createdAt > 10 * 60_000) this.pendingReviewAnnotations.delete(k)
+          else break
+        }
+        if (this.pendingReviewAnnotations.size >= 1_000) {
+          const oldest = this.pendingReviewAnnotations.keys().next().value
+          if (oldest !== undefined) this.pendingReviewAnnotations.delete(oldest)
+        }
+        pendingAnnotationKey = `${sessionId}\0${params.inputId}`
+        this.pendingReviewAnnotations.set(pendingAnnotationKey, {
+          ...(reviewComments.length > 0 ? { reviewComments } : {}),
+          ...(quoteRefs.length > 0 ? { quoteRefs } : {}),
+          createdAt: nowAnn,
+        })
       }
       // O(1) Push-first plugin context snapshot read (SHA-256 delta gated, water-bucket token budgeted, privacy gated).
       if (this.plugins.isBootstrapped) {
@@ -2325,6 +2391,7 @@ export class Hub {
           text: `执行器能力缺失已触发熔断：${breaker?.reason ?? driftReport?.summary ?? res.reason ?? 'MCP 工具或上下文注入校验失败'}。已停止本次执行以防降级为普通聊天，请点击「一键切回服务端默认执行器」无损恢复。`,
           receivedAt: Date.now(),
         }]).catch(() => undefined)
+        if (pendingAnnotationKey) this.pendingReviewAnnotations.delete(pendingAnnotationKey)
         await this.db.query(`UPDATE deliveries SET status='rejected', result=$3, updated_at=$4 WHERE session_id=$1 AND client_message_id=$2`, [sessionId, cmid, JSON.stringify(res), Date.now()])
         throw new ProtocolError('E_BOT_CIRCUIT_OPEN', breaker?.reason ?? driftReport?.summary ?? res.reason ?? 'Bot executor circuit breaker tripped', {
           botId: s.bot_id,
@@ -2337,6 +2404,7 @@ export class Hub {
         if (this.hubInjectionState.size > 2_000) this.hubInjectionState.clear()
       }
       if (res.landed === 'rejected' && res.code === 'E_INTERRUPT_UNSUPPORTED') {
+        if (pendingAnnotationKey) this.pendingReviewAnnotations.delete(pendingAnnotationKey)
         await this.db.query(`UPDATE deliveries SET status='failed', updated_at=$3 WHERE session_id=$1 AND client_message_id=$2`, [sessionId, cmid, Date.now()])
         throw this.interruptUnsupportedError(s, decl, deliveryCaps, res.reason)
       }
@@ -2353,6 +2421,9 @@ export class Hub {
         ...(res.supportedModes ? {} : { supportedModes: deliveryCaps.modes }),
       }
       const status = enriched.landed === 'rejected' ? 'rejected' : 'landed'
+      if (status === 'rejected' && pendingAnnotationKey) {
+        this.pendingReviewAnnotations.delete(pendingAnnotationKey)
+      }
       const postTasks: Array<Promise<unknown>> = [
         this.db.query(`UPDATE deliveries SET status=$3, result=$4, updated_at=$5 WHERE session_id=$1 AND client_message_id=$2`, [sessionId, cmid, status, JSON.stringify(enriched), Date.now()]),
       ]
@@ -2378,6 +2449,9 @@ export class Hub {
       return { ...enriched, ...(inlineQueue ? { queue: inlineQueue } : {}), delivery: status }
     } catch (e) {
       const unknown = e instanceof ProtocolError && e.code === 'E_OUTCOME_UNKNOWN'
+      if (!unknown && pendingAnnotationKey) {
+        this.pendingReviewAnnotations.delete(pendingAnnotationKey)
+      }
       if (!unknown && consumedReportIds.length > 0) {
         await restoreConsumedUserTurnReports(this.db, consumedReportIds, this.nowMs()).catch(() => undefined)
       }
@@ -4372,6 +4446,42 @@ export class Hub {
     })
     this.externalCatchupSweepInFlight = run
     return run
+  }
+
+  private clearPendingReviewAnnotationsForSession(sessionId: string): void {
+    if (this.pendingReviewAnnotations.size === 0) return
+    const prefix = `${sessionId}\0`
+    for (const key of [...this.pendingReviewAnnotations.keys()]) {
+      if (key.startsWith(prefix)) this.pendingReviewAnnotations.delete(key)
+    }
+  }
+
+  /** Enrich device-emitted `user_message` events with cached reviewComments/quoteRefs when an older node omitted them. */
+  enrichDeviceEvents(sessionId: string, events: SessionEventDraft[]): SessionEventDraft[] {
+    if (this.pendingReviewAnnotations.size === 0) return events
+    const nowAnn = Date.now()
+    for (const [k, v] of this.pendingReviewAnnotations) {
+      if (nowAnn - v.createdAt > 10 * 60_000) this.pendingReviewAnnotations.delete(k)
+      else break
+    }
+    let changed = false
+    const next = events.map((ev) => {
+      if (ev.kind !== 'user_message' || !ev.inputId) return ev
+      const key = `${sessionId}\0${ev.inputId}`
+      const cached = this.pendingReviewAnnotations.get(key)
+      if (!cached) return ev
+      this.pendingReviewAnnotations.delete(key)
+      const needsComments = (!ev.reviewComments || ev.reviewComments.length === 0) && (cached.reviewComments?.length ?? 0) > 0
+      const needsQuotes = (!ev.quoteRefs || ev.quoteRefs.length === 0) && (cached.quoteRefs?.length ?? 0) > 0
+      if (!needsComments && !needsQuotes) return ev
+      changed = true
+      return {
+        ...ev,
+        ...(needsComments ? { reviewComments: cached.reviewComments } : {}),
+        ...(needsQuotes ? { quoteRefs: cached.quoteRefs } : {}),
+      }
+    })
+    return changed ? next : events
   }
 
   private async appendImportChunks(
@@ -9057,6 +9167,7 @@ export class Hub {
         }
         throw new ProtocolError('E_CONFLICT', 'queued message is no longer pending', { code: r.code ?? 'not_queued' })
       }
+      this.pendingReviewAnnotations.delete(`${sessionId}\0${inputId}`)
       return { ok: true, withdrawn: true, inputId, ...(queue ? { queue } : {}) }
     })
   }
@@ -9226,6 +9337,7 @@ export class Hub {
     if (r.archived) {
       this.clearPendingSessionConfig(sessionId)
       this.clearSessionInjectionState(sessionId)
+      this.clearPendingReviewAnnotationsForSession(sessionId)
       await this.toolEpochs.revokeSessionGatewayTokens(sessionId, 'session_archived').catch(() => undefined)
       await this.workspaces.unbindSession(sessionId).catch(() => undefined)
       if (s.writes && !deviceOfflineFallback) await this.releaseOnDevice(s.device_id, sessionId, 'archived').catch(() => undefined)
@@ -9364,6 +9476,7 @@ export class Hub {
     this.importOnlyCache.delete(sessionId)
     this.hydratedBotSessionLinks.delete(sessionId)
     this.clearSessionInjectionState(sessionId)
+    this.clearPendingReviewAnnotationsForSession(sessionId)
     await this.toolEpochs.purgeSessionState(sessionId).catch(() => undefined)
     await this.workspaces.unbindSession(sessionId).catch(() => undefined)
     for (const key of [...this.externalSyncNoticeAt.keys()]) {
@@ -9867,7 +9980,7 @@ export class Hub {
             endedAt: Number(s.last_at),
           }]
         : [],
-      rollingSummary: s.last_preview ?? null,
+      rollingSummary: s.last_preview && !isSilentPreviewArtifact(s.last_preview) ? s.last_preview : null,
       question,
       basedOn: {
         turn: s.turn_count,

@@ -10,6 +10,7 @@ import { isApiError } from '../../lib/api/client'
 import { bindXtermCopyShortcut, XTERM_SELECTION_THEME } from '../../lib/clipboard'
 import { useT } from '../../lib/i18n'
 import { buildResumeTerminalCommand } from '../chat/terminalHandoff'
+import { terminalHandoffErrorText } from '../live/errors'
 
 export interface TerminalSearchMatch {
   row: number
@@ -63,14 +64,16 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, agentN
   const visibleRef = useRef(visible); visibleRef.current = visible
   const [error, setError] = useState<string | null>(null)
   const [status, setStatus] = useState<'opening' | 'running' | 'exited' | 'error'>('opening')
+  const statusRef = useRef(status); statusRef.current = status
   const [attempt, setAttempt] = useState(0)
   const [mode, setMode] = useState<'detecting' | 'local' | 'remote'>('detecting')
   const directFallbackRef = useRef<string | null>(null)
   const [resourceId, setResourceId] = useState<string | null>(null)
   const [handedOff, setHandedOff] = useState(false)
   const [handoffBusy, setHandoffBusy] = useState(false)
-  const [handoffError, setHandoffError] = useState<string | null>(null)
+  const [handoffError, setHandoffError] = useState<unknown>(null)
   const handoffReqRef = useRef(0)
+  const handoffAbortRef = useRef<AbortController | null>(null)
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [searchMatches, setSearchMatches] = useState<TerminalSearchMatch[]>([])
@@ -310,13 +313,25 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, agentN
   }, [sessionId, attempt, mode])
   useEffect(() => {
     handoffReqRef.current += 1
+    handoffAbortRef.current?.abort()
+    handoffAbortRef.current = null
     setHandedOff(false)
     setHandoffBusy(false)
     setHandoffError(null)
     return () => {
       handoffReqRef.current += 1
+      handoffAbortRef.current?.abort()
+      handoffAbortRef.current = null
     }
   }, [sessionId, attempt, mode, handoff?.command])
+  useEffect(() => {
+    if (status !== 'exited' && status !== 'error') return
+    handoffReqRef.current += 1
+    handoffAbortRef.current?.abort()
+    handoffAbortRef.current = null
+    setHandoffBusy(false)
+    setHandoffError(null)
+  }, [status])
   useEffect(() => {
     if (!visible) return
     const fitNow = () => {
@@ -342,28 +357,39 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, agentN
       return
     }
     const reqId = ++handoffReqRef.current
+    handoffAbortRef.current?.abort()
+    const ctl = new AbortController()
+    handoffAbortRef.current = ctl
     setHandoffBusy(true)
     setHandoffError(null)
-    void hubClient.post(`/api/v1/sessions/${encodeURIComponent(sessionId)}/terminal-handoff`, {}, { retries: 0 })
+    void hubClient.post(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/terminal-handoff`,
+      {},
+      { retries: 0, timeoutMs: 50_000, signal: ctl.signal },
+    )
       .then((raw) => {
         if (handoffReqRef.current !== reqId) return
+        handoffAbortRef.current = null
+        setHandoffBusy(false)
         const prepared = TerminalHandoffResultSchema.parse(raw)
-        if (!sendLineRef.current) return
+        if (!sendLineRef.current || statusRef.current !== 'running') return
         sendLineRef.current(prepared.command)
         setHandedOff(true)
-        setHandoffBusy(false)
         setHandoffError(null)
         terminal.current?.focus()
       })
       .catch((reason: unknown) => {
         if (handoffReqRef.current !== reqId) return
-        const detail = isApiError(reason)
-          ? (reason.message || reason.code)
-          : (reason instanceof Error ? reason.message : 'E_INTERNAL')
+        handoffAbortRef.current = null
         setHandoffBusy(false)
-        setHandoffError(detail)
+        if (isApiError(reason) && reason.code === 'E_ABORTED') return
+        setHandoffError(reason)
       })
   }, [handoff, handoffBusy, sessionId])
+  const handoffErrorText = useMemo(
+    () => (handoffError !== null ? terminalHandoffErrorText(t, handoffError) : null),
+    [handoffError, t],
+  )
   const runFallbackHandoff = useCallback(() => {
     if (!handoff?.fallbackCommand || !sendLineRef.current || handoffBusy) return
     sendLineRef.current(handoff.fallbackCommand)
@@ -512,6 +538,7 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, agentN
           className="cx-terminal-handoff-btn"
           data-testid="terminal-handoff-btn"
           disabled={handoffBusy}
+          aria-busy={handoffBusy || undefined}
           title={handoff.prepareOnDevice ? t('insp.terminal.handoffForkHint') : undefined}
           onClick={runHandoff}
         >
@@ -519,13 +546,47 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, agentN
         </button>
       </div>
     )}
-    {status === 'running' && handoff && !handedOff && handoffError && (
+    {status === 'running' && handoff && !handedOff && handoffErrorText && (
       <div className="cx-terminal-handoff-err" role="alert" data-testid="terminal-handoff-error">
-        <span>{t('insp.terminal.handoffFailed', { detail: handoffError })}</span>
-        <button type="button" className="cx-link-btn" onClick={runHandoff} disabled={handoffBusy}>{t('insp.terminal.retry')}</button>
-        {handoff.fallbackCommand && (
-          <button type="button" className="cx-link-btn" onClick={runFallbackHandoff} disabled={handoffBusy}>{t('insp.terminal.handoffOpenFresh')}</button>
-        )}
+        <span className="cx-terminal-handoff-err-msg">
+          {t('insp.terminal.handoffFailed', { detail: handoffErrorText })}
+        </span>
+        <div className="cx-terminal-handoff-err-acts">
+          <button
+            type="button"
+            className="cx-terminal-handoff-act"
+            data-testid="terminal-handoff-retry"
+            onClick={runHandoff}
+            disabled={handoffBusy}
+          >
+            {t('insp.terminal.retry')}
+          </button>
+          {handoff.fallbackCommand && (
+            <button
+              type="button"
+              className="cx-terminal-handoff-act is-primary"
+              data-testid="terminal-handoff-fallback"
+              onClick={runFallbackHandoff}
+              disabled={handoffBusy}
+            >
+              {t('insp.terminal.handoffOpenFresh')}
+            </button>
+          )}
+          <button
+            type="button"
+            className="cx-terminal-handoff-dismiss"
+            data-testid="terminal-handoff-dismiss"
+            aria-label={t('common.close')}
+            title={t('common.close')}
+            disabled={handoffBusy}
+            onClick={() => {
+              setHandoffError(null)
+              terminal.current?.focus()
+            }}
+          >
+            <X size={12} aria-hidden />
+          </button>
+        </div>
       </div>
     )}
     {(status === 'opening' || status === 'error' || error) && <div className="cx-inspector-note" role={error ? 'alert' : 'status'}>

@@ -66,11 +66,14 @@ const CLAUDE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'im
 export function buildClaudeUserContent(
   text: string,
   attachments?: readonly LocalAttachment[],
+  opts?: { includeAttachmentId?: boolean | undefined },
 ): Array<Record<string, unknown>> {
   let enriched = text
   const imageBlocks: Array<Record<string, unknown>> = []
+  const withId = opts?.includeAttachmentId === true
   for (const att of attachments ?? []) {
     const effectivePath = att.normalizedLocalPath || att.localPath
+    const idMeta = withId && att.id ? `attachment_id=${att.id}` : ''
     const mt = att.base64Image && !att.imageError
       ? resolveVerifiedBase64ImageMime(att.base64Image, att.mediaType ?? (att.kind === 'image' ? 'image/png' : undefined))
       : (att.mediaType?.toLowerCase() ?? (att.kind === 'image' ? 'image/png' : undefined))
@@ -79,12 +82,14 @@ export function buildClaudeUserContent(
         type: 'image',
         source: { type: 'base64', media_type: mt, data: att.base64Image },
       })
-      if (effectivePath) {
-        const note = `[Attachment: ${att.name} (${effectivePath})]`
+      if (effectivePath || idMeta) {
+        const detail = [idMeta, effectivePath].filter(Boolean).join(', ')
+        const note = `[Attachment: ${att.name} (${detail})]`
         enriched = enriched ? `${enriched}\n${note}` : note
       }
     } else {
-      const note = effectivePath ? `[Attachment: ${att.name} (${effectivePath})]` : `[Attachment: ${att.name}]`
+      const detail = [idMeta, effectivePath].filter(Boolean).join(', ')
+      const note = detail ? `[Attachment: ${att.name} (${detail})]` : `[Attachment: ${att.name}]`
       enriched = enriched ? `${enriched}\n${note}` : note
     }
   }
@@ -839,6 +844,7 @@ export class ClaudeSdkSession implements AdapterSession {
   private idleTimer: ReturnType<typeof setTimeout> | undefined
   private contextWindow: number | undefined
   private botRuntime: ResolvedBotRuntime | undefined
+  private sessionAttachmentDir: string | undefined
   private initTools: string[] = []
   private initMcpServers: Array<{ name: string; status: string; error?: string }> = []
 
@@ -864,6 +870,7 @@ export class ClaudeSdkSession implements AdapterSession {
 
   async start(opts: OpenOptions): Promise<void> {
     this.botRuntime = opts.botRuntime
+    this.sessionAttachmentDir = opts.sessionAttachmentDir
     this.mode = opts.botRuntime ? (opts.botRuntime.permissionMode ?? 'full') : (opts.mode ?? 'full')
     this.cwd = opts.botRuntime ? resolveBotWorkingDir(opts.botRuntime, opts.cwd) : opts.cwd
     this.effort = opts.effort
@@ -1045,6 +1052,7 @@ export class ClaudeSdkSession implements AdapterSession {
         hostHomeDir: this.botRuntime.hostHomeDir,
         botHomeDir: this.botRuntime.homeDir,
         botWorkspaceDir: this.botRuntime.workspaceDir,
+        ...(this.sessionAttachmentDir ? { botReadOnlyAttachmentDirs: [this.sessionAttachmentDir] } : {}),
         botKind: this.botRuntime.botKind,
         engine: 'claude',
         permissionMode: this.planMode ? 'read' : this.mode,
@@ -1726,7 +1734,7 @@ export class ClaudeSdkSession implements AdapterSession {
       this.running = true
       this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
       this.emitter.emit({ kind: 'turn_started' })
-      this.inbox.push(buildClaudeUserContent(arg, attachments), { ...(this.engineId ? { sessionId: this.engineId } : {}) })
+      this.inbox.push(buildClaudeUserContent(arg, attachments, { includeAttachmentId: this.botRuntime !== undefined }), { ...(this.engineId ? { sessionId: this.engineId } : {}) })
       return
     }
     this.steeredPending = false
@@ -1746,7 +1754,7 @@ export class ClaudeSdkSession implements AdapterSession {
     this.lastTurnAttachments = attachments
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
     this.emitter.emit({ kind: 'turn_started' })
-    this.inbox.push(buildClaudeUserContent(text, attachments), { ...(this.engineId ? { sessionId: this.engineId } : {}) })
+    this.inbox.push(buildClaudeUserContent(text, attachments, { includeAttachmentId: this.botRuntime !== undefined }), { ...(this.engineId ? { sessionId: this.engineId } : {}) })
   }
 
   async steer(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<boolean> {
@@ -1756,7 +1764,7 @@ export class ClaudeSdkSession implements AdapterSession {
     this.cancelRequested = false
     const wireAtts = stripLocalAttachments(attachments)
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
-    this.inbox.push(buildClaudeUserContent(text, attachments), { priority: 'now', ...(this.engineId ? { sessionId: this.engineId } : {}) })
+    this.inbox.push(buildClaudeUserContent(text, attachments, { includeAttachmentId: this.botRuntime !== undefined }), { priority: 'now', ...(this.engineId ? { sessionId: this.engineId } : {}) })
     return true
   }
 

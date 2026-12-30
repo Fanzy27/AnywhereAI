@@ -50,7 +50,9 @@ export async function copyText(text: string): Promise<boolean> {
     el.style.top = '-1000px'
     el.style.opacity = '0'
     document.body.appendChild(el)
+    el.focus?.({ preventScroll: true })
     el.select()
+    try { el.setSelectionRange?.(0, el.value.length) } catch { /* ignore */ }
     const ok = document.execCommand('copy')
     el.remove()
     if (sel && savedRanges.length > 0) {
