@@ -183,31 +183,63 @@ export function buildUpdateManifest(opts = {}) {
     }
   }
   const defaultMinNative = (() => {
-    if (pkgWebMinNative) return pkgWebMinNative
     const m = /^(\d+)\.(\d+)\./.exec(version)
-    return m ? `${Number(m[1])}.${Number(m[2])}.0` : version
+    const isPreVer = version.split('+')[0].includes('-')
+    const sameMinorFloor = m ? `${Number(m[1])}.${Number(m[2])}.0${isPreVer ? '-0' : ''}` : version
+    if (!pkgWebMinNative) return sameMinorFloor
+    const cleanPkg = pkgWebMinNative.trim().replace(/^v/i, '')
+    const pkgIsPre = cleanPkg.split('+')[0].includes('-')
+    const ma = /^(\d+)\.(\d+)\.(\d+)/.exec(cleanPkg)
+    const mb = /^(\d+)\.(\d+)\.(\d+)/.exec(sameMinorFloor.replace(/^v/i, ''))
+    if (!ma || !mb) return cleanPkg
+    for (let i = 1; i <= 3; i++) {
+      const da = Number(ma[i])
+      const db = Number(mb[i])
+      if (da < db) return sameMinorFloor
+      if (da > db) {
+        const mv = /^(\d+)\.(\d+)\.(\d+)/.exec(version)
+        if (
+          !pkgIsPre &&
+          isPreVer &&
+          mv &&
+          Number(ma[1]) === Number(mv[1]) &&
+          Number(ma[2]) === Number(mv[2]) &&
+          Number(ma[3]) === Number(mv[3])
+        ) {
+          return `${cleanPkg.split('+')[0]}-0`
+        }
+        return cleanPkg
+      }
+    }
+    return isPreVer && !pkgIsPre ? sameMinorFloor : cleanPkg
   })()
   const webOnlyRelease = Boolean(
     opts.webOnly === true ||
     webBundleMeta?.webOnly === true ||
     rootPkg?.anywhereai?.webOnlyRelease === true,
   )
+  const webBundleVersion = typeof webBundleMeta?.webVersion === 'string' && webBundleMeta.webVersion.trim()
+    ? webBundleMeta.webVersion.trim()
+    : version
+  const webBundleIsPrerelease = Boolean(webBundleMeta?.prerelease === true || webBundleVersion.split('+')[0].includes('-'))
   const webBundle = inspectAsset(dir, 'anywhereai-web-bundle.tar.gz', baseUrl, {
     strategy: 'hot-reload',
-    webVersion: typeof webBundleMeta?.webVersion === 'string' && webBundleMeta.webVersion.trim()
-      ? webBundleMeta.webVersion.trim()
-      : version,
+    webVersion: webBundleVersion,
     minNativeVersion: typeof webBundleMeta?.minNativeVersion === 'string' && webBundleMeta.minNativeVersion.trim()
       ? webBundleMeta.minNativeVersion.trim()
       : (opts.webMinNativeVersion || defaultMinNative),
     signed: Boolean(webBundleMeta?.signed),
+    ...(webBundleIsPrerelease ? { prerelease: true } : {}),
     ...(webOnlyRelease ? { webOnly: true } : {}),
   })
 
+  const isPrerelease = version.split('+')[0].includes('-')
   const manifest = {
     schemaVersion: 1,
     version,
     tag,
+    channel: isPrerelease ? 'beta' : 'stable',
+    ...(isPrerelease ? { prerelease: true } : {}),
     publishedAt: opts.publishedAt || new Date().toISOString(),
     repo,
     releaseUrl,
@@ -217,7 +249,16 @@ export function buildUpdateManifest(opts = {}) {
     server,
   }
 
-  const signKeyPem = String(opts.signKeyPem || process.env.AA_RELEASE_SIGN_KEY || process.env.AA_WEB_BUNDLE_SIGN_KEY || '').trim()
+  // Strictly isolated signing key: never fall back to AA_WEB_BUNDLE_SIGN_KEY (OPUS-M-P0-3 / P2-7).
+  const signKeyPem = String(opts.signKeyPem || process.env.AA_RELEASE_SIGN_KEY || '').trim()
+  const requireSigning = Boolean(
+    opts.requireSigning === true ||
+    process.env.REQUIRE_SIGNING === '1' ||
+    String(process.env.REQUIRE_SIGNING || '').toLowerCase() === 'true',
+  )
+  if (requireSigning && !signKeyPem) {
+    throw new Error('AA_RELEASE_SIGN_KEY is required when REQUIRE_SIGNING=1')
+  }
   if (signKeyPem) {
     const sig = cryptoSign(null, Buffer.from(canonicalUpdateManifestPayload(manifest), 'utf8'), signKeyPem)
     manifest.signatureAlg = 'ed25519'
@@ -241,6 +282,7 @@ if (isDirectRun) {
   let outPath = ''
   let baseUrl = ''
   let webOnly = false
+  let requireSigning = false
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
@@ -252,6 +294,7 @@ if (isDirectRun) {
     else if (a === '--base-url' && argv[i + 1]) baseUrl = argv[++i]
     else if (a === '--out' && argv[i + 1]) outPath = argv[++i]
     else if (a === '--web-only') webOnly = true
+    else if (a === '--require-signing') requireSigning = true
     else if (a === '--keygen') {
       const { publicKey, privateKey } = generateKeyPairSync('ed25519')
       console.log('# Store AA_RELEASE_SIGN_KEY in GitHub Repository Secrets:')
@@ -274,6 +317,7 @@ if (isDirectRun) {
     migrationsDir,
     ...(baseUrl ? { baseUrl } : {}),
     ...(webOnly ? { webOnly: true } : {}),
+    ...(requireSigning ? { requireSigning: true } : {}),
   })
   const json = JSON.stringify(manifest, null, 2) + '\n'
   if (outPath) {

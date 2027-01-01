@@ -3,11 +3,11 @@ import { createStoreBox, useStoreBoxSelector, useTrackedStore, type StoreBox } f
 import { ensurePackNodes } from './presets'
 import { buildMock, localIso, NOW, type Mock } from '../data/mock'
 import type { Agent, Lang, ThemePref, AccentId, InboxItem, CalEvent, DocNode, Task, Session, SessionState, TodoItem, TodoState } from '../data/types'
-import { ACCENT_IDS, applyAccent, getPrefs, setPrefs } from '../pages/settings/prefs'
+import { ACCENT_IDS, applyAccent, getPrefs, setPrefs } from '../kernel/prefs'
 import { buildFirstPrompt, deriveTodoState, resolveLaunchPreview, todoSessionTitle, todoStateOf, TODO_ACTIVE, type LaunchOptions, type LaunchResult } from './todoLaunchCore'
 import { I18nProvider, translate } from './i18n'
 import { resolveInitialLang } from './locale'
-import { BODIES } from '../pages/docs/data'
+import { BODIES } from '../kernel/demoDocs'
 import { appendTodo, applyTodoPatch, removeTodo } from './mdTodos'
 import { serializeTodoDetailDoc, todoDetailPath } from './todoDetail'
 import { appendEvent, applyEventPatch, eventDocPath, isCalendarPath, newCalendarDoc, removeEvent } from './mdEvents'
@@ -20,11 +20,13 @@ import { extractConnectCodeFromUrl, setPendingConnectCode, stripConnectParamFrom
 import { docSync } from '../features/live/docSync'
 import { LiveDocDialogs, UnsyncedBanner } from '../features/live/LiveDocDialogs'
 import { isDemoOptIn, useHub } from './api/hub'
+import { hubKey } from './api'
+import { DEMO_SESSION_REF_SCOPE, syncSessionRefCatalog } from '../features/chat/sessionRefStore'
 import { useLiveInbox } from './api/inbox'
 import { useExtractionInbox } from './api/extraction'
 import { deriveLiveAgents, mapLiveInbox, mergeLiveTasks, wireAgentId } from './api/mappers'
 import { withBodyNodes, withFolderNodes } from './allFiles'
-import { rewriteWikilinks } from '../pages/docs/userDocs'
+import { rewriteWikilinks } from '../kernel/docPrimitives'
 import { openLiveSession, useLiveDevices, useLiveAgents, useLiveProjects, useLiveSessions, useLiveSources, useLiveTasks } from '../features/live/useLive'
 import { isPathWithinRoot } from './api/projects'
 import { errText } from '../features/live/errors'
@@ -32,6 +34,7 @@ import { hubClient } from './api'
 import { isApiError } from './api/client'
 import { clientStream, type ClientStreamState } from './api/clientStream'
 import { computeOnlineState } from './connectivity'
+import { usePluginEnabled } from '../kernel/uiRegistry'
 
 export interface Toast { id: number; text: string; undo?: () => void; tone?: 'default' | 'ok' | 'danger'; groupKey?: string; count?: number }
 export interface ToastOptions { undo?: () => void; tone?: Toast['tone']; groupKey?: string; durationMs?: number }
@@ -266,7 +269,7 @@ const useStoreBox = (): StoreBox<Store> => {
   if (!box) throw new Error('StoreProvider missing')
   return box
 }
-/** Returns the StoreBox when rendered inside StoreProvider, or null in isolated SSR/unit tests. */
+/** Optional access to the global store box (returns null when rendered standalone outside `<StoreProvider>`). */
 export const useOptionalStoreBox = (): StoreBox<Store> | null => useContext(Ctx)
 /** The global store. Re-renders the caller only when a key it reads changes; destructure the keys you need. */
 export const useStore = (): Store => useTrackedStore(useStoreBox())
@@ -311,11 +314,23 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (typeof window === 'undefined') return
     const onOnline = () => setBrowserOnline(true)
     const onOffline = () => setBrowserOnline(false)
+    const syncNav = () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine !== false) setBrowserOnline(true)
+    }
+    const onVisible = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') syncNav()
+    }
     window.addEventListener('online', onOnline)
     window.addEventListener('offline', onOffline)
+    window.addEventListener('focus', syncNav)
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible)
+    const offReachable = hubClient.onReachable(() => setBrowserOnline(true))
     return () => {
       window.removeEventListener('online', onOnline)
       window.removeEventListener('offline', onOffline)
+      window.removeEventListener('focus', syncNav)
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
+      offReachable()
     }
   }, [])
   const [streamState, setStreamState] = useState<ClientStreamState>(() => (live ? clientStream().state : 'idle'))
@@ -323,7 +338,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (!live) { setStreamState('idle'); return }
     const cs = clientStream()
     setStreamState(cs.state)
-    return cs.onState((st) => setStreamState(st))
+    if (cs.state === 'live') setBrowserOnline(true)
+    return cs.onState((st) => {
+      setStreamState(st)
+      if (st === 'live') setBrowserOnline(true)
+    })
   }, [live])
   const online = computeOnlineState(browserOnline, live, streamState)
   const [documentMeta, setDocumentMeta] = useState<Record<string, DocumentMeta>>(() => (demo ? readDocumentMeta() : {}))
@@ -724,8 +743,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       return { ...mock, docs: withCalendarNodes(mock.docs, Object.keys(cached), langRef.current) }
     })
   }, [hub, live, demo])
+  const docsEnabled = usePluginEnabled('anywhere.docs')
   useEffect(() => { docSync.attach({ putLocal: (p, b) => putLocal(p, b), putLocalBatch, setFolders, setRedirects, bodyOf, paths: () => Object.keys(overridesRef.current), lang: () => langRef.current, toast, t: tr }) }, [putLocal, putLocalBatch, bodyOf, toast, tr])
-  useEffect(() => { if (!hub) return; return docSync.startLibrary() }, [hub])
+  useEffect(() => { if (!hub || !docsEnabled) return; return docSync.startLibrary() }, [hub, docsEnabled])
 
   const removeInbox = useCallback((id: string) => {
     let removed: InboxItem | undefined
@@ -1333,5 +1353,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   else boxRef.current.set(value)
   const box = boxRef.current
   useLayoutEffect(() => { box.set(value); box.notify() }, [box, value])
+  const sessionRefScope = hub ? hubKey(hub) : DEMO_SESSION_REF_SCOPE
+  const sessionRefList = live ? liveSessions.data : data.sessions
+  useEffect(() => {
+    syncSessionRefCatalog(sessionRefScope, sessionRefList, live ? liveProjects.data : undefined)
+  }, [sessionRefScope, sessionRefList, live, liveProjects.data])
   return <Ctx.Provider value={box}><I18nProvider lang={lang}>{children}<UnsyncedBanner /><LiveDocDialogs /></I18nProvider></Ctx.Provider>
 }

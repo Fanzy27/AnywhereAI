@@ -7,7 +7,7 @@ import type { PageId } from '../../lib/router'
 import { useBreakpoint } from '../../lib/router'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
-import { getPrefs, setPrefs, usePrefs } from '../../pages/settings/prefs'
+import { getPrefs, setPrefs, usePrefs } from '../../kernel/prefs'
 import {
   GUIDE_FLOWS,
   GUIDE_STEPS,

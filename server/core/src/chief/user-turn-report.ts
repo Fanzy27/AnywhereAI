@@ -13,12 +13,12 @@
  *
  * Does NOT consult `bots/org.md` for intermediate supervisor routing.
  */
-import { CHIEF_BOT_ID } from '@anywhereai/docs'
+import { CHIEF_BOT_ID } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { Hub } from '../hub/hub.ts'
 import type { EntryEvent } from '../digest/service.ts'
 import { compressText, safeSlice, truncateText } from '../digest/summarize.ts'
-import { scrubText } from '../digest/scrub.ts'
+import { scrubText } from '../util/scrub.ts'
 import { isBuiltinWorkerBotName } from '@anywhereai/protocol'
 import { resolveMonitorBot } from '../extract/worker.ts'
 import { resolveReporterBot } from '../reports/runner.ts'

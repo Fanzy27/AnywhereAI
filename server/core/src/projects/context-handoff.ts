@@ -17,7 +17,8 @@
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { nativeQuestionReply } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
-import { scrubText } from '../digest/scrub.ts'
+import { queryActivePluginsMap } from '../kernel/plugins/manager.ts'
+import { scrubText } from '../util/scrub.ts'
 import { truncateText } from '../digest/summarize.ts'
 
 export const MAX_CONTEXT_TRANSFER_TOKENS = 2_000
@@ -577,17 +578,20 @@ export async function buildContextTransferPacket(
   }
 
   if (accClauses.length > 0) {
-    const accRows = (await db.query<AcceptanceContextRow>(
-      `SELECT a.id, a.task_id, a.session_id, a.status, a.title, a.summary, a.reason, a.decision_note, a.decided_by, a.decided_at,
-              a.replies, a.files, a.docs, a.images
-         FROM acceptances a
-         LEFT JOIN sessions s ON s.id = a.session_id
-        WHERE (${accClauses.join(' OR ')})
-          AND (a.session_id IS NULL OR s.privacy = 'normal')
-        ORDER BY COALESCE(a.updated_at, a.created_at) DESC
-        LIMIT 6`,
-      accArgs,
-    )).rows
+    const inboxActive = (await queryActivePluginsMap(db, ['anywhere.inbox'])).get('anywhere.inbox') ?? true
+    const accRows = inboxActive
+      ? (await db.query<AcceptanceContextRow>(
+          `SELECT a.id, a.task_id, a.session_id, a.status, a.title, a.summary, a.reason, a.decision_note, a.decided_by, a.decided_at,
+                  a.replies, a.files, a.docs, a.images
+             FROM acceptances a
+             LEFT JOIN sessions s ON s.id = a.session_id
+            WHERE (${accClauses.join(' OR ')})
+              AND (a.session_id IS NULL OR s.privacy = 'normal')
+            ORDER BY COALESCE(a.updated_at, a.created_at) DESC
+            LIMIT 6`,
+          accArgs,
+        )).rows
+      : []
 
     for (const card of accRows) {
       // Verbatim user replies on acceptance card

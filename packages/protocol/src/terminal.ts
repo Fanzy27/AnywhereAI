@@ -21,5 +21,16 @@ export const TerminalReadResultSchema = z.object({
 export const TerminalCloseParamsSchema = Terminal
 export const TerminalOkSchema = z.object({ accepted: z.boolean() })
 export const TerminalCloseResultSchema = z.object({ closed: z.boolean() })
+export const TerminalHandoffParamsSchema = z.object({
+  sessionId: Id,
+})
+export const TerminalHandoffResultSchema = z.object({
+  mode: z.enum(['fork', 'resume']),
+  command: z.string().min(1).max(8_192),
+  forkRef: z.string().min(1).max(500).optional(),
+  label: z.string().min(1).max(200).optional(),
+})
 export type TerminalInfo = z.infer<typeof TerminalInfoSchema>
 export type TerminalReadResult = z.infer<typeof TerminalReadResultSchema>
+export type TerminalHandoffParams = z.infer<typeof TerminalHandoffParamsSchema>
+export type TerminalHandoffResult = z.infer<typeof TerminalHandoffResultSchema>

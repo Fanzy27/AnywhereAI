@@ -18,6 +18,47 @@ import {
 
 export type TitleSource = 'default' | 'auto' | 'user' | 'engine'
 
+const SILENT_NO_REPLY_RE = /^\[(?:NO_REPLY|PASS)\](?:[^\s\p{P}\p{S}]?[\s\p{P}\p{S}]*)$/iu
+const SILENT_NO_REPLY_TOKENS = ['[NO_REPLY]', '[PASS]'] as const
+const PUNCT_ONLY_PREVIEW_RE = /^[\s\[\](){}<>`_#*~|/:;,.!?'"\\\-–—…·•「」『』【】《》〈〉（）［］｛｝、。，！？：；\u200b-\u200d\ufeff]+$/u
+
+function stripSilentWrapper(s: string): string {
+  return s
+    .trim()
+    .replace(/^(?:```[a-z0-9_-]*(?:\s+|$)|[`*>#_-])+\s*/i, '')
+    .replace(/\s*(?:```|[`*_])+$/g, '')
+    .trim()
+}
+
+/** True when assistant text is an intentional silent-absorption marker (`[NO_REPLY]` / `[PASS]`, tolerating a 1-char/punctuation EOS artifact). */
+export function isSilentNoReplyText(s: string): boolean {
+  const clean = s.trim().replace(/^`+|`+$/g, '').trim()
+  return SILENT_NO_REPLY_RE.test(clean)
+}
+
+/**
+ * True when a streamed assistant prefix could still complete into `[NO_REPLY]` or `[PASS]`
+ * (e.g. ``"`"``, `"["`, `"[N"`, `"[NO"`, `"[NO_REPLY"`, `"[PA"`, `"[PASS"`, `"**["`).
+ */
+export function isSilentNoReplyPrefix(s: string): boolean {
+  const raw = s.trim()
+  if (raw === '') return false
+  if (/^`+$/.test(raw)) return true
+  const clean = stripSilentWrapper(raw)
+  if (clean === '') return true
+  const upper = clean.toUpperCase()
+  return SILENT_NO_REPLY_TOKENS.some((tok) => tok.startsWith(upper))
+}
+
+/** True when a session preview string is a silent marker, truncated streaming prefix of one (`[`, `[NO`, `**[NO_REPLY]**`), or bare punctuation/markdown. */
+export function isSilentPreviewArtifact(s: string): boolean {
+  const raw = s.trim()
+  if (raw === '') return false
+  if (isSilentNoReplyText(raw) || isSilentNoReplyPrefix(raw) || PUNCT_ONLY_PREVIEW_RE.test(raw)) return true
+  const unwrapped = stripSilentWrapper(raw)
+  return unwrapped === '' || isSilentNoReplyText(unwrapped)
+}
+
 export interface SessionRow {
   id: string; agent_id: string; device_id: string | null; title: string; cwd: string | null; engine_ref: string | null
   title_source?: TitleSource; model?: string | null; effort?: string | null
@@ -72,7 +113,9 @@ export function rowToMeta(r: SessionRow): SessionMeta {
   if (r.effort !== null && r.effort !== undefined) m.effort = r.effort
   if (r.worker === true) m.worker = true
   if (r.last_turn_reason === 'done' || r.last_turn_reason === 'cancelled' || r.last_turn_reason === 'error' || r.last_turn_reason === 'overflow') m.lastTurnReason = r.last_turn_reason
-  if (r.privacy === 'normal' && typeof r.last_preview === 'string' && r.last_preview !== '') m.lastPreview = r.last_preview
+  if (r.privacy === 'normal' && typeof r.last_preview === 'string' && r.last_preview !== '' && !isSilentPreviewArtifact(r.last_preview)) {
+    m.lastPreview = r.last_preview
+  }
   if (typeof r.plan_mode === 'boolean') m.planMode = r.plan_mode
   if (typeof r.mode_id === 'string' && r.mode_id !== '') m.modeId = r.mode_id
   if (Array.isArray(r.available_modes)) m.availableModes = r.available_modes

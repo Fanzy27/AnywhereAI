@@ -4,18 +4,19 @@
  * keeping scroll position & workflow intact while offering a clear "Edit in Docs ↗" exit.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { ArrowLeft, ExternalLink, Loader2 } from 'lucide-react'
+import { ArrowLeft, ExternalLink, Loader2, Maximize2, Minimize2 } from 'lucide-react'
 import type { PageProps } from '../../App'
 import type { DocNode } from '../../data/types'
 import { docBackend, useDemoMode, useLiveMode } from '../../lib/api'
 import { fetchDocAssetDataUrl } from '../../lib/api/docAssets'
+import { useTrueFullscreen } from '../../lib/fullscreen'
 import { useLang, useT } from '../../lib/i18n'
 import { redirectPath } from '../../lib/shard'
 import { useStore } from '../../lib/store'
-import { Button, Overlay } from '../../ui'
-import { BODIES } from '../../pages/docs/data'
-import { isHtmlDocPath } from '../../pages/docs/docMedia'
-import { Markdown, type MdCtx } from '../../pages/docs/markdown'
+import { Button, IconButton, Overlay, cx } from '../../ui'
+import { BODIES } from '../../kernel/demoDocs'
+import { isHtmlDocPath } from '../../kernel/docMedia'
+import { Markdown, type MdCtx } from '../../kernel/markdownBridge'
 import { HtmlViewer } from '../inspector/viewers/HtmlViewer'
 import { TodoDetailSheet } from '../todo-launch/TodoDetailSheet'
 import { TodoLaunchPopover } from '../todo-launch/TodoLaunchPopover'
@@ -27,6 +28,7 @@ import {
   subscribeDocQuickPreview,
 } from './docQuickPreview'
 import '../../pages/docs/docs.css'
+import '../inspector/workbench.css'
 import './doc-quick-preview.css'
 
 const flatDocs = (nodes: DocNode[]): DocNode[] =>
@@ -51,6 +53,7 @@ export function DocQuickPreviewSheet({ go }: { go: PageProps['go'] }) {
   })
   const [detailTodoId, setDetailTodoId] = useState<string | null>(null)
   const [launchTodoId, setLaunchTodoId] = useState<string | null>(null)
+  const [htmlFullscreen, setHtmlFullscreen] = useState(false)
   const seqRef = useRef(0)
 
   const files = useMemo(() => flatDocs(docs).filter((n) => n.type !== 'folder'), [docs])
@@ -97,15 +100,20 @@ export function DocQuickPreviewSheet({ go }: { go: PageProps['go'] }) {
       })
   }, [targetPath, canonicalPath, cachedBody, live])
 
+  const closeSheet = useCallback(() => {
+    setHtmlFullscreen(false)
+    closeDocQuickPreview()
+  }, [])
+
   const openInDocs = useCallback(() => {
     if (!target) return
     const p = canonicalPath || target.path
     const q = target.line || target.query
       ? { ...(target.line ? { line: target.line } : {}), ...(target.query ? { q: target.query } : {}) }
       : undefined
-    closeDocQuickPreview()
+    closeSheet()
     go('docs', p, q ? { query: q } : undefined)
-  }, [target, canonicalPath, go])
+  }, [target, canonicalPath, go, closeSheet])
 
   const resolveHtmlImage = useCallback(
     (rawSrc: string) => fetchDocAssetDataUrl(rawSrc, canonicalPath || undefined),
@@ -132,6 +140,16 @@ export function DocQuickPreviewSheet({ go }: { go: PageProps['go'] }) {
   const isHtml = Boolean(canonicalPath && isHtmlDocPath(canonicalPath))
   const displayTitle = target?.title?.trim() || resolvedNode?.title || canonicalPath.split('/').pop() || canonicalPath
 
+  useEffect(() => {
+    if (!target || !isHtml) setHtmlFullscreen(false)
+  }, [target, isHtml])
+
+  const htmlFs = useTrueFullscreen({
+    active: htmlFullscreen && Boolean(target) && isHtml,
+    onChange: setHtmlFullscreen,
+    ownDialogSelector: '.dqp-overlay[role="dialog"]',
+  })
+
   const detailTodo = detailTodoId ? todos.find((x) => x.id === detailTodoId) ?? null : null
   const launchTodo = launchTodoId ? todos.find((x) => x.id === launchTodoId) ?? null : null
 
@@ -139,9 +157,10 @@ export function DocQuickPreviewSheet({ go }: { go: PageProps['go'] }) {
     <>
       <Overlay
         open={Boolean(target)}
-        onClose={closeDocQuickPreview}
+        onClose={closeSheet}
         wide
-        className="dqp-overlay"
+        draggable={!(htmlFullscreen && isHtml)}
+        className={cx('dqp-overlay', isHtml && 'orca-preview-overlay', htmlFullscreen && isHtml && 'is-fullscreen')}
         ariaLabel={displayTitle}
         title={target ? (
           <div className="dqp-title-wrap">
@@ -175,6 +194,16 @@ export function DocQuickPreviewSheet({ go }: { go: PageProps['go'] }) {
               <span>{t('docs.quickPreview.openInDocs')}</span>
               <ExternalLink size={12} strokeWidth={1.9} aria-hidden />
             </button>
+            {isHtml && (
+              <IconButton
+                icon={htmlFullscreen ? Minimize2 : Maximize2}
+                size={15}
+                label={t(htmlFullscreen ? 'wb.panel.exitFullscreen' : 'wb.panel.fullscreen')}
+                aria-pressed={htmlFullscreen}
+                data-testid="dqp-html-fullscreen"
+                onClick={htmlFs.toggle}
+              />
+            )}
           </div>
         ) : undefined}
       >

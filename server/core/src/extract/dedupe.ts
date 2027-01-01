@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto'
 import type { DedupeHit } from '@anywhereai/protocol'
 import type { DocQ } from '../docs/types.ts'
 import { AGENT_VISIBLE_DOC_SQL } from '../docs/query.ts'
-import { searchTargets } from './structure.ts'
+import { searchTargets } from '../docs/structure.ts'
 
 /** Lowercase, strip whitespace/punctuation, normalize dates so "11月17日" and "2026-11-17" compare equal. */
 export function normalizeText(input: string): string {

@@ -26,10 +26,21 @@ interface StorageBridge {
   move(key: StorageKey): Promise<{ ok: boolean; error?: { message: string } }>
 }
 
-const storageBridge = () => (window as unknown as { aaStorage?: StorageBridge }).aaStorage
+const storageBridge = () =>
+  typeof window === 'undefined' ? undefined : (window as unknown as { aaStorage?: StorageBridge }).aaStorage
 const REAL_ZONES = ['open', 'system', 'sealed'] as const
 
-export function DataPrivacy() {
+export type DataPrivacyScope = 'all' | 'system' | 'vault'
+
+export function DataPrivacy({ scope = 'all' }: { scope?: DataPrivacyScope } = {}) {
+  const showAttachments = scope !== 'vault'
+  const showVault = scope !== 'system'
+  const storageKeys: readonly StorageKey[] =
+    scope === 'vault'
+      ? ['vault']
+      : scope === 'system'
+        ? ['home', 'workspace', 'shellData']
+        : ['home', 'vault', 'workspace', 'shellData']
   const t = useT()
   const lang = useLang()
   const hub = useHub()
@@ -51,7 +62,7 @@ export function DataPrivacy() {
   const customDaysImeRef = useRef(createImeGuard())
 
   const loadAttSettings = useCallback(() => {
-    if (!live || !hub) {
+    if (!showAttachments || !live || !hub) {
       setAttSettings(null)
       setAttError(false)
       setAttLoading(false)
@@ -71,7 +82,7 @@ export function DataPrivacy() {
       .finally(() => {
         setAttLoading(false)
       })
-  }, [live, hub])
+  }, [showAttachments, live, hub])
 
   useEffect(() => {
     loadAttSettings()
@@ -155,7 +166,8 @@ export function DataPrivacy() {
 
   return (
     <div className="settings-stack">
-      <Card className="settings-card" data-testid="attachment-retention-card">
+      {showAttachments && (
+        <Card className="settings-card" data-testid="attachment-retention-card">
         <SectionHeader title={t('settings.data.attachments.title')} sub={t('settings.data.attachments.sub')} />
         {!live || !hub ? (
           <p className="settings-hint">{t('settings.data.attachments.offline')}</p>
@@ -251,66 +263,77 @@ export function DataPrivacy() {
             </div>
           </>
         ) : null}
-      </Card>
+        </Card>
+      )}
 
-      <Card className="settings-card">
-        <SectionHeader title={t('settings.data.storage.title')} sub={t('settings.data.storage.sub')} />
-        {bridge ? (
-          <div className="stack gap-2">
-            {(['home', 'vault', 'workspace', 'shellData'] as const).map((k) => (
-              <div className="onb-location" key={k}>
-                <div className="grow">
-                  <strong>{locationLabel(k)}</strong>
-                  <code>{typeof locations[k] === 'string' ? locations[k] as string : (locations[k] as { path?: string })?.path ?? '—'}</code>
+      {(scope !== 'vault' || Boolean(bridge)) && (
+        <Card className="settings-card">
+          <SectionHeader title={t('settings.data.storage.title')} sub={t('settings.data.storage.sub')} />
+          {bridge ? (
+            <div className="stack gap-2">
+              {storageKeys.map((k) => (
+                <div className="onb-location" key={k}>
+                  <div className="grow">
+                    <strong>{locationLabel(k)}</strong>
+                    <code>{typeof locations[k] === 'string' ? locations[k] as string : (locations[k] as { path?: string })?.path ?? '—'}</code>
+                  </div>
+                  <Button
+                    size="sm"
+                    disabled={busyKey !== null || k === 'shellData' || locked.includes(k)}
+                    title={k === 'shellData' || locked.includes(k) ? t('settings.data.storage.locked') : undefined}
+                    onClick={() => void moveLocation(k)}
+                  >
+                    {t('first.storage.change')}
+                  </Button>
                 </div>
-                <Button
-                  size="sm"
-                  disabled={busyKey !== null || k === 'shellData' || locked.includes(k)}
-                  title={k === 'shellData' || locked.includes(k) ? t('settings.data.storage.locked') : undefined}
-                  onClick={() => void moveLocation(k)}
-                >
-                  {t('first.storage.change')}
-                </Button>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <p className="settings-hint">
-            {hub ? t('settings.data.storage.webLive', { url: serverUrl || hub.url || window.location.origin }) : t('settings.data.storage.webOffline')}
-          </p>
-        )}
-      </Card>
+              ))}
+            </div>
+          ) : (
+            <p className="settings-hint">
+              {hub
+                ? t('settings.data.storage.webLive', {
+                    url: serverUrl || hub.url || (typeof window !== 'undefined' ? window.location.origin : ''),
+                  })
+                : t('settings.data.storage.webOffline')}
+            </p>
+          )}
+        </Card>
+      )}
 
-      <Card className="settings-card">
-        <SectionHeader title={t('settings.data.move')} />
-        <div className="settings-action-row">
-          <div className="stack gap-1">
-            <strong>{t('settings.data.import')}</strong>
-            <span className="settings-hint">{t('settings.data.import.hint')}</span>
-          </div>
-          <Button variant="secondary" onClick={() => setImportOpen(true)}>
-            <BrandIcon brand="obsidian" variant="mono" size={16} />
-            <span>{t('settings.data.import.btn')}</span>
-          </Button>
-        </div>
-      </Card>
-
-      <Card className="settings-card">
-        <SectionHeader title={t('settings.data.zones')} sub={t('settings.data.zones.sub')} />
-        <ul className="settings-zones">
-          {REAL_ZONES.map((z) => (
-            <li key={z}>
-              <Pill tone={z === 'system' ? 'warn' : z === 'sealed' ? 'danger' : undefined}>{t(`settings.data.zone.${z}`)}</Pill>
+      {showVault && (
+        <>
+          <Card className="settings-card">
+            <SectionHeader title={t('settings.data.move')} />
+            <div className="settings-action-row">
               <div className="stack gap-1">
-                <span>{t(`settings.data.zone.${z}.what`)}</span>
-                <span className="settings-hint">{t(`settings.data.zone.${z}.who`)}</span>
+                <strong>{t('settings.data.import')}</strong>
+                <span className="settings-hint">{t('settings.data.import.hint')}</span>
               </div>
-            </li>
-          ))}
-        </ul>
-      </Card>
+              <Button variant="secondary" onClick={() => setImportOpen(true)}>
+                <BrandIcon brand="obsidian" variant="mono" size={16} />
+                <span>{t('settings.data.import.btn')}</span>
+              </Button>
+            </div>
+          </Card>
 
-      <ObsidianImportModal open={importOpen} onClose={() => setImportOpen(false)} />
+          <Card className="settings-card">
+            <SectionHeader title={t('settings.data.zones')} sub={t('settings.data.zones.sub')} />
+            <ul className="settings-zones">
+              {REAL_ZONES.map((z) => (
+                <li key={z}>
+                  <Pill tone={z === 'system' ? 'warn' : z === 'sealed' ? 'danger' : undefined}>{t(`settings.data.zone.${z}`)}</Pill>
+                  <div className="stack gap-1">
+                    <span>{t(`settings.data.zone.${z}.what`)}</span>
+                    <span className="settings-hint">{t(`settings.data.zone.${z}.who`)}</span>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </Card>
+
+          <ObsidianImportModal open={importOpen} onClose={() => setImportOpen(false)} />
+        </>
+      )}
     </div>
   )
 }

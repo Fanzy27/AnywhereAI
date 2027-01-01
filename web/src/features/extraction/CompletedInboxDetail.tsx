@@ -40,7 +40,7 @@ import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions } from 
 import { errText, formatBytes } from '../live/errors'
 import { PlainTextWithLinks } from '../chat/PlainTextWithLinks'
 import { openDocQuickPreview } from '../docs/docQuickPreview'
-import { isHtmlDocPath } from '../../pages/docs/docMedia'
+import { isHtmlDocPath } from '../../kernel/docMedia'
 import { AcceptanceImageThumb, AcceptanceMarkdown, linkDisplayLabel, readSyncedDocsMap, safeExternalHref, safeRelTime, writeSyncedDocEntry } from './ExtractionCards'
 import { buildSyncToDocsBody, buildSyncToDocsTarget, partitionAcceptanceDocs } from './acceptanceCollabModel'
 import { DiffSnapshotBlock } from './DiffSnapshotBlock'
@@ -351,12 +351,13 @@ export function CompletedInboxDetail({
                 onOpenDoc={onOpenDoc}
                 onPreviewDoc={onPreviewDoc}
                 onOpenLink={onOpenLink}
+                onOpenSession={onOpenSession}
               />
             )}
             {a.context?.trim() && (
               <div className="ext-acc-sec">
                 <div className="ext-acc-sec-h">{t('inbox.extract.blocker.stuckAt')}</div>
-                <AcceptanceMarkdown text={a.context.trim()} onOpenDoc={onOpenDoc} onPreviewDoc={onPreviewDoc} onOpenLink={onOpenLink} />
+                <AcceptanceMarkdown text={a.context.trim()} onOpenDoc={onOpenDoc} onPreviewDoc={onPreviewDoc} onOpenLink={onOpenLink} onOpenSession={onOpenSession} />
               </div>
             )}
           </>
@@ -364,13 +365,13 @@ export function CompletedInboxDetail({
           <>
             {a.summary?.trim() && (
               <div className="ext-acc-sec">
-                <AcceptanceMarkdown text={a.summary.trim()} onOpenDoc={onOpenDoc} onPreviewDoc={onPreviewDoc} onOpenLink={onOpenLink} />
+                <AcceptanceMarkdown text={a.summary.trim()} onOpenDoc={onOpenDoc} onPreviewDoc={onPreviewDoc} onOpenLink={onOpenLink} onOpenSession={onOpenSession} />
               </div>
             )}
             {a.context?.trim() && (
               <div className="ext-acc-sec">
                 {a.summary?.trim() && <div className="ext-acc-sec-h">{t('inbox.extract.acceptance.context')}</div>}
-                <AcceptanceMarkdown text={a.context.trim()} onOpenDoc={onOpenDoc} onPreviewDoc={onPreviewDoc} onOpenLink={onOpenLink} />
+                <AcceptanceMarkdown text={a.context.trim()} onOpenDoc={onOpenDoc} onPreviewDoc={onPreviewDoc} onOpenLink={onOpenLink} onOpenSession={onOpenSession} />
               </div>
             )}
             {criteria.length > 0 && (
@@ -379,7 +380,7 @@ export function CompletedInboxDetail({
                 <ul className="ext-acc-criteria">
                   {criteria.map((c, i) => (
                     <li key={i}>
-                      <AcceptanceMarkdown text={c} compact onOpenDoc={onOpenDoc} onPreviewDoc={onPreviewDoc} onOpenLink={onOpenLink} />
+                      <AcceptanceMarkdown text={c} compact onOpenDoc={onOpenDoc} onPreviewDoc={onPreviewDoc} onOpenLink={onOpenLink} onOpenSession={onOpenSession} />
                     </li>
                   ))}
                 </ul>
@@ -634,7 +635,7 @@ export function CompletedInboxDetail({
                 rep.by === 'user' ? (
                   <div key={rep.id} className="ext-chat-turn is-user">
                     <div className="ext-chat-bubble">
-                      <PlainTextWithLinks text={rep.text} onOpenUrl={onOpenLink} onOpenDoc={(docPath) => onOpenDoc?.(docPath)} />
+                      <PlainTextWithLinks text={rep.text} onOpenUrl={onOpenLink} onOpenDoc={(docPath) => onOpenDoc?.(docPath)} onOpenSession={onOpenSession} />
                     </div>
                     <span className="ext-chat-time">{safeRelTime(rep.createdAt, lang)}</span>
                   </div>
@@ -650,7 +651,7 @@ export function CompletedInboxDetail({
                         </span>
                         <span className="ext-chat-time">{safeRelTime(rep.createdAt, lang)}</span>
                       </div>
-                      <AcceptanceMarkdown text={rep.text} className="ext-chat-agent-body" onOpenDoc={onOpenDoc} onPreviewDoc={onPreviewDoc} onOpenLink={onOpenLink} />
+                      <AcceptanceMarkdown text={rep.text} className="ext-chat-agent-body" onOpenDoc={onOpenDoc} onPreviewDoc={onPreviewDoc} onOpenLink={onOpenLink} onOpenSession={onOpenSession} />
                     </div>
                   </div>
                 )
@@ -712,7 +713,7 @@ export function CompletedInboxDetail({
         {goalText && (
           <div className="ext-acc-sec">
             <div className="ext-acc-sec-h">{t('inbox.extract.proposal.goal')}</div>
-            <AcceptanceMarkdown text={goalText} onOpenDoc={onOpenDoc} onPreviewDoc={onPreviewDoc} onOpenLink={onOpenLink} />
+            <AcceptanceMarkdown text={goalText} onOpenDoc={onOpenDoc} onPreviewDoc={onPreviewDoc} onOpenLink={onOpenLink} onOpenSession={onOpenSession} />
           </div>
         )}
 
@@ -728,7 +729,7 @@ export function CompletedInboxDetail({
         {p.resultSummary?.trim() && (
           <div className="ext-acc-sec">
             <div className="ext-acc-sec-h">{t('inbox.completed.resultSummary')}</div>
-            <AcceptanceMarkdown text={p.resultSummary.trim()} onOpenDoc={onOpenDoc} onPreviewDoc={onPreviewDoc} onOpenLink={onOpenLink} />
+            <AcceptanceMarkdown text={p.resultSummary.trim()} onOpenDoc={onOpenDoc} onPreviewDoc={onPreviewDoc} onOpenLink={onOpenLink} onOpenSession={onOpenSession} />
           </div>
         )}
 

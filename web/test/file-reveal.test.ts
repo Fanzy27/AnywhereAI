@@ -1,181 +1,244 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import zhWorkbench from '../src/i18n/zh/workbench.ts'
+import enWorkbench from '../src/i18n/en/workbench.ts'
 import {
   evaluateRevealCapability,
+  isLoopbackLocation,
   isUnsafeRevealPath,
-  normalizeDesktopRevealOs,
   resolveRevealOsPlatform,
   resolveRevealTargetPath,
   revealLabelKeyForOs,
 } from '../src/lib/fileRevealModel.ts'
-import zhWorkbench from '../src/i18n/zh/workbench.ts'
-import enWorkbench from '../src/i18n/en/workbench.ts'
 
-const webRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
+const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
-test('fileReveal (0.1.x): OS detection and cross-platform zh/en label mapping', () => {
-  assert.equal(normalizeDesktopRevealOs('macOS'), 'darwin')
-  assert.equal(normalizeDesktopRevealOs('darwin'), 'darwin')
-  assert.equal(normalizeDesktopRevealOs('Windows 11'), 'win32')
-  assert.equal(normalizeDesktopRevealOs('linux'), 'linux')
-  assert.equal(normalizeDesktopRevealOs('ios'), null)
-  assert.equal(normalizeDesktopRevealOs('android'), null)
+test('fileReveal: OS detection and cross-platform zh/en label mapping', () => {
+  assert.equal(resolveRevealOsPlatform({ targetDevicePlatform: 'macos' }), 'darwin')
+  assert.equal(resolveRevealOsPlatform({ targetDevicePlatform: 'windows' }), 'win32')
+  assert.equal(resolveRevealOsPlatform({ targetDevicePlatform: 'linux' }), 'linux')
+  assert.equal(resolveRevealOsPlatform({ electronPlatform: 'win32' }), 'win32')
+  assert.equal(resolveRevealOsPlatform({ navigatorPlatform: 'MacIntel' }), 'darwin')
+  assert.equal(resolveRevealOsPlatform({ navigatorPlatform: 'Win32' }), 'win32')
+  assert.equal(resolveRevealOsPlatform({ navigatorPlatform: 'Linux x86_64' }), 'linux')
 
-  assert.equal(revealLabelKeyForOs('darwin'), 'wb.reveal.macos')
-  assert.equal(revealLabelKeyForOs('win32'), 'wb.reveal.windows')
-  assert.equal(revealLabelKeyForOs('linux'), 'wb.reveal.linux')
+  const macKey = revealLabelKeyForOs('darwin')
+  const winKey = revealLabelKeyForOs('win32')
+  const linKey = revealLabelKeyForOs('linux')
 
-  assert.equal(zhWorkbench['wb.reveal.macos'], '在访达中查看')
-  assert.equal(zhWorkbench['wb.reveal.windows'], '在资源管理器中查看')
-  assert.equal(zhWorkbench['wb.reveal.linux'], '在文件管理器中查看')
-  assert.equal(zhWorkbench['wb.reveal.copyAbsolutePath'], '复制文件绝对路径')
-  assert.equal(enWorkbench['wb.reveal.macos'], 'Reveal in Finder')
-  assert.equal(enWorkbench['wb.reveal.windows'], 'Show in File Explorer')
-  assert.equal(enWorkbench['wb.reveal.linux'], 'Show in File Manager')
-  assert.equal(enWorkbench['wb.reveal.copyAbsolutePath'], 'Copy absolute path')
-
-  assert.equal(resolveRevealOsPlatform({ targetDevicePlatform: 'windows', electronPlatform: 'darwin' }), 'win32')
-  assert.equal(resolveRevealOsPlatform({ targetDevicePlatform: undefined, electronPlatform: 'darwin' }), 'darwin')
+  assert.equal(zhWorkbench[macKey], '在访达中查看')
+  assert.equal(enWorkbench[macKey], 'Reveal in Finder')
+  assert.equal(zhWorkbench[winKey], '在资源管理器中查看')
+  assert.equal(enWorkbench[winKey], 'Show in File Explorer')
+  assert.equal(zhWorkbench[linKey], '在文件管理器中查看')
+  assert.equal(enWorkbench[linKey], 'Show in File Manager')
 })
 
-test('fileReveal (0.1.x): cross-device safety boundary never feeds remote paths to local desktop shell', () => {
-  const localDev = { id: 'dev_mac', platform: 'macos' as const, state: 'online' as const, isRemoteRelay: false }
-  const remoteWinDev = { id: 'dev_win', platform: 'windows' as const, state: 'online' as const, isRemoteRelay: false }
-  const sshRelayDev = { id: 'dev_ssh', platform: 'linux' as const, state: 'online' as const, isRemoteRelay: true }
-
-  // 1. Electron desktop viewing its OWN paired local device -> direct electron-local
-  const sameMachine = evaluateRevealCapability({
+test('fileReveal: cross-device safety boundary never feeds remote paths to local desktop shell', () => {
+  // 1) Local Electron shell viewing THIS computer in live mode -> direct electron-local
+  const localElectron = evaluateRevealCapability({
     runtime: 'electron',
     hasElectronBridge: true,
     electronPlatform: 'darwin',
-    localDeviceId: 'dev_mac',
-    targetDeviceId: 'dev_mac',
-    targetDevice: localDev,
-    sessionId: 'ses_1',
     liveConnected: true,
+    localDeviceId: 'dev_local',
+    targetDeviceId: 'dev_local',
+    targetDevice: { id: 'dev_local', platform: 'macos', state: 'online', capabilities: ['file.reveal.v1'] },
   })
-  assert.equal(sameMachine.mode, 'electron-local')
-  assert.equal(sameMachine.canRevealNative, true)
-  assert.equal(sameMachine.labelKey, 'wb.reveal.macos')
+  assert.equal(localElectron.mode, 'electron-local')
+  assert.equal(localElectron.canRevealNative, true)
+  assert.equal(localElectron.labelKey, 'wb.reveal.macos')
 
-  // 2. Electron desktop viewing a DIFFERENT device -> fail-closed copy-only (never local Finder!)
-  const otherMachine = evaluateRevealCapability({
+  // 1b) P0-1 Fail-closed: Electron shell in live mode with MISSING targetDeviceId or localDeviceId MUST NOT call local Finder!
+  const missingTargetInLive = evaluateRevealCapability({
     runtime: 'electron',
     hasElectronBridge: true,
     electronPlatform: 'darwin',
-    localDeviceId: 'dev_mac',
-    targetDeviceId: 'dev_win',
-    targetDevice: remoteWinDev,
-    sessionId: 'ses_2',
     liveConnected: true,
+    localDeviceId: 'dev_local',
   })
-  assert.equal(otherMachine.mode, 'copy-only')
-  assert.equal(otherMachine.canRevealNative, false)
-  assert.equal(otherMachine.labelKey, 'wb.reveal.windows')
-  assert.equal(otherMachine.reason, 'remote_device')
+  assert.equal(missingTargetInLive.mode, 'copy-only')
+  assert.equal(missingTargetInLive.canRevealNative, false)
+  assert.equal(missingTargetInLive.reason, 'remote_device')
 
-  // 3. Electron desktop connected to live Hub but localDeviceId not yet known -> fail-closed!
-  const unverifiedLocal = evaluateRevealCapability({
+  const missingLocalInLive = evaluateRevealCapability({
     runtime: 'electron',
     hasElectronBridge: true,
     electronPlatform: 'darwin',
+    liveConnected: true,
     localDeviceId: null,
-    targetDeviceId: 'dev_mac',
-    targetDevice: localDev,
-    sessionId: 'ses_3',
-    liveConnected: true,
+    targetDeviceId: 'dev_any',
   })
-  assert.equal(unverifiedLocal.mode, 'copy-only')
-  assert.equal(unverifiedLocal.canRevealNative, false)
-  assert.equal(unverifiedLocal.reason, 'remote_device')
+  assert.equal(missingLocalInLive.mode, 'copy-only')
+  assert.equal(missingLocalInLive.canRevealNative, false)
+  assert.equal(missingLocalInLive.reason, 'remote_device')
 
-  // 4. SSH relay device -> ALWAYS copy-only
-  const sshCap = evaluateRevealCapability({
+  // 1c) Offline local demo mode without targetDeviceId still permits electron-local
+  const offlineDemo = evaluateRevealCapability({
     runtime: 'electron',
     hasElectronBridge: true,
     electronPlatform: 'darwin',
-    localDeviceId: 'dev_ssh',
+    liveConnected: false,
+  })
+  assert.equal(offlineDemo.mode, 'electron-local')
+  assert.equal(offlineDemo.canRevealNative, true)
+
+  // 2) Local Electron shell viewing ANOTHER paired Windows computer -> MUST NOT use local Finder!
+  const remoteFromElectron = evaluateRevealCapability({
+    runtime: 'electron',
+    hasElectronBridge: true,
+    electronPlatform: 'darwin',
+    liveConnected: true,
+    localDeviceId: 'dev_local',
+    targetDeviceId: 'dev_win_office',
+    targetDevice: { id: 'dev_win_office', platform: 'windows', state: 'online', capabilities: ['file.reveal.v1'] },
+  })
+  assert.equal(remoteFromElectron.mode, 'copy-only')
+  assert.equal(remoteFromElectron.canRevealNative, false)
+  assert.equal(remoteFromElectron.reason, 'remote_device')
+  assert.equal(remoteFromElectron.labelKey, 'wb.reveal.windows')
+
+  // 3) SSH relay virtual device -> copy-only (never local Finder)
+  const sshRelay = evaluateRevealCapability({
+    runtime: 'electron',
+    hasElectronBridge: true,
+    electronPlatform: 'darwin',
+    liveConnected: true,
+    localDeviceId: 'dev_local',
     targetDeviceId: 'dev_ssh',
-    targetDevice: sshRelayDev,
-    sessionId: 'ses_4',
-    liveConnected: true,
+    targetDevice: { id: 'dev_ssh', platform: 'linux', state: 'online', isRemoteRelay: true },
   })
-  assert.equal(sshCap.mode, 'copy-only')
-  assert.equal(sshCap.canRevealNative, false)
-  assert.equal(sshCap.reason, 'ssh_relay')
+  assert.equal(sshRelay.mode, 'copy-only')
+  assert.equal(sshRelay.reason, 'ssh_relay')
 
-  // 5. Hub-hosted attachment -> copy-only
-  const attCap = evaluateRevealCapability({
-    runtime: 'electron',
-    hasElectronBridge: true,
-    electronPlatform: 'darwin',
-    localDeviceId: 'dev_mac',
-    targetDeviceId: 'dev_mac',
-    targetDevice: localDev,
-    sessionId: 'ses_5',
-    attachmentOnly: true,
-    liveConnected: true,
-  })
-  assert.equal(attCap.mode, 'copy-only')
-  assert.equal(attCap.reason, 'hub_hosted')
-
-  // 6. Browser (non-Electron) -> copy-only on 0.1.x
-  const webCap = evaluateRevealCapability({
+  // 4) Loopback browser (e.g. local dev server at 127.0.0.1:18820) talking to loopback Hub with single online desktop node -> node-rpc
+  const loopbackWeb = evaluateRevealCapability({
     runtime: 'web',
-    hasElectronBridge: false,
-    localDeviceId: null,
-    targetDeviceId: 'dev_mac',
-    targetDevice: localDev,
-    sessionId: 'ses_6',
+    loopbackBrowser: true,
     liveConnected: true,
+    hubUrl: 'http://127.0.0.1:18820',
+    onlineDesktopDeviceCount: 1,
+    sessionId: 'ses_1',
+    targetDeviceId: 'dev_mac',
+    targetDevice: { id: 'dev_mac', platform: 'macos', state: 'online', capabilities: ['terminal', 'file.reveal.v1'] },
   })
-  assert.equal(webCap.mode, 'copy-only')
-  assert.equal(webCap.canRevealNative, false)
-  assert.equal(webCap.reason, 'remote_browser')
+  assert.equal(loopbackWeb.mode, 'node-rpc')
+  assert.equal(loopbackWeb.canRevealNative, true)
 
-  // 7. Mobile Capacitor -> always copy-only
-  const mobileCap = evaluateRevealCapability({
-    runtime: 'capacitor',
-    hasElectronBridge: false,
-    localDeviceId: null,
-    targetDeviceId: 'dev_mac',
-    targetDevice: localDev,
-    sessionId: 'ses_7',
+  // 4b) P1-4: Loopback browser connected to a REMOTE Hub URL -> MUST degrade to copy-only
+  const loopbackToRemoteHub = evaluateRevealCapability({
+    runtime: 'web',
+    loopbackBrowser: true,
     liveConnected: true,
+    hubUrl: 'https://hub.example.com',
+    onlineDesktopDeviceCount: 1,
+    sessionId: 'ses_1',
+    targetDeviceId: 'dev_mac',
+    targetDevice: { id: 'dev_mac', platform: 'macos', state: 'online', capabilities: ['file.reveal.v1'] },
   })
-  assert.equal(mobileCap.mode, 'copy-only')
-  assert.equal(mobileCap.reason, 'mobile')
+  assert.equal(loopbackToRemoteHub.mode, 'copy-only')
+  assert.equal(loopbackToRemoteHub.canRevealNative, false)
+  assert.equal(loopbackToRemoteHub.reason, 'remote_device')
+
+  // 4c) P1-4: Loopback browser on a Hub with MULTIPLE online desktop nodes -> ambiguous local machine -> degrade to copy-only
+  const loopbackMultiDesktop = evaluateRevealCapability({
+    runtime: 'web',
+    loopbackBrowser: true,
+    liveConnected: true,
+    hubUrl: 'http://127.0.0.1:18820',
+    onlineDesktopDeviceCount: 2,
+    sessionId: 'ses_1',
+    targetDeviceId: 'dev_win_remote',
+    targetDevice: { id: 'dev_win_remote', platform: 'windows', state: 'online', capabilities: ['file.reveal.v1'] },
+  })
+  assert.equal(loopbackMultiDesktop.mode, 'copy-only')
+  assert.equal(loopbackMultiDesktop.canRevealNative, false)
+  assert.equal(loopbackMultiDesktop.reason, 'remote_device')
+
+  // 5) Remote LAN/WAN browser -> gracefully degrades to copy-only
+  const remoteWeb = evaluateRevealCapability({
+    runtime: 'web',
+    loopbackBrowser: false,
+    liveConnected: true,
+    sessionId: 'ses_1',
+    targetDeviceId: 'dev_mac',
+    targetDevice: { id: 'dev_mac', platform: 'macos', state: 'online', capabilities: ['file.reveal.v1'] },
+  })
+  assert.equal(remoteWeb.mode, 'copy-only')
+  assert.equal(remoteWeb.reason, 'remote_browser')
+
+  // 6) Headless Linux node lacking file.reveal.v1 -> copy-only
+  const headlessLinux = evaluateRevealCapability({
+    runtime: 'web',
+    loopbackBrowser: true,
+    liveConnected: true,
+    sessionId: 'ses_1',
+    targetDeviceId: 'dev_srv',
+    targetDevice: { id: 'dev_srv', platform: 'linux', state: 'online', capabilities: ['terminal'] },
+  })
+  assert.equal(headlessLinux.mode, 'copy-only')
+  assert.equal(headlessLinux.reason, 'unsupported')
+
+  // 7) Mobile Capacitor / Hub-hosted attachment / Offline -> copy-only
+  assert.equal(evaluateRevealCapability({ runtime: 'capacitor' }).reason, 'mobile')
+  assert.equal(evaluateRevealCapability({ runtime: 'electron', attachmentOnly: true }).reason, 'hub_hosted')
+  assert.equal(
+    evaluateRevealCapability({
+      runtime: 'web',
+      loopbackBrowser: true,
+      liveConnected: true,
+      sessionId: 'ses_1',
+      targetDevice: { id: 'dev_off', platform: 'windows', state: 'offline' },
+    }).reason,
+    'offline',
+  )
 })
 
-test('fileReveal (0.1.x): path resolution & UNC/device-namespace rejection', () => {
-  assert.equal(resolveRevealTargetPath('/Users/alice/app/src/index.ts', '/Users/alice/app'), '/Users/alice/app/src/index.ts')
-  assert.equal(resolveRevealTargetPath('src/index.ts', '/Users/alice/app'), '/Users/alice/app/src/index.ts')
-  assert.equal(resolveRevealTargetPath('src\\index.ts', 'C:\\Users\\alice\\app'), 'C:\\Users\\alice\\app\\src\\index.ts')
-  assert.equal(resolveRevealTargetPath('../etc/passwd', '/Users/alice/app'), '')
-  assert.equal(resolveRevealTargetPath('/tmp/a\0b', '/tmp'), '')
+test('fileReveal: path resolution & loopback URL checks', () => {
+  assert.equal(resolveRevealTargetPath('/abs/file.html', '/base'), '/abs/file.html')
+  assert.equal(resolveRevealTargetPath('src/app.tsx', '/Users/alice/repo'), '/Users/alice/repo/src/app.tsx')
+  assert.equal(resolveRevealTargetPath('./src/app.tsx', 'C:\\Users\\Alice\\repo'), 'C:\\Users\\Alice\\repo\\src\\app.tsx')
+  assert.equal(resolveRevealTargetPath('bad\x00path.txt', '/base'), '')
+  assert.equal(resolveRevealTargetPath('bad\npath.txt', '/base'), '')
+  // UNC & Windows device namespace paths must always fail closed
+  assert.equal(resolveRevealTargetPath('\\\\evil-server\\share\\file.txt', '/base'), '')
+  assert.equal(resolveRevealTargetPath('//evil-server/share/file.txt', '/base'), '')
+  assert.equal(resolveRevealTargetPath('\\\\?\\C:\\Windows\\System32', 'C:\\Users\\Alice'), '')
+  assert.equal(isUnsafeRevealPath('\\\\evil-server\\share\\file.txt'), true)
+  assert.equal(isUnsafeRevealPath('//evil-server/share/file.txt'), true)
+  assert.equal(isUnsafeRevealPath('\\\\.\\pipe\\docker'), true)
+  assert.equal(isUnsafeRevealPath('/Users/alice/../etc/passwd'), true)
+  assert.equal(isUnsafeRevealPath('/Users/alice/repo/report.pdf'), false)
+  assert.equal(isUnsafeRevealPath('C:\\Users\\Alice\\repo\\report.pdf'), false)
 
-  // Fail-closed: UNC and Windows device namespace paths must never be accepted.
-  assert.equal(isUnsafeRevealPath('\\\\evil-server\\share\\payload.txt'), true)
-  assert.equal(isUnsafeRevealPath('//evil-server/share/payload.txt'), true)
-  assert.equal(isUnsafeRevealPath('\\\\?\\C:\\Windows\\System32\\cmd.exe'), true)
-  assert.equal(isUnsafeRevealPath('\\\\.\\pipe\\docker_engine'), true)
-  assert.equal(resolveRevealTargetPath('\\\\evil-server\\share\\payload.txt', 'C:\\Users\\alice'), '')
-  assert.equal(resolveRevealTargetPath('//evil-server/share/payload.txt', '/Users/alice'), '')
-  assert.equal(resolveRevealTargetPath('src/app.ts', '\\\\evil-server\\share'), '')
+  assert.equal(isLoopbackLocation('http://127.0.0.1:18820/#/chat'), true)
+  assert.equal(isLoopbackLocation('http://localhost:5180/#/chat'), true)
+  assert.equal(isLoopbackLocation('http://[::1]:18820/#/chat'), true)
+  assert.equal(isLoopbackLocation('http://10.64.47.37:18820/#/chat'), false)
+  assert.equal(isLoopbackLocation('https://anywhere.example.com/#/chat'), false)
 })
 
-test('fileReveal (0.1.x): UI wiring invariants (deviceId passthrough, non-null IPC caching, no 0.2.0 plugin leakage)', () => {
-  const filesTabSrc = readFileSync(join(webRoot, 'src/features/inspector/FilesTab.tsx'), 'utf8')
-  const changesTabSrc = readFileSync(join(webRoot, 'src/features/inspector/ChangesTab.tsx'), 'utf8')
-  const inspectorSrc = readFileSync(join(webRoot, 'src/features/inspector/Inspector.tsx'), 'utf8')
-  const fileRevealSrc = readFileSync(join(webRoot, 'src/lib/fileReveal.ts'), 'utf8')
+test('fileReveal: UI wiring invariants (deviceId passthrough, non-null IPC caching, and context-menu dedup)', () => {
+  const hookSrc = readFileSync(resolve(WEB_ROOT, 'src/lib/fileReveal.ts'), 'utf8')
+  assert.ok(hookSrc.includes('resetElectronLocalDeviceCache()'), 'useFileReveal must reset localDeviceId cache on hub change')
+  assert.ok(hookSrc.includes('if (rawId) {'), 'readElectronLocalDevice must only cache non-empty deviceIds')
 
-  assert.match(inspectorSrc, /<FilesTab[\s\S]*?deviceId=\{deviceId\}/, 'Inspector forwards deviceId to FilesTab')
-  assert.doesNotMatch(inspectorSrc, /kernel\/|plugins\/|useUiContributions|git-worktree/, 'main Inspector stays strictly free of 0.2.0 plugin architecture')
-  assert.match(filesTabSrc, /disabled:\s*![\w.]+\.canRevealNative/, 'FilesTab marks disabled reveal items truthfully')
-  assert.match(changesTabSrc, /disabled:\s*![\w.]+\.canRevealNative/, 'ChangesTab marks disabled reveal items truthfully')
-  assert.match(fileRevealSrc, /if \(rawId\)\s*\{\s*cachedLocalDevice = \{ deviceId: rawId/, 'readElectronLocalDevice only caches non-empty deviceId')
+  const phoneDrawerSrc = readFileSync(resolve(WEB_ROOT, 'src/pages/chat/PhoneFilesDrawer.tsx'), 'utf8')
+  assert.match(phoneDrawerSrc, /<FilesTab[\s\S]*deviceId=\{deviceId\}/, 'PhoneFilesDrawer must forward deviceId to FilesTab')
+  assert.match(phoneDrawerSrc, /<ChangesTab[\s\S]*deviceId=\{deviceId\}[\s\S]*sessionId=\{sessionId\}[\s\S]*cwd=\{cwd\}/, 'PhoneFilesDrawer must forward deviceId/sessionId/cwd to ChangesTab')
+
+  const chatPageSrc = readFileSync(resolve(WEB_ROOT, 'src/pages/chat/index.tsx'), 'utf8')
+  assert.match(chatPageSrc, /<OrcaFilePreviewPane[\s\S]*sessionDeviceId=/, 'Chat page must pass sessionDeviceId into OrcaFilePreviewPane')
+
+  for (const rel of [
+    'src/features/inspector/FilesTab.tsx',
+    'src/features/inspector/ChangesTab.tsx',
+    'src/features/git-worktree/GitWorktreeInspectorTab.tsx',
+  ]) {
+    const src = readFileSync(resolve(WEB_ROOT, rel), 'utf8')
+    assert.match(src, /disabled:\s*![\w.]+\.canRevealNative/, `${rel} must disable duplicate reveal context-menu item when !canRevealNative`)
+  }
 })

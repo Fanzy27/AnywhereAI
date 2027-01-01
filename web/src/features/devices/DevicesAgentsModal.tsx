@@ -55,6 +55,8 @@ import { AgentLoginModal } from '../chat/AgentLoginModal'
 import { SshRelayModal } from '../chat/SshRelayForm'
 import { errText } from '../live/errors'
 import { recheckAgentAuth, useLiveAgents, useLiveDevices } from '../live/useLive'
+import { CliCompatNoticeText, CliDiagnosticsToggle } from '../live/CliCompatBadges'
+import { formatCliCompatTooltip, isProbeFailureStatus, probeStatusLabelKey } from '../live/cliCompatUi'
 import './devices-agents-modal.css'
 
 export interface DevicesAgentsModalProps {
@@ -63,6 +65,7 @@ export interface DevicesAgentsModalProps {
   onClose: () => void
   onLaunchAgent?: (deviceId: string, agentId: string) => void
   onAgentsChanged?: () => void
+  onOpenPersonalServer?: () => void
 }
 
 export interface InstallableWorkAgent {
@@ -209,6 +212,7 @@ function DevicesAgentsModalBody({
   onClose,
   onLaunchAgent,
   onAgentsChanged,
+  onOpenPersonalServer,
 }: DevicesAgentsModalProps): JSX.Element {
   const t = useT()
   const store = useStore()
@@ -542,16 +546,28 @@ function DevicesAgentsModalBody({
     if (!a.deviceId || busyId) return
     setBusyId(`recheck:${a.id}`)
     try {
-      const res = await recheckAgentAuth(a.id, a.deviceId)
+      const res = await recheckAgentAuth(a.id, a.deviceId, { force: true })
       await liveAgents.refresh({ coalesceMs: 0 }).catch(() => undefined)
       onAgentsChanged?.()
-      if (res.agent?.state === 'ready') {
-        store.toast(t('cx.login.ready', { name: a.name }), { tone: 'ok' })
+      const nextCompat = res.agent?.engine?.compatStatus
+      if (nextCompat === 'too_old') {
+        store.toast(t('live.cliCompat.recheckStillTooOld', { name: a.name }), { tone: 'danger' })
+      } else if (res.agent?.state === 'ready') {
+        store.toast(
+          nextCompat === 'outdated'
+            ? t('live.cliCompat.recheckStillOutdated', { name: a.name })
+            : (a.compatStatus === 'too_old' || a.compatStatus === 'outdated'
+              ? t('live.cliCompat.recheckSupported', { name: a.name })
+              : t('cx.login.ready', { name: a.name })),
+          { tone: nextCompat === 'outdated' ? undefined : 'ok' },
+        )
+      } else if (res.agent?.state === 'unavailable') {
+        store.toast(t('live.cliCompat.recheckUnavailable', { name: a.name }), { tone: 'danger' })
       } else {
         store.toast(t('cx.login.stillNeeded', { name: a.name }))
       }
     } catch (e) {
-      store.toast(isApiError(e) ? errText(t, e.code, undefined, e.message) : errText(t, 'E_NETWORK'), { tone: 'danger' })
+      store.toast(isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_NETWORK'), { tone: 'danger' })
     } finally {
       setBusyId(null)
     }
@@ -641,9 +657,30 @@ function DevicesAgentsModalBody({
         </div>
 
         {loopback && (
-          <div className="dam-warn-box" role="alert">
-            <strong>{t('devicesModal.pair.loopbackTitle')}</strong>
-            <div>{t('devicesModal.pair.loopbackBody')}</div>
+          <div className="dam-warn-box stack gap-2" role="alert">
+            <div>
+              <strong>{t('devicesModal.pair.loopbackTitle')}</strong>
+              <div>{t('devicesModal.pair.loopbackBody')}</div>
+            </div>
+            {isDesktop && (
+              <div>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  data-testid="dam-loopback-open-personal-server"
+                  onClick={() => {
+                    onClose()
+                    if (onOpenPersonalServer) {
+                      onOpenPersonalServer()
+                    } else if (typeof window !== 'undefined') {
+                      window.location.hash = '#/settings/server'
+                    }
+                  }}
+                >
+                  {t('personalServer.loopbackCta')}
+                </Button>
+              </div>
+            )}
           </div>
         )}
 
@@ -845,9 +882,18 @@ function DevicesAgentsModalBody({
                             const brand = brandOfAgent(a)
                             const needsLogin = Boolean(a.needsLogin)
                             const agentOffline = !devOnline || a.state === 'offline'
+                            const isTooOld = a.compatStatus === 'too_old'
+                            const isOutdated = a.compatStatus === 'outdated'
+                            const probeFailKey = isProbeFailureStatus(a.probeStatus) ? probeStatusLabelKey(a.probeStatus) : undefined
                             const wire = a.deviceId ? wireAgentId(a.deviceId, a.id) : a.id
                             const canDisconnectLocal = group.isLocal && isDesktop && wire !== 'dsh'
                             const canDisconnectRemoteCli = canRemoteScan && wire !== 'dsh' && wire !== 'chief'
+                            const showRecheck = Boolean(
+                              devOnline
+                              && liveOn
+                              && a.deviceId
+                              && (wire !== 'dsh' || needsLogin || isTooOld || isOutdated || Boolean(probeFailKey) || (a.cliDiagnostics?.length ?? 0) > 0),
+                            )
                             return (
                               <div key={a.id} className="dam-agent-row" data-agent-id={a.id}>
                                 <div className="dam-agent-main">
@@ -856,23 +902,55 @@ function DevicesAgentsModalBody({
                                   </span>
                                   <div className="stack grow" style={{ minWidth: 0 }}>
                                     <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
-                                      <span className="dam-agent-name clamp-1">{a.name}</span>
-                                      <span
-                                        className={cx(
-                                          'dam-status-tag',
-                                          agentOffline ? 'is-offline' : needsLogin ? 'is-needs-login' : 'is-ready',
-                                        )}
-                                      >
-                                        <Dot state={agentOffline ? 'offline' : needsLogin ? 'warn' : 'ok'} />
-                                        {t(
-                                          agentOffline
-                                            ? 'devicesModal.status.offline'
-                                            : needsLogin
-                                              ? 'devicesModal.status.needsLogin'
-                                              : 'devicesModal.status.ready',
-                                        )}
+                                      <span className="dam-agent-name clamp-1">
+                                        {a.name}{a.cliVersion ? ` ${a.cliVersion}` : ''}
                                       </span>
+                                      {isTooOld && (
+                                        <span title={formatCliCompatTooltip(a.compatStatus, a.compatWarning, a.upgradeHint)}>
+                                          <Pill tone="danger">{t('live.cliCompat.tooOld')}</Pill>
+                                        </span>
+                                      )}
+                                      {isOutdated && (
+                                        <span title={formatCliCompatTooltip(a.compatStatus, a.compatWarning, a.upgradeHint)}>
+                                          <Pill tone="warn">{t('live.cliCompat.outdated')}</Pill>
+                                        </span>
+                                      )}
+                                      {probeFailKey && (
+                                        <Pill tone="warn">{t(probeFailKey)}</Pill>
+                                      )}
+                                      {(!isTooOld || agentOffline || needsLogin) && (
+                                        <span
+                                          className={cx(
+                                            'dam-status-tag',
+                                            agentOffline ? 'is-offline' : needsLogin ? 'is-needs-login' : 'is-ready',
+                                          )}
+                                        >
+                                          <Dot state={agentOffline ? 'offline' : needsLogin ? 'warn' : 'ok'} />
+                                          {t(
+                                            agentOffline
+                                              ? 'devicesModal.status.offline'
+                                              : needsLogin
+                                                ? 'devicesModal.status.needsLogin'
+                                                : 'devicesModal.status.ready',
+                                          )}
+                                        </span>
+                                      )}
+                                      {a.cliDiagnostics && a.cliDiagnostics.length > 0 && (
+                                        <CliDiagnosticsToggle
+                                          diagnostics={a.cliDiagnostics}
+                                          label={t('live.cliCompat.diagnosticsCount', { n: a.cliDiagnostics.length })}
+                                          variant="sub"
+                                        />
+                                      )}
                                     </div>
+                                    <CliCompatNoticeText
+                                      compatStatus={a.compatStatus}
+                                      compatWarning={a.compatWarning}
+                                      upgradeHint={a.upgradeHint}
+                                      minVersionText={a.minimumVersion ? t('live.cliCompat.minVersion', { version: a.minimumVersion }) : undefined}
+                                      className="dam-agent-sub clamp-1"
+                                      withTitle
+                                    />
                                     {needsLogin && a.loginHint && (
                                       <span className="dam-agent-sub clamp-1">{a.loginHint}</span>
                                     )}
@@ -881,25 +959,14 @@ function DevicesAgentsModalBody({
 
                                 <div className="dam-agent-actions">
                                   {needsLogin && devOnline && liveOn ? (
-                                    <>
-                                      <Button
-                                        size="sm"
-                                        variant="primary"
-                                        icon={KeyRound}
-                                        onClick={() => setLoginTarget(a)}
-                                      >
-                                        {t('devicesModal.action.signIn')}
-                                      </Button>
-                                      <Button
-                                        size="sm"
-                                        variant="ghost"
-                                        icon={RefreshCw}
-                                        disabled={busyId === `recheck:${a.id}`}
-                                        onClick={() => void handleRecheck(a)}
-                                      >
-                                        {t('cx.login.recheck')}
-                                      </Button>
-                                    </>
+                                    <Button
+                                      size="sm"
+                                      variant="primary"
+                                      icon={KeyRound}
+                                      onClick={() => setLoginTarget(a)}
+                                    >
+                                      {t('devicesModal.action.signIn')}
+                                    </Button>
                                   ) : (
                                     onLaunchAgent && !agentOffline && (
                                       <Button
@@ -914,6 +981,19 @@ function DevicesAgentsModalBody({
                                         {t('devicesModal.action.launch')}
                                       </Button>
                                     )
+                                  )}
+                                  {showRecheck && (
+                                    <Button
+                                      size="sm"
+                                      variant="ghost"
+                                      icon={RefreshCw}
+                                      disabled={busyId === `recheck:${a.id}`}
+                                      onClick={() => void handleRecheck(a)}
+                                    >
+                                      {busyId === `recheck:${a.id}`
+                                        ? t('live.cliCompat.rechecking')
+                                        : t(needsLogin && !isTooOld && !isOutdated ? 'cx.login.recheck' : 'live.cliCompat.forceRecheck')}
+                                    </Button>
                                   )}
                                   {(canDisconnectLocal || canDisconnectRemoteCli) && (
                                     <Button
@@ -944,11 +1024,38 @@ function DevicesAgentsModalBody({
                                     <div className="stack grow" style={{ minWidth: 0 }}>
                                       <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
                                         <span className="dam-agent-name clamp-1">{s.name}</span>
-                                        <Pill tone={s.readiness === 'needs_login' ? 'warn' : undefined}>
-                                          {s.readiness === 'needs_login' ? t('devicesModal.status.needsLogin') : t('devicesModal.status.detected')}
-                                        </Pill>
+                                        {s.compatStatus === 'too_old' && (
+                                          <span title={formatCliCompatTooltip(s.compatStatus, s.compatWarning, s.upgradeHint)}>
+                                            <Pill tone="danger">{t('live.cliCompat.tooOld')}</Pill>
+                                          </span>
+                                        )}
+                                        {s.compatStatus === 'outdated' && (
+                                          <span title={formatCliCompatTooltip(s.compatStatus, s.compatWarning, s.upgradeHint)}>
+                                            <Pill tone="warn">{t('live.cliCompat.outdated')}</Pill>
+                                          </span>
+                                        )}
+                                        {s.readiness === 'needs_login' ? (
+                                          <Pill tone="warn">{t('devicesModal.status.needsLogin')}</Pill>
+                                        ) : s.compatStatus !== 'too_old' ? (
+                                          <Pill>{t('devicesModal.status.detected')}</Pill>
+                                        ) : null}
+                                        {s.diagnostics && s.diagnostics.length > 0 && (
+                                          <CliDiagnosticsToggle
+                                            diagnostics={s.diagnostics}
+                                            label={t('live.cliCompat.diagnosticsCount', { n: s.diagnostics.length })}
+                                            variant="sub"
+                                          />
+                                        )}
                                       </div>
                                       {s.version && <span className="dam-agent-sub">{s.version}</span>}
+                                      <CliCompatNoticeText
+                                        compatStatus={s.compatStatus}
+                                        compatWarning={s.compatWarning}
+                                        upgradeHint={s.upgradeHint}
+                                        minVersionText={s.minimumVersion ? t('live.cliCompat.minVersion', { version: s.minimumVersion }) : undefined}
+                                        className="dam-agent-sub clamp-1"
+                                        withTitle
+                                      />
                                     </div>
                                   </div>
                                   <div className="dam-agent-actions">
@@ -979,9 +1086,38 @@ function DevicesAgentsModalBody({
                                     <div className="stack grow" style={{ minWidth: 0 }}>
                                       <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
                                         <span className="dam-agent-name clamp-1">{s.name}</span>
-                                        <Pill>{t('devicesModal.status.detected')}</Pill>
+                                        {s.compatStatus === 'too_old' && (
+                                          <span title={formatCliCompatTooltip(s.compatStatus, s.compatWarning, s.upgradeHint)}>
+                                            <Pill tone="danger">{t('live.cliCompat.tooOld')}</Pill>
+                                          </span>
+                                        )}
+                                        {s.compatStatus === 'outdated' && (
+                                          <span title={formatCliCompatTooltip(s.compatStatus, s.compatWarning, s.upgradeHint)}>
+                                            <Pill tone="warn">{t('live.cliCompat.outdated')}</Pill>
+                                          </span>
+                                        )}
+                                        {s.readiness === 'needs_login' ? (
+                                          <Pill tone="warn">{t('devicesModal.status.needsLogin')}</Pill>
+                                        ) : s.compatStatus !== 'too_old' ? (
+                                          <Pill>{t('devicesModal.status.detected')}</Pill>
+                                        ) : null}
+                                        {s.diagnostics && s.diagnostics.length > 0 && (
+                                          <CliDiagnosticsToggle
+                                            diagnostics={s.diagnostics}
+                                            label={t('live.cliCompat.diagnosticsCount', { n: s.diagnostics.length })}
+                                            variant="sub"
+                                          />
+                                        )}
                                       </div>
                                       {s.version && <span className="dam-agent-sub">{s.version}</span>}
+                                      <CliCompatNoticeText
+                                        compatStatus={s.compatStatus}
+                                        compatWarning={s.compatWarning}
+                                        upgradeHint={s.upgradeHint}
+                                        minVersionText={s.minimumVersion ? t('live.cliCompat.minVersion', { version: s.minimumVersion }) : undefined}
+                                        className="dam-agent-sub clamp-1"
+                                        withTitle
+                                      />
                                     </div>
                                   </div>
                                   <div className="dam-agent-actions">

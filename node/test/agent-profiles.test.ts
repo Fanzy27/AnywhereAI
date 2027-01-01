@@ -13,6 +13,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   KNOWN_PROFILE_BASE_IDS,
+  applyPatchToAcpSpec,
+  applyProfileToAcpSpec,
   buildDeclarativeAuthParser,
   clearAgentProfilesCache,
   compareCliVersions,
@@ -247,6 +249,8 @@ test('extends and versionRules inherit Antigravity dialect hooks and layer flags
   assert.equal(canarySpec.command, '/opt/agy-canary/agy')
   assert.equal(canarySpec.extendsId, 'antigravity')
   assert.equal(canarySpec.dialect?.fullAccessMode?.id, 'turbo')
+  assert.equal(canarySpec.dialect?.fullAccessMode?.wireModeId, 'accept-edits')
+  assert.deepEqual(canarySpec.dialect?.fullAccessMode?.fallbackWireModeIds, ['default'])
   assert.equal(typeof canarySpec.dialect?.transformModels, 'function')
   assert.equal(typeof canarySpec.discardProbeSession, 'function')
   assert.deepEqual(canarySpec.authCheckArgs, ['models'])
@@ -286,11 +290,47 @@ test('extends and versionRules inherit Antigravity dialect hooks and layer flags
     extends: 'antigravity',
     command: '/tmp/agy-exp',
     extraArgs: ['--sandbox'],
+    fullAccessMode: {
+      id: 'turbo',
+      label: 'Turbo',
+      wireModeId: 'accept-edits',
+      fallbackWireModeIds: ['default', 'default'],
+    },
   })
   const customSpec = specFromCustomAcp(validatedCustom)
   assert.equal(customSpec.extendsId, 'antigravity')
   assert.equal(customSpec.dialect?.fullAccessMode?.id, 'turbo')
+  assert.equal(customSpec.dialect?.fullAccessMode?.wireModeId, 'accept-edits')
+  assert.deepEqual(customSpec.dialect?.fullAccessMode?.fallbackWireModeIds, ['default'])
   assert.deepEqual(customSpec.args({ mode: 'full', remote: true }), ['acp', '--dangerously-skip-permissions', '--sandbox'])
+  assert.throws(
+    () => validateCustomAcpAgent({
+      id: 'agy-bad-fb',
+      name: 'AGY Bad Fallback',
+      extends: 'antigravity',
+      command: '/tmp/agy-bad',
+      fullAccessMode: {
+        id: 'turbo',
+        label: 'Turbo',
+        fallbackWireModeIds: [''],
+      },
+    }),
+    /fallbackWireModeIds/,
+  )
+  // Partial fullAccessMode patch (same id, only updating label/description) inherits wireModeId & fallbackWireModeIds
+  const patchedLabelSpec = specFromCustomAcp(validateCustomAcpAgent({
+    id: 'agy-label-only',
+    name: 'AGY Label Patch',
+    extends: 'antigravity',
+    command: '/tmp/agy-label',
+    fullAccessMode: {
+      id: 'turbo',
+      label: 'Turbo Max',
+    },
+  }))
+  assert.equal(patchedLabelSpec.dialect?.fullAccessMode?.label, 'Turbo Max')
+  assert.equal(patchedLabelSpec.dialect?.fullAccessMode?.wireModeId, 'accept-edits')
+  assert.deepEqual(patchedLabelSpec.dialect?.fullAccessMode?.fallbackWireModeIds, ['default'])
 
   // Declarative auth parser & capability merge helpers
   const parser = buildDeclarativeAuthParser({
@@ -440,7 +480,7 @@ rl.on('line', (line) => {
       const det = await adapter.detect()
       assert.equal(det.found, true)
       assert.equal(det.signedIn, 'yes')
-      assert.equal(det.version, 'agy 1.6.2')
+      assert.equal(det.version, '1.6.2')
       assert.equal(adapter.metadata?.().loginCommand, `${fakeCli} acp --login`)
       assert.equal(adapter.metadata?.().resumeCommand, `${fakeCli} --conversation {{sessionId}}`)
 
@@ -646,4 +686,173 @@ test('createRegisteredAdapter wraps structured claude/codex profiles with capabi
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('R2 P1-4 + R4 P1-1 + P2-7: strict layer precedence, OPENCODE_CONFIG_CONTENT merge, idempotency, wildcard rules, fullModeArgs replacement, and ResolvedStructuredProfile', () => {
+  const ocBuiltIn = getAcpAgentSpec('opencode')!
+
+  // 1. User top-level override MUST NOT be clobbered by built-in versionRules (>=2.0.0 sets modelDiscovery: 'session'),
+  //    while user profile.versionRules override user top-level!
+  const userOcProfile: AgentProfileConfig = {
+    id: 'opencode',
+    modelDiscovery: 'command',
+    env: {
+      OPENCODE_CONFIG_CONTENT: JSON.stringify({ theme: 'dark', compaction: { auto: true } }),
+    },
+    extraArgs: ['--user-top'],
+    versionRules: [
+      { whenVersion: '*', extraArgs: ['--always-rule'] },
+      { whenVersion: '>=2.5.0', modelDiscovery: 'none' },
+    ],
+  }
+
+  // With detectedVersion === undefined: wildcard rule whenVersion: "*" STILL evaluates!
+  const ocUnknown = applyProfileToAcpSpec(ocBuiltIn, userOcProfile, undefined)
+  assert.equal(ocUnknown.modelDiscovery, 'command')
+  assert.deepEqual(ocUnknown.args({ mode: 'write' }), ['acp', '--user-top', '--always-rule'])
+
+  // With detectedVersion === '2.3.1':
+  //   - built-in >=2.0.0 sets session, then user top-level sets command -> command wins!
+  //   - built-in >=2.3.1 sets compaction.background:false + user sets theme:dark & compaction.auto:true -> cleanly merged!
+  const ocV231 = resolveVersionedAcpSpec(ocUnknown, '2.3.1')
+  assert.equal(ocV231.modelDiscovery, 'command')
+  assert.deepEqual(ocV231.args({ mode: 'write' }), ['acp', '--user-top', '--always-rule'])
+  assert.deepEqual(JSON.parse(ocV231.env!['OPENCODE_CONFIG_CONTENT']!), {
+    compaction: { background: false, auto: true },
+    theme: 'dark',
+  })
+
+  // User explicit key inside OPENCODE_CONFIG_CONTENT overrides built-in key
+  const ocUserExplicitBg = applyProfileToAcpSpec(
+    ocBuiltIn,
+    { id: 'opencode', env: { OPENCODE_CONFIG_CONTENT: JSON.stringify({ compaction: { background: true } }) } },
+    '2.3.1',
+  )
+  assert.deepEqual(JSON.parse(ocUserExplicitBg.env!['OPENCODE_CONFIG_CONTENT']!), {
+    compaction: { background: true },
+  })
+
+  // With detectedVersion === '2.5.0': user versionRule wins over user top-level!
+  const ocV250 = resolveVersionedAcpSpec(ocV231, '2.5.0')
+  assert.equal(ocV250.modelDiscovery, 'none')
+
+  // 2. Idempotency: calling resolveVersionedAcpSpec twice NEVER doubles extraArgs or fullModeArgs
+  const ocV250Again = resolveVersionedAcpSpec(ocV250, '2.5.0')
+  assert.deepEqual(ocV250Again.args({ mode: 'write' }), ['acp', '--user-top', '--always-rule'])
+  // Re-evaluating with older version cleanly drops 2.5.0 rule
+  const ocDowngraded = resolveVersionedAcpSpec(ocV250Again, '2.3.1')
+  assert.equal(ocDowngraded.modelDiscovery, 'command')
+
+  // 3. fullModeArgs replacement (not compounding) & empty array disables inherited full-mode flag
+  const geminiBuiltIn = getAcpAgentSpec('gemini')!
+  const gemPatched1 = applyPatchToAcpSpec(geminiBuiltIn, { fullModeArgs: ['--old-full'] })
+  const gemPatched2 = applyPatchToAcpSpec(gemPatched1, { fullModeArgs: ['--new-full'] })
+  assert.deepEqual(gemPatched2.args({ mode: 'full' }), ['--experimental-acp', '--new-full'])
+  assert.deepEqual(gemPatched2.args({ mode: 'write' }), ['--experimental-acp'])
+
+  const gemDisabledFull = applyProfileToAcpSpec(
+    geminiBuiltIn,
+    { id: 'gemini', fullModeArgs: [] },
+    '0.67.9',
+  )
+  assert.deepEqual(gemDisabledFull.args({ mode: 'full' }), ['--experimental-acp'])
+
+  // 4. ResolvedStructuredProfile: evaluates whenVersion: "*" when detectedVersion is undefined,
+  //    and preserves installHint & fallbackArgs
+  const structProfiles: AgentProfileConfig[] = [
+    {
+      id: 'codex',
+      installHint: 'npm install -g @openai/codex',
+      fallbackArgs: ['--legacy-server'],
+      versionRules: [
+        { whenVersion: '*', extraArgs: ['--always-codex'] },
+        { whenVersion: '>=0.180.0', fallbackArgs: ['--new-fallback'], installHint: 'brew upgrade codex' },
+      ],
+    },
+  ]
+  const structUnknown = resolveStructuredProfile('codex', structProfiles, undefined)
+  assert.deepEqual(structUnknown?.extraArgs, ['--always-codex'])
+  assert.deepEqual(structUnknown?.fallbackArgs, ['--legacy-server'])
+  assert.equal(structUnknown?.installHint, 'npm install -g @openai/codex')
+
+  const structNew = resolveStructuredProfile('codex', structProfiles, '0.180.0')
+  assert.deepEqual(structNew?.extraArgs, ['--always-codex'])
+  assert.deepEqual(structNew?.fallbackArgs, ['--new-fallback'])
+  assert.equal(structNew?.installHint, 'brew upgrade codex')
+})
+
+test('R2 P1-7: loadAgentProfilesFile isolates profilesCache by knownBaseIds and evicts stale cache on corrupt JSON', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-prof-cache-iso-'))
+  try {
+    const file = join(dir, 'agent-profiles.json')
+    clearAgentProfilesCache()
+    writeFileSync(
+      file,
+      JSON.stringify([{ id: 'my-ext', name: 'My Ext', extends: 'antigravity', command: '/opt/agy' }]),
+      'utf8',
+    )
+
+    // With knownBaseIds containing 'antigravity' -> valid
+    const withAgy = loadAgentProfilesFile({ filePath: file, knownBaseIds: new Set(['antigravity']) })
+    assert.deepEqual(withAgy.map((p) => p.id), ['my-ext'])
+
+    // With knownBaseIds NOT containing 'antigravity' -> MUST NOT reuse cached entry from previous call!
+    const warnings: string[] = []
+    const withoutAgy = loadAgentProfilesFile({
+      filePath: file,
+      knownBaseIds: new Set(['claude']),
+      onWarn: (m) => warnings.push(m),
+    })
+    assert.deepEqual(withoutAgy, [])
+    assert.ok(warnings.some((w) => w.includes('Unknown extends target')))
+
+    // Corrupting the file to invalid JSON evicts stale cache and returns []
+    writeFileSync(file, '{ invalid json', 'utf8')
+    const future = new Date(Date.now() + 5_000)
+    utimesSync(file, future, future)
+    const afterCorrupt = loadAgentProfilesFile({ filePath: file, knownBaseIds: new Set(['antigravity']) })
+    assert.deepEqual(afterCorrupt, [])
+  } finally {
+    clearAgentProfilesCache()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('R2 P1-8 + P2-7: prerelease -0 bounds, zero-major carets, whitespace operators, and parseCliVersion ANSI/warning/trailing-period', () => {
+  // Prerelease upper/lower bounds
+  assert.equal(matchesVersionRange('2.0.0-alpha.1', '^1.5.0'), false)
+  assert.equal(matchesVersionRange('1.6.0-rc.1', '~1.5.0'), false)
+  assert.equal(matchesVersionRange('2.0.0-beta.1', '<=1'), false)
+  assert.equal(matchesVersionRange('2.0.0-beta.1', '>1'), true)
+  assert.equal(matchesVersionRange('1.6.0-beta.1', '<=1.5'), false)
+  assert.equal(matchesVersionRange('1.6.0-beta.1', '>1.5'), true)
+
+  // Partial zero-major carets
+  assert.equal(matchesVersionRange('0.5.0', '^0'), true)
+  assert.equal(matchesVersionRange('1.0.0-alpha.1', '^0'), false)
+  assert.equal(matchesVersionRange('0.0.5', '^0.0'), true)
+  assert.equal(matchesVersionRange('0.1.0', '^0.0'), false)
+  assert.equal(matchesVersionRange('0.1.0-alpha.1', '^0.0'), false)
+  assert.equal(matchesVersionRange('0.0.3', '^0.0.3'), true)
+  assert.equal(matchesVersionRange('0.0.4-alpha.1', '^0.0.3'), false)
+  assert.equal(matchesVersionRange('0.2.5', '^0.2.3'), true)
+  assert.equal(matchesVersionRange('0.3.0-alpha.1', '^0.2.3'), false)
+
+  // Whitespace between operator and version
+  assert.equal(isValidVersionRange('>= 1.5.0'), true)
+  assert.equal(isValidVersionRange('>= 1.5.0 < 2.0.0'), true)
+  assert.equal(isValidVersionRange('^ 1.0.0'), true)
+  assert.equal(matchesVersionRange('1.5.0', '>= 1.5.0'), true)
+  assert.equal(matchesVersionRange('1.5.0', '>= 1.5.0 < 2.0.0'), true)
+  assert.equal(matchesVersionRange('2.0.0', '< 2.0.0'), false)
+  assert.equal(matchesVersionRange('1.5.0', '^ 1.0.0'), true)
+
+  // parseCliVersion: ANSI/CRLF, warning lines, trailing period, preserved prerelease
+  const copilot = parseCliVersion('\u001b[32m(node:123) ExperimentalWarning: noise\r\nGitHub Copilot CLI 1.0.109.\u001b[0m\r\n')
+  assert.deepEqual(
+    copilot ? { major: copilot.major, minor: copilot.minor, patch: copilot.patch, prerelease: copilot.prerelease } : undefined,
+    { major: 1, minor: 0, patch: 109, prerelease: [] },
+  )
+  const cursorBeta = parseCliVersion('cursor-agent 2026.12.01-beta.2\r\n')
+  assert.deepEqual(cursorBeta?.prerelease, ['beta', 2])
 })

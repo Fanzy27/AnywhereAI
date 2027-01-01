@@ -43,6 +43,8 @@ import { useStore } from '../../lib/store'
 import { PACKS, packFolders } from '../../lib/presets'
 import { getPrefs, setPrefs, usePrefs } from './prefs'
 import { getHub, setHub, HubClient, isApiError, type HubConfig } from '../../lib/api'
+import { CliCompatNoticeText, CliDiagnosticsToggle } from '../../features/live/CliCompatBadges'
+import { formatCliCompatTooltip, resolveCliCompatNotice } from '../../features/live/cliCompatUi'
 import {
   checkServer,
   initializeDocuments,
@@ -70,6 +72,7 @@ import { isSameHubConfig } from '../../lib/migrationHydrate'
 import { MigrationConflictModal } from '../../features/devices/MigrationConflictModal'
 import { useDesktopRemoteMigration } from '../../features/devices/useDesktopRemoteMigration'
 import { ServerSetupGuide } from './ServerSetupGuide'
+import { PersonalServerPanel } from './PersonalServerPanel'
 import { ModelApiForm } from './ModelConfiguration'
 import { QuickApiModal } from './QuickApiModal'
 import { SetupAgentModal } from './SetupAgentModal'
@@ -93,7 +96,7 @@ const INSTALL_ONE_LINER = 'curl -fsSL https://github.com/Fanzy27/AnywhereAI/rele
 
 export type OnboardingScenario = 'install' | 'connect' | 'local'
 type ConnectMethod = 'code' | 'manual'
-type ActiveSheet = null | 'look' | 'deploy' | 'deploy-ssh' | 'cli' | 'connect' | 'local' | 'guide'
+type ActiveSheet = null | 'look' | 'deploy' | 'deploy-ssh' | 'cli' | 'connect' | 'local' | 'personal-server' | 'guide'
 type SetupStepId = 'model' | 'agents' | 'look' | 'workspace'
 
 const errorCode = (e: unknown) => isApiError(e) ? e.code : e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_SETUP_FAILED'
@@ -339,7 +342,7 @@ export default function Onboarding({
           setModelSummary(list.length > 1 ? `${status.model.model} (+${list.length - 1})` : status.model.model)
           setModelSaved(true)
         }
-        if (status.serverUrl && !isLoopbackUrl(status.serverUrl)) {
+        if (status.mode === 'remote' && status.serverUrl && !isLoopbackUrl(status.serverUrl)) {
           setRemoteServerUrl(status.serverUrl)
           setServerUrl(status.serverUrl)
         }
@@ -402,7 +405,7 @@ export default function Onboarding({
       const list = await setupValue(force ? setupExt.scanAgents({ force: true }) : bridge.scanAgents())
       setAgents(list)
       if (!getPrefs().setup.selectedAgents.length) {
-        patch({ selectedAgents: list.filter((a) => a.installed).map((a) => a.id) })
+        patch({ selectedAgents: list.filter((a) => a.installed && a.compatStatus !== 'too_old').map((a) => a.id) })
       }
     } catch (e) {
       setError(errorCode(e))
@@ -1071,8 +1074,11 @@ export default function Onboarding({
                     <div className="onb-min-brain-wrap">
                       <div className="onb-min-brain-list" role="radiogroup" aria-label={t('first.minimal.chiefTitle')}>
                         {chiefCandidates.map((a) => {
-                          const isReady = a.readiness === 'ready'
+                          const isTooOld = a.compatStatus === 'too_old'
+                          const isOutdated = a.compatStatus === 'outdated'
+                          const isReady = a.readiness === 'ready' && !isTooOld
                           const isNeedsLogin = a.readiness === 'needs_login'
+                          const canSignIn = isNeedsLogin && !isTooOld
                           const selected = chiefChoice.kind === 'local' && chiefChoice.agentId === a.id.toLowerCase() && !chiefDeferred
                           const brand = brandOfAgent(a)
                           return (
@@ -1103,15 +1109,48 @@ export default function Onboarding({
                                   <div className="onb-min-brain-head">
                                     <span className="onb-min-agent-name">{a.name}</span>
                                     {a.version && <span className="onb-min-agent-ver">{a.version}</span>}
-                                    {isReady ? (
+                                    {isTooOld && (
+                                      <span title={formatCliCompatTooltip(a.compatStatus, a.compatWarning, a.upgradeHint)}>
+                                        <Pill tone="danger">{t('live.cliCompat.tooOld')}</Pill>
+                                      </span>
+                                    )}
+                                    {!isTooOld && isReady && (
                                       <span className="onb-min-brain-tag is-ok">{t('first.minimal.localReadyTag')}</span>
-                                    ) : isNeedsLogin ? (
+                                    )}
+                                    {isOutdated && (
+                                      <span title={formatCliCompatTooltip(a.compatStatus, a.compatWarning, a.upgradeHint)}>
+                                        <Pill tone="warn">{t('live.cliCompat.outdated')}</Pill>
+                                      </span>
+                                    )}
+                                    {isNeedsLogin && (
                                       <span className="onb-min-brain-tag is-warn">{t('first.minimal.localNeedsLoginTag')}</span>
-                                    ) : null}
+                                    )}
+                                    {a.diagnostics && a.diagnostics.length > 0 && (
+                                      <CliDiagnosticsToggle
+                                        diagnostics={a.diagnostics}
+                                        label={t('live.cliCompat.diagnosticsCount', { n: a.diagnostics.length })}
+                                        variant="sub"
+                                      />
+                                    )}
                                   </div>
-                                  <span className="onb-min-brain-sub">{t('first.minimal.localChiefSub')}</span>
+                                  <span className="onb-min-brain-sub">
+                                    {(() => {
+                                      const notice = resolveCliCompatNotice({
+                                        compatStatus: a.compatStatus,
+                                        compatWarning: a.compatWarning,
+                                        upgradeHint: a.upgradeHint,
+                                      })
+                                      return notice ? (
+                                        <>
+                                          {notice.warningText}
+                                          {notice.warningText && notice.upgradeHint ? ' · ' : ''}
+                                          {notice.upgradeHint ? <code>{notice.upgradeHint}</code> : null}
+                                        </>
+                                      ) : t('first.minimal.localChiefSub')
+                                    })()}
+                                  </span>
                                 </div>
-                                {isNeedsLogin && (
+                                {canSignIn && (
                                   <Button
                                     type="button"
                                     size="sm"
@@ -1315,8 +1354,33 @@ export default function Onboarding({
                                   {brand ? <BrandIcon brand={brand} variant="mono" size={16} /> : <Terminal size={15} />}
                                 </span>
                                 <div className="onb-min-agent-meta">
-                                  <span className="onb-min-agent-name">{a.name}</span>
-                                  {a.version && <span className="onb-min-agent-ver">{a.version}</span>}
+                                  <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                                    <span className="onb-min-agent-name">{a.name}</span>
+                                    {a.version && <span className="onb-min-agent-ver">{a.version}</span>}
+                                    {a.compatStatus === 'too_old' && (
+                                      <span title={formatCliCompatTooltip(a.compatStatus, a.compatWarning, a.upgradeHint)}>
+                                        <Pill tone="danger">{t('live.cliCompat.tooOld')}</Pill>
+                                      </span>
+                                    )}
+                                    {a.compatStatus === 'outdated' && (
+                                      <span title={formatCliCompatTooltip(a.compatStatus, a.compatWarning, a.upgradeHint)}>
+                                        <Pill tone="warn">{t('live.cliCompat.outdated')}</Pill>
+                                      </span>
+                                    )}
+                                    {a.diagnostics && a.diagnostics.length > 0 && (
+                                      <CliDiagnosticsToggle
+                                        diagnostics={a.diagnostics}
+                                        label={t('live.cliCompat.diagnosticsCount', { n: a.diagnostics.length })}
+                                        variant="sub"
+                                      />
+                                    )}
+                                  </div>
+                                  <CliCompatNoticeText
+                                    compatStatus={a.compatStatus}
+                                    compatWarning={a.compatWarning}
+                                    upgradeHint={a.upgradeHint}
+                                    className="onb-min-brain-sub"
+                                  />
                                 </div>
                               </div>
                               <Switch
@@ -1447,6 +1511,16 @@ export default function Onboarding({
           </main>
 
           <footer className="onb-min-foot" data-testid="onb-remote-footer">
+            <button
+              type="button"
+              className="model-min-link"
+              disabled={busy}
+              data-testid="onb-personal-server-link"
+              onClick={() => { setError(''); setSheet('personal-server') }}
+            >
+              {t('personalServer.entry.onboardingLink')}
+            </button>
+            <span className="onb-min-foot-dot" aria-hidden>·</span>
             <button
               type="button"
               className="model-min-link"
@@ -1790,9 +1864,28 @@ export default function Onboarding({
             <button
               type="button"
               className="onb-option-card is-featured"
+              data-testid="onb-deploy-personal-server-card"
+              onClick={() => { setError(''); setSheet('personal-server') }}
+            >
+              <span className="onb-option-icon is-accent" aria-hidden><Laptop size={18} /></span>
+              <div className="stack gap-1 grow">
+                <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                  <strong>{t('personalServer.card.title')}</strong>
+                  <Pill tone="ok">{t('personalServer.card.badge')}</Pill>
+                </div>
+                <span className="settings-hint">{t('personalServer.card.sub')}</span>
+              </div>
+              <ArrowRight size={16} className="faint" aria-hidden />
+            </button>
+          )}
+
+          {desktop && (
+            <button
+              type="button"
+              className="onb-option-card"
               onClick={() => launchAiAssistant('install-remote', 'deploy')}
             >
-              <span className="onb-option-icon is-accent" aria-hidden><MessageSquare size={18} /></span>
+              <span className="onb-option-icon" aria-hidden><MessageSquare size={18} /></span>
               <div className="stack gap-1 grow">
                 <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
                   <strong>{t('first.deploy.agent.title')}</strong>
@@ -1834,6 +1927,28 @@ export default function Onboarding({
 
           <p className="settings-hint" style={{ margin: '4px 0 0' }}>{t('first.deploy.compatNote')}</p>
         </div>
+      </Overlay>
+
+      {/* ================= OVERLAY: USE THIS COMPUTER AS SERVER (MOBILE REMOTE ACCESS) ================= */}
+      <Overlay
+        open={sheet === 'personal-server'}
+        onClose={() => setSheet(null)}
+        title={t('personalServer.entry.overlayTitle')}
+        wide
+      >
+        <PersonalServerPanel
+          compact
+          localReady={mode === 'local' && localBootState === 'ready'}
+          ensureLocalMode={async () => {
+            if (mode === 'local' && localBootState === 'ready') return true
+            if (autoLocalPromiseRef.current) {
+              await autoLocalPromiseRef.current
+              return true
+            }
+            await startAutoLocal()
+            return true
+          }}
+        />
       </Overlay>
 
       {/* ================= OVERLAY: GUIDED STEP-BY-STEP SSH INSTALLER ================= */}

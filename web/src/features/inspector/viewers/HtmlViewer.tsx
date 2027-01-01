@@ -1,21 +1,18 @@
 /**
  * Sandboxed HTML file preview for Inspector sidebar, Inbox Acceptance Cards (desktop & mobile), and Vault doc modals.
- * - Defaults to interactive scripts ON inside a strictly isolated sandbox (`allow-scripts allow-popups allow-popups-to-escape-sandbox`,
+ * - Renders interactively inside a strictly isolated sandbox (`allow-scripts allow-popups allow-popups-to-escape-sandbox`,
  *   NEVER `allow-same-origin`) backed by `/html-sandbox.html` + strict CSP (`connect-src 'none'`, `img-src data: blob:`,
  *   `frame-src 'none'`, `object-src 'none'`, `form-action 'none'`), so scripts & controls work immediately while external network,
  *   parent DOM, credentials, and arbitrary local file reads are blocked.
  * - Bundles sibling local `<link rel="stylesheet">`, `<script src>`, and transitive relative ES modules (`import ... from './...'`)
  *   plus local images (`<img>` & CSS `url(...)`) so multi-file interactive prototypes (`index.html` + `styles.css` + `app.js`) render cleanly.
- * - Surfaces actionable diagnostics when external CDN scripts/styles are blocked by the offline sandbox or when page scripts fail,
- *   preventing mysterious silent blank screens.
- * - Uses in-place CSS viewport fullscreen (NO `createPortal` reparenting) so toggling fullscreen never unmounts or reloads the iframe.
+ * - Surfaces actionable diagnostics only when external CDN scripts/styles are blocked by the offline sandbox, runner fallback occurs,
+ *   or page scripts fail — keeping normal interactive viewing clean and full-bleed without redundant toolbars.
  * - Caches resolved local image `data:` URLs across tab switches so reopening an HTML file renders in 0ms without re-fetching.
- * - Supports instant zero-reload zoom (`50%`–`200%`) via `postMessage`.
  */
-import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { AlertTriangle, Code2, Loader2, Maximize2, Minimize2, ShieldCheck, ShieldOff, X, ZoomIn, ZoomOut } from 'lucide-react'
+import { memo, useCallback, useEffect, useMemo, useState } from 'react'
+import { AlertTriangle, Code2, Loader2, RotateCw, X } from 'lucide-react'
 import { useT } from '../../../lib/i18n'
-import { cx } from '../../../ui'
 import { dirnameOfPath, resolveChatFilePath } from '../../chat/fileLinks'
 import { baseName } from '../model'
 import {
@@ -27,18 +24,16 @@ import {
   findHtmlLocalStyleRefs,
   findJsRelativeImports,
   hardenHtmlForSandbox,
-  htmlHasScripts,
   inlineHtmlLocalAssets,
   rebaseCssRelativeUrls,
   rewriteJsRelativeImports,
-} from '../../../pages/docs/docMedia'
+} from '../../../kernel/docMedia'
 import { SandboxedHtmlFrame, type HtmlSandboxDiagnostic } from './SandboxedHtmlFrame'
 
 const MAX_INLINE_IMGS = 20
 const MAX_INLINE_TEXT_ASSETS = 24
 const MAX_INLINE_TEXT_TOTAL_BYTES = 2 * 1024 * 1024
 const MAX_IMG_CACHE = 80
-const ZOOM_STEPS = [0.5, 0.75, 0.9, 1, 1.15, 1.3, 1.5, 1.75, 2] as const
 
 const resolvedImgCache = new Map<string, string>()
 
@@ -71,17 +66,6 @@ function readCachedImgs(filePath: string, refs: readonly string[]): { map: Map<s
     else allCached = false
   }
   return { map, allCached }
-}
-
-function stepZoom(cur: number, dir: -1 | 1): number {
-  if (dir > 0) {
-    for (const s of ZOOM_STEPS) if (s > cur + 0.001) return s
-    return ZOOM_STEPS[ZOOM_STEPS.length - 1]!
-  }
-  for (let i = ZOOM_STEPS.length - 1; i >= 0; i--) {
-    if (ZOOM_STEPS[i]! < cur - 0.001) return ZOOM_STEPS[i]!
-  }
-  return ZOOM_STEPS[0]!
 }
 
 function stripQueryHash(raw: string): string {
@@ -236,20 +220,16 @@ export const HtmlViewer = memo(function HtmlViewer({
   resolveLocalImage,
   resolveLocalText,
   onShowSource,
-  extraActions,
 }: {
   filePath: string
   text: string
   resolveLocalImage?: (rawSrc: string) => Promise<string | null>
   resolveLocalText?: (rawRef: string, baseDir?: string) => Promise<ResolvedLocalTextFile | null>
   onShowSource?: () => void
-  extraActions?: ReactNode
 }) {
   const t = useT()
-  // Interactive scripts are enabled by default inside our strictly locked-down CSP sandbox.
-  const [allowScripts, setAllowScripts] = useState(true)
-  const [fullscreen, setFullscreen] = useState(false)
-  const [zoom, setZoom] = useState(1)
+  // Interactive scripts run inside our strictly locked-down opaque CSP sandbox (never `allow-same-origin`).
+  const [retryNonce, setRetryNonce] = useState(0)
   const [diag, setDiag] = useState<HtmlSandboxDiagnostic | null>(null)
   const [diagDismissed, setDiagDismissed] = useState(false)
 
@@ -269,7 +249,7 @@ export const HtmlViewer = memo(function HtmlViewer({
   useEffect(() => {
     setDiag(null)
     setDiagDismissed(false)
-  }, [filePath, text, allowScripts])
+  }, [filePath, text, retryNonce])
 
   useEffect(() => {
     if (!resolveLocalText || !needsLocalTextBundle) {
@@ -302,25 +282,6 @@ export const HtmlViewer = memo(function HtmlViewer({
 
   const [resolvedImgs, setResolvedImgs] = useState<ReadonlyMap<string, string>>(() => initialCache.map)
   const [imgsReady, setImgsReady] = useState<boolean>(() => initialCache.allCached)
-
-  // Reset per-file toggles cleanly when switching files (keep scripts ON by default, reset zoom to 100%).
-  useEffect(() => {
-    setAllowScripts(true)
-    setZoom(1)
-  }, [filePath])
-
-  useEffect(() => {
-    if (!fullscreen) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        e.stopPropagation()
-        setFullscreen(false)
-      }
-    }
-    window.addEventListener('keydown', onKey, true)
-    return () => window.removeEventListener('keydown', onKey, true)
-  }, [fullscreen])
 
   useEffect(() => {
     if (!textAssetsReady) return
@@ -355,7 +316,6 @@ export const HtmlViewer = memo(function HtmlViewer({
     return () => { cancelled = true }
   }, [localRefKey, filePath, resolveLocalImage, textAssetsReady]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const hasScripts = useMemo(() => htmlHasScripts(bundledHtml), [bundledHtml])
   const externalRefs = useMemo(() => findHtmlExternalResourceRefs(bundledHtml), [bundledHtml])
   const title = useMemo(() => extractHtmlTitle(bundledHtml, filePath) || baseName(filePath), [bundledHtml, filePath])
   const hardenedHtml = useMemo(
@@ -367,6 +327,14 @@ export const HtmlViewer = memo(function HtmlViewer({
   const handleDiagnostic = useCallback((next: HtmlSandboxDiagnostic) => {
     setDiag(next)
   }, [])
+
+  const retryRunner = useCallback(() => {
+    setDiag(null)
+    setDiagDismissed(false)
+    setRetryNonce((n) => n + 1)
+  }, [])
+
+  const isRunnerFallback = Boolean(diag?.runnerFallback)
 
   const diagnosticSummary = useMemo(() => {
     if (diagDismissed) return null
@@ -407,78 +375,21 @@ export const HtmlViewer = memo(function HtmlViewer({
 
   return (
     <div
-      className={cx('orca-html-shell', fullscreen && 'is-fullscreen')}
+      className="orca-html-shell"
       data-preview="html"
-      data-scripts={allowScripts ? 'on' : 'off'}
-      data-zoom={zoom}
-      data-testid={fullscreen ? 'orca-html-fullscreen' : 'orca-html-preview'}
+      data-runner-state={isRunnerFallback ? 'fallback' : 'active'}
+      data-testid="orca-html-preview"
     >
-      <div className="orca-html-bar">
-        {fullscreen && <span className="orca-html-title clamp-1">{title}</span>}
-        {hasScripts && (
-          <button
-            type="button"
-            className={cx('orca-html-script-btn', allowScripts && 'is-on')}
-            aria-pressed={allowScripts}
-            data-testid="html-scripts-toggle"
-            onClick={() => setAllowScripts((v) => !v)}
-            title={t(allowScripts ? 'docs.html.scriptsOnHint' : 'docs.html.scriptsOffHint')}
-          >
-            {allowScripts ? <ShieldCheck size={13} aria-hidden /> : <ShieldOff size={13} aria-hidden />}
-            <span>{t(allowScripts ? 'docs.html.scriptsOn' : 'docs.html.scriptsOff')}</span>
-          </button>
-        )}
-        <span className="grow" />
-        <div className="orca-html-zoom" role="group" aria-label={t('wb.preview.zoomLabel')}>
-          <button
-            type="button"
-            className="orca-icon-btn"
-            disabled={zoom <= ZOOM_STEPS[0]!}
-            onClick={() => setZoom((z) => stepZoom(z, -1))}
-            title={t('wb.preview.zoomOut')}
-            aria-label={t('wb.preview.zoomOut')}
-            data-testid="html-zoom-out"
-          >
-            <ZoomOut size={13} aria-hidden />
-          </button>
-          <button
-            type="button"
-            className="orca-html-zoom-val"
-            onClick={() => setZoom(1)}
-            title={t('wb.preview.zoomReset')}
-            aria-label={t('wb.preview.zoomReset')}
-            data-testid="html-zoom-reset"
-          >
-            {Math.round(zoom * 100)}%
-          </button>
-          <button
-            type="button"
-            className="orca-icon-btn"
-            disabled={zoom >= ZOOM_STEPS[ZOOM_STEPS.length - 1]!}
-            onClick={() => setZoom((z) => stepZoom(z, 1))}
-            title={t('wb.preview.zoomIn')}
-            aria-label={t('wb.preview.zoomIn')}
-            data-testid="html-zoom-in"
-          >
-            <ZoomIn size={13} aria-hidden />
-          </button>
-        </div>
-        {extraActions}
-        <button
-          type="button"
-          className="orca-icon-btn"
-          onClick={() => setFullscreen((v) => !v)}
-          title={t(fullscreen ? 'docs.html.exitFullscreen' : 'docs.html.fullscreen')}
-          aria-label={t(fullscreen ? 'docs.html.exitFullscreen' : 'docs.html.fullscreen')}
-          data-testid="html-fullscreen-btn"
-        >
-          {fullscreen ? <Minimize2 size={14} aria-hidden /> : <Maximize2 size={14} aria-hidden />}
-        </button>
-      </div>
       {diagnosticSummary && (
         <div className="orca-html-diag" role="status" data-testid="html-preview-diagnostic">
           <AlertTriangle size={13} className="orca-html-diag-ic" aria-hidden />
           <span className="orca-html-diag-msg">{diagnosticSummary}</span>
+          {isRunnerFallback && (
+            <button type="button" className="orca-html-diag-btn" data-testid="html-runner-retry" onClick={retryRunner}>
+              <RotateCw size={12} aria-hidden />
+              <span>{t('wb.html.retryRunner')}</span>
+            </button>
+          )}
           {onShowSource && (
             <button type="button" className="orca-html-diag-btn" onClick={onShowSource}>
               <Code2 size={12} aria-hidden />
@@ -501,8 +412,8 @@ export const HtmlViewer = memo(function HtmlViewer({
             docKey={filePath}
             html={hardenedHtml}
             title={title}
-            allowScripts={allowScripts}
-            zoom={zoom}
+            allowScripts
+            retryNonce={retryNonce}
             onDiagnostic={handleDiagnostic}
             className="orca-html-frame"
           />

@@ -131,6 +131,7 @@ function createCoreProcess(deps) {
       const core = {
         outOfProcess: true,
         app: { server: { address: () => ({ port }) } },
+        setPublicUrl: (url) => request('setPublicUrl', { url: url ?? null }, 5_000).then((res) => res?.publicUrl ?? null),
         stop: async () => { stopping = true; await request('stopCore', {}, 15_000) },
       }
       const pg = {
@@ -157,6 +158,11 @@ function createCoreProcess(deps) {
     setLogLevel(level) {
       if (!child) return Promise.resolve({ ok: false })
       return request('setLogLevel', { level }, 5_000).catch(() => ({ ok: false }))
+    },
+    /** Hot-update the utility-process Core pairing public URL without restarting PostgreSQL/Core. */
+    setPublicUrl(url) {
+      if (!child) return Promise.resolve({ publicUrl: null })
+      return request('setPublicUrl', { url: url ?? null }, 5_000).catch(() => ({ publicUrl: null }))
     },
     pid: () => child?.pid,
     running: () => Boolean(child),

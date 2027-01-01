@@ -19,7 +19,7 @@ import { isTemplatePlaceholderText, journalPathOf, newJournalDoc, parseTodos } f
 import { ADMIN, makeEnv, nodeHello, stopShared, TestDevice } from './helpers.ts'
 import { commit, SYSTEM_SESSION } from '../src/docs/commit.ts'
 import { syncMemoryAtlas } from '../src/docs/memory.ts'
-import { loadStructure } from '../src/extract/structure.ts'
+import { loadStructure } from '../src/docs/structure.ts'
 import { exportWeeklyDigestDoc } from '../src/digest/weekly.ts'
 
 const execFileAsync = promisify(execFile)

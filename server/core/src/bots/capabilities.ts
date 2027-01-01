@@ -22,6 +22,8 @@
 import {
   BATCH3_ENABLED_CLI_EXECUTORS,
   BOT_MEMORY_ALL_TOOLS,
+  BOT_MEMORY_KV_ALL_TOOLS,
+  BOT_MEMORY_KV_READ_TOOLS,
   BOT_MEMORY_READ_TOOLS,
   ENABLED_ACP_BOT_EXECUTORS,
   EXTERNAL_BOT_LIFECYCLE_TOOLS,
@@ -746,9 +748,14 @@ export interface EvaluateParityInput {
   executionMode: BotExecutionMode
   executorKind: BotExecutorKind
   declared: ExecutorCapabilityDeclaration
+  agentDecl?: AgentDecl | undefined
   dialectId?: string | undefined
   allowedTools?: readonly string[] | undefined
   vaultWriteScope?: BotVaultWriteScope | undefined
+  /** Whether the uninstallable official `anywhere.inbox` plugin is currently enabled (default true). */
+  inboxEnabled?: boolean | undefined
+  /** Whether the uninstallable official `anywhere.docs` plugin is currently enabled (default true). */
+  docsEnabled?: boolean | undefined
   now?: number | undefined
 }
 
@@ -826,6 +833,30 @@ export function evaluateCapabilityParity(input: EvaluateParityInput): Capability
         : 'executor_not_authenticated: executor reports needs_login or unavailable; configure isolated credentials or sign in first',
     )
   }
+  if (input.agentDecl?.engine?.compatStatus === 'too_old') {
+    const eng = input.agentDecl.engine
+    const parts: string[] = []
+    const warning = eng.compatWarning?.trim()
+    const version = eng.version?.trim()
+    const minVersion = eng.minimumVersion?.trim()
+    const upgradeHint = eng.upgradeHint?.trim()
+    if (warning) {
+      parts.push(warning)
+    } else if (version && minVersion) {
+      parts.push(`installed CLI version ${version} is below minimum supported version ${minVersion}`)
+    } else if (minVersion) {
+      parts.push(`installed CLI version is below minimum supported version ${minVersion}`)
+    } else {
+      parts.push('installed CLI version is too old and unsupported')
+    }
+    if (minVersion && !parts[0]!.includes(minVersion)) {
+      parts.push(`minimum: ${minVersion}`)
+    }
+    if (upgradeHint && !parts.join(' ').includes(upgradeHint)) {
+      parts.push(`upgrade: ${upgradeHint}`)
+    }
+    rejectedReasons.push(`cli_version_too_old: ${parts.join(' — ')}`)
+  }
   if ((executorKind === 'local-cli' || executorKind === 'acp') && declared.sshRelayTransport === true) {
     rejectedReasons.push(
       'ssh_relay_unsupported: SSH 中继远程机器暂不支持作为隔离 Bot/总管执行器（本地隔离沙箱与远端主机路径不互通），请在该机器安装并配对原生 DeviceNode 后再选用',
@@ -862,23 +893,33 @@ export function evaluateCapabilityParity(input: EvaluateParityInput): Capability
     rejectedReasons.push('session_inspect: executor lacks Hub MCP client access to session_list/session_read')
   }
 
-  // 2. memory_read_write (记忆读写 — works diskless via per-Bot Memory MCP / server API OR via local Vault mirror)
+  // 2. memory_read_write (记忆读写 — works via Vault docs/MCP when `anywhere.docs` is active,
+  //    or seamlessly falls back to permanent microkernel `bot_kv_memory` when `anywhere.docs` is disabled)
+  const docsEnabled = input.docsEnabled !== false
   const memoryReadOnly = botKind === 'monitor'
-  const requiredMemTools = memoryReadOnly ? BOT_MEMORY_READ_TOOLS : BOT_MEMORY_ALL_TOOLS
+  const requiredMemTools = docsEnabled
+    ? (memoryReadOnly ? BOT_MEMORY_READ_TOOLS : BOT_MEMORY_ALL_TOOLS)
+    : (memoryReadOnly ? BOT_MEMORY_KV_READ_TOOLS : BOT_MEMORY_KV_ALL_TOOLS)
   const missingMemTools = verifiedMemorySet
     ? requiredMemTools.filter((t) => !verifiedMemorySet.has(t))
     : []
-  const hasMemoryTransport = Boolean(declared.memoryMcpClient || declared.serverDocsApi || declared.localVaultMirror)
+  const hasMemoryTransport = docsEnabled
+    ? Boolean(declared.memoryMcpClient || declared.serverDocsApi || declared.localVaultMirror)
+    : Boolean(declared.memoryMcpClient || declared.serverDocsApi || executorKind === 'dsh-builtin' || executorKind === 'external-mcp')
   const canMemory = hasMemoryTransport && missingMemTools.length === 0
-  const memoryVia = declared.memoryMcpClient
-    ? 'mcp:/api/v1/bots/:id/mcp (memory_read/memory_write/doc_list/doc_read/doc_write)'
-    : declared.serverDocsApi && declared.localVaultMirror
-      ? 'server_api:/api/v1/bots/:id/memory + local_vault_mirror'
-      : declared.serverDocsApi
-        ? 'server_api:/api/v1/bots/:id/memory (diskless)'
-        : declared.localVaultMirror
-          ? 'local_vault_mirror'
-          : 'none'
+  const memoryVia = !docsEnabled
+    ? (declared.memoryMcpClient
+        ? 'mcp:/api/v1/bots/:id/mcp (kernel bot_kv_memory: memory_read/memory_write)'
+        : 'server_api:/api/v1/bots/:id/memory (kernel bot_kv_memory)')
+    : declared.memoryMcpClient
+      ? 'mcp:/api/v1/bots/:id/mcp (memory_read/memory_write/doc_list/doc_read/doc_write)'
+      : declared.serverDocsApi && declared.localVaultMirror
+        ? 'server_api:/api/v1/bots/:id/memory + local_vault_mirror'
+        : declared.serverDocsApi
+          ? 'server_api:/api/v1/bots/:id/memory (diskless)'
+          : declared.localVaultMirror
+            ? 'local_vault_mirror'
+            : 'none'
   items.push({
     capability: 'memory_read_write',
     level: !canMemory ? 'unsupported' : 'native',
@@ -900,10 +941,11 @@ export function evaluateCapabilityParity(input: EvaluateParityInput): Capability
   }
 
   // 3. task_dispatch (派活与停止)
+  const inboxEnabled = input.inboxEnabled !== false
   const needDispatch = requiresTaskDispatch(botKind)
   const needStop = botKind === 'chief' || botKind === 'project'
   const canDispatch = needDispatch
-    ? (hasTool('agent_send') && hasTool('proposal_create') && (!needStop || hasTool('agent_stop')))
+    ? (hasTool('agent_send') && (!inboxEnabled || hasTool('proposal_create')) && (!needStop || hasTool('agent_stop')))
     : true
   items.push({
     capability: 'task_dispatch',
@@ -913,7 +955,9 @@ export function evaluateCapabilityParity(input: EvaluateParityInput): Capability
     via: !needDispatch
       ? 'not_applicable_for_worker_role'
       : canDispatch
-        ? (needStop ? 'mcp:/api/v1/mcp (agent_send/agent_stop/proposal_create/project_dispatch)' : 'mcp:/api/v1/mcp (agent_send/proposal_create)')
+        ? (inboxEnabled
+            ? (needStop ? 'mcp:/api/v1/mcp (agent_send/agent_stop/proposal_create/project_dispatch)' : 'mcp:/api/v1/mcp (agent_send/proposal_create)')
+            : (needStop ? 'mcp:/api/v1/mcp (agent_send/agent_stop/project_dispatch)' : 'mcp:/api/v1/mcp (agent_send)'))
         : 'none',
     ...(needDispatch && !canDispatch
       ? { reason: needStop ? 'executor cannot invoke Hub MCP dispatch/stop tools (agent_send/agent_stop/proposal_create)' : 'executor cannot invoke Hub MCP dispatch tools (agent_send/proposal_create)' }
@@ -927,8 +971,8 @@ export function evaluateCapabilityParity(input: EvaluateParityInput): Capability
     )
   }
 
-  // 4. inbox_cards (发卡与提问)
-  const needCards = requiresInboxCards(botKind)
+  // 4. inbox_cards (发卡与提问 — gracefully falls back to Kernel `ask_user` when `anywhere.inbox` is disabled)
+  const needCards = requiresInboxCards(botKind) && inboxEnabled
   const askBlocked = executorKind === 'external-mcp' && declared.interactiveAsk === 'none'
   const canCards = needCards
     ? (hasTool('review_request') && hasTool('inbox_request') && !askBlocked)
@@ -939,7 +983,7 @@ export function evaluateCapabilityParity(input: EvaluateParityInput): Capability
     available: canCards,
     required: needCards,
     via: !needCards
-      ? 'not_applicable_for_worker_role'
+      ? (inboxEnabled ? 'not_applicable_for_worker_role' : 'kernel_hitl:ask_user (anywhere.inbox disabled)')
       : canCards
         ? (declared.interactiveAsk === 'native'
             ? 'mcp:/api/v1/mcp (review_request/inbox_request) + native ask_user'

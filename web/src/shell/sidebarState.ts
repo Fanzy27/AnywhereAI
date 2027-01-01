@@ -80,3 +80,30 @@ export function setShellInboxBadge(next: ShellInboxBadge): void {
 export function useShellInboxBadge(): ShellInboxBadge {
   return useSyncExternalStore(subscribeBadge, () => inboxBadge, () => EMPTY_BADGE)
 }
+
+export interface NonSettingsRoute {
+  page: PageId
+  param?: string
+  query?: string
+}
+
+let lastNonSettingsRoute: NonSettingsRoute = { page: 'chat' }
+
+/** Remember the last non-settings workspace route (including query string) so immersive desktop Settings' `← Back to App` returns seamlessly. */
+export function rememberNonSettingsRoute(page: PageId, param?: string, query?: string): void {
+  if (page === 'settings') return
+  const cleanQuery = query ? query.replace(/^\?/, '') : undefined
+  lastNonSettingsRoute = {
+    page,
+    ...(param ? { param } : {}),
+    ...(cleanQuery ? { query: cleanQuery } : {}),
+  }
+}
+
+export function getLastNonSettingsRoute(): NonSettingsRoute {
+  return lastNonSettingsRoute
+}
+
+export function resetLastNonSettingsRouteForTest(): void {
+  lastNonSettingsRoute = { page: 'chat' }
+}

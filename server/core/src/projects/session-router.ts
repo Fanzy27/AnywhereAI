@@ -258,6 +258,7 @@ export async function routeExecutionSession(
     const res = await db.query<RouterSessionRow>(
       `${SESSION_SELECT}
         WHERE s.kind = 'normal' AND s.worker = false
+          AND s.bot_id IS NULL AND ${sessionNotChiefSql('s')}
           AND (
             s.task_id = $1
             OR s.id IN (

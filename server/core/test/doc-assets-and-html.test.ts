@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, writeFile, readFile, rm, access } from 'node:fs/promise
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ADMIN, makeEnv, TestDevice } from './helpers.ts'
-import { loadStructure } from '../src/extract/structure.ts'
+import { loadStructure } from '../src/docs/structure.ts'
 
 // Valid 1x1 transparent PNG
 const PNG_1X1 = Buffer.from(

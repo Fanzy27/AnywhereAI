@@ -5,7 +5,7 @@
  * session-message-queue.md, Apache-2.0).
  */
 import { randomUUID } from 'node:crypto'
-import { QUEUE_LIMIT, type DeliverWhen, type DeliveryMode, type InputAttachment, type InputOrigin } from '@anywhereai/protocol'
+import { QUEUE_LIMIT, type DeliverWhen, type DeliveryMode, type InputAttachment, type InputOrigin, type MessageQuoteRef, type MessageReviewComment } from '@anywhereai/protocol'
 import type { AdapterSession, LocalAttachment } from './adapters/index.ts'
 
 export type AttachmentPreparer = (attachments?: readonly InputAttachment[]) => Promise<readonly LocalAttachment[] | undefined>
@@ -17,6 +17,8 @@ export interface QueueEntry {
   /** Optional Hub-supplied pre-turn context envelope formatted as a prompt prefix (never shown in queue previews). */
   contextPrefix?: string
   attachments?: InputAttachment[]
+  reviewComments?: MessageReviewComment[]
+  quoteRefs?: MessageQuoteRef[]
   when: DeliverWhen
   stopAndSend?: boolean
   origin?: InputOrigin
@@ -318,7 +320,7 @@ export class SessionQueue {
   async flush(
     session: AdapterSession,
     prepare?: AttachmentPreparer,
-    opts?: { isTurnHeld?: () => boolean; onDequeued?: () => void },
+    opts?: { isTurnHeld?: () => boolean; onDequeued?: () => void; onDequeueEntry?: (entry: QueueEntry) => void },
   ): Promise<number> {
     if (this.flushing || this.prompting > 0) return 0
     this.flushing = true
@@ -343,6 +345,7 @@ export class SessionQueue {
         this.revision++
         this.markFlushed(curNext.inputId)
         // Notify listeners immediately on dequeue so UI drops the item before awaiting potentially slow adapter prompt RPCs.
+        opts?.onDequeueEntry?.(curNext)
         opts?.onDequeued?.()
         try {
           await this.promptSession(session, curNext.inputId, effectiveQueueText(curNext), curNext.origin, local, curNext.hidden)

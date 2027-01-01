@@ -69,6 +69,11 @@ export async function purgeRetention(db: Db, now: number, opts: RetentionOpts = 
       WHERE id IN (SELECT id FROM system_token_usage WHERE occurred_at < $1 ORDER BY occurred_at LIMIT ${String(BATCH)})`,
     [usageCut])).rowCount ?? 0)
 
+  total += await batched(async () => (await db.query(
+    `DELETE FROM deleted_session_token_usage
+      WHERE id IN (SELECT id FROM deleted_session_token_usage WHERE occurred_at < $1 ORDER BY occurred_at LIMIT ${String(BATCH)})`,
+    [usageCut]).catch(() => ({ rowCount: 0 }))).rowCount ?? 0)
+
   total += await compactDocumentChanges(db, changeCut)
   return total
 }

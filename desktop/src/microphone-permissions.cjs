@@ -88,7 +88,7 @@ async function requestMicPermission({ systemPreferences, platform = process.plat
 function installMicrophonePermissions({ session, getWindow, isAppUrl, systemPreferences, platform = process.platform }) {
   if (typeof session.setPermissionCheckHandler === 'function') {
     session.setPermissionCheckHandler((wc, permission, requestingOrigin, details) => {
-      if (permission === 'notifications' || permission === 'clipboard-sanitized-write' || permission === 'clipboard-read') {
+      if (permission === 'notifications' || permission === 'clipboard-sanitized-write' || permission === 'clipboard-read' || permission === 'fullscreen') {
         return isOwnedMainFrame({ wc, win: getWindow(), details, origin: requestingOrigin, isAppUrl })
       }
       if (permission !== 'media') return false
@@ -100,7 +100,7 @@ function installMicrophonePermissions({ session, getWindow, isAppUrl, systemPref
   }
   if (typeof session.setPermissionRequestHandler === 'function') {
     session.setPermissionRequestHandler((wc, permission, callback, details) => {
-      if (permission === 'notifications' || permission === 'clipboard-sanitized-write' || permission === 'clipboard-read') {
+      if (permission === 'notifications' || permission === 'clipboard-sanitized-write' || permission === 'clipboard-read' || permission === 'fullscreen') {
         callback(isOwnedMainFrame({ wc, win: getWindow(), details, origin: details?.requestingUrl, isAppUrl }))
         return
       }

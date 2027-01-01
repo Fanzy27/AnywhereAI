@@ -1196,3 +1196,75 @@ test("ops/server-upgrader-daemon.mjs: privilege-separated Unix socket authentica
     fs.rmSync(sockDir, { recursive: true, force: true });
   }
 });
+
+test("server-updater: stable channel rejects prerelease versions (0.2.0-dev.1) in inspectServer and upgradeServer", async () => {
+  const serverUpdaterMod = require("../src/server-updater.cjs");
+  const preManifest = {
+    schemaVersion: 1,
+    version: "0.2.0-dev.1",
+    tag: "v0.2.0-dev.1",
+    prerelease: true,
+    manifestTrust: "signed",
+    server: {
+      "linux-x64": {
+        filename: "anywhereai-server-linux-x64.tar.gz",
+        url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.2.0-dev.1/anywhereai-server-linux-x64.tar.gz",
+        sha256: "e".repeat(64),
+        size: 1024,
+      },
+    },
+  };
+  const su = serverUpdaterMod.createServerUpdater({
+    appUpdater: {
+      getLatestManifest: () => preManifest,
+      getState: () => ({ latestVersion: "0.2.0-dev.1", serverManifest: { version: "0.2.0-dev.1" } }),
+    },
+    hooks: {
+      runSshCommand: async () => ({
+        ok: true,
+        target: "root@10.0.0.10",
+        stdout: [
+          "AA_OS=Linux",
+          "AA_ARCH=x86_64",
+          "AA_INSTALLED=1",
+          "AA_SERVICE_MANAGER=systemd",
+          "AA_VERSION=0.1.9",
+          "AA_MIGRATION_COUNT=92",
+          "AA_LATEST_MIGRATION=0092_bot_stance_and_project_aliases.sql",
+          "AA_DISK_FREE_MB=4096",
+          "AA_PG_MB=120",
+          "AA_DB_MODE=embedded",
+          "AA_CORE_STATUS=active",
+          "AA_CHIEF_STATUS=active",
+          "AA_HEALTH_OK=1",
+          "AA_ACTIVE_SESSIONS=0",
+          "AA_BACKUP_COUNT=1",
+          "AA_HAS_CHIEF=1",
+        ].join("\n"),
+        stderr: "",
+      }),
+    },
+  });
+
+  const info = await su.inspectServer({ authMode: "alias", sshAlias: "prod-box" });
+  assert.equal(info.currentVersion, "0.1.9");
+  assert.equal(info.latestVersion, null, "stable channel inspectServer must ignore prerelease manifest");
+  assert.equal(info.updateAvailable, false);
+  assert.equal(info.bundleAsset, null);
+
+  await assert.rejects(
+    () => su.upgradeServer({ authMode: "alias", sshAlias: "prod-box", confirmed: true, targetVersion: "0.2.0-dev.1" }),
+    (err) => err && err.code === "E_PRERELEASE_REJECTED",
+  );
+
+  // Even without targetVersion, a prerelease bundleUrl MUST be rejected on stable channel!
+  await assert.rejects(
+    () => su.upgradeServer({
+      authMode: "alias",
+      sshAlias: "prod-box",
+      confirmed: true,
+      bundleUrl: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.2.0-dev.1/anywhereai-server-linux-x64.tar.gz",
+    }),
+    (err) => err && err.code === "E_PRERELEASE_REJECTED",
+  );
+});

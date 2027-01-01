@@ -1,14 +1,16 @@
 .app { display: grid; grid-template-columns: var(--sidebar-w) minmax(0, 1fr); grid-template-rows: auto 1fr; height: 100dvh; background: var(--bg); }
 .app-compact { grid-template-columns: var(--sidebar-w-compact) minmax(0, 1fr); }
-.app-compact.is-rail-collapsed { grid-template-columns: 0px minmax(0, 1fr); }
+.app-compact.is-rail-collapsed { grid-template-columns: minmax(0, 1fr); }
 .app-compact.is-rail-collapsed > .sidebar { display: none; }
+.app-compact.is-settings-immersive { grid-template-columns: minmax(0, 1fr); }
+.app-compact.is-settings-immersive > .sidebar { display: none; }
 /* Desktop Chat single-rail merge: outer 50px rail glides smoothly 50px -> 0px in 1:1 sync with Chat sidebar morph */
 .app-compact.app-desktop.app-chat:not(.is-rail-collapsed) {
   grid-template-columns: var(--chat-rail-w, var(--sidebar-w-compact)) minmax(0, 1fr);
 }
 .app-compact.app-desktop.app-chat:not(.is-rail-collapsed) > .sidebar {
   min-width: 0;
-  border-right-color: color-mix(in srgb, var(--line) calc(var(--chat-rail-ratio, 1) * 100%), transparent);
+  border-right-color: color-mix(in srgb, var(--rail-sep, var(--line)) calc(var(--chat-rail-ratio, 1) * 100%), transparent);
 }
 .app-compact.app-desktop.app-chat:not(.is-rail-collapsed) > .sidebar > * {
   opacity: clamp(0, calc(var(--chat-rail-ratio, 1) * 1.15 - 0.15), 1);
@@ -32,10 +34,13 @@
 .side-sep { height: 1px; width: 20px; background: var(--line-strong); opacity: .7; margin: 5px auto; flex: none; }
 .side-item { display: flex; align-items: center; gap: var(--s3); min-height: 36px; padding: 0 var(--s3); border-radius: 9px; border: 1px solid transparent; color: var(--text-2); font-size: var(--fs-ui); font-weight: var(--fw-ui); transition: background var(--t-micro), color var(--t-micro), border-color var(--t-micro), box-shadow var(--t-micro); width: 100%; }
 .side-item.is-system:not(.active):not(:hover) { color: var(--text-3); }
+.side-item.is-plugins-entry { color: var(--text-2); }
+.side-item.is-plugins-entry:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); color: var(--accent); }
+.side-item.is-plugins-entry.active { background: color-mix(in srgb, var(--accent) 13%, var(--surface-card)); border-color: color-mix(in srgb, var(--accent) 32%, var(--line)); color: var(--accent); }
 .app-compact .side-item { justify-content: center; padding: 0; width: 36px; height: 36px; min-height: 36px; border-radius: 9px; }
 .app-compact .side-item svg { width: 17px; height: 17px; stroke-width: 1.8; }
-.side-item:hover { background: color-mix(in srgb, var(--text) 5%, transparent); color: var(--text); }
-.side-item.active { background: var(--surface-card); border-color: var(--line-strong); color: var(--text); font-weight: var(--fw-semi); box-shadow: var(--shadow-card); }
+.side-item:hover { background: var(--nav-hover-bg, color-mix(in srgb, var(--text) 4%, transparent)); color: var(--text); }
+.side-item.active { background: var(--nav-active-bg, var(--surface-card)); border-color: var(--nav-active-border, var(--line)); color: var(--text); font-weight: var(--fw-semi); box-shadow: var(--nav-active-shadow, var(--shadow-card)); }
 .side-hint { font-size: 11px; color: var(--text-3); opacity: 0; transition: opacity var(--t-micro); }
 .side-item:hover .side-hint { opacity: 1; }
 .cmdk { display: flex; align-items: center; gap: var(--s3); min-height: 36px; padding: 0 var(--s3); border-radius: 10px; color: var(--text-2); }
@@ -88,7 +93,7 @@
 .side-badge { position: absolute; top: -4px; right: -5px; display: inline-flex; line-height: 0; pointer-events: none; z-index: 1; }
 .side-badge .badge { min-width: 15px; height: 15px; padding: 0 4px; font-size: 9.5px; line-height: 15px; box-shadow: 0 0 0 2px var(--bg); }
 .side-badge-dot { position: absolute; top: 1px; right: 1px; width: 7px; height: 7px; border-radius: 50%; background: var(--terra); box-shadow: 0 0 0 2px var(--bg); pointer-events: none; z-index: 1; }
-.side-item.active .side-badge .badge, .side-item.active .side-badge-dot { box-shadow: 0 0 0 2px var(--surface-3); }
+.side-item.active .side-badge .badge, .side-item.active .side-badge-dot { box-shadow: 0 0 0 2px var(--nav-active-bg, var(--surface-card)); }
 .app-compact .sidebar { gap: 4px; }
 .shell-more { display: flex; flex-direction: column; gap: var(--s2); }
 .shell-more .btn { justify-content: flex-start; min-height: var(--tap); }
@@ -200,27 +205,48 @@
   background: var(--bg);
   border-right: 0;
 }
-.app:not(.app-phone):is([data-page="chat"], [data-page="docs"], [data-page="inbox"]) > .sidebar {
-  border-right: 1px solid var(--line-inner, var(--line));
+.app:not(.app-phone):is([data-page="chat"], [data-page="docs"], [data-page="inbox"]):where(:has(.page-slot[data-active="on"] :is(.chat-list, .docs-side, .inbox-rail))) > .sidebar {
+  border-right: 1px solid var(--rail-sep, var(--line-inner, var(--line)));
 }
 .app:not(.app-phone) .main {
   background: var(--bg);
 }
 .app:not(.app-phone) .page-slot[data-active="on"]:not([data-page="chat"]):not([data-page="docs"]):not([data-page="inbox"]) {
   background: var(--surface);
-  margin: 0 7px 7px 0;
+  margin: 0 8px 8px 0;
   border-radius: 12px;
   border: 1px solid var(--line);
+  box-shadow: var(--sheet-shadow, none);
 }
-.app:not(.app-phone) .page-slot:is([data-page="settings"], [data-page="sources"]) {
+.app:not(.app-phone) .page-slot:is([data-page="settings"], [data-page="sources"], [data-page="plugins"]) {
   overflow-x: hidden;
   scrollbar-gutter: stable;
 }
+.app:not(.app-phone) .page-slot[data-page="today"]:has(> .wb-desk-shell) {
+  overflow: hidden;
+}
+.app-phone .page-slot[data-page="today"] {
+  overflow-anchor: none;
+}
 .app:not(.app-phone).is-rail-collapsed .page-slot[data-active="on"]:not([data-page="chat"]):not([data-page="docs"]):not([data-page="inbox"]) {
-  margin-left: 7px;
+  margin-left: 8px;
+}
+/* Full-screen immersive Settings Space (Scheme C): unified Cool Mist outer shell + elevated rounded right canvas */
+.app:not(.app-phone).is-settings-immersive > .topstrip,
+.app:not(.app-phone).is-settings-immersive .main {
+  background: var(--settings-frame, var(--bg));
+}
+.app:not(.app-phone).is-settings-immersive .page-slot[data-active="on"][data-page="settings"] {
+  margin: 0;
+  border-radius: 0;
+  border: 0;
+  box-shadow: none;
+  background: var(--settings-frame, var(--bg));
+  overflow: hidden;
+  scrollbar-gutter: auto;
 }
 .app:not(.app-phone):has(> .topstrip[data-platform="web"]:not(:has(button, a, input, [role="tab"]))) .page-slot[data-active="on"]:not([data-page="chat"]):not([data-page="docs"]):not([data-page="inbox"]) {
-  margin-top: 7px;
+  margin-top: 8px;
 }
 
 /* ---- Batch 4 G2.1: Global SSE Connection Status Bar across all 8 pages ---- */
@@ -266,12 +292,126 @@
   font-size: 11.5px;
   cursor: pointer;
 }
-.global-conn-btn:hover {
+.global-conn-btn:hover:not(:disabled) {
   background: color-mix(in srgb, currentColor 10%, transparent);
 }
-.app-phone .global-conn-bar {
+.global-conn-btn:disabled {
+  opacity: 0.72;
+  cursor: default;
+}
+.global-conn-btn .is-spinning,
+.conn-badge-retry .is-spinning {
+  animation: aa-conn-spin 0.9s linear infinite;
+}
+@keyframes aa-conn-spin {
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .global-conn-btn .is-spinning,
+  .conn-badge-retry .is-spinning {
+    animation: none;
+  }
+}
+.app-phone > .global-conn-bar {
+  position: absolute;
+  top: var(--ph-top, 44px);
+  left: 0;
+  right: 0;
+  z-index: 35;
   padding: 6px 12px;
+  min-height: 40px;
+  background: color-mix(in srgb, var(--ph-canvas, var(--surface)) 92%, transparent);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  backdrop-filter: blur(12px) saturate(140%);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, .08);
+}
+.app-phone > .global-conn-bar.is-auth,
+.app-phone > .global-conn-bar.is-offline {
+  background: color-mix(in srgb, var(--danger, #c44336) 14%, var(--ph-canvas, var(--surface)));
+}
+.app-phone > .global-conn-bar.is-reconnecting {
+  background: color-mix(in srgb, #c48a1e 14%, var(--ph-canvas, var(--surface)));
+}
+.app-phone.is-direct-chat > .global-conn-bar {
+  top: calc(var(--safe-top, 0px) + 56px);
+}
+.app-phone:has(> .global-conn-bar) .ph-conn-strip {
+  display: none;
 }
 .app-phone .global-conn-btn {
-  min-height: 34px;
+  min-height: 36px;
+  padding: 0 12px;
+}
+
+/* Persistent floating doc-sync conflict pill:
+ *   - Fixed-positioned (zero #root height overflow / root scrollbar shake)
+ *   - Desktop (>=720px): top-center below topstrip so bottom Chat composer / Send / docks are never covered
+ *   - Phone (<720px): floats cleanly above the floating .tabbar (--ph-bottom), or below top bar while soft keyboard is open
+ *   - z-index 55: above shell chrome (30-35) & mobile inbox sheet (45), below modals/sheets (.scrim 60 / .modal 61) & toasts (95)
+ */
+.doc-unsynced-banner {
+  position: fixed;
+  left: 50%;
+  top: calc(var(--strip-h, 38px) + 10px);
+  bottom: auto;
+  transform: translateX(-50%);
+  z-index: 55;
+  max-width: min(460px, calc(100vw - 24px));
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border-radius: var(--r-pill, 999px);
+  font-size: var(--fs-xs);
+  line-height: 1.35;
+  color: var(--warn);
+  background: var(--surface-float, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--warn) 34%, var(--line));
+  box-shadow: var(--shadow-float);
+}
+.doc-unsynced-banner-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.doc-unsynced-banner-btn {
+  flex: none;
+  white-space: nowrap;
+  background: none;
+  border: none;
+  padding: 2px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  font: inherit;
+  color: inherit;
+  font-weight: 500;
+}
+.doc-unsynced-banner-btn:hover {
+  opacity: 0.82;
+}
+.doc-unsynced-banner-btn:focus-visible {
+  outline: 2px solid var(--warn);
+  outline-offset: 2px;
+}
+@media (max-width: 719px) {
+  .doc-unsynced-banner {
+    top: auto;
+    bottom: calc(var(--ph-bottom, 74px) + 8px);
+    padding: 6px 14px;
+  }
+  :root:has(.app-phone.kb-open) .doc-unsynced-banner {
+    top: calc(var(--safe-top, 0px) + 52px);
+    bottom: auto;
+  }
+}
+@media (pointer: coarse) {
+  .doc-unsynced-banner-btn {
+    min-height: 32px;
+    padding: 0 6px;
+    display: inline-flex;
+    align-items: center;
+  }
 }

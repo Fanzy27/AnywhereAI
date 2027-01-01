@@ -6,7 +6,7 @@
 import { ProtocolError, TaskIntentSchema, TaskStateSchema, type Task, type TaskIntent, type TaskState } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import { newId } from '../util/ids.ts'
-import { scrubText } from '../digest/scrub.ts'
+import { scrubText } from '../util/scrub.ts'
 import { isCollabFlagEnabled } from './collab-flags.ts'
 
 interface TaskRow {

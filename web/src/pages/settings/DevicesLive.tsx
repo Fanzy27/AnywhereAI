@@ -691,7 +691,7 @@ export function DevicesLive({ go }: { go?: PageProps['go'] } = {}) {
         </div>
       )}
 
-      <PairLive open={pairOpen} onClose={() => setPairOpen(false)} initialRole={pairRole} liveDevices={devs.raw} />
+      <PairLive open={pairOpen} onClose={() => setPairOpen(false)} initialRole={pairRole} liveDevices={devs.raw} go={go} />
       <SshRelayModal
         open={relayModalOpen}
         initialRelay={editingRelay}
@@ -762,11 +762,13 @@ function PairLive({
   onClose,
   initialRole,
   liveDevices,
+  go,
 }: {
   open: boolean
   onClose: () => void
   initialRole: Role
   liveDevices: HubDevice[]
+  go?: PageProps['go']
 }) {
   const t = useT()
   const { toast } = useStore()
@@ -922,9 +924,23 @@ function PairLive({
                     <p className="settings-hint">{t('common.loading')}</p>
                   </div>
                 ) : isLoopback ? (
-                  <div className="server-probe-alert is-warn" role="alert">
-                    <strong>{t('live.pair.loopbackTitle')}</strong>
-                    <p className="settings-hint" style={{ margin: '4px 0 0' }}>{t('live.pair.loopbackBody', { url: resolvedUrl || '127.0.0.1' })}</p>
+                  <div className="server-probe-alert is-warn stack gap-2" role="alert">
+                    <div>
+                      <strong>{t('live.pair.loopbackTitle')}</strong>
+                      <p className="settings-hint" style={{ margin: '4px 0 0' }}>{t('live.pair.loopbackBody', { url: resolvedUrl || '127.0.0.1' })}</p>
+                    </div>
+                    {isDesktop && go && (
+                      <div>
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          data-testid="pair-loopback-open-personal-server"
+                          onClick={() => { onClose(); go('settings', 'server') }}
+                        >
+                          {t('personalServer.loopbackCta')}
+                        </Button>
+                      </div>
+                    )}
                   </div>
                 ) : payload ? (
                   <div className="pair-qr-block">

@@ -1,9 +1,9 @@
 /** Durable Chief wake queue (P0): events/schedulers enqueue here; the bridge claims, delivers and acks. */
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
-import { QUEUE_LIMIT, type ChiefEvent } from '@anywhereai/protocol'
+import { QUEUE_LIMIT, type ChiefEvent, type TaintLevel } from '@anywhereai/protocol'
 import type { ProactivityData, ProactivitySettings, QuietCategory } from './proactivity.ts'
-import { localParts } from '../digest/daily.ts'
+import { localParts } from '../util/time.ts'
 import { isRawExecutorAgentId, RAW_EXECUTOR_AGENT_IDS, sessionIsChiefSql, sessionMatchesBotSql } from '../bots/session-identity.ts'
 
 export interface WakeRow {
@@ -16,6 +16,11 @@ export interface WakeRow {
   targetAgentId: string | null
   attempts: number
   createdAt: number
+  taintLevel?: TaintLevel | undefined
+  cascadeDepth?: number | undefined
+  visitedBotIds?: string[] | undefined
+  sourcePluginId?: string | null | undefined
+  correlationId?: string | null | undefined
 }
 
 /** P2-4 observability types (do not change the existing stats()/recent() shapes). */
@@ -37,10 +42,18 @@ export interface WakeDetailedRow {
   availableAt: number
   expiresAt: number | null
   createdAt: number
+  targetAgentId?: string | null | undefined
+  taintLevel?: TaintLevel | undefined
+  cascadeDepth?: number | undefined
+  sourcePluginId?: string | null | undefined
+  correlationId?: string | null | undefined
 }
 export interface WakeStatsDetailed { total: number; byStatus: WakeStatusCounts; byKind: Record<string, WakeStatusCounts>; recent: WakeDetailedRow[] }
 const emptyWakeCounts = (): WakeStatusCounts => ({ pending: 0, delivered: 0, acked: 0, failed: 0, dropped: 0, total: 0 })
 const WAKE_TEXT_PREVIEW = 280
+const MAX_WAKE_ATTEMPTS = 5
+const DEFAULT_MAX_CASCADE_DEPTH = 2
+const QUEUED_WAKE_REQUEUE_WINDOW_MS = 15 * 60_000
 
 export interface EnqueueInput {
   kind: string
@@ -52,6 +65,11 @@ export interface EnqueueInput {
   payload?: Record<string, unknown>
   targetAgentId?: string | null
   expiresAt?: number
+  taintLevel?: TaintLevel | undefined
+  cascadeDepth?: number | undefined
+  visitedBotIds?: string[] | undefined
+  sourcePluginId?: string | null | undefined
+  correlationId?: string | null | undefined
 }
 
 const WAKE_KINDS: Record<string, { priority: number; wake: boolean }> = {
@@ -87,7 +105,12 @@ const WAKE_KINDS: Record<string, { priority: number; wake: boolean }> = {
 }
 
 /** Which emitted Chief event becomes a durable wake. Unknown kinds stay board-only. */
-export function wakeForEvent(ev: ChiefEvent): EnqueueInput | undefined {
+export function wakeForEvent(
+  ev: ChiefEvent,
+  opts: { inboxEnabled?: boolean; dailyEnabled?: boolean } = {},
+): EnqueueInput | undefined {
+  const inboxEnabled = opts.inboxEnabled !== false
+  const dailyEnabled = opts.dailyEnabled !== false
   const spec = WAKE_KINDS[ev.kind]
   if (!spec?.wake) return undefined
   const details = (ev.details ?? {}) as Record<string, unknown>
@@ -153,16 +176,20 @@ export function wakeForEvent(ev: ChiefEvent): EnqueueInput | undefined {
     }
   }
   const deliverableNote = candidateCols.length > 0
-    ? `\n\n[产物候选透传（由你筛选后通过 review_request 显式提交，系统不会自动塞入）]\n${candidateCols.join('\n')}${htmlDeliverables.length > 0 ? `\n[可交互 HTML 交付物] 候选含 ${htmlDeliverables.join('、')}：若需用户验收，请在 review_request(files=[...]) 中显式附带，严禁用静态截图（images）代替可交互 HTML（系统不会自动塞入）。` : ''}`
+    ? inboxEnabled
+      ? `\n\n[产物候选透传（由你筛选后通过 review_request 显式提交，系统不会自动塞入）]\n${candidateCols.join('\n')}${htmlDeliverables.length > 0 ? `\n[可交互 HTML 交付物] 候选含 ${htmlDeliverables.join('、')}：若需用户验收，请在 review_request(files=[...]) 中显式附带，严禁用静态截图（images）代替可交互 HTML（系统不会自动塞入）。` : ''}`
+      : `\n\n[本轮产出文件候选（仅供参考）]\n${candidateCols.join('\n')}`
     : ''
   let reviewHint = ''
   if (stoppedByHuman) {
     reviewHint = '\n\n[人工手动终止 · 严禁自动重派] 用户已手动中止本次执行派单，关联工单已进入 paused_by_human 硬锁状态。严禁自行重派（原会话或新开会话均会被服务端 E_HUMAN_STOPPED 拦截），请默认输出 `[NO_REPLY]` 静默等待用户指示；若用户稍后发来新指令再按新指令推进。'
+  } else if (!inboxEnabled && (ev.kind === 'task_review' || (ev.kind === 'turn_done' && details['outcome'] === 'done' && details['dispatchTool'] !== 'project_dispatch' && details['isProposal'] !== true))) {
+    reviewHint = '\n\n[收口提醒] 请核对本次执行结果：若已达到完成条件，请直接在对话中向用户清晰总结关键结果与产出路径（如需用户做决定请调用 ask_user）；若仍需继续执行，请按需推进。'
   } else if (ev.kind === 'task_review') {
     const existingCardId = typeof details['pendingCardId'] === 'string' && details['pendingCardId'].trim() !== ''
       ? details['pendingCardId'].trim()
       : undefined
-    const boundTodoId = typeof details['todoId'] === 'string' && details['todoId'].trim() !== ''
+    const boundTodoId = dailyEnabled && typeof details['todoId'] === 'string' && details['todoId'].trim() !== ''
       ? details['todoId'].trim()
       : undefined
     reviewHint = existingCardId
@@ -174,7 +201,7 @@ export function wakeForEvent(ev: ChiefEvent): EnqueueInput | undefined {
     && details['dispatchTool'] !== 'project_dispatch'
     && details['isProposal'] !== true
   ) {
-    const boundTodoId = typeof details['todoId'] === 'string' && details['todoId'].trim() !== ''
+    const boundTodoId = dailyEnabled && typeof details['todoId'] === 'string' && details['todoId'].trim() !== ''
       ? details['todoId'].trim()
       : undefined
     const pendingCardId = typeof details['pendingCardId'] === 'string' && details['pendingCardId'].trim() !== ''
@@ -201,18 +228,33 @@ export function wakeForEvent(ev: ChiefEvent): EnqueueInput | undefined {
     } else if (boundTodoId) {
       reviewHint = `\n\n[收口提醒] 本次派单关联待办 ${boundTodoId}。核对执行结果无误后，若已产出交付物或达到验收条件，请立即调用 review_request(todo="${boundTodoId}", ...) 向收件箱发验收卡（附报告/文档/非源码文件；若产出可交互 .html 原型/演示/报告必须直接附在 files，勿仅发截图替代；若看板上该待办已有未结验收卡则传原 card="acc_xxx" 原地更新，严禁另开新卡），严禁仅在聊天里口头交付或直接勾选待办；若仅是中间排查步骤尚未完工，请继续推进、不要提前发验收卡。`
     } else {
-      reviewHint = '\n\n[收口提醒] 请核对本次执行结果：若已产出报告、文档、可交互 HTML 原型、代码改动或明确结论达到交付条件，必须调用 review_request 向收件箱发验收卡（可交互 .html 须直接附在 files，勿用截图替代；先核对看板上是否已有未结原卡，若有必须传 card="acc_xxx" 原地更新、严禁另开新卡；新卡请附交付物并绑定对应待办 todo="td_xxx"，有 todo_add 权限且漏建待办时可先补登记再绑定），严禁仅在聊天里口头交付；若仅为中间排查、未完工步骤或纯只读查询，请不要提前发验收卡，按需继续推进或简短汇报。'
+      const todoClause = dailyEnabled ? '并绑定对应待办 todo="td_xxx"，有 todo_add 权限且漏建待办时可先补登记再绑定' : ''
+      reviewHint = `\n\n[收口提醒] 请核对本次执行结果：若已产出报告、文档、可交互 HTML 原型、代码改动或明确结论达到交付条件，必须调用 review_request 向收件箱发验收卡（可交互 .html 须直接附在 files，勿用截图替代；先核对看板上是否已有未结原卡，若有必须传 card="acc_xxx" 原地更新、严禁另开新卡；新卡请附交付物${todoClause}），严禁仅在聊天里口头交付；若仅为中间排查、未完工步骤或纯只读查询，请不要提前发验收卡，按需继续推进或简短汇报。`
     }
   }
+  const taintLevel: TaintLevel | undefined =
+    details['taintLevel'] === 'external_untrusted' || ev.kind === 'task_candidate'
+      ? 'external_untrusted'
+      : undefined
   return {
     kind: ev.kind, priority, dedupeKey,
     text: `${ev.summary}${reply}${deliverableNote}${reviewHint}`.slice(0, 24_000),
     payload: { eventId: ev.id, sessionId: ev.sessionId ?? null, deviceId: ev.deviceId ?? null, taskId: ev.taskId ?? null, ...details },
     ...(targetAgentId !== undefined ? { targetAgentId } : {}),
+    ...(taintLevel !== undefined ? { taintLevel } : {}),
   }
 }
 
-export type WakeSkipReason = 'proactivity_disabled' | 'kind_disabled' | 'daily_cap' | 'cooldown' | 'duplicate' | 'invalid_executor_target'
+export type WakeSkipReason =
+  | 'proactivity_disabled'
+  | 'kind_disabled'
+  | 'daily_cap'
+  | 'bot_daily_cap'
+  | 'cooldown'
+  | 'duplicate'
+  | 'invalid_executor_target'
+  | 'cascade_depth_exceeded'
+  | 'cascade_cycle_detected'
 export interface EnqueueResult {
   id?: number | undefined
   skippedReason?: WakeSkipReason | undefined
@@ -656,6 +698,76 @@ export class ChiefWakes {
     const isUserInboxAction = input.kind === 'acceptance_decided'
     const isExecutorHandoff = input.kind === 'executor_handoff'
     const isCoordination = isTargeted || input.kind === 'project_escalation' || input.kind === 'turn_done' || input.kind === 'user_turn_report' || isUserInboxAction || isExecutorHandoff
+
+    // Resolve cascade & per-Bot wake policy (0109) for loop prevention and targeted Bot daily caps.
+    const taintLevel: TaintLevel =
+      input.taintLevel
+      ?? (payload['taintLevel'] === 'external_untrusted'
+        ? 'external_untrusted'
+        : (input.kind === 'watcher_triggered' || input.kind === 'task_candidate' || (input.sourcePluginId && !input.sourcePluginId.startsWith('anywhere.')))
+          ? 'external_untrusted'
+          : 'trusted_metadata')
+    const cascadeDepth = Math.max(0, Math.trunc(input.cascadeDepth ?? (typeof payload['cascadeDepth'] === 'number' ? Number(payload['cascadeDepth']) : 0)))
+    const visitedBotIds = [...new Set(
+      (input.visitedBotIds ?? (Array.isArray(payload['visitedBotIds']) ? (payload['visitedBotIds'] as unknown[]).filter((x): x is string => typeof x === 'string') : []))
+        .map((s) => s.trim())
+        .filter(Boolean),
+    )].slice(0, 16)
+    const sourcePluginId = input.sourcePluginId ?? (typeof payload['sourcePluginId'] === 'string' ? payload['sourcePluginId'] : null)
+    const correlationId = input.correlationId ?? (typeof payload['correlationId'] === 'string' ? payload['correlationId'] : null)
+
+    let botMaxCascadeDepth = DEFAULT_MAX_CASCADE_DEPTH
+    let botMaxWakesPerDay: number | undefined
+    if (isTargeted && !forceRetry) {
+      const botWakeRow = (await this.db.query<{ bot_tier: string | null; wake_policy_json: Record<string, unknown> | null }>(
+        `SELECT bot_tier, wake_policy_json FROM bots WHERE id = $1 AND status <> 'deleted' LIMIT 1`,
+        [effectiveTargetAgentId],
+      ).catch(() => ({ rows: [] as Array<{ bot_tier: string | null; wake_policy_json: Record<string, unknown> | null }> }))).rows[0]
+      if (botWakeRow) {
+        const wp = botWakeRow.wake_policy_json ?? {}
+        if (typeof wp['maxCascadeDepth'] === 'number' && Number.isFinite(wp['maxCascadeDepth'])) {
+          botMaxCascadeDepth = Math.max(0, Math.min(5, Math.trunc(wp['maxCascadeDepth'])))
+        }
+        if (typeof wp['maxWakesPerDay'] === 'number' && Number.isFinite(wp['maxWakesPerDay']) && wp['maxWakesPerDay'] > 0) {
+          botMaxWakesPerDay = Math.trunc(wp['maxWakesPerDay'])
+        } else if (botWakeRow.bot_tier === 'plugin_worker') {
+          botMaxWakesPerDay = 40
+        }
+      }
+    }
+
+    if (!forceRetry && cascadeDepth > botMaxCascadeDepth) {
+      this.log.warn({ kind: input.kind, targetAgentId: effectiveTargetAgentId, cascadeDepth, botMaxCascadeDepth }, 'wake skipped: cascade depth exceeded')
+      return { skippedReason: 'cascade_depth_exceeded' }
+    }
+    const targetNodeId = effectiveTargetAgentId ?? 'chief'
+    if (!forceRetry && visitedBotIds.includes(targetNodeId)) {
+      this.log.warn({ kind: input.kind, targetAgentId: effectiveTargetAgentId, visitedBotIds }, 'wake skipped: cascade cycle detected')
+      return { skippedReason: 'cascade_cycle_detected' }
+    }
+
+    // Per-Bot daily wake cap (exempts turn_done receipts, human inbox actions, handoffs, urgent >= 80, forceRetry).
+    if (
+      isTargeted
+      && botMaxWakesPerDay !== undefined
+      && !forceRetry
+      && !isUserInboxAction
+      && !isExecutorHandoff
+      && input.kind !== 'turn_done'
+      && input.kind !== 'user_turn_report'
+      && priority < 80
+    ) {
+      const cntRow = (await this.db.query<{ n: string }>(
+        `SELECT count(*)::text AS n FROM chief_wakes
+          WHERE target_agent_id = $1 AND status <> 'dropped' AND created_at >= $2`,
+        [effectiveTargetAgentId, now - 86_400_000],
+      )).rows[0]
+      if (Number(cntRow?.n ?? 0) >= botMaxWakesPerDay) {
+        this.log.warn({ kind: input.kind, targetAgentId: effectiveTargetAgentId, botMaxWakesPerDay }, 'wake skipped: per-bot daily cap')
+        return { skippedReason: 'bot_daily_cap' }
+      }
+    }
+
     let quietDeferred = false
     let quietReleaseAt: number | undefined
     let quietCategory: QuietCategory | undefined
@@ -716,10 +828,29 @@ export class ChiefWakes {
       }
     }
     const r = await this.db.query<{ id: number }>(
-      `INSERT INTO chief_wakes(kind,dedupe_key,text,priority,available_at,hidden,payload,target_agent_id,created_at,expires_at)
-       VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10)
+      `INSERT INTO chief_wakes(
+         kind,dedupe_key,text,priority,available_at,hidden,payload,target_agent_id,created_at,expires_at,
+         taint_level,cascade_depth,visited_bot_ids,source_plugin_id,correlation_id
+       )
+       VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12,$13::jsonb,$14,$15)
        ON CONFLICT (dedupe_key) DO NOTHING RETURNING id`,
-      [input.kind, input.dedupeKey ?? null, input.text.slice(0, 24_000), priority, availableAt, input.hidden === true, JSON.stringify(payload), effectiveTargetAgentId, now, expiresAt])
+      [
+        input.kind,
+        input.dedupeKey ?? null,
+        input.text.slice(0, 24_000),
+        priority,
+        availableAt,
+        input.hidden === true,
+        JSON.stringify(payload),
+        effectiveTargetAgentId,
+        now,
+        expiresAt,
+        taintLevel,
+        cascadeDepth,
+        JSON.stringify(visitedBotIds),
+        sourcePluginId,
+        correlationId,
+      ])
     const id = r.rows[0]?.id
     if (id === undefined) return { skippedReason: 'duplicate' }
     if (!quietDeferred && availableAt <= now) this.notifyEnqueued()
@@ -741,7 +872,6 @@ export class ChiefWakes {
       `SELECT id, kind, priority, payload
          FROM chief_wakes
         WHERE status = 'pending'
-          AND target_agent_id IS NULL
           AND COALESCE(payload->>'quietDeferred', 'false') = 'true'
           AND COALESCE(payload->>'forceRetry', 'false') <> 'true'`,
     )).rows
@@ -792,20 +922,20 @@ export class ChiefWakes {
   }
 
   /**
-   * Flush due quiet-queued Chief wakes once quiet hours ends:
+   * Flush due quiet-queued wakes once quiet hours ends, strictly partitioned by `target_agent_id`
+   * so Chief, Project Bots, and Plugin Workers NEVER mix or cross-leak into another Bot's `quiet_digest`:
    * - `onEnd === 'drop'`: mark due quiet-queued wakes as `dropped` (`quiet_hours_dropped`).
-   * - `onEnd === 'digest'` (default): single queued wake passes through intact; 2+ queued wakes coalesce
-   *   into one `quiet_digest` summary wake (acking the digest also acks every merged source wake).
+   * - `onEnd === 'digest'` (default): single queued wake per target passes through intact; 2+ queued wakes
+   *   for the SAME target coalesce into one target-scoped `quiet_digest` summary wake (propagating taint).
    */
   async flushQuietQueue(now = this.now()): Promise<QuietFlushResult> {
     if (!this.settings) return { digested: 0, dropped: 0, passedThrough: 0 }
     const settings = await this.settings.get()
     return this.db.tx(async (c) => {
       const due = (await c.query<Record<string, unknown>>(
-        `SELECT id, kind, text, priority, hidden, payload, created_at, available_at, expires_at
+        `SELECT id, kind, text, priority, hidden, payload, target_agent_id, taint_level, created_at, available_at, expires_at
            FROM chief_wakes
           WHERE status = 'pending'
-            AND target_agent_id IS NULL
             AND COALESCE(payload->>'quietDeferred', 'false') = 'true'
             AND COALESCE(payload->>'forceRetry', 'false') <> 'true'
             AND available_at <= $1
@@ -817,17 +947,29 @@ export class ChiefWakes {
       )).rows
       if (due.length === 0) return { digested: 0, dropped: 0, passedThrough: 0 }
 
-      const ready: Array<{ id: number; kind: string; text: string; priority: number; payload: Record<string, unknown>; createdAt: number }> = []
+      const ready: Array<{
+        id: number
+        kind: string
+        text: string
+        priority: number
+        payload: Record<string, unknown>
+        targetAgentId: string | null
+        taintLevel: TaintLevel
+        createdAt: number
+      }> = []
       for (const row of due) {
         const id = Number(row['id'])
         const kind = String(row['kind'])
         const priority = Number(row['priority'])
         const payload = (row['payload'] ?? {}) as Record<string, unknown>
+        const targetAgentId = row['target_agent_id'] === null || row['target_agent_id'] === undefined ? null : String(row['target_agent_id'])
+        const taintLevel = (row['taint_level'] === 'external_untrusted' || payload['taintLevel'] === 'external_untrusted')
+          ? 'external_untrusted'
+          : 'trusted_metadata'
         const urgency = typeof payload['urgency'] === 'string' ? payload['urgency'] : undefined
         const bypassQuiet = (kind === 'custom_rule' && payload['quiet'] === true) || payload['bypassQuiet'] === true
         const decision = this.settings!.evaluateQuiet(settings, now, { kind, priority, urgency, bypassQuiet })
         if (decision.silenced) {
-          // Quiet window was extended past the old release time; keep waiting.
           await c.query(
             `UPDATE chief_wakes
                 SET available_at = $1::bigint,
@@ -838,7 +980,7 @@ export class ChiefWakes {
           )
           continue
         }
-        ready.push({ id, kind, text: String(row['text']), priority, payload, createdAt: Number(row['created_at']) })
+        ready.push({ id, kind, text: String(row['text']), priority, payload, targetAgentId, taintLevel, createdAt: Number(row['created_at']) })
       }
       if (ready.length === 0) return { digested: 0, dropped: 0, passedThrough: 0 }
 
@@ -857,78 +999,107 @@ export class ChiefWakes {
         return { digested: 0, dropped: ids.length, passedThrough: 0 }
       }
 
-      // onEnd === 'digest': 1 wake passes through intact (preserving report_handoff full payload & worker chip)
-      if (ready.length === 1) {
-        const only = ready[0]!
-        await c.query(
-          `UPDATE chief_wakes
-              SET available_at = $1::bigint,
-                  payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object('quietDeferred', false, 'quietFlushedAt', $1::bigint)
-            WHERE id = $2::bigint`,
-          [now, only.id],
-        )
-        return { digested: 0, dropped: 0, passedThrough: 1 }
+      // Partition strictly by targetAgentId so Chief and distinct Bots never merge into one digest.
+      const groups = new Map<string, typeof ready>()
+      for (const r of ready) {
+        const k = r.targetAgentId ?? '__chief__'
+        const list = groups.get(k) ?? []
+        list.push(r)
+        groups.set(k, list)
       }
 
-      // 2+ queued wakes: coalesce into a single `quiet_digest` summary wake
-      const mergedIds = ready.map((r) => r.id)
-      const items = ready.map((r) => {
-        let docRef: string | undefined
-        if (r.kind === 'report_handoff') {
-          if (Array.isArray(r.payload['docsUpdated'])) {
-            const firstDoc = (r.payload['docsUpdated'] as Array<Record<string, unknown>>)[0]
-            if (typeof firstDoc?.['path'] === 'string' && firstDoc['path'].trim() !== '') {
-              docRef = `doc:${firstDoc['path'].trim()}`
+      let totalDigested = 0
+      let totalPassedThrough = 0
+      let firstDigestWakeId: number | undefined
+
+      for (const [groupKey, groupRows] of groups) {
+        const groupTargetAgentId = groupKey === '__chief__' ? null : groupKey
+        if (groupRows.length === 1) {
+          const only = groupRows[0]!
+          await c.query(
+            `UPDATE chief_wakes
+                SET available_at = $1::bigint,
+                    payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object('quietDeferred', false, 'quietFlushedAt', $1::bigint)
+              WHERE id = $2::bigint`,
+            [now, only.id],
+          )
+          totalPassedThrough++
+          continue
+        }
+
+        const mergedIds = groupRows.map((r) => r.id)
+        const anyUntrusted = groupRows.some((r) => r.taintLevel === 'external_untrusted')
+        const items = groupRows.map((r) => {
+          let docRef: string | undefined
+          if (r.kind === 'report_handoff') {
+            if (Array.isArray(r.payload['docsUpdated'])) {
+              const firstDoc = (r.payload['docsUpdated'] as Array<Record<string, unknown>>)[0]
+              if (typeof firstDoc?.['path'] === 'string' && firstDoc['path'].trim() !== '') {
+                docRef = `doc:${firstDoc['path'].trim()}`
+              }
+            }
+            if (!docRef && typeof r.payload['primaryDocPath'] === 'string' && r.payload['primaryDocPath'].trim() !== '') {
+              docRef = `doc:${r.payload['primaryDocPath'].trim()}`
             }
           }
-          if (!docRef && typeof r.payload['primaryDocPath'] === 'string' && r.payload['primaryDocPath'].trim() !== '') {
-            docRef = `doc:${r.payload['primaryDocPath'].trim()}`
+          return {
+            id: r.id,
+            kind: r.kind,
+            label: quietItemLabel(r.kind, r.payload),
+            summary: quietItemSummary(r.kind, r.text, r.payload),
+            queuedAt: typeof r.payload['quietQueuedAt'] === 'number' ? Number(r.payload['quietQueuedAt']) : r.createdAt,
+            ...(docRef ? { ref: docRef } : {}),
           }
+        })
+        const digestText = buildQuietDigestWakeText(groupRows, settings)
+        const digestPriority = Math.max(68, ...groupRows.map((r) => r.priority))
+        const digestPayload = {
+          quietDigest: true,
+          mergedWakeIds: mergedIds,
+          mergedCount: groupRows.length,
+          quietStart: settings.quietHours.start,
+          quietEnd: settings.quietHours.end,
+          timezone: settings.quietHours.timezone,
+          ...(anyUntrusted ? { taintLevel: 'external_untrusted' } : {}),
+          items,
         }
-        return {
-          id: r.id,
-          kind: r.kind,
-          label: quietItemLabel(r.kind, r.payload),
-          summary: quietItemSummary(r.kind, r.text, r.payload),
-          queuedAt: typeof r.payload['quietQueuedAt'] === 'number' ? Number(r.payload['quietQueuedAt']) : r.createdAt,
-          ...(docRef ? { ref: docRef } : {}),
+        const ins = await c.query<{ id: number }>(
+          `INSERT INTO chief_wakes(kind, dedupe_key, text, priority, available_at, hidden, payload, target_agent_id, created_at, expires_at, taint_level)
+           VALUES ('quiet_digest', $1, $2, $3, $4, true, $5::jsonb, $6, $4, $7, $8)
+           RETURNING id`,
+          [
+            `quiet_digest:${groupKey}:${String(now)}:${mergedIds.join(',')}`.slice(0, 200),
+            digestText,
+            digestPriority,
+            now,
+            JSON.stringify(digestPayload),
+            groupTargetAgentId,
+            now + 12 * 3_600_000,
+            anyUntrusted ? 'external_untrusted' : 'trusted_metadata',
+          ],
+        )
+        const digestWakeId = Number(ins.rows[0]!.id)
+        if (firstDigestWakeId === undefined || groupTargetAgentId === null) {
+          firstDigestWakeId = digestWakeId
         }
-      })
-      const digestText = buildQuietDigestWakeText(ready, settings)
-      const digestPriority = Math.max(68, ...ready.map((r) => r.priority))
-      const digestPayload = {
-        quietDigest: true,
-        mergedWakeIds: mergedIds,
-        mergedCount: ready.length,
-        quietStart: settings.quietHours.start,
-        quietEnd: settings.quietHours.end,
-        timezone: settings.quietHours.timezone,
-        items,
+        await c.query(
+          `UPDATE chief_wakes
+              SET status = 'delivered',
+                  lease_until = NULL,
+                  payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object('quietDeferred', false, 'coalescedIntoWakeId', $2::bigint, 'quietFlushedAt', $3::bigint)
+            WHERE id = ANY($1::bigint[])`,
+          [mergedIds, digestWakeId, now],
+        )
+        totalDigested += mergedIds.length
+        this.log.info({ digestWakeId, targetAgentId: groupTargetAgentId, mergedCount: mergedIds.length }, 'quiet hours ended: coalesced target-scoped queued wakes into quiet_digest')
       }
-      const ins = await c.query<{ id: number }>(
-        `INSERT INTO chief_wakes(kind, dedupe_key, text, priority, available_at, hidden, payload, target_agent_id, created_at, expires_at)
-         VALUES ('quiet_digest', $1, $2, $3, $4, true, $5::jsonb, NULL, $4, $6)
-         RETURNING id`,
-        [
-          `quiet_digest:${String(now)}:${mergedIds.join(',')}`.slice(0, 200),
-          digestText,
-          digestPriority,
-          now,
-          JSON.stringify(digestPayload),
-          now + 12 * 3_600_000,
-        ],
-      )
-      const digestWakeId = Number(ins.rows[0]!.id)
-      await c.query(
-        `UPDATE chief_wakes
-            SET status = 'delivered',
-                lease_until = NULL,
-                payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object('quietDeferred', false, 'coalescedIntoWakeId', $2::bigint, 'quietFlushedAt', $3::bigint)
-          WHERE id = ANY($1::bigint[])`,
-        [mergedIds, digestWakeId, now],
-      )
-      this.log.info({ digestWakeId, mergedCount: mergedIds.length }, 'quiet hours ended: coalesced queued wakes into quiet_digest')
-      return { digested: mergedIds.length, dropped: 0, passedThrough: 0, digestWakeId }
+
+      return {
+        digested: totalDigested,
+        dropped: 0,
+        passedThrough: totalPassedThrough,
+        ...(firstDigestWakeId !== undefined ? { digestWakeId: firstDigestWakeId } : {}),
+      }
     })
   }
 
@@ -950,7 +1121,7 @@ export class ChiefWakes {
     const chiefDisabled = settings !== undefined && !settings.enabled
     const targetingBotOnly = typeof opts.targetAgentId === 'string' && opts.targetAgentId.length > 0
     const allowSessionBusy = opts.allowSessionBusy === true
-    if (!targetingBotOnly && settings !== undefined && this.settings !== undefined) {
+    if (settings !== undefined && this.settings !== undefined) {
       await this.flushQuietQueue(this.now())
     }
     const chiefTurnsOverCap = !targetingBotOnly && settings !== undefined && this.settings !== undefined
@@ -970,13 +1141,13 @@ export class ChiefWakes {
            LEFT JOIN devices d ON d.id = s.device_id
           WHERE ${sessionIsChiefSql('s', 'd')}
             AND s.kind = 'normal' AND s.worker = false
-            AND s.state IN ('running', 'idle', 'waiting_user')
-          ORDER BY CASE WHEN s.state IN ('running', 'waiting_user') OR COALESCE(s.queued_count, 0) > 0 THEN 0 ELSE 1 END, s.last_at DESC
+            AND s.state IN ('running', 'idle', 'waiting_user', 'queued')
+          ORDER BY CASE WHEN s.state IN ('running', 'waiting_user', 'queued') OR COALESCE(s.queued_count, 0) > 0 THEN 0 ELSE 1 END, s.last_at DESC
           LIMIT 1`,
       )).rows[0]
       const chiefQueuedCount = Number(chiefActiveRow?.queued_count ?? 0)
       const chiefInSession = chiefActiveRow !== undefined
-        && (chiefActiveRow.state === 'running' || chiefActiveRow.state === 'waiting_user' || chiefQueuedCount > 0)
+        && (chiefActiveRow.state === 'running' || chiefActiveRow.state === 'waiting_user' || chiefActiveRow.state === 'queued' || chiefQueuedCount > 0)
       let chiefBusy = chiefInSession
       if (!chiefBusy && chiefActiveRow !== undefined) {
         // Only treat an idle Chief session as "actively chatting" when a human user message (not a background receipt/notice)
@@ -1021,7 +1192,9 @@ export class ChiefWakes {
       const orderClause = opts.orderBy === 'fifo' ? 'created_at ASC, id ASC' : 'priority DESC, id ASC'
 
       const candidates = (await c.query<Record<string, unknown>>(
-        `SELECT id,kind,text,priority,hidden,payload,target_agent_id,attempts,created_at FROM chief_wakes
+        `SELECT id,kind,text,priority,hidden,payload,target_agent_id,attempts,created_at,status,
+                taint_level,cascade_depth,visited_bot_ids,source_plugin_id,correlation_id
+           FROM chief_wakes
           WHERE ((status='pending' AND available_at <= $1) OR (status='delivered' AND lease_until IS NOT NULL AND lease_until < $1))
             AND (expires_at IS NULL OR expires_at > $1)
             ${extraFilters.join(' ')}
@@ -1033,6 +1206,95 @@ export class ChiefWakes {
         const kind = String(row['kind'])
         const priority = Number(row['priority'])
         const payload = (row['payload'] ?? {}) as Record<string, unknown>
+        const attempts = Number(row['attempts'] ?? 0)
+        const retryBase = typeof payload['retryBaseAttempts'] === 'number' ? Number(payload['retryBaseAttempts']) : 0
+
+        // Hard attempt ceiling inside `claim()` so expired leases can NEVER spin into infinite retry loops.
+        if (attempts - retryBase >= MAX_WAKE_ATTEMPTS) {
+          await c.query(
+            `UPDATE chief_wakes
+                SET status = 'failed',
+                    last_error = COALESCE(NULLIF(last_error, ''), 'max_attempts_exceeded'),
+                    lease_until = NULL
+              WHERE id = $1`,
+            [id],
+          )
+          continue
+        }
+
+        // Two-Phase Queue Ack lease guard: if an expired-lease row is currently sitting in a live DeviceNode
+        // SessionQueue while a long turn is still executing, check session state & session_events before re-claiming!
+        let expiredQueuedDeliveryReset: { sessionId: string; inputId: string; clientMessageId: string } | null = null
+        if (String(row['status']) === 'delivered' && payload['queuedInSession'] === true) {
+          const qSid = typeof payload['queuedSessionId'] === 'string' ? payload['queuedSessionId'] : ''
+          const qInputId = typeof payload['queuedInputId'] === 'string' ? payload['queuedInputId'] : ''
+          const qCmid = typeof payload['queuedClientMessageId'] === 'string' ? payload['queuedClientMessageId'] : ''
+          if (qSid && qInputId) {
+            const startedEv = (await c.query<{ n: number }>(
+              `SELECT 1 AS n FROM session_events
+                WHERE session_id = $1
+                  AND kind IN ('user_message', 'turn_active', 'input_handled', 'turn_ended')
+                  AND (payload->>'inputId' = $2 OR payload->'inputIds' ? $2)
+                LIMIT 1`,
+              [qSid, qInputId],
+            )).rows[0]
+            if (startedEv) {
+              await c.query(
+                `UPDATE chief_wakes
+                    SET status='acked', acked_at=$1, last_error=NULL, lease_until=NULL,
+                        payload = COALESCE(payload, '{}'::jsonb) - 'queuedInSession' - 'expiredQueueGraceApplied'
+                  WHERE id=$2`,
+                [now, id],
+              )
+              continue
+            }
+            const sessRow = (await c.query<{ state: string; turn_active: boolean; queued_count: number; has_input: boolean }>(
+              `SELECT state,
+                      COALESCE(turn_active, false) AS turn_active,
+                      COALESCE(queued_count, 0) AS queued_count,
+                      EXISTS (
+                        SELECT 1 FROM jsonb_array_elements(COALESCE(queue, '[]'::jsonb)) it
+                         WHERE it->>'inputId' = $2
+                      ) AS has_input
+                 FROM sessions
+                WHERE id = $1
+                LIMIT 1`,
+              [qSid, qInputId],
+            )).rows[0]
+            if (sessRow && sessRow.state !== 'archived' && sessRow.has_input) {
+              await c.query(
+                `UPDATE chief_wakes
+                    SET lease_until = $1,
+                        payload = COALESCE(payload, '{}'::jsonb) - 'expiredQueueGraceApplied'
+                  WHERE id = $2`,
+                [now + 5 * 60_000, id],
+              )
+              continue
+            }
+            // If the target session is currently executing an active turn (`running` / `turn_active`), this wake
+            // may have just been dequeued by `queue.flush()` while `user_message` / `input_handled` is still in flight.
+            // Grant one bounded 30 s grace window before resetting `deliveries` and re-claiming.
+            if (
+              sessRow
+              && (sessRow.state === 'running' || sessRow.turn_active === true)
+              && payload['expiredQueueGraceApplied'] !== true
+            ) {
+              await c.query(
+                `UPDATE chief_wakes
+                    SET lease_until = $1,
+                        payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object('expiredQueueGraceApplied', true)
+                  WHERE id = $2`,
+                [now + 30_000, id],
+              )
+              continue
+            }
+            // Expired lease AND provably neither started in `session_events` nor still queued on the session:
+            // mark the matching queue-landed `deliveries` idempotency row for atomic reset when claimed below.
+            if (qCmid) {
+              expiredQueuedDeliveryReset = { sessionId: qSid, inputId: qInputId, clientMessageId: qCmid }
+            }
+          }
+        }
 
         const rowTarget = row['target_agent_id'] === null || row['target_agent_id'] === undefined ? null : String(row['target_agent_id'])
         const forceRetry = payload['forceRetry'] === true
@@ -1194,22 +1456,103 @@ export class ChiefWakes {
           }
         }
 
+        if (expiredQueuedDeliveryReset) {
+          // Final race check right before resetting `deliveries`: abort if a concurrent `SessionStore.append` or
+          // `setQueue` committed `startedEv` or re-queued `inputId` while evaluating earlier filters.
+          const lateStarted = (await c.query<{ n: number }>(
+            `SELECT 1 AS n FROM session_events
+              WHERE session_id = $1
+                AND kind IN ('user_message', 'turn_active', 'input_handled', 'turn_ended')
+                AND (payload->>'inputId' = $2 OR payload->'inputIds' ? $2)
+              LIMIT 1`,
+            [expiredQueuedDeliveryReset.sessionId, expiredQueuedDeliveryReset.inputId],
+          )).rows[0]
+          if (lateStarted) {
+            await c.query(
+              `UPDATE chief_wakes
+                  SET status='acked', acked_at=$1, last_error=NULL, lease_until=NULL,
+                      payload = COALESCE(payload, '{}'::jsonb) - 'queuedInSession' - 'expiredQueueGraceApplied'
+                WHERE id=$2`,
+              [now, id],
+            )
+            continue
+          }
+          const lateQueued = (await c.query<{ has_input: boolean }>(
+            `SELECT EXISTS (
+                      SELECT 1 FROM jsonb_array_elements(COALESCE(queue, '[]'::jsonb)) it
+                       WHERE it->>'inputId' = $2
+                    ) AS has_input
+               FROM sessions
+              WHERE id = $1 AND state <> 'archived'
+              LIMIT 1`,
+            [expiredQueuedDeliveryReset.sessionId, expiredQueuedDeliveryReset.inputId],
+          )).rows[0]
+          if (lateQueued?.has_input) {
+            await c.query(
+              `UPDATE chief_wakes
+                  SET lease_until = $1,
+                      payload = COALESCE(payload, '{}'::jsonb) - 'expiredQueueGraceApplied'
+                WHERE id = $2`,
+              [now + 5 * 60_000, id],
+            )
+            continue
+          }
+          // Atomically reset the provably-unexecuted `deliveries` cache entry inside the claim transaction so
+          // re-delivery is not deduped into a stale cached `{ landed: 'queue' }` without calling `node.session.send`.
+          await c.query(
+            `UPDATE deliveries
+                SET status = 'failed',
+                    result = NULL,
+                    updated_at = $3
+              WHERE session_id = $1
+                AND client_message_id = $2
+                AND status = 'landed'
+                AND result->>'landed' = 'queue'
+                AND NOT EXISTS (
+                  SELECT 1 FROM session_events se
+                   WHERE se.session_id = $1
+                     AND se.kind IN ('user_message', 'turn_active', 'input_handled', 'turn_ended')
+                     AND (se.payload->>'inputId' = $4 OR se.payload->'inputIds' ? $4)
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM sessions s
+                   WHERE s.id = $1
+                     AND s.state <> 'archived'
+                     AND EXISTS (
+                       SELECT 1 FROM jsonb_array_elements(COALESCE(s.queue, '[]'::jsonb)) it
+                        WHERE it->>'inputId' = $4
+                     )
+                )`,
+            [expiredQueuedDeliveryReset.sessionId, expiredQueuedDeliveryReset.clientMessageId, now, expiredQueuedDeliveryReset.inputId],
+          )
+        }
+
         await c.query(
           `UPDATE chief_wakes
               SET status='delivered',
                   attempts=attempts+1,
                   claimed_at=$1,
                   lease_until=$2,
-                  payload = COALESCE(payload, '{}'::jsonb) - 'sessionBusyDeferred'
+                  payload = COALESCE(payload, '{}'::jsonb) - 'sessionBusyDeferred' - 'queuedInSession' - 'expiredQueueGraceApplied'
             WHERE id=$3`,
           [now, now + 60_000, id],
         )
         const cleanPayload = { ...payload }
         delete cleanPayload['sessionBusyDeferred']
+        delete cleanPayload['queuedInSession']
+        delete cleanPayload['expiredQueueGraceApplied']
+        const rowTaint: TaintLevel = row['taint_level'] === 'external_untrusted' || cleanPayload['taintLevel'] === 'external_untrusted'
+          ? 'external_untrusted'
+          : (row['taint_level'] === 'user_local' ? 'user_local' : 'trusted_metadata')
         return {
           id, kind, text: String(row['text']), priority,
           hidden: Boolean(row['hidden']), payload: cleanPayload, targetAgentId: rowTarget, attempts: Number(row['attempts']) + 1,
           createdAt: Number(row['created_at']),
+          taintLevel: rowTaint,
+          cascadeDepth: Number(row['cascade_depth'] ?? 0),
+          visitedBotIds: Array.isArray(row['visited_bot_ids']) ? (row['visited_bot_ids'] as string[]) : [],
+          sourcePluginId: typeof row['source_plugin_id'] === 'string' ? row['source_plugin_id'] : null,
+          correlationId: typeof row['correlation_id'] === 'string' ? row['correlation_id'] : null,
         }
       }
       return undefined
@@ -1308,10 +1651,368 @@ export class ChiefWakes {
     return r.rowCount ?? 0
   }
 
-  async ack(id: number, ok: boolean, error?: string): Promise<WakeRow | undefined> {
+  /** Dynamically extend a delivered wake's lease (e.g., while awaiting an External Bot callback or heartbeat). */
+  async extendLease(id: number, leaseUntilMs: number): Promise<void> {
+    if (!Number.isFinite(leaseUntilMs)) return
+    await this.db.query(
+      `UPDATE chief_wakes
+          SET lease_until = GREATEST(COALESCE(lease_until, 0::bigint), $2::bigint)
+        WHERE id = $1::bigint AND status = 'delivered'`,
+      [id, Math.trunc(leaseUntilMs)],
+    )
+  }
+
+  /**
+   * Core-side Two-Phase Queue Ack (Phase 1): record that delivered wake(s) landed in a DeviceNode's
+   * in-memory SessionQueue (`landed: 'queue'`). Keeps rows in `status = 'delivered'` with a renewable lease
+   * until `confirmQueuedStarted()` sees the turn actually begin, `dropQueuedWithdrawn()` sees user cancel,
+   * or `requeueDeviceInterrupted()` recovers them on a host runtime restart.
+   */
+  async markQueued(
+    ids: readonly number[],
+    meta: {
+      sessionId: string
+      deviceId: string | null
+      inputId: string
+      clientMessageId: string
+      leaseMs?: number | undefined
+    },
+  ): Promise<{ alreadyStartedAcked: WakeRow[] }> {
+    const cleanIds = ids.filter((n) => Number.isInteger(n) && n > 0)
+    if (cleanIds.length === 0) return { alreadyStartedAcked: [] }
+    const now = this.now()
+    const leaseUntil = now + Math.max(60_000, meta.leaseMs ?? 5 * 60_000)
+    // Write-before-read TOCTOU guard (R3 P0-3 / R2 P2-A): commit `queuedInSession = true` FIRST so any
+    // concurrent `SessionStore.append` + `onEvents -> confirmQueuedStarted` sees it immediately, THEN
+    // check `session_events` and call atomic `ack(id, true)` (`AND status <> 'acked'`) if already started!
+    await this.db.query(
+      `UPDATE chief_wakes
+          SET status = 'delivered',
+              lease_until = $2::bigint,
+              payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object(
+                'queuedInSession', true,
+                'queuedSessionId', $3::text,
+                'queuedDeviceId', $4::text,
+                'queuedInputId', $5::text,
+                'queuedClientMessageId', $6::text,
+                'queuedAt', $7::bigint,
+                'requeueAttempts', COALESCE((payload->>'requeueAttempts')::int, 0)
+              )
+        WHERE id = ANY($1::bigint[]) AND status = 'delivered'`,
+      [cleanIds, leaseUntil, meta.sessionId, meta.deviceId ?? '', meta.inputId, meta.clientMessageId, now],
+    )
+    const ev = (await this.db.query<{ n: number }>(
+      `SELECT 1 AS n FROM session_events
+        WHERE session_id = $1
+          AND kind IN ('user_message', 'turn_active', 'input_handled', 'turn_ended')
+          AND (payload->>'inputId' = $2 OR payload->'inputIds' ? $2)
+        LIMIT 1`,
+      [meta.sessionId, meta.inputId],
+    )).rows[0]
+    if (ev) {
+      const acked: WakeRow[] = []
+      for (const id of cleanIds) {
+        const w = await this.ack(id, true)
+        if (w) acked.push(w)
+      }
+      return { alreadyStartedAcked: acked }
+    }
+    return { alreadyStartedAcked: [] }
+  }
+
+  /**
+   * Core-side Two-Phase Queue Ack (Phase 2): called when `SessionStore` appends a real execution event
+   * (`user_message`, `turn_active`, `input_handled`, or `turn_ended`) referencing `inputId` (or when
+   * `onQueue` observes an un-withdrawn `hidden: true` wake item dequeue into an active turn).
+   * Atomically transitions matching queued wakes to `acked` and returns them so notifications fire once.
+   */
+  async confirmQueuedStarted(
+    sessionId: string,
+    inputId: string,
+    opts: { hiddenOnly?: boolean | undefined } = {},
+  ): Promise<WakeRow[]> {
+    if (!sessionId || !inputId) return []
+    const now = this.now()
+    const hiddenClause = opts.hiddenOnly === true ? ' AND hidden = TRUE' : ''
+    // Single atomic conditional UPDATE requiring `queuedInSession = 'true'` so a concurrent `claim()` that already
+    // stripped `queuedInSession` and reclaimed an expired wake can NEVER be falsely acked by a stale confirm call.
+    const r = await this.db.query<Record<string, unknown>>(
+      `UPDATE chief_wakes
+          SET status = 'acked',
+              acked_at = $1,
+              last_error = NULL,
+              lease_until = NULL,
+              payload = COALESCE(payload, '{}'::jsonb) - 'queuedInSession' - 'expiredQueueGraceApplied'
+        WHERE status = 'delivered'
+          AND payload->>'queuedInSession' = 'true'
+          AND payload->>'queuedSessionId' = $2
+          AND payload->>'queuedInputId' = $3${hiddenClause}
+        RETURNING *`,
+      [now, sessionId, inputId],
+    )
+    const acked: WakeRow[] = []
+    for (const row of r.rows) {
+      const payload = (row['payload'] ?? {}) as Record<string, unknown>
+      if (String(row['kind']) === 'quiet_digest' && Array.isArray(payload['mergedWakeIds'])) {
+        const mergedIds = (payload['mergedWakeIds'] as unknown[]).map(Number).filter((n) => Number.isInteger(n) && n > 0)
+        if (mergedIds.length > 0) {
+          await this.db.query(
+            `UPDATE chief_wakes SET status='acked', acked_at=$1, last_error=NULL, lease_until=NULL WHERE id = ANY($2::bigint[])`,
+            [now, mergedIds],
+          )
+        }
+      }
+      acked.push({
+        id: Number(row['id']),
+        kind: String(row['kind']),
+        text: String(row['text']),
+        priority: Number(row['priority']),
+        hidden: Boolean(row['hidden']),
+        payload,
+        targetAgentId: row['target_agent_id'] === null || row['target_agent_id'] === undefined ? null : String(row['target_agent_id']),
+        attempts: Number(row['attempts']),
+        createdAt: Number(row['created_at']),
+        taintLevel: row['taint_level'] === 'external_untrusted' ? 'external_untrusted' : (row['taint_level'] === 'user_local' ? 'user_local' : 'trusted_metadata'),
+        cascadeDepth: Number(row['cascade_depth'] ?? 0),
+        visitedBotIds: Array.isArray(row['visited_bot_ids']) ? (row['visited_bot_ids'] as string[]) : [],
+        sourcePluginId: typeof row['source_plugin_id'] === 'string' ? row['source_plugin_id'] : null,
+        correlationId: typeof row['correlation_id'] === 'string' ? row['correlation_id'] : null,
+      })
+    }
+    return acked
+  }
+
+  /** Mark queued wakes dropped when the user explicitly withdraws/cancels that queued input in QueueDock. */
+  async dropQueuedWithdrawn(sessionId: string, inputId: string, reason = 'user_withdrawn_from_queue'): Promise<number> {
+    if (!sessionId || !inputId) return 0
+    const res = await this.db.query(
+      `UPDATE chief_wakes
+          SET status = 'dropped',
+              last_error = $3,
+              lease_until = NULL,
+              payload = COALESCE(payload, '{}'::jsonb) - 'queuedInSession'
+        WHERE status = 'delivered'
+          AND payload->>'queuedInSession' = 'true'
+          AND payload->>'queuedSessionId' = $1
+          AND payload->>'queuedInputId' = $2`,
+      [sessionId, inputId, reason.slice(0, 200)],
+    )
+    return res.rowCount ?? 0
+  }
+
+  /** Drop ALL queued wakes belonging to `sessionId` (called on `stopSession(dropQueue=true)`, archive, or delete). */
+  async dropAllQueuedForSession(sessionId: string, reason = 'session_queue_dropped'): Promise<number> {
+    if (!sessionId) return 0
+    const res = await this.db.query(
+      `UPDATE chief_wakes
+          SET status = 'dropped',
+              last_error = $2,
+              lease_until = NULL,
+              payload = COALESCE(payload, '{}'::jsonb) - 'queuedInSession'
+        WHERE status = 'delivered'
+          AND payload->>'queuedInSession' = 'true'
+          AND payload->>'queuedSessionId' = $1`,
+      [sessionId, reason.slice(0, 200)],
+    )
+    return res.rowCount ?? 0
+  }
+
+  /** True iff any `external_untrusted` queued wake is still waiting ahead in `sessionId`'s queue.
+   *  Fail-closed: DB errors propagate to callers so taint is never silently cleared on transient outage. */
+  async hasPendingUntrustedQueuedWake(sessionId: string): Promise<boolean> {
+    if (!sessionId) return false
+    const row = (await this.db.query<{ n: number }>(
+      `SELECT 1 AS n FROM chief_wakes
+        WHERE status = 'delivered'
+          AND payload->>'queuedInSession' = 'true'
+          AND payload->>'queuedSessionId' = $1
+          AND (taint_level = 'external_untrusted' OR payload->>'taintLevel' = 'external_untrusted')
+        LIMIT 1`,
+      [sessionId],
+    )).rows[0]
+    return Boolean(row)
+  }
+
+  /** Return true if `inputId` belongs to a queued/delivered/acked wake for `sessionId` (never a human user turn).
+   *  Fail-closed: DB errors propagate so a wake input is never misclassified as a human turn on DB outage. */
+  async isWakeInputId(sessionId: string, inputId: string): Promise<boolean> {
+    if (!sessionId || !inputId) return false
+    const row = (await this.db.query<{ n: number }>(
+      `SELECT 1 AS n FROM chief_wakes
+        WHERE payload->>'queuedSessionId' = $1
+          AND payload->>'queuedInputId' = $2
+        LIMIT 1`,
+      [sessionId, inputId],
+    )).rows[0]
+    return Boolean(row)
+  }
+
+  /** Refresh leases for wakes confirmed still present in a live `SessionQueue` snapshot (`onQueue`). */
+  async refreshQueuedLeases(sessionId: string, liveInputIds: readonly string[], leaseMs = 5 * 60_000): Promise<void> {
+    if (!sessionId || liveInputIds.length === 0) return
+    const now = this.now()
+    await this.db.query(
+      `UPDATE chief_wakes
+          SET lease_until = GREATEST(COALESCE(lease_until, 0::bigint), $3::bigint)
+        WHERE status = 'delivered'
+          AND payload->>'queuedInSession' = 'true'
+          AND payload->>'queuedSessionId' = $1
+          AND payload->>'queuedInputId' = ANY($2::text[])`,
+      [sessionId, [...liveInputIds], now + Math.max(60_000, leaseMs)],
+    )
+  }
+
+  /**
+   * Recover provably-unstarted queued wakes when a DeviceNode runtime restarts (new `bootId`) and loses its
+   * in-memory `SessionQueue`. Enforces all 5 safety invariants:
+   *   1. Never requeues if any `session_events` row already references `queuedInputId` (acks instead -> zero double-run).
+   *   2. Bounded `requeueAttempts < 1` and max age `<= 15m` (older/exhausted items transition cleanly to `failed`).
+   *   3. Resets the matching `deliveries` idempotency row ONLY WHERE `status='landed' AND result->>'landed'='queue'`.
+   *   4. Preserves `taint_level`, `cascade_depth`, `visited_bot_ids`, `source_plugin_id`, `correlation_id`.
+   *   5. Re-delivery passes through `WakeDispatcher` -> `Hub.deliver` (re-checking Bot policy, plugin status & taint).
+   */
+  async requeueDeviceInterrupted(
+    deviceId: string,
+    opts: {
+      skipSessionIds?: ReadonlySet<string> | undefined
+      onlySessionIds?: readonly string[] | undefined
+      queuedBeforeMs?: number | undefined
+    } = {},
+  ): Promise<{ requeued: number; acked: number; failed: number }> {
+    if (!deviceId) return { requeued: 0, acked: 0, failed: 0 }
+    if (opts.onlySessionIds && opts.onlySessionIds.length === 0) return { requeued: 0, acked: 0, failed: 0 }
+    const now = this.now()
+    const outcome = await this.db.tx(async (c) => {
+      const sqlClauses = [
+        `status = 'delivered'`,
+        `payload->>'queuedInSession' = 'true'`,
+        `payload->>'queuedDeviceId' = $1`,
+      ]
+      const params: unknown[] = [deviceId]
+      if (typeof opts.queuedBeforeMs === 'number' && Number.isFinite(opts.queuedBeforeMs)) {
+        params.push(Math.trunc(opts.queuedBeforeMs))
+        sqlClauses.push(`COALESCE((payload->>'queuedAt')::bigint, 0) <= $${String(params.length)}::bigint`)
+      }
+      if (opts.onlySessionIds && opts.onlySessionIds.length > 0) {
+        params.push([...opts.onlySessionIds])
+        sqlClauses.push(`payload->>'queuedSessionId' = ANY($${String(params.length)}::text[])`)
+      } else if (opts.skipSessionIds && opts.skipSessionIds.size > 0) {
+        params.push([...opts.skipSessionIds])
+        sqlClauses.push(`NOT (COALESCE(payload->>'queuedSessionId', '') = ANY($${String(params.length)}::text[]))`)
+      }
+      const rows = (await c.query<{
+        id: number
+        payload: Record<string, unknown> | null
+        expires_at: number | string | null
+      }>(
+        `SELECT id, payload, expires_at
+           FROM chief_wakes
+          WHERE ${sqlClauses.join(' AND ')}
+          FOR UPDATE SKIP LOCKED`,
+        params,
+      )).rows
+
+      let requeued = 0
+      let acked = 0
+      let failed = 0
+      const resetDeliveries = new Set<string>()
+
+      for (const row of rows) {
+        const id = Number(row.id)
+        const p = (row.payload ?? {}) as Record<string, unknown>
+        const sid = typeof p['queuedSessionId'] === 'string' ? p['queuedSessionId'] : ''
+        const inputId = typeof p['queuedInputId'] === 'string' ? p['queuedInputId'] : ''
+        const cmid = typeof p['queuedClientMessageId'] === 'string' ? p['queuedClientMessageId'] : ''
+        const queuedAt = typeof p['queuedAt'] === 'number' ? Number(p['queuedAt']) : 0
+        const requeueAttempts = typeof p['requeueAttempts'] === 'number' ? Number(p['requeueAttempts']) : 0
+        const expiresAt = row.expires_at !== null && row.expires_at !== undefined ? Number(row.expires_at) : null
+
+        // Invariant 1: if execution already started, ack instead of replaying!
+        if (sid && inputId) {
+          const started = (await c.query<{ n: number }>(
+            `SELECT 1 AS n FROM session_events
+              WHERE session_id = $1
+                AND kind IN ('user_message', 'turn_active', 'input_handled', 'turn_ended')
+                AND (payload->>'inputId' = $2 OR payload->'inputIds' ? $2)
+              LIMIT 1`,
+            [sid, inputId],
+          )).rows[0]
+          if (started) {
+            await c.query(
+              `UPDATE chief_wakes
+                  SET status = 'acked', acked_at = $1, last_error = NULL, lease_until = NULL,
+                      payload = COALESCE(payload, '{}'::jsonb) - 'queuedInSession'
+                WHERE id = $2`,
+              [now, id],
+            )
+            acked++
+            continue
+          }
+        }
+
+        // Invariant 2: max 1 requeue attempt, max 15m age, and not expired.
+        const expired = (expiresAt !== null && expiresAt <= now) || (queuedAt > 0 && now - queuedAt > QUEUED_WAKE_REQUEUE_WINDOW_MS)
+        if (requeueAttempts >= 1 || expired) {
+          await c.query(
+            `UPDATE chief_wakes
+                SET status = 'failed',
+                    last_error = $1,
+                    lease_until = NULL,
+                    payload = COALESCE(payload, '{}'::jsonb) - 'queuedInSession'
+              WHERE id = $2`,
+            [expired ? 'runtime_restarted_queue_expired' : 'runtime_restarted_requeue_limit_reached', id],
+          )
+          failed++
+          continue
+        }
+
+        // Invariant 3: reset provably-unexecuted `deliveries` cache entry so re-delivery isn't deduped away.
+        if (sid && cmid) {
+          const key = `${sid}\u0000${cmid}`
+          if (!resetDeliveries.has(key)) {
+            resetDeliveries.add(key)
+            await c.query(
+              `UPDATE deliveries
+                  SET status = 'failed',
+                      result = NULL,
+                      updated_at = $3
+                WHERE session_id = $1
+                  AND client_message_id = $2
+                  AND status = 'landed'
+                  AND result->>'landed' = 'queue'`,
+              [sid, cmid, now],
+            )
+          }
+        }
+
+        // Invariant 4: put back to `pending` preserving taint/cascade/source/correlation metadata.
+        await c.query(
+          `UPDATE chief_wakes
+              SET status = 'pending',
+                  available_at = $1::bigint,
+                  lease_until = NULL,
+                  last_error = 'requeued_after_runtime_restart',
+                  payload = (COALESCE(payload, '{}'::jsonb) - 'queuedInSession')
+                            || jsonb_build_object('requeueAttempts', $2::int, 'requeuedAt', $1::bigint)
+            WHERE id = $3`,
+          [now, requeueAttempts + 1, id],
+        )
+        requeued++
+      }
+      return { requeued, acked, failed }
+    })
+
+    if (outcome.requeued > 0) {
+      this.log.info({ deviceId, ...outcome }, 'requeued provably-unstarted wakes after device runtime restart')
+      this.notifyEnqueued()
+    }
+    return outcome
+  }
+
+  async ack(id: number, ok: boolean, error?: string, opts?: { terminal?: boolean | undefined }): Promise<WakeRow | undefined> {
     const now = this.now()
     if (ok) {
-      const r = await this.db.query(`UPDATE chief_wakes SET status='acked', acked_at=$1, last_error=NULL, lease_until=NULL WHERE id=$2 RETURNING *`, [now, id])
+      const r = await this.db.query(`UPDATE chief_wakes SET status='acked', acked_at=$1, last_error=NULL, lease_until=NULL, payload=COALESCE(payload, '{}'::jsonb) - 'queuedInSession' - 'expiredQueueGraceApplied' WHERE id=$2 AND status <> 'acked' RETURNING *`, [now, id])
       const row = r.rows[0]
       if (row === undefined) return undefined
       const payload = (row['payload'] ?? {}) as Record<string, unknown>
@@ -1329,13 +2030,31 @@ export class ChiefWakes {
         hidden: Boolean(row['hidden']), payload,
         targetAgentId: row['target_agent_id'] === null || row['target_agent_id'] === undefined ? null : String(row['target_agent_id']),
         attempts: Number(row['attempts']), createdAt: Number(row['created_at']),
+        taintLevel: row['taint_level'] === 'external_untrusted' ? 'external_untrusted' : (row['taint_level'] === 'user_local' ? 'user_local' : 'trusted_metadata'),
+        cascadeDepth: Number(row['cascade_depth'] ?? 0),
+        visitedBotIds: Array.isArray(row['visited_bot_ids']) ? (row['visited_bot_ids'] as string[]) : [],
+        sourcePluginId: typeof row['source_plugin_id'] === 'string' ? row['source_plugin_id'] : null,
+        correlationId: typeof row['correlation_id'] === 'string' ? row['correlation_id'] : null,
       }
+    }
+    if (opts?.terminal === true) {
+      await this.db.query(
+        `UPDATE chief_wakes
+            SET status = 'failed',
+                last_error = $1,
+                lease_until = NULL,
+                payload = COALESCE(payload, '{}'::jsonb) - 'queuedInSession'
+          WHERE id = $2`,
+        [(error ?? '').slice(0, 1_000), id],
+      )
+      return undefined
     }
     // Retry with exponential backoff (10s -> 30s -> 90s -> 270s) up to 5 attempts per retry cycle, otherwise leave failed for observability/UI.
     await this.db.query(
       `UPDATE chief_wakes SET status=CASE WHEN (attempts - COALESCE((payload->>'retryBaseAttempts')::int, 0)) >= 5 THEN 'failed' ELSE 'pending' END,
               available_at=$1 + (10000 * POWER(3, LEAST(GREATEST((attempts - COALESCE((payload->>'retryBaseAttempts')::int, 0)) - 1, 0), 3)))::bigint,
-              last_error=$2, lease_until=NULL
+              last_error=$2, lease_until=NULL,
+              payload=COALESCE(payload, '{}'::jsonb) - 'queuedInSession'
         WHERE id=$3`, [now, (error ?? '').slice(0, 1_000), id])
     return undefined
   }
@@ -1377,7 +2096,8 @@ export class ChiefWakes {
   /** P2-4: recent wakes with delivery diagnostics; `text` is truncated so the settings panel stays small. */
   async recentDetailed(limit = 50): Promise<WakeDetailedRow[]> {
     const r = await this.db.query<Record<string, unknown>>(
-      `SELECT id,kind,text,priority,hidden,status,attempts,last_error,claimed_at,acked_at,available_at,expires_at,created_at
+      `SELECT id,kind,text,priority,hidden,status,attempts,last_error,claimed_at,acked_at,available_at,expires_at,created_at,
+              target_agent_id,taint_level,cascade_depth,source_plugin_id,correlation_id
          FROM chief_wakes ORDER BY id DESC LIMIT $1`, [Math.min(Math.max(1, limit), 200)])
     return r.rows.map((row) => this.toDetailed(row))
   }
@@ -1408,7 +2128,8 @@ export class ChiefWakes {
               lease_until=NULL,
               payload=COALESCE(payload, '{}'::jsonb) || jsonb_build_object('bypassQuiet', true, 'forceRetry', true, 'quietDeferred', false, 'retryBaseAttempts', attempts, 'retriedAt', $1::bigint)
         WHERE id=$2::bigint AND ${statusCond}
-        RETURNING id,kind,text,priority,hidden,status,attempts,last_error,claimed_at,acked_at,available_at,expires_at,created_at`,
+        RETURNING id,kind,text,priority,hidden,status,attempts,last_error,claimed_at,acked_at,available_at,expires_at,created_at,
+                  target_agent_id,taint_level,cascade_depth,source_plugin_id,correlation_id`,
       params,
     )
     const row = r.rows[0]
@@ -1425,6 +2146,11 @@ export class ChiefWakes {
       attempts: Number(row['attempts']), lastError: row['last_error'] === null || row['last_error'] === undefined ? null : String(row['last_error']),
       claimedAt: num(row['claimed_at']), ackedAt: num(row['acked_at']), availableAt: num(row['available_at']) ?? Number(row['created_at']), expiresAt: num(row['expires_at']),
       createdAt: Number(row['created_at']),
+      targetAgentId: row['target_agent_id'] === null || row['target_agent_id'] === undefined ? null : String(row['target_agent_id']),
+      ...(typeof row['taint_level'] === 'string' ? { taintLevel: row['taint_level'] as TaintLevel } : {}),
+      ...(row['cascade_depth'] !== undefined && row['cascade_depth'] !== null ? { cascadeDepth: Number(row['cascade_depth']) } : {}),
+      ...(typeof row['source_plugin_id'] === 'string' ? { sourcePluginId: row['source_plugin_id'] } : {}),
+      ...(typeof row['correlation_id'] === 'string' ? { correlationId: row['correlation_id'] } : {}),
     }
   }
 }

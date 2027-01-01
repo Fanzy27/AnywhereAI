@@ -4,7 +4,14 @@
  * and recent periodic report runs for Settings, and coordinates the global read-only `ReportWorkerDrawer`.
  */
 import { hubClient } from './index'
+import { isApiError } from './client'
 import { getHub } from './hub'
+import {
+  closeKernelWorkerDrawer,
+  openKernelWorkerDrawer,
+  subscribeKernelWorkerDrawer,
+  type KernelWorkerDrawerTarget,
+} from '../../kernel/workerRuns'
 
 export type ReportKind = 'morning_brief' | 'evening_brief' | 'daily_digest' | 'weekly_review' | 'monthly_review'
 export type ReportScopeKind = 'daily' | 'weekly' | 'monthly'
@@ -96,46 +103,37 @@ export async function fetchReportWorkers(filter: {
     period: filter.period,
     limit: filter.limit,
   }
-  const r = await hubClient.get<{ workers?: ReportWorkerSummary[] }>('/api/v1/reports/workers', { query })
-  return Array.isArray(r.workers) ? r.workers : []
+  try {
+    const r = await hubClient.get<{ workers?: ReportWorkerSummary[] }>('/api/v1/reports/workers', { query })
+    return Array.isArray(r.workers) ? r.workers : []
+  } catch (err) {
+    if (isApiError(err) && (err.status === 404 || err.code === 'E_PLUGIN_DISABLED')) return []
+    throw err
+  }
 }
 
 export async function fetchRecentReports(limit = 30): Promise<RecentReportItem[]> {
   if (!getHub()) return []
-  const r = await hubClient.get<{ reports?: RecentReportItem[] }>('/api/v1/reports/recent', { query: { limit } })
-  return Array.isArray(r.reports) ? r.reports : []
+  try {
+    const r = await hubClient.get<{ reports?: RecentReportItem[] }>('/api/v1/reports/recent', { query: { limit } })
+    return Array.isArray(r.reports) ? r.reports : []
+  } catch (err) {
+    if (isApiError(err) && (err.status === 404 || err.code === 'E_PLUGIN_DISABLED')) return []
+    throw err
+  }
 }
 
-// ── global read-only worker drawer pub/sub ──────────────────────────────────────────────────────────────────
-export interface WorkerDrawerTarget {
-  sessionId: string
-  title?: string
-  scopeKind?: ReportScopeKind
-  periodLabel?: string
-  reportsIncluded?: string[]
-  targetDocPath?: string | null
-  workerState?: string | null
-}
-
-type Listener = (target: WorkerDrawerTarget | null) => void
-let currentTarget: WorkerDrawerTarget | null = null
-const listeners = new Set<Listener>()
+// ── global read-only worker drawer pub/sub (delegated to microkernel `KernelWorkerRunsDrawer`) ──────────────
+export type WorkerDrawerTarget = KernelWorkerDrawerTarget
 
 export function openWorkerDrawer(sessionId: string, meta: Omit<WorkerDrawerTarget, 'sessionId'> = {}): void {
-  const sid = sessionId.trim()
-  if (!sid) return
-  currentTarget = { sessionId: sid, ...meta }
-  for (const fn of listeners) fn(currentTarget)
+  openKernelWorkerDrawer(sessionId, meta)
 }
 
 export function closeWorkerDrawer(): void {
-  if (currentTarget === null) return
-  currentTarget = null
-  for (const fn of listeners) fn(null)
+  closeKernelWorkerDrawer()
 }
 
-export function subscribeWorkerDrawer(fn: Listener): () => void {
-  listeners.add(fn)
-  fn(currentTarget)
-  return () => { listeners.delete(fn) }
+export function subscribeWorkerDrawer(fn: (target: WorkerDrawerTarget | null) => void): () => void {
+  return subscribeKernelWorkerDrawer(fn)
 }

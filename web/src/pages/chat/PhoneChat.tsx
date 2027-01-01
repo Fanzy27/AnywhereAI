@@ -45,9 +45,9 @@ export function agentTone(agent?: Partial<Pick<Agent, 'id' | 'name' | 'kind' | '
   if (agent.kind === 'device-bot') return 'tone-green'
   return 'tone-slate'
 }
-function AgentGlyph({ agent, size }: { agent?: Agent; size: number }) {
+function AgentGlyph({ agent, size, showDot = true }: { agent?: Agent; size: number; showDot?: boolean }) {
   // Chief and platform Bots use the Quiet Cat Clan silhouettes; vendor CLIs keep their vendor marks.
-  if (isQuietCatAgent(agent)) return <BotAvatar agent={agent} size={Math.round(size * 1.12)} />
+  if (isQuietCatAgent(agent)) return <BotAvatar agent={agent} size={Math.round(size * 1.12)} showDot={showDot} />
   const brand = brandOfAgent(agent)
   if (brand) return <BrandIcon brand={brand} variant="mono" size={Math.round(size * 1.05)} />
   const Icon = agent?.kind === 'cli' ? Terminal : agent?.kind === 'external' ? Cpu : agent?.kind === 'server-bot' ? Server : Bot
@@ -174,7 +174,7 @@ export const PhoneChatList = memo(function PhoneChatList({
       <button key={a.id} type="button" role="listitem" className="ph-agent" data-running={isRunning ? 'true' : undefined} onPointerDown={() => onPrefetchAgent?.(a)} onClick={() => onPickAgent(a)}
         aria-label={`${a.name}${devLabel ? ' · ' + devLabel : ''}${!bot ? ' · ' + t(`status.device.${devState}`) : ''}${a.awaitingModel ? ' · ' + t('status.agent.awaitingModel') : ''}${isRunning ? ' · ' + t('chat.s.running') : ''}${isWaiting && !a.awaitingModel ? ' · ' + t('chat.s.waiting') : ''}`}>
         <span className={cx('ph-avatar', agentTone(a), isRunning && 'is-running', isWaiting && !isRunning && 'is-waiting')}>
-          <AgentGlyph agent={a} size={24} />
+          <AgentGlyph agent={a} size={24} showDot={false} />
           <span className={cx('ph-presence', offline ? 'is-off' : isRunning ? (bot ? 'is-busy is-running' : 'is-running') : isWaiting ? 'is-busy' : 'is-on')} />
         </span>
         <span className="ph-agent-name">{shortName}</span>
@@ -254,7 +254,7 @@ export const PhoneChatList = memo(function PhoneChatList({
               aria-label={`${keeperLabel} · ${t('projects.sidebar.projectOwner', { name: project.name })}${isRunning ? ' · ' + t('chat.s.running') : ''}${isWaiting ? ' · ' + t('chat.s.waiting') : ''}${offline ? ' · ' + t('status.agent.offline') : ''}`}
             >
               <span className={cx('ph-avatar is-keeper', agentTone(avatarAgent), isRunning && 'is-running', isWaiting && !isRunning && 'is-waiting')}>
-                <BotAvatar agent={avatarAgent} size={24} />
+                <BotAvatar agent={avatarAgent} size={24} showDot={false} />
                 <span className={cx('ph-presence', offline ? 'is-off' : isRunning ? 'is-busy is-running' : isWaiting ? 'is-busy' : 'is-on')} />
               </span>
               <span className="ph-agent-name">{keeperLabel}</span>
@@ -326,7 +326,7 @@ export const PhoneChatList = memo(function PhoneChatList({
                   onClick={() => onPick(item.sessionId)}
                 >
                   <span className={cx('ph-running-chip-ic', agentTone(item.agent))} aria-hidden>
-                    <AgentGlyph agent={item.agent} size={15} />
+                    <AgentGlyph agent={item.agent} size={15} showDot={false} />
                     <span className={item.monitoring ? 'orca-monitoring-dot' : 'ph-running-chip-dot'} />
                   </span>
                   <span className="ph-running-chip-copy">
@@ -427,7 +427,7 @@ export const PhoneChatList = memo(function PhoneChatList({
                   >
                     <span className={cx('ph-proj-tile', p.hasBot && row.botAgent && agentTone(row.botAgent), hasRunning && 'is-running')}>
                       {p.hasBot
-                        ? <BotAvatar agent={row.botAgent ?? { kind: 'server-bot', name: p.name }} size={22} />
+                        ? <BotAvatar agent={row.botAgent ?? { kind: 'server-bot', name: p.name }} size={22} showDot={!hasRunning && row.pendingApprovals === 0} />
                         : <Folder size={20} strokeWidth={1.75} aria-hidden />}
                       {row.pendingApprovals > 0 && (
                         <span className="ph-proj-badge" aria-label={t('projects.today.pendingBadge', { n: row.pendingApprovals })}>
@@ -488,7 +488,7 @@ export const PhoneChatList = memo(function PhoneChatList({
             <li key={s.id}>
               <button type="button" className={cx('ph-session chat-session-item', running && 'is-running', waiting && !running && 'is-waiting')} data-session={s.id} onPointerDown={() => onPrefetchSession?.(s.id)} onClick={() => onPick(s.id)}>
                 <span className={cx('ph-session-icon', agentTone(a), running && 'is-running')}>
-                  <AgentGlyph agent={a} size={18} />
+                  <AgentGlyph agent={a} size={18} showDot={!running} />
                   {running && <span className="ph-live-corner" aria-hidden />}
                 </span>
                 <span className="ph-session-copy">

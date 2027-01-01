@@ -45,8 +45,10 @@ import { isCollabFlagEnabled, recordCollabMetric } from '../chief/collab-flags.t
 import { newId } from '../util/ids.ts'
 import { KeyedQueue } from '../util/sync.ts'
 import type { CandidateRow } from '../extract/candidates.ts'
-import { inboxBus } from '../extract/inbox-bus.ts'
-import { resolveModelEffort } from './model-select.ts'
+import { inboxBus } from '../kernel/event-bus.ts'
+import { resolveModelEffort } from '../kernel/model-select.ts'
+import { markWorkLinksHumanUnlocked } from '../kernel/work-links.ts'
+import type { KernelOutboxService } from '../kernel/outbox.ts'
 import type { PushService } from '../push/service.ts'
 import type { Notifications } from '../notifications/service.ts'
 import { isPathWithinRoot, normalizeProjectPath, pickDeepestProject } from '../projects/paths.ts'
@@ -1240,10 +1242,12 @@ function normalizeAcceptanceDocPath(raw: string): string {
   return sanitizeVaultDocPath(raw) ?? ''
 }
 
-const PROGRESS_FUTURE_PROMISE_RE = /(?:等|待|将在|稍后|完成后|跑完后|回来后|出炉后|正在|准备|安排去|派发去|派给.{0,16}(?:去)?)[^，,。.！!；;\n]{0,24}(?:结果|结论|修复|修改|更新|完成|补齐|补全|通过|压测|报告)/gi
-const PROGRESS_SUBSTANTIVE_RE = /(已完成|已改完|已修改|已补齐|已补全|已修复|已解决|已落地|已更新(文档|报告|代码|指标|结论)|已写入|压测结果|实测结果|实测数据|测得|测试通过|单测通过|回归通过|全部通过|结论如下|结论是|核心结论|原因是|根因是|排查结果|答案是|具体如下|报告见|见文档|P99|RPS|QPS|吞吐[：:\s]*\d|延迟[：:\s]*\d|\b(completed|finished|fixed|resolved|verified|passed|benchmark results?|conclusion|root cause|answer is|latency)\b)/i
+const PROGRESS_FUTURE_PROMISE_RE = /(?:等(?:执行|运行|任务|压测|跑完|完成|结果|回执|出炉|回来|处理完|查完|改完)|待(?:执行|运行|任务|压测|跑完|完成|结果|回执|出炉|回来|处理完|查完|改完)|将在|稍后|完成后|跑完后|回来后|出炉后|正在|准备|安排去|派发去|派给[^，,。.！!；;\n]{0,16}(?:去)?)[^，,。.！!；;\n]{0,24}(?:结果|结论|修复|修改|更新|完成|补齐|补全|通过|压测|报告)/gi
+const PROGRESS_SUBSTANTIVE_RE = /(已完成|已改完|已修改|已补齐|已补全|已修复|已解决|已落地|已更新(文档|报告|代码|指标|结论)|已写入|已发布|已上线|已部署|已构建|已合并|已提交|已推送|已对齐|已收窄|已拦截|已清理|已重构|已升级|已产出|已在(?:[^，,。！!；;\n.]|\.(?=\S)){0,36}(?:增加|新增|补充|修复|修改|实现|添加|加入|更新|落实|收窄|拦截|改用)|核查(完成|结果|完毕)|审计(完成|结果|报告)|修复了|修改了|新增了|补充了|收窄了|解决了|验证了|完成了|增加了|实现了|改动如下|变更如下|修复如下|汇总如下|验证结果|测试结果|复审通过|终验通过|压测结果|实测结果|实测数据|测得|测试通过|单测通过|回归通过|全部通过|0\s*失败|\d+\s*\/\s*\d+\s*(?:PASS|通过)|结论如下|结论是|核心结论|原因是|根因是|排查结果|答案是|具体如下|报告见|见文档|P99|RPS|QPS|吞吐[：:\s]*\d|延迟[：:\s]*\d|\b(completed|finished|fixed|resolved|verified|published|deployed|merged|committed|audited|passed|benchmark results?|summary of changes|conclusion|root cause|answer is|latency)\b)/i
 const PROGRESS_PURE_ACK_RE = /^(收到|好的|好哒|明白|了解|知道了|好嘞|行|没问题|遵命|ok|okay|got it|noted|ack|acknowledged|roger|sure|will do|on it)[，,。.！!~～\s]*((我|这边)?(马上|立刻|现在|这就|先|稍后)?(去|来)?(安排|去)?(看|查|处理|跟进|安排|执行|核对|确认|排查|处理一下|看看|改一下|跑一下)|(i'?ll\s+)?(will do|on it|working on it|handling it|looking into it|check(ing)? it|take a look))?[，,。.！!~～\s]*$/i
-const PROGRESS_DISPATCH_PLACEHOLDER_RE = /(已派发|已派给|已派出|已安排|已下达|已转发|已交给|已交由|已分配给|已让.{1,24}(执行|处理|补跑|修改|排查|重跑|跟进|跑|改)|正在(处理|排查|执行|跑|补跑|修改|核查|分析|跟进|推进|修复|验证)|处理中|执行中|排查中|补跑中|推进中|返工中|仍在跑|已在跑|跑完后|完成后|等(结果|执行|回执|压测|跑完|完成)(回来|回传)?后|稍后(再)?(更新|回复|补)|有(新)?结果(后|再)(更新|同步|告知|补)|验收卡保持待验收|仍在原验收卡上跟您确认|\b(dispatched|delegated to|assigned to|sent to|working on it|in progress|currently running|reworking|will update (once|when|after))\b)/i
+const PROGRESS_OBJECTIVE_ENV_STATE_RE = /(?:云端|线上|生产|服务器|服务端|远端|远程|本地|本机|宿主机|容器|节点|实例|环境|服务|进程|机器|端口|版本|客户端|桌面端|集群|后台|\b\d{1,3}(?:\.\d{1,3}){3}\b)(?:[^，,。！!；;\n.]|\.(?=\S)){0,28}(?:仍在跑|已在跑|还在跑|正在运行|currently running|still running)|(?:仍在跑|已在跑|还在跑)\s*(?:(?:旧|新)?版本?|分支|镜像|构建)?\s*[`'"「“]?v?\d+\.\d+|\b(?:still|currently)\s+running\s+(?:(?:old|new|legacy|dev|prod|release|build)\s+){0,2}[`'"]?v?\d+\.\d+/gi
+const PROGRESS_QUOTED_LITERAL_RE = /(`[^`\n]{1,60}`|「[^」\n]{1,30}」|“[^”\n]{1,30}”|"[^"\n]{1,30}")/g
+const PROGRESS_DISPATCH_PLACEHOLDER_RE = /(已派发|已派给|已派出|已安排|已下达|已转发|已交给|已交由|已分配给|已让[^，,。.！!；;\n]{1,24}(?:执行|处理|补跑|修改|排查|重跑|跟进|跑|改)|正在(?:处理|排查|执行|跑|补跑|修改|核查|分析|跟进|推进|修复|验证)|处理中|执行中|排查中|补跑中|推进中|返工中|仍在跑|已在跑|还在跑|(?:跑完|完成|执行完|处理完|结束)后(?:再|将|会|立刻|马上|第一时间|尽快)?(?:把[^，,。.！!；;\n]{0,20}|给[你您])?(?:更新|回复|同步|告知|补|汇报|发验收卡|发卡|通知)|等(?:结果|执行|回执|压测|跑完|完成)(?:回来|回传)?后|稍后(?:再)?(?:更新|回复|补)|有(?:新)?结果(?:后|再)(?:更新|同步|告知|补)|验收卡保持待验收|仍在原验收卡上跟您确认|\b(dispatched|delegated to|assigned to|sent to|working on it|in progress|currently running|reworking|will\s+(?:update|reply|report|sync)\s+(?:once|when|after|shortly|later))\b)/i
 const USER_QUESTION_INTENT_RE = /(请确认|请提供|请选择|请问|需要你|你希望|你想|是否需要|能否提供|选哪|哪一个|哪项|\b(which|could you|please confirm|please provide|please choose|would you like)\b)/i
 
 /**
@@ -1260,7 +1264,10 @@ export function classifyProgressOnlyCardReply(text: string): { isProgressOnly: b
   const withoutFuturePromises = isCollabFlagEnabled('progressReplyGuardFix')
     ? clean.replace(PROGRESS_FUTURE_PROMISE_RE, ' ')
     : clean
-  if (PROGRESS_DISPATCH_PLACEHOLDER_RE.test(clean) && !PROGRESS_SUBSTANTIVE_RE.test(withoutFuturePromises)) {
+  const placeholderProbe = clean
+    .replace(PROGRESS_OBJECTIVE_ENV_STATE_RE, ' ')
+    .replace(PROGRESS_QUOTED_LITERAL_RE, ' ')
+  if (PROGRESS_DISPATCH_PLACEHOLDER_RE.test(placeholderProbe) && !PROGRESS_SUBSTANTIVE_RE.test(withoutFuturePromises)) {
     const hasQuestion = (clean.includes('?') || clean.includes('？')) && USER_QUESTION_INTENT_RE.test(clean)
     if (!hasQuestion) {
       return { isProgressOnly: true, matched: 'dispatch_or_progress_placeholder' }
@@ -2832,7 +2839,8 @@ export async function decideAcceptance(deps: DecideProposalDeps, id: string, inp
           WHERE id=$1 AND status='pending'`,
         [id, JSON.stringify(replies.slice(-100)), cardReplyText, now],
       )
-      // User rework reply is a `user_initiated` turn: unlock any `paused_by_human` lock on the linked task/session.
+      // User rework reply is a `user_initiated` turn: unlock any `paused_by_human` lock on the linked task/session
+      // and stamp kernel `work_links` so `Hub.assertNotHumanStopped()` sees the unlock without querying `acceptances`.
       if (cur.task_id) {
         await tx.query(
           `UPDATE tasks SET state = CASE WHEN state = 'paused_by_human' THEN 'running' ELSE state END, human_stopped_at = NULL, updated_at = $2 WHERE id = $1`,
@@ -2841,6 +2849,17 @@ export async function decideAcceptance(deps: DecideProposalDeps, id: string, inp
       }
       if (cur.session_id) {
         await tx.query(`UPDATE sessions SET last_human_stopped_at = NULL WHERE id = $1`, [cur.session_id])
+      }
+      const replyTodoIds = normalizeTodoLinks(cur.linked_todos).map((t) => t.todoId)
+      if (replyTodoIds.length > 0) {
+        await markWorkLinksHumanUnlocked(tx, {
+          entityKind: 'daily.todo',
+          entityIds: replyTodoIds,
+          sessionId: cur.session_id,
+          taskId: cur.task_id,
+          unlockedAt: now,
+          entityMeta: { source: 'acceptance_reply', acceptanceId: id },
+        })
       }
       return { ok: true }
     })
@@ -3435,18 +3454,50 @@ export async function retryAcceptanceRework(
 
   const lastUserReply = [...(cur.replies ?? [])].reverse().find((r) => r.by === 'user')?.text ?? cur.decisionNote ?? ''
   const retryNote = (opts.note?.trim() || lastUserReply || '请继续推进并回复此验收卡').slice(0, 2_000)
-  await deps.db.query(
-    `UPDATE acceptances
-        SET turn_state = 'waiting_agent',
-            user_replied_at = $2,
-            stale_notified_at = NULL,
-            liveness_state = 'ok',
-            liveness_detail = NULL,
-            liveness_checked_at = $2,
-            updated_at = $2
-      WHERE id = $1 AND status = 'pending'`,
-    [id, now],
-  )
+  const retryClaim = await deps.db.tx(async (tx): Promise<{ ok: true } | { ok: false; code: 'E_NOT_FOUND' | 'E_CANDIDATE_DECIDED'; status?: string }> => {
+    const row = (await tx.query<AcceptanceRow>(`SELECT * FROM acceptances WHERE id = $1 FOR UPDATE`, [id])).rows[0]
+    if (!row) return { ok: false, code: 'E_NOT_FOUND' }
+    if (row.status !== 'pending') return { ok: false, code: 'E_CANDIDATE_DECIDED', status: row.status }
+    await tx.query(
+      `UPDATE acceptances
+          SET turn_state = 'waiting_agent',
+              user_replied_at = $2,
+              stale_notified_at = NULL,
+              liveness_state = 'ok',
+              liveness_detail = NULL,
+              liveness_checked_at = $2,
+              updated_at = $2
+        WHERE id = $1 AND status = 'pending'`,
+      [id, now],
+    )
+    if (row.task_id) {
+      await tx.query(
+        `UPDATE tasks SET state = CASE WHEN state = 'paused_by_human' THEN 'running' ELSE state END, human_stopped_at = NULL, updated_at = $2 WHERE id = $1`,
+        [row.task_id, now],
+      )
+    }
+    if (row.session_id) {
+      await tx.query(`UPDATE sessions SET last_human_stopped_at = NULL WHERE id = $1`, [row.session_id])
+    }
+    const retryTodoIds = normalizeTodoLinks(row.linked_todos).map((t) => t.todoId)
+    if (retryTodoIds.length > 0) {
+      await markWorkLinksHumanUnlocked(tx, {
+        entityKind: 'daily.todo',
+        entityIds: retryTodoIds,
+        sessionId: row.session_id,
+        taskId: row.task_id,
+        unlockedAt: now,
+        entityMeta: { source: 'acceptance_retry', acceptanceId: id },
+      })
+    }
+    return { ok: true }
+  })
+  if (!retryClaim.ok) {
+    throw new ProtocolError(
+      retryClaim.code,
+      retryClaim.code === 'E_NOT_FOUND' ? 'acceptance card not found' : `acceptance card is ${retryClaim.status ?? 'decided'}`,
+    )
+  }
   inboxBus.emit()
   const updated = (await getAcceptanceView(deps.db, id)) ?? cur
   const wake = await enqueueAcceptanceActionWake(deps.hub, updated, 'reply', {
@@ -3582,6 +3633,7 @@ export async function syncAcceptanceFileToVault(
 export async function previewCancelTicket(
   db: Db,
   taskId: string,
+  opts: { inboxActive?: boolean | undefined } = {},
 ): Promise<{
   taskId: string
   linkedTodos: AcceptanceTodoLink[]
@@ -3596,12 +3648,14 @@ export async function previewCancelTicket(
   )).rows
   const allSids = [...new Set([...taskSids, ...boundSess.map((s) => s.id)])]
 
-  const accRows = (await db.query<{ linked_todos: unknown }>(
-    `SELECT linked_todos FROM acceptances
-      WHERE task_id = $1
-         OR EXISTS (SELECT 1 FROM acceptance_tickets at WHERE at.acceptance_id = acceptances.id AND at.ticket_id = $1)`,
-    [taskId],
-  )).rows
+  const accRows = opts.inboxActive !== false
+    ? (await db.query<{ linked_todos: unknown }>(
+        `SELECT linked_todos FROM acceptances
+          WHERE task_id = $1
+             OR EXISTS (SELECT 1 FROM acceptance_tickets at WHERE at.acceptance_id = acceptances.id AND at.ticket_id = $1)`,
+        [taskId],
+      )).rows
+    : []
   let linkedTodos: AcceptanceTodoLink[] = []
   for (const a of accRows) {
     linkedTodos = mergeTodoLinks(linkedTodos, normalizeTodoLinks(a.linked_todos))
@@ -3683,7 +3737,7 @@ export async function previewCancelTicket(
 export async function cancelTicketSafe(
   deps: DecideProposalDeps,
   taskId: string,
-  opts: { reason?: string | undefined; cancelTodos?: boolean | undefined; now?: number | undefined } = {},
+  opts: { reason?: string | undefined; cancelTodos?: boolean | undefined; inboxActive?: boolean | undefined; now?: number | undefined } = {},
 ): Promise<{
   ok: true
   task: Awaited<ReturnType<TaskService['cancel']>>['task']
@@ -3693,7 +3747,8 @@ export async function cancelTicketSafe(
   dirtyFiles: { count: number; files: string[] }
 }> {
   const now = opts.now ?? Date.now()
-  const preview = await previewCancelTicket(deps.db, taskId)
+  const inboxActive = opts.inboxActive ?? deps.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')
+  const preview = await previewCancelTicket(deps.db, taskId, { inboxActive })
   const { task } = await deps.tasks.cancel(taskId, opts.reason ?? 'cancelled_by_user')
 
   // 1) Stop bound active sessions and clear wait queue
@@ -3718,22 +3773,24 @@ export async function cancelTicketSafe(
     [taskId, now],
   ).catch(() => undefined)
 
-  // 2) Close any pending acceptance cards for this ticket
-  const closedAcc = (await deps.db.query<{ id: string }>(
-    `UPDATE acceptances
-        SET status = 'rejected',
-            reason = $2,
-            decided_by = 'user',
-            decided_at = $3,
-            updated_at = $3
-      WHERE status = 'pending'
-        AND (
-          task_id = $1
-          OR EXISTS (SELECT 1 FROM acceptance_tickets at WHERE at.acceptance_id = acceptances.id AND at.ticket_id = $1)
-        )
-      RETURNING id`,
-    [taskId, opts.reason ?? '工单已取消', now],
-  )).rows
+  // 2) Close any pending acceptance cards for this ticket (only when `anywhere.inbox` is active)
+  const closedAcc = inboxActive
+    ? (await deps.db.query<{ id: string }>(
+        `UPDATE acceptances
+            SET status = 'rejected',
+                reason = $2,
+                decided_by = 'user',
+                decided_at = $3,
+                updated_at = $3
+          WHERE status = 'pending'
+            AND (
+              task_id = $1
+              OR EXISTS (SELECT 1 FROM acceptance_tickets at WHERE at.acceptance_id = acceptances.id AND at.ticket_id = $1)
+            )
+          RETURNING id`,
+        [taskId, opts.reason ?? '工单已取消', now],
+      )).rows
+    : []
   const closedAcceptances = closedAcc.map((r) => r.id)
 
   // 3) Linked Vault todos: default back to `open` (`state: undefined`), cancel ONLY if `cancelTodos === true`
@@ -3802,5 +3859,44 @@ export async function cancelTicketSafe(
     updatedTodos,
     dirtyFiles: preview.dirtyFiles,
   }
+}
+
+/**
+ * Approved proposals whose dispatch failed earlier (device offline, session gone) are retried here.
+ * Driven independently by the kernel scheduler (decoupled from `extract/worker.ts`).
+ */
+export async function dispatchPendingProposals(deps: DecideProposalDeps, now = Date.now()): Promise<number> {
+  const rows = (await deps.db.query<ProposalRow>(
+    `SELECT * FROM proposals WHERE status='approved' AND task_id IS NULL AND updated_at <= $1 ORDER BY updated_at LIMIT 5`,
+    [now - 60_000],
+  )).rows
+  let attempted = 0
+  for (const prop of rows) {
+    attempted++
+    await dispatchProposal(deps, prop, now)
+  }
+  return attempted
+}
+
+/**
+ * Subscribe the proposals/acceptances domain to the kernel durable Outbox (`dispatch.created`)
+ * so `Hub` never imports or directly calls `markCardReworkingForDispatch`.
+ */
+export function registerProposalsOutboxConsumer(outbox: KernelOutboxService, db: Db): () => void {
+  return outbox.registerConsumer('inbox.proposals', ['dispatch.created'], async (evt) => {
+    const p = evt.payload ?? {}
+    const sessionId = typeof p['sessionId'] === 'string' ? p['sessionId'] : null
+    const taskId = typeof p['taskId'] === 'string' ? p['taskId'] : null
+    const rawTodoIds = Array.isArray(p['todoIds'])
+      ? p['todoIds'].filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      : undefined
+    const now = typeof p['now'] === 'number' && Number.isFinite(p['now']) ? p['now'] : evt.createdAt
+    await markCardReworkingForDispatch(db, {
+      sessionId,
+      taskId,
+      ...(rawTodoIds && rawTodoIds.length > 0 ? { todoIds: rawTodoIds } : {}),
+      now,
+    })
+  })
 }
 

@@ -16,7 +16,7 @@ import {
   type McpTransport,
 } from '@anywhereai/protocol'
 import type { PoolClient } from 'pg'
-import type { SecretVault } from '../sources/secrets.ts'
+import type { SecretVault } from '../kernel/secrets.ts'
 
 export interface McpDecryptedSecrets {
   apiKey?: string | undefined

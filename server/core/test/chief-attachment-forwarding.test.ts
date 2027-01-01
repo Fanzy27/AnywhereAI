@@ -13,7 +13,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { makeEnv, TestDevice, nodeHello, type Env } from './helpers.ts'
+import { makeEnv, stopShared, TestDevice, nodeHello, type Env } from './helpers.ts'
 
 let tmpDir: string
 let env: Env
@@ -162,7 +162,9 @@ before(async () => {
 after(async () => {
   srcDev.close()
   dstDev.close()
+  ;(env.app.server as { closeAllConnections?: () => void }).closeAllConnections?.()
   await env.close()
+  await stopShared()
   rmSync(tmpDir, { recursive: true, force: true })
 })
 
@@ -361,4 +363,105 @@ test('project_dispatch forwards attachments to Project Bot and Project Bot forwa
   })
   assert.equal(missing.ok, false)
   assert.equal(missing.code, 'E_NOT_FOUND')
+})
+
+test('agent_send resolves same-session cached attachment path via Hub AttachmentStore (without relaxing device path-guard) and blocks cross-session path forgery', async () => {
+  lastSentByDevice.clear()
+
+  // Upload two separate images: one pinned to Chief's own session (`ses_chief_main`), one pinned to another private session
+  const upOwn = await fetch(`${env.base}/api/v1/attachments`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${clientWriteToken}`,
+      'content-type': 'image/png',
+      'x-attachment-name': 'chief-shot.png',
+      'x-attachment-kind': 'image',
+    },
+    body: PNG_BYTES,
+  })
+  assert.equal(upOwn.status, 201)
+  const ownAtt = ((await upOwn.json()) as { attachment: { id: string; ref: string } }).attachment
+  await env.hub.attachments!.verifyAndPin('ses_chief_main', [{
+    id: ownAtt.id,
+    name: 'chief-shot.png',
+    kind: 'image',
+    mediaType: 'image/png',
+    size: PNG_BYTES.length,
+    ref: ownAtt.ref,
+  }])
+
+  await srcDev.upsertSession('ses_private_other', { agentId: 'claude-src', startedBy: 'you', title: 'Private' })
+  const upOther = await fetch(`${env.base}/api/v1/attachments`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${clientWriteToken}`,
+      'content-type': 'image/png',
+      'x-attachment-name': 'private-secret.png',
+      'x-attachment-kind': 'image',
+    },
+    body: SRC_LOCAL_IMG,
+  })
+  assert.equal(upOther.status, 201)
+  const otherAtt = ((await upOther.json()) as { attachment: { id: string; ref: string } }).attachment
+  await env.hub.attachments!.verifyAndPin('ses_private_other', [{
+    id: otherAtt.id,
+    name: 'private-secret.png',
+    kind: 'image',
+    mediaType: 'image/png',
+    size: SRC_LOCAL_IMG.length,
+    ref: otherAtt.ref,
+  }])
+
+  // 1) Same-session cached path (macOS ~/.anywhereai/attachments/<callerSession>/<attId>_<name>) resolves directly
+  //    from Hub AttachmentStore WITHOUT calling node.file.stat on srcDev (which does not serve this path!)
+  const okOwnMac = await mcpCall(chiefToken, 'agent_send', {
+    device: dstDevId,
+    agent: 'claude-mac',
+    session: 'new',
+    cwd: '/Users/dev/unmanaged-same-session',
+    message: 'Forward own macOS cached attachment path',
+    attachments: [{
+      path: `/Users/alice/.anywhereai/attachments/ses_chief_main/${ownAtt.id}_chief-shot.png`,
+    }],
+    request_id: 'fwd_same_session_mac_1',
+  })
+  assert.equal(okOwnMac.ok, true, JSON.stringify(okOwnMac))
+  assert.equal(okOwnMac.attachments.length, 1)
+  assert.equal(okOwnMac.attachments[0].id, ownAtt.id)
+
+  // 2) Same-session Linux server cached path (/var/lib/anywhereai-chief/home/attachments/<callerSession>/<attId>_<name>.norm.jpg)
+  const okOwnSrv = await mcpCall(chiefToken, 'agent_send', {
+    session: okOwnMac.session_id,
+    message: 'Forward own server cached attachment path',
+    attachments: [{
+      path: `/var/lib/anywhereai-chief/home/attachments/ses_chief_main/${ownAtt.id}_chief-shot.png.norm.jpg`,
+    }],
+    request_id: 'fwd_same_session_srv_1',
+  })
+  assert.equal(okOwnSrv.ok, true, JSON.stringify(okOwnSrv))
+  assert.equal(okOwnSrv.attachments[0].id, ownAtt.id)
+
+  // 3) Cross-session cached path targeting another session's folder MUST fail with E_FORBIDDEN
+  const crossDir = await mcpCall(chiefToken, 'agent_send', {
+    session: okOwnMac.session_id,
+    message: 'Attempt cross-session folder steal',
+    attachments: [{
+      path: `/Users/alice/.anywhereai/attachments/ses_private_other/${otherAtt.id}_private-secret.png`,
+    }],
+    request_id: 'fwd_cross_dir_denied_1',
+  })
+  assert.equal(crossDir.ok, false)
+  assert.equal(crossDir.code, 'E_FORBIDDEN')
+
+  // 4) Forged path putting another session's attId inside caller's own session folder MUST ALSO fail with E_FORBIDDEN
+  const forgedSameDir = await mcpCall(chiefToken, 'agent_send', {
+    session: okOwnMac.session_id,
+    message: 'Attempt forged attId in own session dir',
+    attachments: [{
+      path: `/Users/alice/.anywhereai/attachments/ses_chief_main/${otherAtt.id}_private-secret.png`,
+    }],
+    request_id: 'fwd_forged_att_denied_1',
+  })
+  assert.equal(forgedSameDir.ok, false)
+  assert.equal(forgedSameDir.code, 'E_FORBIDDEN')
 })

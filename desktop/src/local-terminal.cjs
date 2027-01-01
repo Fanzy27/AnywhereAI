@@ -46,66 +46,108 @@ function resolveTerminalCwd(inputCwd, home = os.homedir()) {
   }
 }
 
+function parseSemverTuple(name) {
+  const m = /(\d+)(?:\.(\d+))?(?:\.(\d+))?/.exec(name)
+  if (!m) return [0, 0, 0]
+  return [Number(m[1] ?? 0), Number(m[2] ?? 0), Number(m[3] ?? 0)]
+}
+
+function compareDescVersion(a, b) {
+  const ta = parseSemverTuple(a)
+  const tb = parseSemverTuple(b)
+  for (let i = 0; i < 3; i++) {
+    if (ta[i] !== tb[i]) return tb[i] - ta[i]
+  }
+  return b.localeCompare(a)
+}
+
+function listChildBinDirs(parentDir, filter, subSegments) {
+  try {
+    const entries = fs.readdirSync(parentDir)
+      .filter(filter)
+      .sort(compareDescVersion)
+      .slice(0, 16)
+    const out = []
+    for (const entry of entries) {
+      const candidate = path.join(parentDir, entry, ...subSegments)
+      if (fs.existsSync(candidate)) out.push(candidate)
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
 function fallbackAgentSearchDirs(home, env, platform) {
   if (platform === 'win32') {
     const localAppData = Object.entries(env).find(([k]) => k.toUpperCase() === 'LOCALAPPDATA')?.[1]?.trim() || path.join(home, 'AppData', 'Local')
     const appData = Object.entries(env).find(([k]) => k.toUpperCase() === 'APPDATA')?.[1]?.trim() || path.join(home, 'AppData', 'Roaming')
+    const programFiles = Object.entries(env).find(([k]) => k.toUpperCase() === 'PROGRAMFILES')?.[1]?.trim() || 'C:\\Program Files'
+    const programFilesX86 = Object.entries(env).find(([k]) => k.toUpperCase() === 'PROGRAMFILES(X86)')?.[1]?.trim() || 'C:\\Program Files (x86)'
+    // Core user & toolchain fallback dirs (per-dialect ACP install dirs are resolved via `@anywhereai/node` `resolveNodeSearchDirs`)
     return [
       path.join(home, '.local', 'bin'),
       path.join(home, '.gemini', 'bin'),
-      path.join(localAppData, 'agy', 'bin'),
-      path.join(home, 'AppData', 'Local', 'agy', 'bin'),
-      path.join(home, '.opencode', 'bin'),
-      path.join(home, '.kimi-code', 'bin'),
-      path.join(home, '.kilo', 'bin'),
-      path.join(home, '.grok', 'bin'),
-      path.join(home, '.mimocode', 'bin'),
-      path.join(home, '.hermes', 'bin'),
       path.join(appData, 'npm'),
       path.join(localAppData, 'pnpm'),
+      path.join(localAppData, 'Yarn', 'bin'),
+      path.join(appData, 'fnm', 'aliases', 'default'),
+      path.join(localAppData, 'mise', 'shims'),
       path.join(home, '.volta', 'bin'),
       path.join(home, '.bun', 'bin'),
       path.join(home, '.cargo', 'bin'),
       path.join(home, 'scoop', 'shims'),
       path.join(home, 'go', 'bin'),
       path.join(home, 'bin'),
+      path.join(programFiles, 'nodejs'),
+      path.join(programFilesX86, 'nodejs'),
     ]
   }
+  const pnpmHome = env.PNPM_HOME?.trim()
+  const goPath = env.GOPATH?.trim()
+  // Core user & system/toolchain fallback dirs (per-dialect ACP install dirs are resolved via `@anywhereai/node` `resolveNodeSearchDirs`)
   return [
     path.join(home, '.local', 'bin'),
     path.join(home, '.gemini', 'bin'),
-    path.join(home, '.gemini', 'antigravity', 'bin'),
-    path.join(home, '.antigravity', 'antigravity', 'bin'),
-    ...(platform === 'darwin' ? [path.join(home, 'Library', 'Application Support', 'Antigravity', 'bin')] : []),
     path.join(home, '.claude', 'local'),
     path.join(home, '.claude', 'bin'),
     path.join(home, '.codex', 'bin'),
-    path.join(home, '.opencode', 'bin'),
-    path.join(home, '.kimi-code', 'bin'),
-    path.join(home, '.kimi', 'bin'),
-    path.join(home, '.kilo', 'bin'),
-    path.join(home, '.grok', 'bin'),
-    path.join(home, '.mimocode', 'bin'),
-    path.join(home, '.hermes', 'bin'),
-    path.join(home, '.cursor', 'bin'),
-    ...(platform === 'darwin' ? ['/Applications/Cursor.app/Contents/Resources/app/bin'] : []),
-    path.join(home, '.codebuddy', 'bin'),
-    path.join(home, '.qwen', 'bin'),
-    path.join(home, '.goose', 'bin'),
-    path.join(home, '.config', 'goose', 'bin'),
-    path.join(home, '.kiro', 'bin'),
-    path.join(home, '.cline', 'bin'),
-    path.join(home, '.factory', 'bin'),
-    path.join(home, '.omp', 'bin'),
-    path.join(home, '.augment', 'bin'),
-    path.join(home, '.qoder', 'bin'),
-    path.join(home, '.local', 'share', 'devin', 'cli', '_versions', 'current', 'bin'),
+    // JS/TS package & Node version managers
+    ...(pnpmHome ? [pnpmHome] : []),
+    platform === 'darwin' ? path.join(home, 'Library', 'pnpm') : path.join(home, '.local', 'share', 'pnpm'),
     path.join(home, '.volta', 'bin'),
     path.join(home, '.bun', 'bin'),
+    path.join(home, '.npm-global', 'bin'),
+    path.join(home, '.npm-packages', 'bin'),
+    path.join(home, '.npm', 'bin'),
+    path.join(home, '.yarn', 'bin'),
+    path.join(home, '.config', 'yarn', 'global', 'node_modules', '.bin'),
+    path.join(home, '.fnm', 'current', 'bin'),
+    platform === 'darwin'
+      ? path.join(home, 'Library', 'Application Support', 'fnm', 'aliases', 'default', 'bin')
+      : path.join(home, '.local', 'share', 'fnm', 'aliases', 'default', 'bin'),
+    path.join(home, '.asdf', 'shims'),
+    path.join(home, '.local', 'share', 'mise', 'shims'),
+    path.join(home, '.nodenv', 'shims'),
+    path.join(home, '.n', 'bin'),
+    ...listChildBinDirs(path.join(home, '.nvm', 'versions', 'node'), (n) => /^v?\d+/.test(n), ['bin']),
+    ...listChildBinDirs(
+      platform === 'darwin'
+        ? path.join(home, 'Library', 'Application Support', 'fnm', 'node-versions')
+        : path.join(home, '.local', 'share', 'fnm', 'node-versions'),
+      (n) => /^v?\d+/.test(n),
+      ['installation', 'bin'],
+    ),
+    ...listChildBinDirs(path.join(home, '.local'), (n) => /^node/i.test(n), ['bin']),
+    // Other language toolchains & system package managers
     path.join(home, '.cargo', 'bin'),
-    path.join(home, 'go', 'bin'),
+    goPath ? path.join(goPath, 'bin') : path.join(home, 'go', 'bin'),
+    path.join(home, '.pyenv', 'shims'),
+    path.join(home, '.nix-profile', 'bin'),
     path.join(home, 'bin'),
-    ...(platform === 'darwin' ? ['/opt/homebrew/bin', '/opt/homebrew/sbin'] : []),
+    ...(platform === 'darwin' ? ['/opt/homebrew/bin', '/opt/homebrew/sbin', '/opt/local/bin'] : []),
+    ...(platform === 'linux' ? ['/home/linuxbrew/.linuxbrew/bin', '/snap/bin'] : []),
+    '/nix/var/nix/profiles/default/bin',
     '/usr/local/bin',
     '/usr/local/sbin',
   ]
@@ -143,7 +185,7 @@ let searchDirsCache = null
 async function resolveNodeSearchDirs(app, home, basePath) {
   const key = `${app?.isPackaged ? '1' : '0'}\0${home}\0${basePath}`
   const now = Date.now()
-  if (searchDirsCache && searchDirsCache.key === key && now - searchDirsCache.at < 30_000) {
+  if (searchDirsCache && searchDirsCache.key === key && searchDirsCache.dirs.length > 0 && now - searchDirsCache.at < 30_000) {
     return searchDirsCache.dirs
   }
   try {
@@ -151,9 +193,17 @@ async function resolveNodeSearchDirs(app, home, basePath) {
     if (!fs.existsSync(entry)) return []
     const mod = await loadNodePackage(entry)
     if (typeof mod?.getSearchDirs !== 'function') return []
+    const shellDirsCold = typeof mod.getCachedShellSearchDirs !== 'function'
+      || mod.getCachedShellSearchDirs().length === 0
+    if (shellDirsCold && typeof mod.refreshSearchDirs === 'function') {
+      await mod.refreshSearchDirs().catch(() => undefined)
+    }
     const dirs = await mod.getSearchDirs(home, { basePath, includeShellPath: true, existingOnly: true })
-    searchDirsCache = { key, at: Date.now(), dirs }
-    return dirs
+    if (Array.isArray(dirs) && dirs.length > 0) {
+      searchDirsCache = { key, at: Date.now(), dirs }
+      return dirs
+    }
+    return []
   } catch {
     return []
   }
@@ -168,10 +218,21 @@ function clampInt(val, min, max, fallback) {
   return Math.max(min, Math.min(max, Math.trunc(n)))
 }
 
-function buildSshRelayTerminalEnv(baseEnv = process.env) {
+function buildSshRelayTerminalEnv(baseEnv = process.env, platform = process.platform) {
   const env = { TERM: 'xterm-256color', COLORTERM: 'truecolor' }
-  for (const k of ['PATH', 'HOME', 'USER', 'SSH_AUTH_SOCK', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR']) {
-    if (baseEnv[k]) env[k] = baseEnv[k]
+  const keys = platform === 'win32'
+    ? ['PATH', 'HOME', 'USER', 'SSH_AUTH_SOCK', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'SystemRoot', 'WINDIR', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP']
+    : ['PATH', 'HOME', 'USER', 'SSH_AUTH_SOCK', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR']
+  if (platform === 'win32') {
+    const lowerMap = new Map(Object.entries(baseEnv).map(([k, v]) => [k.toLowerCase(), [k, v]]))
+    for (const k of keys) {
+      const hit = lowerMap.get(k.toLowerCase())
+      if (hit && hit[1]) env[hit[0]] = hit[1]
+    }
+  } else {
+    for (const k of keys) {
+      if (baseEnv[k]) env[k] = baseEnv[k]
+    }
   }
   return env
 }
@@ -341,4 +402,4 @@ function registerLocalTerminal({ ipcMain, trusted, app, getWindow, getLocalDevic
   return { disposeAll: () => { quitting = true; for (const id of [...records.keys()]) dispose(id) } }
 }
 
-module.exports = { registerLocalTerminal, buildLocalTerminalEnv, buildSshRelayTerminalEnv, shellFor, shellArgsFor, resolveTerminalCwd }
+module.exports = { registerLocalTerminal, buildLocalTerminalEnv, buildSshRelayTerminalEnv, fallbackAgentSearchDirs, shellFor, shellArgsFor, resolveTerminalCwd }

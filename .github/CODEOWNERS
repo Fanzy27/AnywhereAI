@@ -18,6 +18,8 @@ package-lock.json                       @Fanzy27
 
 # Security-critical runtime boundaries
 /server/core/src/auth/                  @Fanzy27
+/server/core/src/kernel/                @Fanzy27
+/server/core/src/util/ssrf.ts           @Fanzy27
 /server/core/src/mcp/                   @Fanzy27
 /server/core/src/docs/                  @Fanzy27
 /server/core/migrations/                @Fanzy27

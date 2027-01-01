@@ -10,6 +10,7 @@ import {
   CheckSquare,
   Columns3,
   FileText,
+  Folder,
   List,
   MoreHorizontal,
   Plus,
@@ -21,6 +22,7 @@ import {
 import type { PageProps } from '../../App'
 import type { TodoItem } from '../../data/types'
 import { ymd } from '../../lib/clock'
+import { useActivePage } from '../../lib/active'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { isImeEvent } from '../../ui/ime'
@@ -39,6 +41,7 @@ import {
 } from '../../ui'
 import { TodoDetailSheet, TodoLaunchPopover, TodoRow, TodoSessionChip } from '../../features/todo-launch'
 import { buildTodoContextMenu } from '../../features/todo-launch/todoContextMenu'
+import { TODO_LAUNCHABLE, todoStateOf } from '../../lib/todoSessions'
 import { formatCompactTodoDue } from './todayModel'
 import {
   DEFAULT_TODO_BOARD_FILTER,
@@ -48,6 +51,7 @@ import {
   filterAndSortBoardTodos,
   groupTodosByColumn,
   loadTodoBoardFilter,
+  pruneBoardHeldIds,
   saveTodoBoardFilter,
   todoProjectKeyOf,
   type TodoBoardColumnId,
@@ -135,11 +139,49 @@ export function TodoBoard({
   })
   const quickInputRef = useRef<HTMLInputElement>(null)
 
+  const onActive = useActivePage()
+  const [heldListIds, setHeldListIds] = useState<Set<string>>(() => new Set())
+  useEffect(() => {
+    setHeldListIds((prev) => (prev.size === 0 ? prev : new Set()))
+  }, [filter.mode, filter.status, filter.due, filter.project, filter.priority, filter.query])
+  const prevActiveRef = useRef(onActive)
+  useEffect(() => {
+    if (prevActiveRef.current && !onActive) {
+      setHeldListIds((prev) => (prev.size === 0 ? prev : new Set()))
+    }
+    prevActiveRef.current = onActive
+  }, [onActive])
+  // Prune deleted todos and release held items once they naturally match the active status/overdue filter again.
+  useEffect(() => {
+    setHeldListIds((prev) => pruneBoardHeldIds(prev, todos, sessions, filter))
+  }, [todos, sessions, filter.status, filter.due])
+
   const projects = useMemo(() => collectBoardProjects(todos), [todos])
+  const activeHeldListIds = filter.mode === 'list' && (filter.status !== 'all' || filter.due === 'overdue') ? heldListIds : undefined
   const visibleTodos = useMemo(
-    () => filterAndSortBoardTodos(todos, sessions, filter, today),
-    [todos, sessions, filter, today],
+    () => filterAndSortBoardTodos(todos, sessions, filter, today, activeHeldListIds),
+    [todos, sessions, filter, today, activeHeldListIds],
   )
+  const handleListToggle = useCallback((todo: TodoItem) => {
+    if (filter.mode === 'list' && (filter.status !== 'all' || filter.due === 'overdue')) {
+      setHeldListIds((prev) => {
+        if (prev.has(todo.id)) return prev
+        const next = new Set(prev)
+        next.add(todo.id)
+        return next
+      })
+    }
+    toggleTodo(todo.id)
+  }, [filter.mode, filter.status, filter.due, toggleTodo])
+  const handleDeleteTodo = useCallback((todoId: string) => {
+    setHeldListIds((prev) => {
+      if (!prev.has(todoId)) return prev
+      const next = new Set(prev)
+      next.delete(todoId)
+      return next
+    })
+    deleteTodo(todoId)
+  }, [deleteTodo])
   const columns = useMemo(() => groupTodosByColumn(visibleTodos, sessions), [visibleTodos, sessions])
 
   // Prune selection to still-existing visible ids
@@ -346,12 +388,24 @@ export function TodoBoard({
     )
   }
 
-  const renderCard = (todo: TodoItem, _col: TodoBoardColumnId) => {
+  const renderCard = (todo: TodoItem, col: TodoBoardColumnId) => {
     const checked = selectedIds.has(todo.id)
     const lp = longPress.bind(todo)
     const showProj = !hideBoardProject && Boolean(todo.project)
     const dueEl = renderCardDue(todo)
-    const hasMeta = showProj || Boolean(dueEl)
+    const baseState = todoStateOf(todo)
+    const activeSession = todo.activeSessionId
+      ? sessions.find((s) => s.id === todo.activeSessionId && s.state !== 'archived')
+      : undefined
+    const hasBoundSession = Boolean(
+      activeSession ||
+      (!todo.done && todo.sessionIds?.length && (baseState === 'ready' || baseState === 'launching') &&
+        todo.sessionIds.some((id) => sessions.some((s) => s.id === id && s.state !== 'archived'))),
+    )
+    const canLaunchHere = !hasBoundSession && !compact && !todo.done && TODO_LAUNCHABLE.includes(baseState) && baseState !== 'cancelled'
+    const isHighPrio = !todo.done && todo.priority === 'high'
+    const hasFoot = Boolean(dueEl || isHighPrio)
+    const launchInEyebrow = canLaunchHere && !hasFoot
     const card = (
       <article
         key={todo.id}
@@ -368,6 +422,40 @@ export function TodoBoard({
         }}
         {...lp}
       >
+        {/* Zone 1: Quiet monochrome eyebrow (project folder + session chip / soft-square status tag / zero-shift hover start) */}
+        <div className="tb-card-eyebrow">
+          {!hideBoardProject ? (
+            <span className="tb-card-proj" title={todo.project || t('docs.allTodos.project.noProject')}>
+              <Folder size={12} strokeWidth={1.8} aria-hidden />
+              <span className="clamp-1">{todo.project || t('docs.allTodos.project.noProject')}</span>
+            </span>
+          ) : (
+            <span className="tb-card-proj" />
+          )}
+          <span className="tb-card-eyebrow-r">
+            {hasBoundSession ? (
+              <TodoSessionChip
+                todo={todo}
+                onOpenSession={(sid) => go('chat', sid)}
+                hideStart
+                compact={compact}
+              />
+            ) : (
+              <>
+                <span className={cx('tb-col-tag', launchInEyebrow && 'has-hover-swap')}>{t(`todo.board.col.${col}`)}</span>
+                {launchInEyebrow && (
+                  <TodoSessionChip
+                    todo={todo}
+                    onStart={() => setLaunchTodoId(todo.id)}
+                    compact={compact}
+                  />
+                )}
+              </>
+            )}
+          </span>
+        </div>
+
+        {/* Zone 2: Circular check + task title + hover menu */}
         <div className="tb-card-top">
           {batchMode ? (
             <input
@@ -408,23 +496,22 @@ export function TodoBoard({
           </button>
         </div>
 
-        {hasMeta && (
-          <div className="tb-card-meta">
-            {showProj && <span className="tb-meta-proj clamp-1" title={todo.project}>{todo.project}</span>}
-            {showProj && dueEl && <span className="tb-meta-sep" aria-hidden>·</span>}
-            {dueEl}
+        {/* Zone 3: Clean hairline footer (only rendered when there is real due/priority metadata — zero layout shift, zero dead bottom line) */}
+        {hasFoot && (
+          <div className="tb-card-foot">
+            <div className="tb-card-foot-l">{dueEl}</div>
+            <div className="tb-card-foot-r">
+              {isHighPrio && <span className={cx('tb-card-prio', canLaunchHere && 'has-hover-swap')}>{t('todoLaunch.prio.high')}</span>}
+              {canLaunchHere && (
+                <TodoSessionChip
+                  todo={todo}
+                  onStart={() => setLaunchTodoId(todo.id)}
+                  compact={compact}
+                />
+              )}
+            </div>
           </div>
         )}
-
-        <div className="tb-card-foot">
-          <TodoSessionChip
-            todo={todo}
-            onOpenSession={(sid) => go('chat', sid)}
-            onStart={!compact && !todo.done ? () => setLaunchTodoId(todo.id) : undefined}
-            hideStart={compact}
-            compact={compact}
-          />
-        </div>
       </article>
     )
     if (!compact || batchMode) return card
@@ -814,11 +901,11 @@ export function TodoBoard({
                   batchMode={batchMode}
                   selected={selectedIds.has(todo.id)}
                   onToggleSelect={() => toggleSelect(todo.id)}
-                  onToggle={() => toggleTodo(todo.id)}
+                  onToggle={() => handleListToggle(todo)}
                   onOpenDetail={() => setDetailTodoId(todo.id)}
                   onStart={!todo.done ? () => setLaunchTodoId(todo.id) : undefined}
                   onOpenSession={(sid) => go('chat', sid)}
-                  onDelete={() => deleteTodo(todo.id)}
+                  onDelete={() => handleDeleteTodo(todo.id)}
                   onOpenMenu={(anchor) => setCtxMenu({ todo, anchor })}
                   swipeEnabled={Boolean(compact)}
                   testId={`tb-list-row-${todo.id}`}
@@ -862,7 +949,7 @@ export function TodoBoard({
         onClose={() => setCtxMenu(null)}
         items={ctxMenu ? buildTodoContextMenu(ctxMenu.todo, {
           t,
-          onToggle: (item) => toggleTodo(item.id),
+          onToggle: (item) => handleListToggle(item),
           onEditDetail: (item) => setDetailTodoId(item.id),
           onLaunch: (item) => setLaunchTodoId(item.id),
           onOpenSession: (sid) => go('chat', sid),
@@ -871,7 +958,7 @@ export function TodoBoard({
             toast(t(due ? 'todo.toast.dueUpdated' : 'todo.toast.dueCleared'), { tone: 'ok' })
           },
           onOpenDoc: (path) => go('docs', path),
-          onDelete: (item) => deleteTodo(item.id),
+          onDelete: (item) => handleDeleteTodo(item.id),
           onToast: toast,
         }) : []}
       />

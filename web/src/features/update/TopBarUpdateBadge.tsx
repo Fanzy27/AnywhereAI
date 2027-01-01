@@ -26,18 +26,22 @@ import { copyText } from '../../lib/clipboard'
 import {
   DEFAULT_SERVER_UPGRADE_CMD,
   deriveCombinedUpdateStatus,
+  deriveUpdateReminderPresentation,
   extractCompactReleaseHighlights,
   formatBytes,
   formatSpeed,
   hasVisibleUpdateBadge,
+  isUpdateManualFallbackErrorCode,
   parseReleaseNotesBlocks,
   quotePosixShellUrl,
+  resolveManualExternalTarget,
   type ReleaseNoteBlock,
 } from './updateModel'
 import {
   cancelAppUpdateDownload,
   cancelAutoServerUpgrade,
   cancelWebHotUpdate,
+  checkForUpdates,
   clearJustUpdatedNotice,
   clearPostRestartSync,
   dismissBannerForSession,
@@ -202,7 +206,12 @@ export function TopBarUpdateBadge({
     }
     const toastKey = `${state.justUpdated.toVersion}:${state.justUpdated.completedAt}`
     if (markJustUpdatedToastShown(toastKey)) {
-      toast(t('update.justUpdatedToast', { version: state.justUpdated.toVersion }), { tone: 'ok' })
+      toast(
+        t(state.justUpdated.isDowngrade ? 'update.justSwitchedStableToast' : 'update.justUpdatedToast', {
+          version: state.justUpdated.toVersion,
+        }),
+        { tone: 'ok' },
+      )
     }
     void clearJustUpdatedNotice()
   }, [state.justUpdated, toast, t])
@@ -282,10 +291,57 @@ export function TopBarUpdateBadge({
     }
   }, [open])
 
-  // Watch live running sessions while popover is open or queued for idle.
-  const shouldWatchTasks = open || waitForIdle
+  const plat = nativePlatform()
+  const isAndroidApk = state.installKind === 'apk'
+  const hasActiveTasks = !isAndroidApk && (activeTaskCount > 0 || serverSummary.autoState.phase === 'needs_force')
+
+  const isWebPwa = !isElectron && (state.platform === 'web' || state.inAppUnavailableReason === 'web')
+  const isRemoteConnectedPre = Boolean(serverSummary.mode === 'remote' && serverSummary.connected)
+  const isWebServerSelfUpgradePre = Boolean(
+    isWebPwa
+    && isRemoteConnectedPre
+    && combined.serverSelfUpgradeSupported
+    && (combined.serverOutdated || combined.serverOfferLinked)
+    && !combined.serverDone,
+  )
+
+  const reminderModel = useMemo(
+    () => deriveUpdateReminderPresentation({
+      state,
+      serverSummary,
+      platform: plat,
+      isElectron,
+      badgeVisible,
+      hasActiveTasks,
+      waitForIdle,
+      bannerDismissedThisSession,
+      popoverOpen: open,
+      serverModalOpen,
+      externalOverlayOpen,
+    }),
+    [
+      state,
+      serverSummary,
+      plat,
+      isElectron,
+      badgeVisible,
+      hasActiveTasks,
+      waitForIdle,
+      bannerDismissedThisSession,
+      open,
+      serverModalOpen,
+      externalOverlayOpen,
+    ],
+  )
+  const showPacedReminder = reminderModel.visible
+
+  // Watch live running sessions while popover is open, queued for idle, or ready/in-app reminder popup is shown.
+  const shouldWatchTasks = open || waitForIdle || (showPacedReminder && (combined.clientReady || state.canInstallInApp || combined.preferHotPath))
   useEffect(() => {
-    if (!shouldWatchTasks) return
+    if (!shouldWatchTasks) {
+      setLiveRunningSessions(null)
+      return
+    }
     let alive = true
     const poll = () => {
       void fetchRunningSessionsCount(live).then((n) => {
@@ -311,35 +367,14 @@ export function TopBarUpdateBadge({
     if (serverConfirmedIdle && localWorkingAgents === 0 && !combined.restartBlockedByServer && !autoRestartFiredRef.current) {
       autoRestartFiredRef.current = true
       setInstallWhenIdle(false)
-      void restartAndUpgradeUnified({ includeServer: true }).then((res) => {
+      void restartAndUpgradeUnified({
+        includeServer: !state.isDowngrade,
+        ...(state.isDowngrade ? { allowDowngrade: true } : {}),
+      }).then((res) => {
         if (res.needsSshModal) setServerModalOpen(true)
       })
     }
-  }, [waitForIdle, combined.clientReady, combined.serverOnlyUpdate, live, liveRunningSessions, localWorkingAgents, combined.restartBlockedByServer])
-
-  const isWebPwa = !isElectron && (state.platform === 'web' || state.inAppUnavailableReason === 'web')
-  const isRemoteConnectedPre = Boolean(serverSummary.mode === 'remote' && serverSummary.connected)
-  const isWebServerSelfUpgradePre = Boolean(
-    isWebPwa
-    && isRemoteConnectedPre
-    && combined.serverSelfUpgradeSupported
-    && (combined.serverOutdated || combined.serverOfferLinked)
-    && !combined.serverDone,
-  )
-
-  const showPacedReminder = Boolean(
-    badgeVisible
-    && !combined.serverOnlyUpdate
-    && !combined.preferHotPath
-    && !isWebServerSelfUpgradePre
-    && state.mode === 'remind'
-    && state.phase === 'available'
-    && state.reminder.shouldPrompt
-    && !bannerDismissedThisSession
-    && !open
-    && !serverModalOpen
-    && !externalOverlayOpen,
-  )
+  }, [waitForIdle, combined.clientReady, combined.serverOnlyUpdate, live, liveRunningSessions, localWorkingAgents, combined.restartBlockedByServer, state.isDowngrade])
 
   const popoverGeo = useAnchorGeometry(triggerRef, badgeVisible && open, POPOVER_WIDTH, [
     panelWidth,
@@ -349,7 +384,12 @@ export function TopBarUpdateBadge({
     serverSummary.selfUpgrade?.phase,
     notesExpanded,
   ])
-  const remindGeo = useAnchorGeometry(triggerRef, showPacedReminder, REMIND_WIDTH, [panelWidth, state.latestVersion])
+  const remindGeo = useAnchorGeometry(triggerRef, showPacedReminder, REMIND_WIDTH, [
+    panelWidth,
+    state.latestVersion,
+    state.phase,
+    reminderModel.actionKind,
+  ])
 
   const notesBlocks = useMemo(() => parseReleaseNotesBlocks(state.releaseNotes), [state.releaseNotes])
   const compactNotes = useMemo(() => extractCompactReleaseHighlights(notesBlocks, 3), [notesBlocks])
@@ -375,19 +415,74 @@ export function TopBarUpdateBadge({
     setServerModalOpen(true)
   }, [])
 
-  const runUnifiedPrimary = useCallback(async (opts?: { includeServer?: boolean; force?: boolean }) => {
+  const runUnifiedPrimary = useCallback(async (opts?: { includeServer?: boolean; force?: boolean; checkActiveSessions?: boolean; allowDowngrade?: boolean; openPopoverOnFallback?: boolean }) => {
     if (actionBusy) return
     setActionBusy(true)
     try {
-      const res = await restartAndUpgradeUnified(opts)
+      const res = await restartAndUpgradeUnified({
+        includeServer: opts?.includeServer,
+        force: opts?.force,
+        checkActiveSessions: opts?.checkActiveSessions,
+        allowDowngrade: opts?.allowDowngrade,
+      })
+      if (res.needsForce && typeof res.activeSessionsCount === 'number' && res.activeSessionsCount > 0) {
+        setLiveRunningSessions(res.activeSessionsCount)
+      }
       if (res.needsSshModal) {
         setOpen(false)
         setServerModalOpen(true)
+      } else if (opts?.openPopoverOnFallback && !res.restarting) {
+        setOpen(true)
       }
     } finally {
       setActionBusy(false)
     }
   }, [actionBusy])
+
+  const onReminderPrimaryAction = useCallback(() => {
+    switch (reminderModel.actionKind) {
+      case 'restart_now':
+      case 'launch_installer':
+        dismissBannerForSession()
+        void runUnifiedPrimary({
+          includeServer: true,
+          checkActiveSessions: liveRunningSessions === null,
+          openPopoverOnFallback: true,
+        })
+        return
+      case 'install_apk':
+        dismissBannerForSession()
+        void runUnifiedPrimary({ includeServer: true, openPopoverOnFallback: true })
+        return
+      case 'download_and_restart':
+        dismissBannerForSession()
+        setOpen(true)
+        void runUnifiedPrimary({ includeServer: true })
+        return
+      case 'hot_reload':
+        dismissBannerForSession()
+        if (!combined.hotStaged) setOpen(true)
+        void runUnifiedPrimary({ includeServer: true, openPopoverOnFallback: true })
+        return
+      case 'wait_tasks':
+        dismissBannerForSession()
+        setInstallWhenIdle(true)
+        setOpen(true)
+        return
+      case 'verify_ssh':
+        dismissBannerForSession()
+        void runUnifiedPrimary({ includeServer: true })
+        return
+      case 'grant_install_perm':
+        dismissBannerForSession()
+        void openAndroidInstallPermission()
+        return
+      case 'open_download':
+      case 'open_releases':
+        openUpdateDownload(reminderModel.preferReleasePage)
+        return
+    }
+  }, [reminderModel.actionKind, reminderModel.preferReleasePage, combined.hotStaged, liveRunningSessions, runUnifiedPrimary])
 
   const runSelfServerOnly = useCallback(async (force = false) => {
     if (actionBusy) return
@@ -404,7 +499,6 @@ export function TopBarUpdateBadge({
 
   if (!visible && !serverModalOpen) return null
 
-  const plat = nativePlatform()
   const webHot = state.webHotUpdate || null
   const {
     hotStaged,
@@ -447,7 +541,6 @@ export function TopBarUpdateBadge({
   const isError = state.phase === 'error'
   const hotError = webHot?.phase === 'error' ? webHot.error : null
   const isWindowsInstaller = state.installKind === 'installer'
-  const isAndroidApk = state.installKind === 'apk'
   const serverLinkedNeeded = Boolean(isRemoteConnected && (serverOfferLinked || serverOutdated) && !serverDone)
   const legacyNeedsSsh = Boolean(isElectron && serverLinkedNeeded && !canAutoUpgradeServer && !serverBusy)
   const isWebServerSelfUpgrade = isWebServerSelfUpgradePre
@@ -511,7 +604,7 @@ export function TopBarUpdateBadge({
     pillLabel = t('update.pill.error')
     pillToneErr = true
   } else if (isReady) {
-    pillLabel = t('update.pill.restartUpgrade')
+    pillLabel = state.isDowngrade ? t('update.pill.rollbackReady') : t('update.pill.restartUpgrade')
     pillToneReady = true
   } else if (preferHotPath && hotStaged) {
     pillLabel = t('update.pill.reloadUpgrade')
@@ -527,6 +620,8 @@ export function TopBarUpdateBadge({
     subtitle = t('update.pop.subtitleServerOnly')
   } else if (isWebServerSelfUpgrade) {
     subtitle = t('update.pop.subtitleWebServer')
+  } else if (clientReady && state.isDowngrade) {
+    subtitle = t('update.pop.subtitleReadyRollback')
   } else if (clientReady && serverLinkedNeeded && canAutoUpgradeServer) {
     subtitle = t('update.pop.subtitleReadyBoth')
   } else if (clientReady && isLocalDesktop) {
@@ -643,11 +738,22 @@ export function TopBarUpdateBadge({
   const unavailableReasonText = unavailableReasonKey ? t(unavailableReasonKey) : ''
   const hasUnavailableReason = Boolean(unavailableReasonText && unavailableReasonText !== unavailableReasonKey)
 
-  const downloadActionLabel = plat === 'ios'
-    ? t('update.action.openTestFlight')
-    : plat === 'android'
-      ? t('update.action.downloadApk')
-      : t('update.action.openDownload')
+  const manualExternal = resolveManualExternalTarget(state, plat)
+  const isManualFallbackError = isError && isUpdateManualFallbackErrorCode(state.error?.code)
+  const downloadActionLabel = t(manualExternal.actionLabelKey)
+
+  const reminderPrimaryIcon =
+    reminderModel.actionKind === 'restart_now' || reminderModel.actionKind === 'launch_installer' || reminderModel.actionKind === 'install_apk'
+      ? RotateCcw
+      : reminderModel.actionKind === 'download_and_restart'
+        ? Download
+        : reminderModel.actionKind === 'hot_reload'
+          ? Sparkles
+          : reminderModel.actionKind === 'wait_tasks'
+            ? Clock
+            : reminderModel.actionKind === 'verify_ssh'
+              ? ServerCog
+              : ExternalLink
 
   // Parallel Desktop restart stays enabled while remote server self-upgrade is already applying!
   const isBusyBlockingCta =
@@ -659,10 +765,11 @@ export function TopBarUpdateBadge({
     || (serverApplying && !clientReady)
     || actionBusy
   const isBusyAny = isBusyBlockingCta || serverBusy
-  const hasActiveTasks = !isAndroidApk && (activeTaskCount > 0 || serverAuto.phase === 'needs_force')
   const showClientOnlyEscape = Boolean(
     !serverOnlyUpdate &&
     !isWebServerSelfUpgrade &&
+    !isManualFallbackError &&
+    !(isError && state.error?.code === 'E_UPDATE_CHECK_FAILED') &&
     serverLinkedNeeded &&
     (clientReady || state.canInstallInApp || preferHotPath) &&
     !isDownloading &&
@@ -695,6 +802,7 @@ export function TopBarUpdateBadge({
               void refreshServerUpdateInfo()
               return
             }
+            if (!open) dismissBannerForSession()
             setOpen((v) => !v)
           }}
           aria-label={pillAriaLabel}
@@ -721,13 +829,15 @@ export function TopBarUpdateBadge({
         </button>
       )}
 
-      {/* Non-intrusive paced reminder banner for remind-only platforms */}
+      {/* Non-intrusive pushed update banner strictly aligned with actual in-app capability */}
       {showPacedReminder && remindGeo && createPortal(
         <div
           className="aa-upd-remind"
           role="status"
           aria-live="polite"
           data-testid="update-paced-reminder"
+          data-mode={reminderModel.mode}
+          data-action={reminderModel.actionKind}
           style={{
             top: `${remindGeo.top}px`,
             left: `${remindGeo.left}px`,
@@ -737,8 +847,17 @@ export function TopBarUpdateBadge({
         >
           <span className="aa-upd-caret" aria-hidden />
           <div className="aa-upd-remind-head">
-            <ArrowUpCircle size={15} strokeWidth={1.9} aria-hidden />
-            <span className="aa-upd-remind-title">{t('update.remind.bannerTitle', { version: state.latestVersion ?? '' })}</span>
+            {reminderModel.mode === 'ready'
+              ? <RotateCcw size={15} strokeWidth={1.9} aria-hidden />
+              : reminderModel.mode === 'hot-reload'
+                ? <Sparkles size={15} strokeWidth={1.9} aria-hidden />
+                : <ArrowUpCircle size={15} strokeWidth={1.9} aria-hidden />}
+            <span className="aa-upd-remind-title">
+              {t(reminderModel.titleKey, { version: reminderModel.targetVersion })}
+            </span>
+            {reminderModel.isPrerelease && (
+              <span className="aa-upd-beta-tag" data-testid="update-reminder-beta-tag">{t('update.channel.betaBadge')}</span>
+            )}
             <button
               type="button"
               className="aa-upd-close"
@@ -749,13 +868,27 @@ export function TopBarUpdateBadge({
             </button>
           </div>
           <div className="aa-upd-remind-sub">
-            {t('update.remind.bannerSub', { current: state.currentVersion })}
+            {t(reminderModel.subtitleKey, { current: state.currentVersion, version: reminderModel.targetVersion })}
           </div>
           <div className="aa-upd-remind-actions">
-            <Button size="sm" variant="primary" icon={ExternalLink} onClick={() => openUpdateDownload(false)}>
-              {downloadActionLabel}
+            <Button
+              size="sm"
+              variant="primary"
+              icon={reminderPrimaryIcon}
+              disabled={actionBusy}
+              data-testid="update-reminder-primary-btn"
+              onClick={onReminderPrimaryAction}
+            >
+              {t(reminderModel.actionLabelKey)}
             </Button>
-            <Button size="sm" variant="secondary" onClick={() => setOpen(true)}>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                dismissBannerForSession()
+                setOpen(true)
+              }}
+            >
               {t('update.remind.viewDetails')}
             </Button>
             <Button size="sm" variant="ghost" onClick={() => void dismissUpdateReminder('later')}>
@@ -787,14 +920,29 @@ export function TopBarUpdateBadge({
           {/* 1. Clean Header */}
           <div className="aa-upd-head">
             <div className="aa-upd-head-copy">
-              <h3 className="aa-upd-title">
-                {t('update.pop.appTitle', { version: displayTargetVersion })}
+              <h3 className="aa-upd-title" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span>
+                  {isError && !combined.nativeHasNewer && !serverOnlyUpdate && !isWebServerSelfUpgrade && !preferHotPath
+                    ? t('update.pill.error')
+                    : t('update.pop.appTitle', { version: displayTargetVersion })}
+                </span>
+                {!isError && state.latestIsPrerelease && !state.isDowngrade && (
+                  <span className="aa-upd-beta-tag" data-testid="update-popover-beta-tag">{t('update.channel.betaBadge')}</span>
+                )}
+                {!isError && state.isDowngrade && (
+                  <span className="aa-upd-beta-tag" data-testid="update-popover-stable-tag">{t('update.channel.stableBadge')}</span>
+                )}
               </h3>
               <div className="aa-upd-subtitle">
-                <span className="aa-upd-ver">
-                  {t('update.pop.versionArrow', { from: displayFromVersion, to: displayTargetVersion })}
-                </span>
-                <span>· {subtitle}</span>
+                {!(isError && !combined.nativeHasNewer && !serverOnlyUpdate && !isWebServerSelfUpgrade && !preferHotPath) && (
+                  <>
+                    <span className="aa-upd-ver">
+                      {t('update.pop.versionArrow', { from: displayFromVersion, to: displayTargetVersion })}
+                    </span>
+                    <span>· </span>
+                  </>
+                )}
+                <span>{isError && !combined.nativeHasNewer && !serverOnlyUpdate && !isWebServerSelfUpgrade && !preferHotPath ? `v${state.currentVersion}` : subtitle}</span>
               </div>
             </div>
             <button
@@ -875,8 +1023,14 @@ export function TopBarUpdateBadge({
                   </>
                 ) : (
                   <div className="aa-upd-status-note">
-                    <ShieldCheck size={14} className="aa-upd-callout-ic" style={{ color: 'var(--ok)' }} aria-hidden />
-                    <span>{t('update.status.localBundleNote', { version: displayTargetVersion })}</span>
+                    {state.isDowngrade
+                      ? <AlertTriangle size={14} className="aa-upd-callout-ic" style={{ color: 'var(--terra)' }} aria-hidden />
+                      : <ShieldCheck size={14} className="aa-upd-callout-ic" style={{ color: 'var(--ok)' }} aria-hidden />}
+                    <span>
+                      {t(state.isDowngrade ? 'update.status.localRollbackNote' : 'update.status.localBundleNote', {
+                        version: displayTargetVersion,
+                      })}
+                    </span>
                   </div>
                 )}
               </div>
@@ -1025,14 +1179,14 @@ export function TopBarUpdateBadge({
               </>
             )}
 
-            {!state.canInstallInApp && !preferHotPath && !serverOnlyUpdate && !isWebServerSelfUpgrade && !isError && hasUnavailableReason && (
+            {!isReady && !state.canInstallInApp && !preferHotPath && !serverOnlyUpdate && !isWebServerSelfUpgrade && !isError && hasUnavailableReason && (
               <div className="aa-upd-callout">
                 <AlertTriangle size={14} className="aa-upd-callout-ic" aria-hidden />
                 <span>{unavailableReasonText}</span>
               </div>
             )}
 
-            {!state.canInstallInApp && !preferHotPath && !serverOnlyUpdate && !isWebServerSelfUpgrade && state.platformKey === 'linux-x64-deb' && debCurlCmd && (
+            {!isReady && !state.canInstallInApp && !preferHotPath && !serverOnlyUpdate && !isWebServerSelfUpgrade && state.platformKey === 'linux-x64-deb' && debCurlCmd && (
               <div className="aa-upd-cmd-row">
                 <code>{debCurlCmd}</code>
                 <Button size="sm" variant="ghost" icon={Copy} onClick={() => void onCopyDebCommand()}>
@@ -1196,24 +1350,42 @@ export function TopBarUpdateBadge({
                 icon={RotateCcw}
                 className="aa-upd-primary-cta"
                 data-testid="update-install-restart-btn"
-                onClick={() => void runUnifiedPrimary({ includeServer: true })}
+                onClick={() => void runUnifiedPrimary({
+                  includeServer: !state.isDowngrade,
+                  ...(state.isDowngrade ? { allowDowngrade: true } : {}),
+                })}
               >
-                {isWindowsInstaller
-                  ? (serverLinkedNeeded && legacyNeedsSsh ? t('update.action.verifySshAndUpgrade') : t('update.action.launchInstaller'))
-                  : isAndroidApk
-                    ? t('update.action.installApk')
-                    : serverLinkedNeeded
-                      ? (legacyNeedsSsh ? t('update.action.verifySshAndUpgrade') : t('update.action.restartWithServer'))
-                      : t('update.action.restartNow')}
+                {state.isDowngrade
+                  ? (isWindowsInstaller
+                      ? t('update.channel.rollbackLaunchInstallerBtn')
+                      : isAndroidApk
+                        ? t('update.channel.rollbackInstallApkBtn')
+                        : t('update.channel.rollbackRestartBtn'))
+                  : isWindowsInstaller
+                    ? (serverLinkedNeeded && legacyNeedsSsh ? t('update.action.verifySshAndUpgrade') : t('update.action.launchInstaller'))
+                    : isAndroidApk
+                      ? t('update.action.installApk')
+                      : serverLinkedNeeded
+                        ? (legacyNeedsSsh ? t('update.action.verifySshAndUpgrade') : t('update.action.restartWithServer'))
+                        : t('update.action.restartNow')}
               </Button>
-            ) : state.canInstallInApp && (state.phase === 'available' || isError) ? (
+            ) : state.canInstallInApp && !isManualFallbackError && (state.phase === 'available' || isError) ? (
               <Button
                 size="sm"
                 variant="primary"
                 icon={isError ? RefreshCw : Download}
                 className="aa-upd-primary-cta"
                 data-testid="update-download-btn"
-                onClick={() => void runUnifiedPrimary({ includeServer: true })}
+                onClick={() => {
+                  if (isError && (state.error?.code === 'E_UPDATE_CHECK_FAILED' || state.error?.code === 'E_UPDATE_NO_RELEASE')) {
+                    void checkForUpdates({ silent: false })
+                    return
+                  }
+                  void runUnifiedPrimary({
+                    includeServer: !state.isDowngrade,
+                    ...(state.isDowngrade ? { allowDowngrade: true } : {}),
+                  })
+                }}
               >
                 {isError
                   ? t('update.action.retry')
@@ -1228,7 +1400,7 @@ export function TopBarUpdateBadge({
                 icon={ExternalLink}
                 className="aa-upd-primary-cta"
                 data-testid="update-open-download-btn"
-                onClick={() => openUpdateDownload(false)}
+                onClick={() => openUpdateDownload(manualExternal.preferReleasePage)}
               >
                 {downloadActionLabel}
               </Button>
@@ -1242,7 +1414,11 @@ export function TopBarUpdateBadge({
                     type="button"
                     className="aa-upd-text-link"
                     data-testid="update-force-restart-link"
-                    onClick={() => void runUnifiedPrimary({ includeServer: true, force: true })}
+                    onClick={() => void runUnifiedPrimary({
+                      includeServer: !state.isDowngrade,
+                      force: true,
+                      ...(state.isDowngrade ? { allowDowngrade: true } : {}),
+                    })}
                   >
                     {t('update.action.forceRestartNow')}
                   </button>
@@ -1268,7 +1444,34 @@ export function TopBarUpdateBadge({
                     {t('update.action.upgradeServerNow')}
                   </button>
                 )}
-                {!showClientOnlyEscape && !isRemindOnlyWithSelfServer && !(hasActiveTasks && !waitForIdle) && (
+                {isManualFallbackError && !preferHotPath && !serverOnlyUpdate && !isWebServerSelfUpgrade && state.canInstallInApp && state.error?.code !== 'E_UPDATE_INAPP_UNSUPPORTED' && !isBusyBlockingCta && (
+                  <button
+                    type="button"
+                    className="aa-upd-text-link"
+                    data-testid="update-retry-secondary-link"
+                    onClick={() => {
+                      if (combined.nativeHasNewer) {
+                        void runUnifiedPrimary({ includeServer: true })
+                      } else {
+                        void checkForUpdates({ silent: false })
+                      }
+                    }}
+                  >
+                    {t('update.action.retry')}
+                  </button>
+                )}
+                {!showClientOnlyEscape && !isRemindOnlyWithSelfServer && !(hasActiveTasks && !waitForIdle) && !(
+                  !restartBlockedByServer
+                  && !isBusyBlockingCta
+                  && !isLegacyNonDesktopServerOnly
+                  && !waitForIdle
+                  && !serverOnlyUpdate
+                  && !isWebServerSelfUpgrade
+                  && !preferHotPath
+                  && !isReady
+                  && !(state.canInstallInApp && !isManualFallbackError && (state.phase === 'available' || isError))
+                  && manualExternal.preferReleasePage
+                ) && (
                   <button
                     type="button"
                     className="aa-upd-text-link"
@@ -1297,7 +1500,7 @@ export function TopBarUpdateBadge({
                     type="button"
                     className="aa-upd-text-link"
                     onClick={() => {
-                      if (!serverOnlyUpdate && !isWebServerSelfUpgrade && !clientReady) void dismissUpdateReminder('later')
+                      if (!serverOnlyUpdate && !isWebServerSelfUpgrade) void dismissUpdateReminder('later')
                       setOpen(false)
                     }}
                   >

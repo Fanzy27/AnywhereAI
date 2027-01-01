@@ -44,7 +44,8 @@ import type { PdfRangeSource } from './viewers/PdfViewer'
 const NO_EVENTS: AgentEvent[] = []
 const NO_CHANGES: SessionFileChange[] = []
 
-export type InspectorTab = 'files' | 'changes' | 'subagents' | 'terminal' | 'browser' | 'acceptance' | 'info'
+export type CoreInspectorTab = 'files' | 'changes' | 'subagents' | 'terminal' | 'browser' | 'acceptance' | 'info'
+export type InspectorTab = CoreInspectorTab | `plugin:${string}`
 /** Why a file is open in preview: the owner opened it, or the agent presented it. */
 export type FileSource = 'user' | 'agent'
 
@@ -71,6 +72,8 @@ export interface OpenFile {
   viewerKind?: ViewerKind
   mimeType?: string
   byteSize?: number
+  mtimeMs?: number
+  etag?: string
   blobUrl?: string
   pdfBytes?: Uint8Array
   pdfRange?: PdfRangeSource
@@ -156,13 +159,93 @@ export interface InspectorStore {
   prefetchFile?: (target: { path: string; byteSize?: number; mtimeMs?: number; kind?: DirEntry['kind']; deviceId?: string }) => void
   openPresented: (path: string, opts?: { inCurrentTab?: boolean; forceNewTab?: boolean }) => void
   reloadFile: (path: string) => void
+  /** Focus/re-open an already-loaded file tab via `fileReq` without re-fetching its bytes/content. */
+  focusOpenFile: (keyOrPath: string, opts?: { line?: number }) => boolean
   downloadFile: (path: string, opts?: { onProgress?: (p: DownloadProgress) => void }) => Promise<DownloadResult>
   setActiveFile: (path: string | null) => void
   closeFile: (path: string) => void
   listDirectory: (path: string) => Promise<DirListResult>
   /** Resolve the effective device or session target for read-only file fetches (used for HTML relative assets). */
-  resolveFileTarget?: (deviceId?: string) => { target: FileApiTarget | undefined; online: boolean }
+  resolveFileTarget?: (deviceId?: string, reqPath?: string) => { target: FileApiTarget | undefined; online: boolean }
   refresh: () => Promise<void>
+}
+
+export interface InspectorFileTargetInput {
+  reqDeviceId?: string
+  reqPath?: string
+  fileDeviceId?: string
+  botHostDeviceId?: string
+  botHostCwd?: string
+  projectRootPath?: string
+  effectiveFileSessionId?: string
+  defaultDeviceId?: string
+  effectiveFileOnline: boolean
+  deviceOnline: boolean
+  deviceOnlineById?: Readonly<Record<string, boolean>>
+}
+
+export function isPathWithinBaseDir(candidate: string | undefined, baseDir: string | undefined): boolean {
+  if (!candidate || !baseDir) return false
+  const normCandidate = candidate.trim().replace(/\\/g, '/')
+  const normBase = baseDir.trim().replace(/\\/g, '/')
+  if (!normBase || !normCandidate) return false
+  if (normBase === '/') return normCandidate.startsWith('/')
+  const winDriveRoot = /^[a-z]:\/+$/i.test(normBase)
+  const cleanBase = winDriveRoot ? `${normBase.slice(0, 2).toLowerCase()}/` : normBase.replace(/\/+$/, '')
+  if (!cleanBase) return false
+  const isWin = /^[a-z]:\//i.test(cleanBase) || /^[a-z]:$/i.test(cleanBase)
+  const cmpPath = isWin ? normCandidate.toLowerCase() : normCandidate
+  const cmpBase = isWin ? cleanBase.toLowerCase() : cleanBase
+  if (winDriveRoot) return cmpPath.startsWith(cmpBase)
+  return cmpPath === cmpBase || cmpPath.startsWith(`${cmpBase}/`)
+}
+
+/**
+ * Pure file target resolver shared by `useInspector` and unit tests:
+ * prefers concrete device targets (`/api/v1/devices/:id/files/*`) whenever the owning `deviceId` is known
+ * so Desktop Electron's loopback gateway can serve local & locally-relayed SSH files directly without a Cloud Hub hop,
+ * while preserving Project Bot host-workspace separation and legacy session-scoped fallbacks.
+ */
+export function resolveInspectorFileTarget(input: InspectorFileTargetInput): { target: FileApiTarget | undefined; online: boolean } {
+  const {
+    reqDeviceId,
+    reqPath,
+    fileDeviceId,
+    botHostDeviceId,
+    botHostCwd,
+    projectRootPath,
+    effectiveFileSessionId,
+    defaultDeviceId,
+    effectiveFileOnline,
+    deviceOnline,
+    deviceOnlineById,
+  } = input
+  if (reqDeviceId) {
+    const online = deviceOnlineById && reqDeviceId in deviceOnlineById ? deviceOnlineById[reqDeviceId] !== false : true
+    return { target: { kind: 'device', deviceId: reqDeviceId }, online }
+  }
+  if (fileDeviceId) {
+    const normalizedReq = reqPath?.trim() === '.' && projectRootPath ? projectRootPath : reqPath
+    if (
+      botHostDeviceId
+      && botHostCwd
+      && botHostDeviceId !== fileDeviceId
+      && isPathWithinBaseDir(normalizedReq, botHostCwd)
+    ) {
+      const online = deviceOnlineById && botHostDeviceId in deviceOnlineById ? deviceOnlineById[botHostDeviceId] !== false : deviceOnline
+      return { target: { kind: 'device', deviceId: botHostDeviceId }, online }
+    }
+    const online = deviceOnlineById && fileDeviceId in deviceOnlineById ? deviceOnlineById[fileDeviceId] !== false : effectiveFileOnline
+    return { target: { kind: 'device', deviceId: fileDeviceId }, online }
+  }
+  if (effectiveFileSessionId) {
+    return { target: { kind: 'session', sessionId: effectiveFileSessionId }, online: effectiveFileOnline }
+  }
+  if (defaultDeviceId) {
+    const online = deviceOnlineById && defaultDeviceId in deviceOnlineById ? deviceOnlineById[defaultDeviceId] !== false : effectiveFileOnline
+    return { target: { kind: 'device', deviceId: defaultDeviceId }, online }
+  }
+  return { target: undefined, online: false }
 }
 
 export const INSPECTOR_STORAGE_KEY = 'aa.inspector.v1'
@@ -188,7 +271,10 @@ function useWide(): boolean {
 }
 
 function useDrawerCapable(): boolean {
-  return useMediaMatches(`(min-width: ${INSPECTOR_DRAWER_MIN_WIDTH}px) and (max-width: ${INSPECTOR_MIN_WIDTH - 1}px)`)
+  // Gate only on >=720px (not <=1099px): `drawerMode = !wide && drawerCapable` already excludes >=1100px,
+  // and avoiding a second 1100px media query prevents a torn `wide=false && drawerCapable=false` intermediate render
+  // when resizing across 1100px (e.g. entering/exiting native fullscreen from drawer mode).
+  return useMediaMatches(`(min-width: ${INSPECTOR_DRAWER_MIN_WIDTH}px)`)
 }
 
 const normalizeEntry = (entry: SubagentEntry): SubagentEntry => ({
@@ -211,6 +297,14 @@ export function useInspector(options: {
   sessionId?: string
   /** Optional alternate session id for `/files/*` APIs (e.g. Project Bot browsing its bound device). */
   fileSessionId?: string
+  /** Optional owning device ID for direct `/api/v1/devices/:id/files/*` access (enables local/SSH direct fast-path on Desktop). */
+  fileDeviceId?: string
+  /** Optional Project Bot host device ID (when bot runtime lives on a different host than `fileDeviceId`). */
+  botHostDeviceId?: string
+  /** Optional Project Bot runtime workspace cwd (files inside it route to `botHostDeviceId`). */
+  botHostCwd?: string
+  /** Optional Project root path (used when resolving `.` for Project Bots). */
+  projectRootPath?: string
   /** Optional online status for the file device (defaults to `deviceOnline`). */
   fileDeviceOnline?: boolean
   /** Optional default device ID for direct device-level `/api/v1/devices/:id/files/*` access (e.g. Inbox acceptance cards). */
@@ -232,7 +326,7 @@ export function useInspector(options: {
   deviceOnline?: boolean
   cwd?: string
 }): InspectorStore {
-  const { sessionId, events, defaultDeviceId, deviceOnlineById, externalPresented, allowedTabs } = options
+  const { sessionId, events, fileDeviceId, botHostDeviceId, botHostCwd, projectRootPath, defaultDeviceId, deviceOnlineById, externalPresented, allowedTabs } = options
   const storageKey = options.storageKey ?? INSPECTOR_STORAGE_KEY
   const enabled = options.enabled !== false
   const deviceOnline = options.deviceOnline !== false
@@ -252,15 +346,29 @@ export function useInspector(options: {
   const drawerCapable = useDrawerCapable()
   const drawerMode = !wide && drawerCapable
   const [drawerOpen, setDrawerOpen] = useState(false)
+  const [drawerExpanded, setDrawerExpanded] = useState(false)
   const drawerModeRef = useRef(drawerMode)
   drawerModeRef.current = drawerMode
   const drawerOpenRef = useRef(drawerOpen)
   drawerOpenRef.current = drawerOpen
+  const promotedFromDrawerRef = useRef(false)
   useEffect(() => {
-    if (wide || !drawerCapable) setDrawerOpen(false)
+    if (wide) {
+      // Keep drawerOpen across a drawer -> native-fullscreen -> exit round-trip so exiting fullscreen returns cleanly to the open drawer.
+      if (!promotedFromDrawerRef.current) {
+        setDrawerOpen(false)
+      }
+      setDrawerExpanded(false)
+    } else if (!drawerCapable) {
+      promotedFromDrawerRef.current = false
+      setDrawerOpen(false)
+      setDrawerExpanded(false)
+    }
   }, [wide, drawerCapable])
   useEffect(() => {
+    promotedFromDrawerRef.current = false
     setDrawerOpen(false)
+    setDrawerExpanded(false)
   }, [panelScope])
   const [panelStateBox, setPanelStateBox] = useState<{ scope: string; state: SessionInspectorState }>(() => ({
     scope: panelScope,
@@ -603,20 +711,21 @@ export function useInspector(options: {
     commitPanelState((cur) => ({ ...cur, hidden: false, tab: 'subagents' }))
   }, [disableSubagents, subagents, liveEvents.length, enabled, commitPanelState])
 
-  const resolveFileTarget = useCallback((reqDeviceId?: string): { target: FileApiTarget | undefined; online: boolean } => {
-    if (reqDeviceId) {
-      const online = deviceOnlineById && reqDeviceId in deviceOnlineById ? deviceOnlineById[reqDeviceId] !== false : true
-      return { target: { kind: 'device', deviceId: reqDeviceId }, online }
-    }
-    if (effectiveFileSessionId) {
-      return { target: { kind: 'session', sessionId: effectiveFileSessionId }, online: effectiveFileOnline }
-    }
-    if (defaultDeviceId) {
-      const online = deviceOnlineById && defaultDeviceId in deviceOnlineById ? deviceOnlineById[defaultDeviceId] !== false : effectiveFileOnline
-      return { target: { kind: 'device', deviceId: defaultDeviceId }, online }
-    }
-    return { target: undefined, online: false }
-  }, [effectiveFileSessionId, effectiveFileOnline, defaultDeviceId, deviceOnlineById])
+  const resolveFileTarget = useCallback((reqDeviceId?: string, reqPath?: string): { target: FileApiTarget | undefined; online: boolean } =>
+    resolveInspectorFileTarget({
+      reqDeviceId,
+      reqPath,
+      fileDeviceId,
+      botHostDeviceId,
+      botHostCwd,
+      projectRootPath,
+      effectiveFileSessionId,
+      defaultDeviceId,
+      effectiveFileOnline,
+      deviceOnline,
+      deviceOnlineById,
+    }),
+  [fileDeviceId, botHostDeviceId, botHostCwd, projectRootPath, effectiveFileSessionId, effectiveFileOnline, deviceOnline, defaultDeviceId, deviceOnlineById])
 
   const fetchLegacyFile = useCallback(async (
     target: FileApiTarget | undefined,
@@ -691,7 +800,7 @@ export function useInspector(options: {
     const ctl = new AbortController()
     fileAbort.current.set(key, ctl)
 
-    const { target, online } = resolveFileTarget(reqDeviceId)
+    const { target, online } = resolveFileTarget(reqDeviceId, path)
     if (opts?.forceReload && target) {
       invalidateCachedFileContent(target, path)
     }
@@ -729,6 +838,8 @@ export function useInspector(options: {
           viewerKind: cached?.viewerKind ?? prev?.viewerKind ?? initialClass.kind,
           mimeType: cached?.mimeType ?? opts?.mimeType ?? prev?.mimeType ?? initialClass.mimeType,
           byteSize: cached?.byteSize ?? opts?.byteSize ?? prev?.byteSize,
+          mtimeMs: cached?.mtimeMs ?? prev?.mtimeMs,
+          etag: cached?.etag ?? prev?.etag,
           blobUrl: prev?.blobUrl,
           pdfBytes: prev?.pdfBytes,
           pdfRange: prev?.pdfRange,
@@ -1006,6 +1117,8 @@ export function useInspector(options: {
               viewerKind: 'pdf',
               mimeType,
               byteSize: st.size,
+              mtimeMs: st.mtimeMs,
+              etag: undefined,
               pdfBytes: undefined,
               pdfRange: rangeTarget,
               loading: false,
@@ -1022,6 +1135,8 @@ export function useInspector(options: {
               viewerKind: 'pdf',
               mimeType,
               byteSize: raw.size,
+              mtimeMs: raw.mtimeMs ?? st.mtimeMs,
+              etag: raw.etag,
               pdfBytes: raw.bytes,
               pdfRange: undefined,
               loading: false,
@@ -1159,7 +1274,7 @@ export function useInspector(options: {
     if (!hub) return
     const incomplete = filesRef.current.filter((file) => !file.eof && !file.loading && !file.error)
     for (const file of incomplete) {
-      const { target, online } = resolveFileTarget(file.deviceId)
+      const { target, online } = resolveFileTarget(file.deviceId, file.path)
       if (!target || !online) continue
       showFile(file.path, file.source, undefined, file.description, file.line, {
         background: true,
@@ -1197,15 +1312,21 @@ export function useInspector(options: {
     }))
   }, [commitPanelState])
   const closePanel = useCallback(() => {
+    promotedFromDrawerRef.current = false
     if (drawerModeRef.current) {
       setDrawerOpen(false)
+      setDrawerExpanded(false)
       return
     }
     commitPanelState((cur) => ({ ...cur, hidden: true, manual: true, expanded: false }))
   }, [commitPanelState])
   const togglePanel = useCallback(() => {
+    promotedFromDrawerRef.current = false
     if (drawerModeRef.current) {
-      setDrawerOpen((v) => !v)
+      setDrawerOpen((v) => {
+        if (v) setDrawerExpanded(false)
+        return !v
+      })
       return
     }
     commitPanelState((cur) => (
@@ -1215,6 +1336,26 @@ export function useInspector(options: {
     ))
   }, [commitPanelState])
   const setExpanded = useCallback((next: boolean) => {
+    if (drawerModeRef.current) {
+      setDrawerExpanded(next)
+      if (next) {
+        setDrawerOpen(true)
+        // Mirror expanded into wide panelState so native HTML5 fullscreen expanding a <1100px window to >=1100px
+        // seamlessly preserves visible+fullscreen state without bouncing out or unmounting Inspector.
+        promotedFromDrawerRef.current = true
+        commitPanelState((cur) => ({ ...cur, hidden: false, manual: false, expanded: true }))
+      } else {
+        promotedFromDrawerRef.current = false
+        commitPanelState((cur) => (cur.expanded ? { ...cur, expanded: false } : cur))
+      }
+      return
+    }
+    if (!next && promotedFromDrawerRef.current) {
+      promotedFromDrawerRef.current = false
+      // Exiting native fullscreen returns a previously-narrow window back to drawer mode; keep drawer open.
+      setDrawerOpen(true)
+      setDrawerExpanded(false)
+    }
     commitPanelState((cur) => ({
       ...cur,
       expanded: next,
@@ -1222,8 +1363,28 @@ export function useInspector(options: {
     }))
   }, [commitPanelState])
   const toggleExpanded = useCallback(() => {
+    if (drawerModeRef.current) {
+      setDrawerExpanded((cur) => {
+        const next = !cur
+        if (next) {
+          setDrawerOpen(true)
+          promotedFromDrawerRef.current = true
+          commitPanelState((p) => ({ ...p, hidden: false, manual: false, expanded: true }))
+        } else {
+          promotedFromDrawerRef.current = false
+          commitPanelState((p) => (p.expanded ? { ...p, expanded: false } : p))
+        }
+        return next
+      })
+      return
+    }
     commitPanelState((cur) => {
       const nextExpanded = !cur.expanded
+      if (!nextExpanded && promotedFromDrawerRef.current) {
+        promotedFromDrawerRef.current = false
+        setDrawerOpen(true)
+        setDrawerExpanded(false)
+      }
       return {
         ...cur,
         expanded: nextExpanded,
@@ -1312,7 +1473,7 @@ export function useInspector(options: {
 
   const prefetchFile = useCallback((req: { path: string; byteSize?: number; mtimeMs?: number; kind?: DirEntry['kind']; deviceId?: string }) => {
     if (!hub || !req.path) return
-    const { target, online } = resolveFileTarget(req.deviceId)
+    const { target, online } = resolveFileTarget(req.deviceId, req.path)
     if (!target || !online) return
     void prefetchSessionFile(target, req.path, {
       ...(req.byteSize !== undefined ? { byteSize: req.byteSize } : {}),
@@ -1366,7 +1527,7 @@ export function useInspector(options: {
   ): Promise<DownloadResult> => {
     const existing = filesRef.current.find((f) => openFileKey(f) === keyOrPath || f.path === keyOrPath)
     const filePath = existing?.path ?? keyOrPath
-    const { target, online } = resolveFileTarget(existing?.deviceId)
+    const { target, online } = resolveFileTarget(existing?.deviceId, filePath)
     // Prefer Hub attachment when the file is Hub-hosted and has no online device backing (offline-resilient!).
     if (existing?.attachmentId && (!target || !online)) {
       if (!hub) return { ok: false, code: 'E_DEVICE_OFFLINE', message: 'not connected to hub' }
@@ -1386,6 +1547,33 @@ export function useInspector(options: {
     if (keyOrPath !== null) commitPanelState((cur) => ({ ...cur, tab: 'files' }))
   }, [commitActivePath, commitPanelState])
 
+  const focusOpenFile = useCallback((keyOrPath: string, opts?: { line?: number }): boolean => {
+    const existing = filesRef.current.find((f) => openFileKey(f) === keyOrPath || f.path === keyOrPath)
+    if (!existing || !existing.eof || existing.error) return false
+    const key = openFileKey(existing)
+    if (opts?.line !== undefined && existing.line !== opts.line) {
+      commitFiles(
+        (current) => current.map((file) => (openFileKey(file) === key ? { ...file, line: opts.line } : file)),
+        key,
+      )
+    } else {
+      commitActivePath(key)
+    }
+    setFileReqBox({
+      id: ++fileReqSeq.current,
+      key,
+      path: existing.path,
+      scope: fileCacheKeyRef.current,
+      ...(existing.title ? { title: existing.title } : {}),
+    })
+    if (drawerModeRef.current) {
+      setDrawerOpen(true)
+    } else {
+      commitPanelState((cur) => ({ ...cur, hidden: false, manual: false, tab: 'files' }))
+    }
+    return true
+  }, [commitFiles, commitActivePath, commitPanelState])
+
   const closeFile = useCallback((keyOrPath: string) => {
     const existing = filesRef.current.find((f) => openFileKey(f) === keyOrPath || f.path === keyOrPath)
     const key = existing ? openFileKey(existing) : keyOrPath
@@ -1400,12 +1588,17 @@ export function useInspector(options: {
   }, [commitFiles])
 
   const listDirectory = useCallback(async (path: string): Promise<DirListResult> => {
-    const { target, online } = resolveFileTarget(undefined)
-    if (!target || !hub || !online || !path.trim()) return { ok: false, error: 'E_DEVICE_OFFLINE' }
+    const trimmed = path.trim()
+    if (!trimmed) return { ok: false, error: 'E_DEVICE_OFFLINE' }
+    const effectivePath = trimmed === '.' && (projectRootPath || options.cwd)
+      ? (projectRootPath || options.cwd!)
+      : trimmed
+    const { target, online } = resolveFileTarget(undefined, effectivePath)
+    if (!target || !hub || !online) return { ok: false, error: 'E_DEVICE_OFFLINE' }
     try {
       const result = await hubClient.get<{ path: string; entries: DirEntry[]; truncated: boolean }>(
         `${fileApiBase(target)}/list`,
-        { query: { path: path.trim() } },
+        { query: { path: effectivePath } },
       )
       return {
         ok: true,
@@ -1425,12 +1618,12 @@ export function useInspector(options: {
       }
       return { ok: false, error: 'E_NETWORK' }
     }
-  }, [resolveFileTarget, hub])
+  }, [resolveFileTarget, hub, projectRootPath, options.cwd])
 
   const hidden = drawerMode ? !drawerOpen : panelState.hidden
   const tab = normalizeInspectorTab(panelState.tab, allowedTabs)
   const visible = enabled && (wide ? !panelState.hidden : (drawerMode && drawerOpen))
-  const expanded = visible && panelState.expanded && wide
+  const expanded = visible && panelState.expanded && wide || (visible && drawerMode && drawerExpanded)
 
   // One stable object per data change so `memo(Inspector)` skips renders the parent causes for unrelated reasons.
   return useMemo(() => ({
@@ -1481,6 +1674,7 @@ export function useInspector(options: {
     prefetchFile,
     openPresented,
     reloadFile,
+    focusOpenFile,
     downloadFile,
     setActiveFile,
     closeFile,
@@ -1488,6 +1682,6 @@ export function useInspector(options: {
     resolveFileTarget,
     refresh,
   }), [
-    fileCacheKey, visible, wide, drawerMode, hidden, expanded, tab, selectedId, activeDiffPath, activeAcceptanceId, pendingUrl, pendingDir, fileReq, diffReq, subagentReq, acceptanceReq, infoReq, closedFileReq, terminalReq, files, activePath, presented, changes, subagents, supported, loading, error, openPanel, closePanel, togglePanel, setExpanded, toggleExpanded, setTab, selectSubagent, openSubagent, selectAcceptance, openAcceptance, openInfo, toggleInfo, openDiff, openTerminal, openUrl, openDirectory, openFile, prefetchFile, openPresented, reloadFile, downloadFile, setActiveFile, closeFile, listDirectory, resolveFileTarget, refresh,
+    fileCacheKey, visible, wide, drawerMode, hidden, expanded, tab, selectedId, activeDiffPath, activeAcceptanceId, pendingUrl, pendingDir, fileReq, diffReq, subagentReq, acceptanceReq, infoReq, closedFileReq, terminalReq, files, activePath, presented, changes, subagents, supported, loading, error, openPanel, closePanel, togglePanel, setExpanded, toggleExpanded, setTab, selectSubagent, openSubagent, selectAcceptance, openAcceptance, openInfo, toggleInfo, openDiff, openTerminal, openUrl, openDirectory, openFile, prefetchFile, openPresented, reloadFile, focusOpenFile, downloadFile, setActiveFile, closeFile, listDirectory, resolveFileTarget, refresh,
   ])
 }

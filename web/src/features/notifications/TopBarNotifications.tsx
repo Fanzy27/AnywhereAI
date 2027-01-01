@@ -230,6 +230,13 @@ export function TopBarNotifications({
     openDocQuickPreview({ path: docPath, title: item.title })
   }, [markRead, dismissArrival])
 
+  const handleOpenSession = useCallback((item: ReminderFeedItem, sessionId: string) => {
+    setOpen(false)
+    markRead(item)
+    dismissArrival()
+    go('chat', sessionId)
+  }, [markRead, dismissArrival, go])
+
   const handleOpenDropdownFromArrival = useCallback(() => {
     dismissArrival()
     setFilter('unread')
@@ -341,6 +348,7 @@ export function TopBarNotifications({
               <PlainTextWithLinks
                 text={primaryArrival.richTitle ?? primaryArrival.title}
                 onOpenDoc={(docPath) => handleOpenDoc(primaryArrival, docPath)}
+                onOpenSession={(sid) => handleOpenSession(primaryArrival, sid)}
                 onOpenUrl={openExternal}
               />
             </div>
@@ -349,6 +357,7 @@ export function TopBarNotifications({
                 <PlainTextWithLinks
                   text={primaryArrival.richBody ?? primaryArrival.body}
                   onOpenDoc={(docPath) => handleOpenDoc(primaryArrival, docPath)}
+                  onOpenSession={(sid) => handleOpenSession(primaryArrival, sid)}
                   onOpenUrl={openExternal}
                 />
               </div>
@@ -522,6 +531,7 @@ export function TopBarNotifications({
                           <PlainTextWithLinks
                             text={item.richTitle ?? item.title}
                             onOpenDoc={(docPath) => handleOpenDoc(item, docPath)}
+                            onOpenSession={(sid) => handleOpenSession(item, sid)}
                             onOpenUrl={openExternal}
                           />
                         </div>
@@ -530,6 +540,7 @@ export function TopBarNotifications({
                             <PlainTextWithLinks
                               text={item.richBody ?? item.body}
                               onOpenDoc={(docPath) => handleOpenDoc(item, docPath)}
+                              onOpenSession={(sid) => handleOpenSession(item, sid)}
                               onOpenUrl={openExternal}
                             />
                           </div>

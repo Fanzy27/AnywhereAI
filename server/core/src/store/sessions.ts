@@ -16,11 +16,19 @@ import type { Db, Tx } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import { KeyedQueue } from '../util/sync.ts'
 import { newId } from '../util/ids.ts'
-import { rowToEvent, rowToMeta, sourceKey, splitDraft, normalizeEngineTitle, type EventRow, type SessionRow, type TitleSource } from './rows.ts'
+import { rowToEvent, rowToMeta, sourceKey, splitDraft, normalizeEngineTitle, isSilentNoReplyText, isSilentPreviewArtifact, type EventRow, type SessionRow, type TitleSource } from './rows.ts'
 import { applyEvent, deriveState, extractTurnReason, type DerivedState } from './derive.ts'
 import { pickDeepestProject } from '../projects/paths.ts'
 
-export interface CommitInfo { sessionId: string; events: SessionEvent[]; meta: SessionMeta }
+export interface CommitInfo {
+  sessionId: string
+  events: SessionEvent[]
+  meta: SessionMeta
+  /** Originating device id when pushed by a live DeviceNode; `null` for Hub-synthesized reconciliation/notices. */
+  deviceId?: string | null | undefined
+  /** Whether a root turn was active immediately before this commit batch was applied. */
+  prevTurnActive?: boolean | undefined
+}
 export interface StoreListener {
   onEvents?(c: CommitInfo): void
   onMeta?(meta: SessionMeta): void
@@ -86,12 +94,6 @@ const PASSIVE_META_KINDS = new Set([
   'unknown_runtime_event',
 ])
 
-const SILENT_NO_REPLY_RE = /^\[(?:NO_REPLY|PASS)\](?:[^\s\p{P}\p{S}]?[\s\p{P}\p{S}]*)$/iu
-const isSilentNoReplyText = (s: string): boolean => {
-  const clean = s.trim().replace(/^`+|`+$/g, '').trim()
-  return SILENT_NO_REPLY_RE.test(clean)
-}
-
 function isPassiveActivityEvent(d: SessionEventDraft, turnActive: boolean): boolean {
   if (PASSIVE_META_KINDS.has(d.kind)) return true
   if (!turnActive) {
@@ -131,6 +133,19 @@ const stripPreTurnContext = (s: string): string => {
   return out
 }
 const collapsePreview = (s: string): string => stripPreTurnContext(s).replace(/\s+/g, ' ').trim().slice(0, 140).trimEnd()
+/**
+ * True for hub-injected automation wakes & hidden daily/vault prompts (rendered as collapsed `hub` rows in the UI,
+ * never as human user bubbles) so silent `[NO_REPLY]` wake turns never overwrite a Bot's last visible preview.
+ * Chief / Project-Bot dispatched prompts (`source: 'chief' | 'project_bot'`) remain visible session prompts.
+ */
+const isInternalAutomationWake = (origin: unknown, input: string): boolean => {
+  if (input.startsWith('[Anywhere daily digest]') || input.startsWith('[Anywhere 文档校验反馈')) return true
+  if (origin && typeof origin === 'object' && !Array.isArray(origin)) {
+    const rec = origin as { kind?: unknown; source?: unknown }
+    if (rec.kind === 'automation' && rec.source !== 'chief' && rec.source !== 'project_bot') return true
+  }
+  return false
+}
 
 /** One open approval/question, resolved from the durable session row plus its `app_request` events (bugfix-contract §3.3). */
 export interface InboxItem {
@@ -142,6 +157,7 @@ export interface InboxItem {
   persistent?: boolean
   askedAt: number
   title?: string
+  privacy?: 'normal' | 'private' | 'sensitive'
 }
 
 export interface ForkTimelineRow {
@@ -856,6 +872,40 @@ export class SessionStore {
           WHERE origin_session_id = $1 OR session_ids ? $1`,
         [sessionId],
       )
+      // Snapshot non-fork token usage events BEFORE CASCADE deletes `session_events`, so deleting old
+      // sessions never erases historical daily token statistics. Fail-open via SAVEPOINT for older schemas.
+      await c.query(`SAVEPOINT sp_archive_token_usage`)
+      try {
+        await c.query(
+          `INSERT INTO deleted_session_token_usage (
+             occurred_at, session_id, seq, bot_id, agent_id, device_id, worker, executor_kind, project_id, usage_payload
+           )
+           SELECT se.received_at, se.session_id, se.seq,
+                  $2, $3, $4, $5, $6, $7, se.payload->'usage'
+             FROM session_events se
+            WHERE se.session_id = $1
+              AND se.kind = 'usage'
+              AND se.payload->'usage'->'tokens' IS NOT NULL
+              AND COALESCE((se.payload->'usage'->>'inheritedFromFork')::boolean, false) = false
+              AND NOT ($8::text IS NOT NULL AND se.source_stream IS NULL AND se.received_at <= $9)
+           ON CONFLICT (session_id, seq) DO NOTHING`,
+          [
+            sessionId,
+            r.bot_id ?? null,
+            r.agent_id,
+            r.device_id ?? null,
+            r.worker === true,
+            r.executor_kind ?? null,
+            r.project_id ?? null,
+            r.parent_session_id ?? null,
+            Number(r.created_at) || 0,
+          ],
+        )
+        await c.query(`RELEASE SAVEPOINT sp_archive_token_usage`)
+      } catch {
+        await c.query(`ROLLBACK TO SAVEPOINT sp_archive_token_usage`).catch(() => undefined)
+        await c.query(`RELEASE SAVEPOINT sp_archive_token_usage`).catch(() => undefined)
+      }
       // Deleting the row cascades to session_events, leases, session_digest_head, session_digest_entry,
       // deliveries, answer_ledger, report_worker_sessions, session_action_confirmations, human_lease_wait_queue,
       // and sets NULL on sessions.parent_session_id, attachments.session_id, bots.primary_session_id, etc.
@@ -886,7 +936,13 @@ export class SessionStore {
    * Idempotent append of a device batch. `deviceId = null` is for hub-generated events (no source, never deduped).
    * Returns after COMMIT; live fan-out happens afterwards, in seq order per session.
    */
-  async append(deviceId: string | null, sessionId: string, drafts: SessionEventDraft[], raw?: JsonValue[]): Promise<AppendResult> {
+  async append(
+    deviceId: string | null,
+    sessionId: string,
+    drafts: SessionEventDraft[],
+    raw?: JsonValue[],
+    opts?: { requirePendingRequestId?: string },
+  ): Promise<AppendResult> {
     if (drafts.length === 0) throw new ProtocolError('E_VALIDATION', 'empty batch')
     if (drafts.length > LIMITS.maxBatchEvents) throw new ProtocolError('E_PAYLOAD_TOO_LARGE', 'batch too large', { max: LIMITS.maxBatchEvents })
     for (const d of drafts) if (d.sessionId !== sessionId) throw new ProtocolError('E_VALIDATION', 'event.sessionId does not match the batch sessionId')
@@ -895,6 +951,9 @@ export class SessionStore {
       const res = await this.db.tx(async (c) => {
         const cur = (await c.query<SessionRow>(`SELECT ${APPEND_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [sessionId])).rows[0]
         if (!cur || (deviceId !== null && cur.device_id !== deviceId)) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
+        if (opts?.requirePendingRequestId && !cur.pending_requests.includes(opts.requirePendingRequestId)) {
+          throw new ProtocolError('E_CONFLICT', `requestId ${opts.requirePendingRequestId} is no longer pending for this session`)
+        }
         // Catalog columns are not in APPEND_COLS; fetch them (row already locked) only when this batch needs them.
         let catalogsLoaded = false
         const loadCatalogs = async (): Promise<void> => {
@@ -941,7 +1000,9 @@ export class SessionStore {
         const prevWorkingMode = cur.working_mode ?? null
         const prevBgJson = JSON.stringify(Array.isArray(cur.background_tasks) ? cur.background_tasks : [])
         let seq = cur.last_seq
-        let nextPreview: string | null = cur.privacy === 'normal' ? (cur.last_preview ?? null) : null
+        let nextPreview: string | null = cur.privacy === 'normal' && cur.last_preview && !isSilentPreviewArtifact(cur.last_preview)
+          ? cur.last_preview
+          : null
         let nextPlanMode: boolean | null = cur.plan_mode ?? null
         let nextModeId: string | null = cur.mode_id ?? null
         let nextPermissionMode = cur.permission_mode
@@ -977,6 +1038,10 @@ export class SessionStore {
             } else {
               ts.sawVisibleText = true
               ts.lastTextWasSilent = false
+              if (cur.privacy === 'normal') {
+                const p = collapsePreview(stagedStream.buf)
+                if (p !== '' && !isSilentPreviewArtifact(p)) nextPreview = p
+              }
             }
           }
           stagedStream = undefined
@@ -1033,12 +1098,19 @@ export class SessionStore {
               flushStagedStream()
             } else if (d.kind === 'user_message') {
               stagedStream = undefined
-              if (cur.privacy === 'normal') {
+              if (cur.privacy === 'normal' && !isInternalAutomationWake(d.origin, d.input)) {
                 const p = collapsePreview(d.input)
-                if (p !== '') nextPreview = p
-                else if (d.attachments?.length) {
+                if (p !== '' && !isSilentPreviewArtifact(p)) nextPreview = p
+                else if (d.reviewComments?.length) {
+                  nextPreview = d.reviewComments.length === 1 ? '1 Comment' : `${d.reviewComments.length} Comments`
+                } else if (d.quoteRefs?.length) {
+                  const first = d.quoteRefs[0]!
+                  const fn = first.fileName || first.path.split('/').filter(Boolean).pop() || first.path
+                  const qp = collapsePreview(`[${fn}] ${first.quote}`)
+                  if (qp !== '' && !isSilentPreviewArtifact(qp)) nextPreview = qp
+                } else if (d.attachments?.length) {
                   const ap = collapsePreview(d.attachments.map((a) => `[${a.name}]`).join(' '))
-                  if (ap !== '') nextPreview = ap
+                  if (ap !== '' && !isSilentPreviewArtifact(ap)) nextPreview = ap
                 }
               }
             } else if (d.kind === 'text_delta') {
@@ -1053,7 +1125,7 @@ export class SessionStore {
               if (stagedStream.buf.length < 600) stagedStream.buf += d.text
               if (cur.privacy === 'normal') {
                 const p = collapsePreview(stagedStream.buf)
-                if (p !== '' && !isSilentNoReplyText(p)) nextPreview = p
+                if (p !== '' && !isSilentPreviewArtifact(p)) nextPreview = p
               }
             } else if (d.kind === 'turn_yielded') {
               flushStagedStream()
@@ -1183,7 +1255,7 @@ export class SessionStore {
         else this.turnTextStates.delete(sessionId)
       }
       this.stats.appendBatches++; this.stats.appended += res.accepted; this.stats.duplicates += res.duplicates
-      if (res.events.length > 0) this.emit('onEvents', { sessionId, events: res.events, meta: res.meta })
+      if (res.events.length > 0) this.emit('onEvents', { sessionId, events: res.events, meta: res.meta, deviceId, prevTurnActive: res.cur.turn_active })
       if (res.events.length > 0 && (res.titled || res.meta.state !== res.cur.state || res.metaChanged || res.unreadAdvanced)) this.emit('onMeta', res.meta)
       return { lastSeq: res.meta.lastSeq ?? res.cur.last_seq, accepted: res.accepted, duplicates: res.duplicates }
     })
@@ -1277,10 +1349,18 @@ export class SessionStore {
           await c.query(`UPDATE session_events SET seq = -seq WHERE session_id=$1 AND seq > 0`, [targetId])
         }
         // Server-side INSERT ... SELECT copies JSONB payloads directly inside Postgres without round-tripping MBs through JS.
+        // Tag copied `usage` events with `inheritedFromFork: true` so the forked session keeps its context meter
+        // while token analytics never double-count parent history.
         const ins = isExactPrefix && cutSeq !== undefined
           ? await c.query(
               `INSERT INTO session_events(session_id, seq, agent_path, kind, payload, source, received_at)
-               SELECT $2, ROW_NUMBER() OVER (ORDER BY seq ASC), agent_path, kind, payload, NULL, received_at
+               SELECT $2, ROW_NUMBER() OVER (ORDER BY seq ASC), agent_path, kind,
+                      CASE
+                        WHEN kind = 'usage' AND jsonb_typeof(payload->'usage') = 'object'
+                        THEN jsonb_set(payload, '{usage,inheritedFromFork}', 'true'::jsonb, true)
+                        ELSE payload
+                      END,
+                      NULL, received_at
                  FROM session_events
                 WHERE session_id=$1
                   AND seq <= $3
@@ -1290,7 +1370,13 @@ export class SessionStore {
             )
           : await c.query(
               `INSERT INTO session_events(session_id, seq, agent_path, kind, payload, source, received_at)
-               SELECT $2, ROW_NUMBER() OVER (ORDER BY seq ASC), agent_path, kind, payload, NULL, received_at
+               SELECT $2, ROW_NUMBER() OVER (ORDER BY seq ASC), agent_path, kind,
+                      CASE
+                        WHEN kind = 'usage' AND jsonb_typeof(payload->'usage') = 'object'
+                        THEN jsonb_set(payload, '{usage,inheritedFromFork}', 'true'::jsonb, true)
+                        ELSE payload
+                      END,
+                      NULL, received_at
                  FROM session_events
                 WHERE session_id=$1
                   AND seq = ANY($3::bigint[])
@@ -1346,6 +1432,12 @@ export class SessionStore {
               const grp = chunkGroups[g]!
               let groupPreview: string | null = null
               let textStream: { messageId?: string | undefined; buf: string } | undefined
+              const flushCopyTextStream = (): void => {
+                if (!textStream) return
+                const p = collapsePreview(textStream.buf)
+                if (p !== '' && !isSilentPreviewArtifact(p)) groupPreview = p
+                textStream = undefined
+              }
               for (const s of grp) {
                 const er = bySeq.get(s)
                 if (!er) continue
@@ -1353,35 +1445,40 @@ export class SessionStore {
                   ? (er.payload as Record<string, unknown>)
                   : {}
                 if (er.kind === 'user_message') {
-                  textStream = undefined
+                  flushCopyTextStream()
                   const input = typeof payloadObj['input'] === 'string' ? payloadObj['input'] : ''
-                  const p = collapsePreview(input)
-                  if (p !== '') groupPreview = p
-                  else if (Array.isArray(payloadObj['attachments']) && payloadObj['attachments'].length > 0) {
-                    const names = (payloadObj['attachments'] as Array<{ name?: unknown }>)
-                      .map((a) => (typeof a?.name === 'string' ? `[${a.name}]` : ''))
-                      .filter(Boolean)
-                      .join(' ')
-                    const ap = collapsePreview(names)
-                    if (ap !== '') groupPreview = ap
+                  if (!isInternalAutomationWake(payloadObj['origin'], input)) {
+                    const p = collapsePreview(input)
+                    if (p !== '' && !isSilentPreviewArtifact(p)) groupPreview = p
+                    else if (Array.isArray(payloadObj['attachments']) && payloadObj['attachments'].length > 0) {
+                      const names = (payloadObj['attachments'] as Array<{ name?: unknown }>)
+                        .map((a) => (typeof a?.name === 'string' ? `[${a.name}]` : ''))
+                        .filter(Boolean)
+                        .join(' ')
+                      const ap = collapsePreview(names)
+                      if (ap !== '' && !isSilentPreviewArtifact(ap)) groupPreview = ap
+                    }
                   }
                 } else if (er.kind === 'text_delta') {
                   const msgId = typeof payloadObj['messageId'] === 'string' ? payloadObj['messageId'] : undefined
                   const text = typeof payloadObj['text'] === 'string' ? payloadObj['text'] : ''
-                  if (!textStream || (msgId !== undefined && textStream.messageId !== undefined && textStream.messageId !== msgId)) {
+                  if (textStream && msgId !== undefined && textStream.messageId !== undefined && textStream.messageId !== msgId) {
+                    flushCopyTextStream()
+                  }
+                  if (!textStream) {
                     textStream = { messageId: msgId, buf: '' }
                   } else if (msgId !== undefined && textStream.messageId === undefined) {
                     textStream.messageId = msgId
                   }
                   if (textStream.buf.length < 600) textStream.buf += text
-                  const p = collapsePreview(textStream.buf)
-                  if (p !== '' && !isSilentNoReplyText(p)) groupPreview = p
                 } else if (er.kind === 'message') {
+                  flushCopyTextStream()
                   const text = typeof payloadObj['text'] === 'string' ? payloadObj['text'] : ''
                   const p = collapsePreview(text)
-                  if (p !== '') groupPreview = p
+                  if (p !== '' && !isSilentPreviewArtifact(p)) groupPreview = p
                 }
               }
+              flushCopyTextStream()
               if (groupPreview !== null) lastPreview = groupPreview
             }
             endIdx = startIdx
@@ -1428,8 +1525,8 @@ export class SessionStore {
    */
   async inbox(limit = 50): Promise<InboxItem[]> {
     const lim = Math.min(Math.max(1, limit), 200)
-    const rows = (await this.db.query<Pick<SessionRow, 'id' | 'agent_id' | 'device_id' | 'title' | 'pending_requests' | 'last_at'>>(
-      `SELECT id, agent_id, device_id, title, pending_requests, last_at FROM sessions
+    const rows = (await this.db.query<Pick<SessionRow, 'id' | 'agent_id' | 'device_id' | 'title' | 'privacy' | 'pending_requests' | 'last_at'>>(
+      `SELECT id, agent_id, device_id, title, privacy, pending_requests, last_at FROM sessions
         WHERE kind = 'normal' AND worker = false AND state <> 'archived' AND jsonb_array_length(pending_requests) > 0
         ORDER BY last_at DESC, id LIMIT $1`, [lim])).rows
     if (rows.length === 0) return []
@@ -1449,7 +1546,7 @@ export class SessionStore {
         const p = (ev?.payload ?? {}) as Record<string, unknown>
         const rawKind = typeof p['requestKind'] === 'string' ? p['requestKind'] : typeof p['type'] === 'string' ? p['type'] : 'unknown'
         const kind: InboxItem['kind'] = rawKind === 'approval' || rawKind === 'question' ? rawKind : 'unknown'
-        const item: InboxItem = { sessionId: r.id, agentId: r.agent_id, requestId, kind, askedAt: ev?.received_at ?? r.last_at }
+        const item: InboxItem = { sessionId: r.id, agentId: r.agent_id, requestId, kind, askedAt: ev?.received_at ?? r.last_at, privacy: r.privacy }
         if (r.device_id !== null) item.deviceId = r.device_id
         if (typeof p['action'] === 'string') item.action = p['action']
         if (typeof p['detail'] === 'string') item.detail = p['detail']

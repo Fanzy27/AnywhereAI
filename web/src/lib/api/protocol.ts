@@ -9,7 +9,7 @@
 export type {
   StreamMsg, SessionEvent, SessionMeta, SessionState, SnapshotResponse, EventsAfterResponse, SessionQueueState, DeliverResult, ErrorObject, AgentDecl, Presence,
   SlashCommandDecl, AgentModeDecl, CommandSource, CommandScope, AgentCommandsResult, SessionCommandsResult, SessionCommandResult, AgentCapabilities,
-  DeliveryMode, AgentDeliveryCapabilities, InterruptFallbackAction, AskMode, MessageMentionRef,
+  DeliveryMode, AgentDeliveryCapabilities, InterruptFallbackAction, AskMode, MessageMentionRef, MessageReviewComment, MessageQuoteRef,
   WorkingMode, BackgroundTaskSummary, TurnTrigger, TurnYieldMode,
 } from '../../../../packages/protocol/src/index.ts'
 export type { AgentEvent as ProtocolAgentEvent } from '../../../../packages/protocol/src/agent-event.ts'
@@ -27,6 +27,7 @@ export type {
   CollectProjectSessionsInput, PatchSessionProjectInput,
 } from '../../../../packages/protocol/src/project.ts'
 export type { CodeWritePolicy, HumanPresenceMode } from '../../../../packages/protocol/src/chief.ts'
+export type { EffectiveCodeWritePolicy } from '../../../../packages/protocol/src/plugin-phase4.ts'
 export type { AcceptanceDiffSnapshot, AcceptanceDiffFileStat, AcceptanceLivenessState } from '../../../../packages/protocol/src/extraction.ts'
 export type { TaskIntent } from '../../../../packages/protocol/src/task.ts'
 import type { StreamMsg } from '../../../../packages/protocol/src/index.ts'

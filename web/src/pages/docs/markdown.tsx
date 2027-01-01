@@ -34,29 +34,11 @@ import {
   parseStandaloneImageLine,
   type DocsEmbedKind,
 } from './docMedia'
+import { registerMarkdownRenderer, type MdCtx } from '../../kernel/markdownBridge'
 import { MathRender } from './MathRender'
 import { DocsEmbedBlock, DocsMermaidBlock } from './MultimodalBlocks'
 
-export interface MdCtx {
-  resolve: (target: string) => { path: string; title: string } | null
-  open: (path: string) => void
-  /** Read a loaded Vault document body (used by inline HTML / CSV embeds). */
-  readDocBody?: (path: string) => string | undefined
-  /** Document path currently rendered in Docs page, used to bind task lines and resolve relative images. */
-  docPath?: string
-  /** Open the TodoDetailSheet for a task item directly from the Docs page / QueryBlock. */
-  onOpenTodoDetail?: (todo: TodoItem) => void
-  /** Launch a todo directly into an agent session (opens TodoLaunchPopover). */
-  onStartTodo?: (todo: TodoItem) => void
-  /** Jump to the live chat session bound to a todo. */
-  onOpenTodoSession?: (sessionId: string) => void
-  /** Provided only in reading mode: removes the lines an agent wrote. */
-  onUndoAgent?: (from: number, to: number, agent: string) => void
-  /** Open the fullscreen image lightbox when clicking an embedded image. */
-  onPreviewImage?: (img: { src: string; alt: string; title?: string; path?: string }) => void
-  /** Explain why an invalid/unparseable wikilink cannot be opened (never fail silently). */
-  onInvalidLink?: (target: string) => void
-}
+export type { MdCtx }
 
 interface Mark { name: string; min: number; isProjectBot?: boolean }
 const UNIT: Record<string, number> = { m: 1, h: 60, d: 1440 }
@@ -864,6 +846,8 @@ export function Markdown({ body, ctx }: { body: string; ctx: MdCtx }) {
   const blocks = useMemo(() => parseBlocks(body), [body])
   return <div className="docs-md"><MdBlocks blocks={blocks} ctx={ctx} /></div>
 }
+
+registerMarkdownRenderer(Markdown)
 
 export const MdBlocks = memo(function MdBlocks({ blocks, ctx, live, nested }: { blocks: Block[]; ctx: MdCtx; live?: LiveHooks; nested?: boolean }) {
   const { todos } = useStore()

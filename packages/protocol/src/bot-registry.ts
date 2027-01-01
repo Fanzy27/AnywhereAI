@@ -6,6 +6,12 @@
  */
 import { z } from 'zod'
 import { looseObject, Id, EpochMs, LongText } from './common.ts'
+import {
+  BotSessionModeSchema,
+  BotTierSchema,
+  BotUiVisibilitySchema,
+  BotWakePolicySchema,
+} from './bot-policy.ts'
 
 /** Canonical Bot kinds matching cryptographic `device_tokens.bot_kind` (Migration 0076). */
 export const BotKindSchema = z.enum(['chief', 'monitor', 'reporter', 'project', 'custom', 'external'])
@@ -26,9 +32,28 @@ export const DEFAULT_BOT_PERMISSION_MODE: BotPermissionMode = 'full'
  * - `hands_on`: Specialist/custom Bots (or explicitly opted-in stewards) — may use executor native tools within scope alongside platform MCP control plane.
  * - `readonly_mcp`: Headless read-only workers (`monitor`).
  * - `vault_mcp_only`: Headless report writers (`reporter`).
+ * - `scoped_mcp_only`: Scoped MCP-only plugin workers (only sent on wire when `bot.templates.v1` is negotiated).
  */
-export const BotExecutionStanceSchema = z.enum(['delegate_only', 'hands_on', 'readonly_mcp', 'vault_mcp_only'])
+export const BotExecutionStanceSchema = z.enum(['delegate_only', 'hands_on', 'readonly_mcp', 'vault_mcp_only', 'scoped_mcp_only'])
 export type BotExecutionStance = z.infer<typeof BotExecutionStanceSchema>
+
+export const BotUserPromptModeSchema = z.enum(['append_rules', 'fork_override'])
+export type BotUserPromptMode = z.infer<typeof BotUserPromptModeSchema>
+
+export const PendingBotTemplateApprovalSchema = looseObject({
+  id: Id,
+  kind: z.enum(['act_tool', 'outbound_domain']),
+  target: z.string().min(1).max(256),
+  pluginId: z.string().min(1).max(120),
+  templateId: z.string().min(1).max(160),
+  fromVersion: z.string().max(64).nullable().optional(),
+  toVersion: z.string().min(1).max(64),
+  status: z.enum(['pending_user_approval', 'approved', 'rejected']).default('pending_user_approval'),
+  reason: z.string().max(500).optional(),
+  createdAt: EpochMs,
+  decidedAt: EpochMs.optional(),
+})
+export type PendingBotTemplateApproval = z.infer<typeof PendingBotTemplateApprovalSchema>
 
 export function defaultExecutionStanceForKind(kind: BotKind): BotExecutionStance {
   switch (kind) {
@@ -221,6 +246,10 @@ export const EXTERNAL_BOT_LIFECYCLE_TOOLS = [
 export type ExternalBotLifecycleToolName = (typeof EXTERNAL_BOT_LIFECYCLE_TOOLS)[number]
 
 /** Canonical MCP tool names exposed on the per-Bot Memory & Docs MCP endpoint (`/api/v1/bots/:agentId/mcp`). */
+export const BOT_MEMORY_KV_READ_TOOLS = ['memory_read'] as const
+export const BOT_MEMORY_KV_WRITE_TOOLS = ['memory_write'] as const
+export const BOT_MEMORY_KV_ALL_TOOLS = [...BOT_MEMORY_KV_READ_TOOLS, ...BOT_MEMORY_KV_WRITE_TOOLS] as const
+export const BOT_DOCS_TOOLS = ['doc_list', 'doc_read', 'doc_write'] as const
 export const BOT_MEMORY_READ_TOOLS = ['memory_read', 'doc_list', 'doc_read'] as const
 export const BOT_MEMORY_WRITE_TOOLS = ['memory_write', 'doc_write'] as const
 export const BOT_MEMORY_ALL_TOOLS = [...BOT_MEMORY_READ_TOOLS, ...BOT_MEMORY_WRITE_TOOLS] as const
@@ -442,6 +471,16 @@ export type CapabilityParityReport = z.infer<typeof CapabilityParityReportSchema
 export const BotRegistryRecordSchema = looseObject({
   id: Id,
   kind: BotKindSchema,
+  /** Canonical 4-tier authority classification (`chief | project_keeper | plugin_worker | custom_specialist`). */
+  botTier: BotTierSchema.optional(),
+  /** Orthogonal UI placement (`sidebar | project_drawer | worker_drawer`). */
+  uiVisibility: BotUiVisibilitySchema.optional(),
+  /** Session lifecycle mode (`persistent | ephemeral_worker`). */
+  sessionMode: BotSessionModeSchema.optional(),
+  /** Per-Bot wake quotas, quiet-hours override, and cascade depth policy. */
+  wakePolicy: BotWakePolicySchema.optional(),
+  /** Legal behavioral stances allowed by the kernel policy compiler for this Bot. */
+  allowedStances: z.array(BotExecutionStanceSchema).max(8).optional(),
   name: z.string().min(1).max(120),
   role: z.string().max(300).nullable().optional(),
   instructions: LongText.nullable().optional(),
@@ -470,6 +509,28 @@ export const BotRegistryRecordSchema = looseObject({
   permissionModeId: z.string().min(1).max(80).nullable().optional(),
   /** Role behavioral stance (`delegate_only` default for chief/project, `hands_on` for custom, `readonly_mcp` for monitor, `vault_mcp_only` for reporter). */
   executionStance: BotExecutionStanceSchema.optional(),
+  /** Optional plugin Bot template identifier (e.g. `anywhere.reports:reporter`). */
+  templateId: z.string().min(1).max(160).nullable().optional(),
+  /** Kernel-enforced native tool policy (`deny_all` | `readonly_sandbox` | `project_scoped` | `full`). */
+  nativeToolPolicy: z.enum(['deny_all', 'readonly_sandbox', 'project_scoped', 'full']).nullable().optional(),
+  /** Whether this Bot runs strictly as a headless background worker. */
+  headless: z.boolean().optional(),
+  /** Plugin template base prompt (authoritative current plugin version). */
+  templateBasePrompt: LongText.nullable().optional(),
+  /** Snapshot of the template base prompt at the time the user forked it (`fork_override`). */
+  templateBaseSnapshot: LongText.nullable().optional(),
+  /** User prompt governance mode: `append_rules` (default auto-upgrade base) or `fork_override` (`merge3`). */
+  userPromptMode: BotUserPromptModeSchema.optional(),
+  /** User-appended rules layered on top of `templateBasePrompt` in `append_rules` mode. */
+  userRulesText: LongText.nullable().optional(),
+  /** User-forked prompt text merged via `merge3` in `fork_override` mode. */
+  userForkedPrompt: LongText.nullable().optional(),
+  /** Per-tool allow/deny overrides (`{ [toolName]: 'allow' | 'deny' }`). */
+  userToolOverrides: z.record(z.string().min(1).max(120), z.enum(['allow', 'deny'])).optional(),
+  /** Highest template version approved by the user for elevated tools/domains. */
+  approvedTemplateVersion: z.string().max(64).nullable().optional(),
+  /** Elevated `act` tools or outbound domains awaiting explicit human approval after template upgrade. */
+  pendingToolApprovals: z.array(PendingBotTemplateApprovalSchema).max(100).optional(),
   declaredCapabilities: ExecutorCapabilityDeclarationSchema.partial().optional(),
   capabilityStatus: CapabilityParityStatusSchema,
   capabilityReport: CapabilityParityReportSchema.nullable().optional(),
@@ -498,6 +559,7 @@ export const InjectionSectionKindSchema = z.enum([
   'conventions',
   'org_delta',
   'handoff',
+  'plugin_context',
 ])
 export type InjectionSectionKind = z.infer<typeof InjectionSectionKindSchema>
 
@@ -535,6 +597,14 @@ export const InjectionToolSurfaceSchema = looseObject({
   nativeCapabilities: ExecutorNativeCapabilitiesSchema.optional(),
   /** Overlapping platform tools adaptively omitted because the executor natively provides them. */
   omittedAdaptiveTools: z.array(z.string().min(1).max(100)).max(50).optional(),
+  /** Active frozen Tool Surface Epoch ID for this session (0.2.0 Phase 1). */
+  epochId: z.string().min(1).max(128).optional(),
+  /** Kernel-only tools guarded by the host Bot circuit breaker (plugin tools never trip E_BOT_CIRCUIT_OPEN). */
+  kernelTools: z.array(z.string().min(1).max(100)).max(200).optional(),
+  /** Direct third-party plugin tools exposed on gateway `aa`. */
+  directPluginTools: z.array(z.string().min(1).max(64)).max(64).optional(),
+  /** Folded readonly plugin tools accessible via `aa_plugin_tools`. */
+  foldedReadonlyTools: z.array(z.string().min(1).max(64)).max(200).optional(),
 })
 export type InjectionToolSurface = z.infer<typeof InjectionToolSurfaceSchema>
 

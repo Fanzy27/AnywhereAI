@@ -21,14 +21,19 @@ import { SubagentListParamsSchema, SubagentListResultSchema, SubagentPromptParam
 import {
   FileListParamsSchema, FileListResultSchema,
   FileReadParamsSchema, FileReadResultSchema,
+  FileRevealParamsSchema, FileRevealResultSchema,
   FileStatParamsSchema, FileStatResultSchema,
   FileReadChunkParamsSchema, FileReadChunkResultSchema,
 } from './files.ts'
-import { TerminalOpenParamsSchema, TerminalInfoSchema, TerminalInputParamsSchema, TerminalResizeParamsSchema, TerminalReadParamsSchema, TerminalReadResultSchema, TerminalCloseParamsSchema, TerminalOkSchema, TerminalCloseResultSchema } from './terminal.ts'
+import {
+  TerminalOpenParamsSchema, TerminalInfoSchema, TerminalInputParamsSchema, TerminalResizeParamsSchema,
+  TerminalReadParamsSchema, TerminalReadResultSchema, TerminalCloseParamsSchema, TerminalOkSchema,
+  TerminalCloseResultSchema, TerminalHandoffParamsSchema, TerminalHandoffResultSchema,
+} from './terminal.ts'
 import { NodeSourceProbeParamsSchema, NodeSourceProbeResultSchema, NodeSourceSyncParamsSchema, NodeSourceSyncResultSchema, NodeSourceWatchParamsSchema, NodeSourceWatchResultSchema, CoreSourcePushParamsSchema, CoreSourcePushResultSchema } from './sources.ts'
 import { NodeMcpTestParamsSchema, NodeMcpTestResultSchema, NodeMcpSyncParamsSchema, NodeMcpSyncResultSchema } from './mcp.ts'
 import { PairParamsSchema, PairResultSchema, HelloParamsSchema, HelloResultSchema, PairingCreateParamsSchema, PairingCreateResultSchema, AuthRevokedParamsSchema } from './handshake.ts'
-import { PresenceSchema, AskModeSchema, AgentDeclSchema } from './node-hello.ts'
+import { PresenceSchema, AskModeSchema, AgentDeclSchema, CliCompatStatusSchema, CliProbeStatusSchema, CliDiagnosticSchema } from './node-hello.ts'
 import { AgentCatalogSchema } from './agent-model.ts'
 import {
   AgentCommandsParamsSchema, AgentCommandsResultSchema,
@@ -37,6 +42,8 @@ import {
 import { LIMITS } from './limits.ts'
 import { EventsAfterRequestSchema, EventsAfterResponseSchema } from './recovery.ts'
 import { BotExecutionStanceSchema, BotKindSchema } from './bot-registry.ts'
+import { DeviceVerbParamsSchema, DeviceVerbResultSchema } from './device-verbs.ts'
+import { NodePluginSyncParamsSchema, NodePluginSyncResultSchema } from './plugin-phase4.ts'
 
 // ── event ingestion ────────────────────────────────────────────────────────────────────────────────────────────────
 /** Every appended draft MUST carry `source` so replays after a reconnect are de-duplicated by (streamId, source.seq, source.index). */
@@ -89,7 +96,11 @@ export const SessionOpenParamsSchema = looseObject({
     permissionMode: z.enum(['read', 'write', 'full']).optional(),
     permissionModeId: z.string().min(1).max(80).optional(),
     executionStance: BotExecutionStanceSchema.optional(),
-    codeWritePolicy: z.enum(['vault_only', 'repo_markdown', 'project_code']).optional(),
+    templateId: z.string().min(1).max(160).optional(),
+    nativeToolPolicy: z.enum(['deny_all', 'readonly_sandbox', 'project_scoped', 'full']).optional(),
+    headless: z.boolean().optional(),
+    codeWritePolicy: z.enum(['read_only', 'vault_only', 'repo_markdown', 'project_code']).optional(),
+    docsEnabled: z.boolean().optional(),
     systemContract: z.string().max(40_000).optional(),
     providerAuth: looseObject({
       apiKey: z.string().min(1).max(2_000).optional(),
@@ -97,6 +108,14 @@ export const SessionOpenParamsSchema = looseObject({
       baseUrl: z.string().min(1).max(500).optional(),
       model: z.string().min(1).max(200).optional(),
     }).optional(),
+  }).optional(),
+  /** Optional incremental third-party plugin MCP gateway (`aa`) binding for ordinary or bot sessions (0.2.0 Phase 1). */
+  pluginMcp: looseObject({
+    serverName: z.string().min(1).max(32).default('aa'),
+    mcpPath: z.string().min(1).max(500).default('/api/v1/mcp/gateway'),
+    url: z.string().min(1).max(1_000).optional(),
+    token: z.string().min(1).max(512),
+    epochId: z.string().min(1).max(128).optional(),
   }).optional(),
 })
 export const SessionOpenResultSchema = looseObject({ session: SessionMetaSchema, engineRef: z.string().max(500).optional() })
@@ -371,8 +390,10 @@ export const BotCreateProjectMetaSchema = looseObject({
 export type BotCreateProjectMeta = z.infer<typeof BotCreateProjectMetaSchema>
 
 export const AgentRecheckParamsSchema = looseObject({
-  /** When set, re-probe this single agent; when omitted, re-probe agents currently in `needs_login` / `unavailable`. */
+  /** When set, re-probe this single agent; when omitted, re-probe agents currently in `needs_login` / `unavailable` (or all agents when `force: true`). */
   agentId: Id.optional(),
+  /** Force re-probing binaries, versions, and profiles even for agents currently in `ready` state. */
+  force: z.boolean().optional(),
 })
 export const AgentRecheckResultSchema = looseObject({
   agents: z.array(AgentDeclSchema).max(100),
@@ -388,6 +409,12 @@ export const ScannedDeviceAgentSchema = looseObject({
   installed: z.boolean(),
   path: z.string().max(4_096).optional(),
   version: z.string().max(200).optional(),
+  compatStatus: CliCompatStatusSchema.optional(),
+  minimumVersion: z.string().max(100).optional(),
+  compatWarning: z.string().max(500).optional(),
+  upgradeHint: z.string().max(300).optional(),
+  probeStatus: CliProbeStatusSchema.optional(),
+  diagnostics: z.array(CliDiagnosticSchema).max(16).optional(),
   selected: z.boolean().default(false),
   readiness: z.enum(['ready', 'needs_login', 'unavailable']).optional(),
   configured: z.boolean().optional(),
@@ -545,6 +572,7 @@ export const METHODS = {
   'node.session.stop_task': m('hub_to_device', SessionStopTaskParamsSchema, SessionStopTaskResultSchema, 'device', true),
   'node.session.archive': m('hub_to_device', SessionArchiveParamsSchema, SessionArchiveResultSchema, 'device', true),
   'node.session.fork': m('hub_to_device', SessionForkParamsSchema, SessionForkResultSchema, 'device', true),
+  'node.session.prepare_terminal_handoff': m('hub_to_device', TerminalHandoffParamsSchema, TerminalHandoffResultSchema, 'device', true),
   'node.session.ask': m('hub_to_device', SessionAskParamsSchema, SessionAskResultSchema, 'device', false),
   'node.session.transcript': m('hub_to_device', SessionTranscriptParamsSchema, SessionTranscriptResultSchema, 'device', false),
   'node.session.digest_pull': m('hub_to_device', DigestPullParamsSchema, DigestPullResultSchema, 'device', false),
@@ -555,6 +583,7 @@ export const METHODS = {
   'node.file.stat': m('hub_to_device', FileStatParamsSchema, FileStatResultSchema, 'device', false),
   'node.file.read_chunk': m('hub_to_device', FileReadChunkParamsSchema, FileReadChunkResultSchema, 'device', false),
   'node.file.list': m('hub_to_device', FileListParamsSchema, FileListResultSchema, 'device', false),
+  'node.file.reveal': m('hub_to_device', FileRevealParamsSchema, FileRevealResultSchema, 'device', true),
   'node.terminal.open': m('hub_to_device', TerminalOpenParamsSchema, TerminalInfoSchema, 'device', true),
   'node.terminal.input': m('hub_to_device', TerminalInputParamsSchema, TerminalOkSchema, 'device', true),
   'node.terminal.resize': m('hub_to_device', TerminalResizeParamsSchema, TerminalOkSchema, 'device', false),
@@ -566,6 +595,8 @@ export const METHODS = {
   'node.lease.acquire': m('hub_to_device', LeaseAcquireParamsSchema, LeaseAcquireResultSchema, 'device', true),
   'node.lease.release': m('hub_to_device', LeaseReleaseParamsSchema, LeaseReleaseResultSchema, 'device', true),
   'node.tool.call': m('hub_to_device', ToolCallParamsSchema, ToolCallResultSchema, 'device', true),
+  /** Strictly whitelisted, six-layer hardened typed device verbs (e.g. git.status, git.worktree.create). */
+  'node.device.verb': m('hub_to_device', DeviceVerbParamsSchema, DeviceVerbResultSchema, 'device', true),
   // ── local-device information sources (e.g. WeFlow local API / local files) ────────────────────────────────────
   'node.source.probe': m('hub_to_device', NodeSourceProbeParamsSchema, NodeSourceProbeResultSchema, 'device', false),
   'node.source.sync': m('hub_to_device', NodeSourceSyncParamsSchema, NodeSourceSyncResultSchema, 'device', false),
@@ -573,6 +604,8 @@ export const METHODS = {
   // ── MCP servers (probe stdio on host, push effective mounts per Super Agent) ────────────────────────────────
   'node.mcp.test': m('hub_to_device', NodeMcpTestParamsSchema, NodeMcpTestResultSchema, 'device', false),
   'node.mcp.sync': m('hub_to_device', NodeMcpSyncParamsSchema, NodeMcpSyncResultSchema, 'device', false),
+  // ── Device-side plugin lifecycle sync (e.g. `anywhere.docs` <-> `VaultReplica` start/stop) ─────────────────
+  'node.plugin.sync': m('hub_to_device', NodePluginSyncParamsSchema, NodePluginSyncResultSchema, 'device', false),
 } as const satisfies Record<string, MethodSpec>
 export type MethodName = keyof typeof METHODS
 export const METHOD_NAMES = Object.keys(METHODS) as MethodName[]

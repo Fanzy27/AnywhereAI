@@ -21,7 +21,7 @@ import type { McpOAuthService } from './oauth.ts'
 import { parseMcpPaste } from './paste.ts'
 import type { McpProbeService } from './probe.ts'
 import type { McpRelayService } from './relay.ts'
-import { isLoopbackHost } from './ssrf.ts'
+import { isLoopbackHost } from '../util/ssrf.ts'
 import type { McpRegistryService } from './store.ts'
 
 export interface McpRoutesDeps {

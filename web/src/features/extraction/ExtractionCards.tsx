@@ -54,9 +54,10 @@ import { errText, formatBytes } from '../live/errors'
 import { ModelEffortPicker, type ModelEffortValue } from '../ModelEffortPicker'
 import { Rich } from '../orca-chat/OrcaRichText'
 import { PlainTextWithLinks } from '../chat/PlainTextWithLinks'
-import { docPathFromHref, workerSessionFromHref } from '../chat/wikilinks'
+import { docPathFromHref, sessionIdFromHref, workerSessionFromHref } from '../chat/wikilinks'
+import { activateSessionRef } from '../chat/sessionRefStore'
 import { openWorkerDrawer } from '../../lib/api/reports'
-import { isHtmlDocPath } from '../../pages/docs/docMedia'
+import { isHtmlDocPath } from '../../kernel/docMedia'
 import { orderAcceptanceRepliesForMobile, orderAttachmentsNewestFirst } from '../../pages/inbox/mobileInboxModel'
 import './extraction.css'
 
@@ -1601,6 +1602,7 @@ export function AcceptanceMarkdown({
   onOpenDoc,
   onPreviewDoc,
   onOpenLink,
+  onOpenSession,
 }: {
   text: string
   className?: string
@@ -1609,7 +1611,10 @@ export function AcceptanceMarkdown({
   onOpenDoc?: (docPath: string) => void
   onPreviewDoc?: (doc: AcceptanceDocLink) => void
   onOpenLink?: (url: string) => void
+  onOpenSession?: (sessionId: string) => void
 }) {
+  const t = useT()
+  const { toast } = useStore()
   const handleClick = useCallback((e: ReactMouseEvent<HTMLDivElement>) => {
     const anchor = (e.target as HTMLElement | null)?.closest?.('a') as HTMLAnchorElement | null
     if (!anchor) return
@@ -1619,6 +1624,21 @@ export function AcceptanceMarkdown({
     if (workerId !== undefined) {
       e.preventDefault()
       openWorkerDrawer(workerId, { title: anchor.textContent?.trim() || undefined })
+      return
+    }
+    const targetSessionId = sessionIdFromHref(href)
+    if (targetSessionId !== undefined) {
+      e.preventDefault()
+      if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+      activateSessionRef(targetSessionId, {
+        label: anchor.textContent?.trim() || undefined,
+        toast,
+        t,
+        onNavigate: (sid) => {
+          if (onOpenSession) onOpenSession(sid)
+          else if (typeof window !== 'undefined') window.location.hash = `#/chat/${encodeURIComponent(sid)}`
+        },
+      })
       return
     }
     const docPath = docPathFromHref(href)
@@ -1634,7 +1654,7 @@ export function AcceptanceMarkdown({
         window.location.hash = `#/docs/${encoded}`
       }
     }
-  }, [onOpenDoc, onPreviewDoc])
+  }, [onOpenDoc, onPreviewDoc, onOpenSession, toast, t])
 
   return (
     <div
@@ -2369,6 +2389,7 @@ export function AcceptanceCard({
           onOpenDoc={onOpenDoc}
           onPreviewDoc={onPreviewDoc}
           onOpenLink={onOpenLink}
+          onOpenSession={onOpenSession}
         />
       )}
       {contextText !== '' && (
@@ -2379,6 +2400,7 @@ export function AcceptanceCard({
             onOpenDoc={onOpenDoc}
             onPreviewDoc={onPreviewDoc}
             onOpenLink={onOpenLink}
+            onOpenSession={onOpenSession}
           />
           {contextLong && (
             <button type="button" className="ext-link" aria-expanded={contextExpanded} onClick={() => setContextExpanded(!contextExpanded)}>
@@ -2396,6 +2418,7 @@ export function AcceptanceCard({
             onOpenDoc={onOpenDoc}
             onPreviewDoc={onPreviewDoc}
             onOpenLink={onOpenLink}
+            onOpenSession={onOpenSession}
           />
         </div>
       )}
@@ -2438,6 +2461,7 @@ export function AcceptanceCard({
             onOpenDoc={onOpenDoc}
             onPreviewDoc={onPreviewDoc}
             onOpenLink={onOpenLink}
+            onOpenSession={onOpenSession}
           />
           {long && (
             <button type="button" className="ext-link" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
@@ -2457,6 +2481,7 @@ export function AcceptanceCard({
             onOpenDoc={onOpenDoc}
             onPreviewDoc={onPreviewDoc}
             onOpenLink={onOpenLink}
+            onOpenSession={onOpenSession}
           />
           {contextLong && (
             <button type="button" className="ext-link" aria-expanded={contextExpanded} onClick={() => setContextExpanded(!contextExpanded)}>
@@ -2478,6 +2503,7 @@ export function AcceptanceCard({
                   onOpenDoc={onOpenDoc}
                   onPreviewDoc={onPreviewDoc}
                   onOpenLink={onOpenLink}
+                  onOpenSession={onOpenSession}
                 />
               </li>
             ))}
@@ -2578,6 +2604,7 @@ export function AcceptanceCard({
               <PlainTextWithLinks
                 text={rep.text}
                 onOpenUrl={onOpenLink}
+                onOpenSession={onOpenSession}
                 onOpenDoc={(docPath, label) => {
                   if (isHtmlDocPath(docPath) && onPreviewDoc) {
                     onPreviewDoc({ path: docPath, ...(label ? { title: label } : {}) })
@@ -2610,6 +2637,7 @@ export function AcceptanceCard({
                 onOpenDoc={onOpenDoc}
                 onPreviewDoc={onPreviewDoc}
                 onOpenLink={onOpenLink}
+                onOpenSession={onOpenSession}
               />
             </div>
           </div>

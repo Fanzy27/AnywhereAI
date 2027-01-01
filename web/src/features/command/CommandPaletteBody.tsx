@@ -15,7 +15,8 @@ import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
 import { useLiveMode } from '../../lib/api'
 import { useDemoMode } from '../../lib/api/hub'
-import { BODIES } from '../../pages/docs/data'
+import { BODIES } from '../../kernel/demoDocs'
+import { usePluginEnabled, useUiContributions } from '../../kernel/uiRegistry'
 import { useLiveProjects } from '../live/useLive'
 import { parseSnippetSegments } from '../../lib/api/docBackend'
 import { calendarSyncApi, useCalendarSync } from '../../lib/api/calendarSync'
@@ -25,7 +26,7 @@ import { docSync } from '../live/docSync'
 import { errText } from '../live/errors'
 import { findLatestAgentSession, isBot, isBuiltinWorkerBot } from '../chat/botUi'
 import { CHIEF_SESSION, prefillDraft } from '../chat/prefill'
-import { uniqueDocPath } from '../../pages/docs/userDocs'
+import { uniqueDocPath } from '../../kernel/docPrimitives'
 import { Kbd, Overlay, cx } from '../../ui'
 import {
   COMMAND_SCOPES,
@@ -205,6 +206,16 @@ export function CommandPaletteBody({ go }: { go: (page: PageId, param?: string, 
   const resolvedTheme: 'light' | 'dark' =
     typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light'
 
+  const uiContrib = useUiContributions()
+  const docsEnabled = usePluginEnabled('anywhere.docs')
+  const dailyEnabled = usePluginEnabled('anywhere.daily')
+  const visibleScopes = useMemo(
+    () => COMMAND_SCOPES.filter((sc) => (sc !== 'doc' || docsEnabled) && (sc !== 'todo' || dailyEnabled)),
+    [docsEnabled, dailyEnabled],
+  )
+  useEffect(() => {
+    if (!visibleScopes.includes(scope)) setScope('all')
+  }, [visibleScopes, scope])
   // Local filtering scans every doc/session/todo; render it from a deferred query so keystrokes paint first.
   const listQuery = useDeferredValue(query)
   const built = useMemo(
@@ -228,7 +239,7 @@ export function CommandPaletteBody({ go }: { go: (page: PageId, param?: string, 
         calendarAccountCount: calSync.accounts.length,
         remote,
       }),
-    [listQuery, scope, lang, t, live, docs, effectiveDocumentBodies, recentVisits, sessions, agents, projects, todos, events, sources, resolvedTheme, calSync.accounts.length, remote],
+    [listQuery, scope, lang, t, live, docs, effectiveDocumentBodies, recentVisits, sessions, agents, projects, todos, events, sources, resolvedTheme, calSync.accounts.length, remote, uiContrib],
   )
 
   const trimmedQuery = query.trim()
@@ -247,14 +258,16 @@ export function CommandPaletteBody({ go }: { go: (page: PageId, param?: string, 
         exec: { kind: 'action', action: 'clear_scope' },
       })
     }
-    out.push({
-      id: 'fallback:create-doc',
-      group: 'action',
-      title: t('cmd.fallback.createDoc', { query: trimmedQuery }),
-      subtitle: t('cmd.fallback.createDocSub'),
-      score: 2,
-      exec: { kind: 'action', action: 'create_doc', payload: trimmedQuery },
-    })
+    if (docsEnabled) {
+      out.push({
+        id: 'fallback:create-doc',
+        group: 'action',
+        title: t('cmd.fallback.createDoc', { query: trimmedQuery }),
+        subtitle: t('cmd.fallback.createDocSub'),
+        score: 2,
+        exec: { kind: 'action', action: 'create_doc', payload: trimmedQuery },
+      })
+    }
     out.push({
       id: 'fallback:ask-chief',
       group: 'action',
@@ -264,7 +277,7 @@ export function CommandPaletteBody({ go }: { go: (page: PageId, param?: string, 
       exec: { kind: 'action', action: 'ask_chief', payload: trimmedQuery },
     })
     return out
-  }, [trimmedQuery, built.items.length, isWaitingRemote, scope, t])
+  }, [trimmedQuery, built.items.length, isWaitingRemote, scope, docsEnabled, t])
 
   const selectableItems = built.items.length > 0 ? built.items : fallbackItems
 
@@ -387,10 +400,11 @@ export function CommandPaletteBody({ go }: { go: (page: PageId, param?: string, 
 
   const cycleScope = useCallback((dir: 1 | -1) => {
     setScope((cur) => {
-      const idx = COMMAND_SCOPES.indexOf(cur)
-      return COMMAND_SCOPES[(idx + dir + COMMAND_SCOPES.length) % COMMAND_SCOPES.length]!
+      const idx = visibleScopes.indexOf(cur)
+      const base = idx >= 0 ? idx : 0
+      return visibleScopes[(base + dir + visibleScopes.length) % visibleScopes.length]!
     })
-  }, [])
+  }, [visibleScopes])
 
   const onInputKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Escape' && imeGuardRef.current.shouldBlockEscape(e)) {
@@ -463,7 +477,7 @@ export function CommandPaletteBody({ go }: { go: (page: PageId, param?: string, 
         </div>
 
         <div className="cmd-scopes" role="tablist" aria-label={t('cmd.scope.label')}>
-          {COMMAND_SCOPES.map((sc) => {
+          {visibleScopes.map((sc) => {
             const active = scope === sc
             return (
               <button

@@ -35,18 +35,18 @@ public class WidgetHubFetcherTest {
     private final AtomicBoolean running = new AtomicBoolean(false);
     private String baseUrl;
 
-    private final AtomicInteger docsStatus = new AtomicInteger(200);
-    private final AtomicInteger extractionStatus = new AtomicInteger(200);
+    private final AtomicInteger dailyStatus = new AtomicInteger(200);
+    private final AtomicInteger hitlStatus = new AtomicInteger(200);
+    private final AtomicInteger widgetsStatus = new AtomicInteger(200);
     private final AtomicReference<String> lastAuthHeader = new AtomicReference<>("");
-    private final AtomicReference<String> docsBody = new AtomicReference<>("");
+    private final AtomicReference<String> dailyBody = new AtomicReference<>("");
     private final AtomicInteger delayMs = new AtomicInteger(0);
 
     @Before
     public void setUp() throws Exception {
-        docsBody.set("{\"asOfSeq\":5,\"docs\":["
-                + "{\"path\":\"inbox/tasks\",\"revision\":1,\"body\":\"# 收件箱待办\\n- [ ] 真实平台待办 @due(2026-12-02) @prio(high) <!-- todo:td_real -->\",\"lang\":\"zh\",\"updatedAt\":1764641000000},"
-                + "{\"path\":\"calendar/2026-12\",\"revision\":1,\"body\":\"---\\ntype: calendar\\n---\\n- 2026-12-02 15:00-16:00 评审会 <!-- event:ev_real status=confirmed -->\",\"lang\":\"zh\",\"updatedAt\":1764641000000}"
-                + "]}");
+        dailyBody.set("{\"schemaVersion\":\"daily-summary/1\",\"todayYmd\":\"2026-12-02\","
+                + "\"todos\":[{\"id\":\"td_real\",\"title\":\"真实平台待办\",\"state\":\"todo\",\"done\":false,\"priority\":\"p0\",\"dueDate\":\"2026-12-02\",\"sensitivity\":\"public\",\"deepLink\":\"#/today?todo=td_real\"}],"
+                + "\"events\":[{\"id\":\"ev_real\",\"title\":\"评审会\",\"startAt\":\"2026-12-02T15:00\",\"endAt\":\"2026-12-02T16:00\",\"allDay\":false,\"status\":\"confirmed\",\"sensitivity\":\"public\",\"deepLink\":\"#/calendar?event=ev_real\"}]}");
 
         server = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
         baseUrl = "http://127.0.0.1:" + server.getLocalPort();
@@ -80,19 +80,21 @@ public class WidgetHubFetcherTest {
 
         int status;
         String body;
-        if (path.startsWith("/api/v1/docs/sync")) {
+        if (path.startsWith("/api/v1/daily/summary")) {
             int d = delayMs.get();
             if (d > 0) Thread.sleep(d);
             lastAuthHeader.set(auth);
-            status = docsStatus.get();
-            body = docsBody.get();
-        } else if (path.startsWith("/api/v1/inbox")) {
-            status = 200;
-            body = "{\"items\":[{\"sessionId\":\"s1\",\"requestId\":\"r1\",\"kind\":\"question\",\"action\":\"确认发布版本\",\"askedAt\":1764641000000}]}";
-        } else if (path.startsWith("/api/v1/extraction/inbox")) {
-            status = extractionStatus.get();
+            status = dailyStatus.get();
+            body = dailyBody.get();
+        } else if (path.startsWith("/api/v1/hitl/pending")) {
+            status = hitlStatus.get();
             body = status == 200
-                    ? "{\"candidates\":[],\"proposals\":[],\"acceptances\":[],\"confirmations\":[]}"
+                    ? "{\"appRequests\":[{\"sessionId\":\"s1\",\"requestId\":\"r1\",\"kind\":\"question\",\"action\":\"确认发布版本\"}],\"confirmations\":[],\"waitingHumanLease\":[],\"totalCount\":1}"
+                    : "{\"error\":{\"code\":\"E_HTTP_" + status + "\"}}";
+        } else if (path.startsWith("/api/v1/widgets/summary")) {
+            status = widgetsStatus.get();
+            body = status == 200
+                    ? "{\"schemaVersion\":\"widgets-summary/1\",\"cards\":[]}"
                     : "{\"error\":{\"code\":\"E_NOT_FOUND\",\"message\":\"not found\"}}";
         } else {
             status = 404;
@@ -118,7 +120,7 @@ public class WidgetHubFetcherTest {
     }
 
     @Test
-    public void fetchesRealTodosInboxAndScheduleOverHttp() throws Exception {
+    public void fetchesStructuredDailyHitlAndWidgetsOverHttp() throws Exception {
         Date now = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).parse("2026-12-02T10:00:00");
         FetchResult res = WidgetHubFetcher.fetch(
                 baseUrl,
@@ -144,21 +146,22 @@ public class WidgetHubFetcherTest {
     }
 
     @Test
-    public void tolerates404OnExtractionInboxForOlderHubs() throws Exception {
-        extractionStatus.set(404);
+    public void degradesGracefullyWhenDailyPluginIsDisabled404() throws Exception {
+        dailyStatus.set(404);
+        dailyBody.set("{\"feature_disabled\":true,\"error\":{\"code\":\"E_PLUGIN_DISABLED\"}}");
         Date now = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).parse("2026-12-02T10:00:00");
         FetchResult res = WidgetHubFetcher.fetch(
                 baseUrl, "tok_123", WidgetConfig.defaults(), null, "zh", "light", WidgetModels.SOURCE_BACKGROUND, now, 5000
         );
         assertTrue(res.ok);
-        assertEquals(1, res.snapshot.todosTotalOpen);
+        assertEquals(0, res.snapshot.todosTotalOpen);
         assertEquals(1, res.snapshot.inboxTotalCount);
     }
 
     @Test
     public void classifies401AuthDeniedPreservesPreviousItemsAndNeverLeaksToken() {
-        docsStatus.set(401);
-        docsBody.set("{\"error\":{\"code\":\"E_TOKEN_REVOKED\",\"message\":\"revoked\"}}");
+        dailyStatus.set(401);
+        dailyBody.set("{\"error\":{\"code\":\"E_TOKEN_REVOKED\",\"message\":\"revoked\"}}");
 
         WidgetSnapshot prev = WidgetSnapshot.disconnected("zh");
         prev.mode = "live";
@@ -183,15 +186,19 @@ public class WidgetHubFetcherTest {
 
     @Test
     public void classifies500AndTimeoutProperly() {
-        docsStatus.set(503);
-        docsBody.set("unavailable");
+        dailyStatus.set(503);
+        hitlStatus.set(503);
+        widgetsStatus.set(503);
+        dailyBody.set("unavailable");
         FetchResult r500 = WidgetHubFetcher.fetch(
                 baseUrl, "tok_x", WidgetConfig.defaults(), null, "zh", "light", WidgetModels.SOURCE_MANUAL, new Date(), 5000
         );
         assertFalse(r500.ok);
         assertEquals("E_HTTP_5XX", r500.errorCode);
 
-        docsStatus.set(200);
+        dailyStatus.set(200);
+        hitlStatus.set(200);
+        widgetsStatus.set(200);
         delayMs.set(400);
         FetchResult rTimeout = WidgetHubFetcher.fetch(
                 baseUrl, "tok_x", WidgetConfig.defaults(), null, "zh", "light", WidgetModels.SOURCE_MANUAL, new Date(), 80

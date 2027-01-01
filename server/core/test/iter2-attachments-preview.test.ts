@@ -607,6 +607,77 @@ test('SessionMeta.lastPreview tracks normal sessions and masks private/sensitive
     const sensMeta = listRes.body.sessions.find((s: any) => s.id === 'ses-pv-sens')
     assert.equal(privMeta.lastPreview, undefined)
     assert.equal(sensMeta.lastPreview, undefined)
+
+    // Regression (td_H1OnbDWXcGOC46y8): token-split silent [NO_REPLY] / [PASS] streaming must NEVER overwrite
+    // `sessions.last_preview` with a lone `[` or partial prefix across batches, while real bracketed replies still update.
+    await dev.upsertSession('ses-pv-silent', { privacy: 'normal' })
+    await dev.append('ses-pv-silent', [
+      ev('ses-pv-silent', 'user_message', 1, { input: '查看任务进度', evidence: 'acknowledged' }),
+      ev('ses-pv-silent', 'turn_started', 2),
+      ev('ses-pv-silent', 'text_delta', 3, { text: '已派给 devcloud 执行完成', messageId: 'm-vis' }),
+      ev('ses-pv-silent', 'turn_ended', 4),
+    ])
+    let metaSilent = await env.http('GET', '/api/v1/sessions/ses-pv-silent')
+    assert.equal(metaSilent.body.session.lastPreview, '已派给 devcloud 执行完成')
+
+    // Silent turn split across separate append batches: `[` -> `NO` -> `_REPLY]`
+    await dev.append('ses-pv-silent', [ev('ses-pv-silent', 'turn_started', 5), ev('ses-pv-silent', 'text_delta', 6, { text: '[', messageId: 'm-sil-1' })])
+    metaSilent = await env.http('GET', '/api/v1/sessions/ses-pv-silent')
+    assert.equal(metaSilent.body.session.lastPreview, '已派给 devcloud 执行完成', 'lone `[` prefix must not overwrite prior lastPreview')
+    await dev.append('ses-pv-silent', [ev('ses-pv-silent', 'text_delta', 7, { text: 'NO', messageId: 'm-sil-1' })])
+    metaSilent = await env.http('GET', '/api/v1/sessions/ses-pv-silent')
+    assert.equal(metaSilent.body.session.lastPreview, '已派给 devcloud 执行完成', '`[NO` prefix must not overwrite prior lastPreview')
+    await dev.append('ses-pv-silent', [ev('ses-pv-silent', 'text_delta', 8, { text: '_REPLY]', messageId: 'm-sil-1' }), ev('ses-pv-silent', 'turn_ended', 9)])
+    metaSilent = await env.http('GET', '/api/v1/sessions/ses-pv-silent')
+    assert.equal(metaSilent.body.session.lastPreview, '已派给 devcloud 执行完成', 'completed split [NO_REPLY] must preserve prior lastPreview')
+
+    // Backtick-wrapped, markdown-wrapped silent turns & split [PASS] turn also preserve prior lastPreview
+    await dev.append('ses-pv-silent', [ev('ses-pv-silent', 'turn_started', 10), ev('ses-pv-silent', 'text_delta', 11, { text: '`[', messageId: 'm-sil-2' })])
+    await dev.append('ses-pv-silent', [ev('ses-pv-silent', 'text_delta', 12, { text: 'PASS]`', messageId: 'm-sil-2' }), ev('ses-pv-silent', 'turn_ended', 13)])
+    metaSilent = await env.http('GET', '/api/v1/sessions/ses-pv-silent')
+    assert.equal(metaSilent.body.session.lastPreview, '已派给 devcloud 执行完成')
+
+    // Internal automation wake + split `[` / `NO_REPLY]` or markdown-wrapped `**[NO_REPLY]**` must preserve prior real reply
+    await dev.append('ses-pv-silent', [
+      ev('ses-pv-silent', 'user_message', 14, {
+        input: '[用户直接会话汇报 · 项目「fwm」· 第 5 轮]\n已完成构建',
+        evidence: 'conversation',
+        origin: { kind: 'automation', source: 'wake:user_turn_report' },
+      }),
+      ev('ses-pv-silent', 'turn_started', 15),
+      ev('ses-pv-silent', 'text_delta', 16, { text: '**[', messageId: 'm-sil-md' }),
+    ])
+    metaSilent = await env.http('GET', '/api/v1/sessions/ses-pv-silent')
+    assert.equal(metaSilent.body.session.lastPreview, '已派给 devcloud 执行完成', 'internal automation wake and markdown silent prefix must not clobber lastPreview')
+    await dev.append('ses-pv-silent', [
+      ev('ses-pv-silent', 'text_delta', 17, { text: 'NO_REPLY]**', messageId: 'm-sil-md' }),
+      ev('ses-pv-silent', 'turn_ended', 18),
+    ])
+    metaSilent = await env.http('GET', '/api/v1/sessions/ses-pv-silent')
+    assert.equal(metaSilent.body.session.lastPreview, '已派给 devcloud 执行完成', 'completed markdown-wrapped [NO_REPLY] must preserve prior lastPreview')
+
+    // Legitimate bracketed reply (`[` -> `OK] 全部通过`) defers lone `[` and commits immediately once diverged
+    await dev.append('ses-pv-silent', [ev('ses-pv-silent', 'turn_started', 19), ev('ses-pv-silent', 'text_delta', 20, { text: '[', messageId: 'm-real-bracket' })])
+    metaSilent = await env.http('GET', '/api/v1/sessions/ses-pv-silent')
+    assert.equal(metaSilent.body.session.lastPreview, '已派给 devcloud 执行完成')
+    await dev.append('ses-pv-silent', [ev('ses-pv-silent', 'text_delta', 21, { text: 'OK] 全部通过', messageId: 'm-real-bracket' }), ev('ses-pv-silent', 'turn_ended', 22)])
+    metaSilent = await env.http('GET', '/api/v1/sessions/ses-pv-silent')
+    assert.equal(metaSilent.body.session.lastPreview, '[OK] 全部通过')
+
+    // Existing corrupted DB rows (e.g. historical `last_preview = '['`) are masked on read, excluded from `[` search hits, and self-healed on append
+    await dev.upsertSession('ses-pv-corrupt', { privacy: 'normal', title: 'clean keeper session' })
+    await env.db.query(`UPDATE sessions SET last_preview='[' WHERE id='ses-pv-corrupt'`)
+    const metaCorrupt = await env.http('GET', '/api/v1/sessions/ses-pv-corrupt')
+    assert.equal(metaCorrupt.body.session.lastPreview, undefined, 'rowToMeta must mask corrupted `[` last_preview')
+    const searchBracket = await env.http('GET', '/api/v1/search/global', { query: { q: '[', types: 'session' } })
+    assert.equal(searchBracket.status, 200)
+    const phantomHit = (searchBracket.body.sessions as Array<{ id: string }>).find((x) => x.id === 'ses-pv-corrupt')
+    assert.equal(phantomHit, undefined, 'global search must not return phantom hit for masked `[` last_preview')
+    const silentDigestHit = (searchBracket.body.sessions as Array<{ id: string; snippet?: string }>).find((x) => x.id === 'ses-pv-silent')
+    assert.ok(!silentDigestHit || silentDigestHit.snippet !== '**[NO_REPLY]**', 'global search must not emit silent [NO_REPLY] digest snippet')
+    await dev.append('ses-pv-corrupt', [ev('ses-pv-corrupt', 'turn_started', 1), ev('ses-pv-corrupt', 'text_delta', 2, { text: '[NO_REPLY]', messageId: 'm-sil-3' }), ev('ses-pv-corrupt', 'turn_ended', 3)])
+    const healedRow = (await env.db.query<{ last_preview: string | null }>(`SELECT last_preview FROM sessions WHERE id='ses-pv-corrupt'`)).rows[0]
+    assert.equal(healedRow?.last_preview, null, 'subsequent append must self-heal corrupted `[` in DB to NULL')
   } finally {
     dev.close()
   }

@@ -601,7 +601,7 @@ export class SshRelayManager {
       sshConfigPath: profile.sshConfigPath ?? '',
       agents: [...profile.agents].sort(),
       autoSync: this.o.getAutoSync?.() === true,
-      customSpecs: customSpecs.map((s) => ({ id: s.id, command: s.command, args: s.args ?? [], extends: s.extends ?? '' })).sort((a, b) => a.id.localeCompare(b.id)),
+      customSpecs: [...customSpecs].sort((a, b) => a.id.localeCompare(b.id)),
       agentProfiles: [...agentProfiles].sort((a, b) => a.id.localeCompare(b.id)),
     })
   }
@@ -629,6 +629,7 @@ export class SshRelayManager {
       if (canReuse) {
         // Preserve running remote sessions across transient disconnects or repeated connect() calls:
         // wake the existing DeviceNode link instead of tearing it down with `stopActive()`.
+        existing.transport.invalidateWhichCache()
         existing.node.wake()
         existing.transport.wakePersistentProcesses()
         const onlineDeadline = Date.now() + 5_000
@@ -691,17 +692,35 @@ export class SshRelayManager {
 
     const agentEntries: AgentEntry[] = effectiveIds.flatMap((aid): AgentEntry[] => {
       try {
+        const acpSpec = getAcpAgentSpec(aid, customSpecs, agentProfiles)
+        const isAntigravity = aid === 'antigravity' || acpSpec?.extendsId === 'antigravity'
+        const hasExplicitAgyDataDir = Boolean(
+          acpSpec?.env?.['AGY_APP_DATA_DIR']
+          || acpSpec?.versionRules?.some((r) => Boolean(r.env?.['AGY_APP_DATA_DIR'])),
+        )
         const adapter = createRegisteredAdapter(aid, {
           remote: transport,
           customSpecs,
           profiles: agentProfiles,
+          ...(this.o.getAgentProfiles ? { reloadProfiles: () => this.o.getAgentProfiles!() } : {}),
           defaultCwd: probed.home!,
-          ...(aid === 'antigravity' && probed.hasAntigravityDesktop ? { env: { AGY_APP_DATA_DIR: 'antigravity' } } : {}),
+          ...(isAntigravity && probed.hasAntigravityDesktop && !hasExplicitAgyDataDir
+            ? { env: { AGY_APP_DATA_DIR: 'antigravity' } }
+            : {}),
         })
-        const loginHint = getAcpAgentSpec(aid, customSpecs, agentProfiles)?.loginHint
-          ?? resolveStructuredProfile(aid, agentProfiles)?.loginHint
-        return [{ id: aid, name: defaultAgentName(aid, customSpecs, agentProfiles), adapter, ...(loginHint ? { loginHint } : {}) }]
-      } catch {
+        return [{ id: aid, name: defaultAgentName(aid, customSpecs, agentProfiles), adapter }]
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        if (this.o.log) {
+          this.o.log('warn', 'failed to initialize remote agent adapter', {
+            relayId: profile.id,
+            host: profile.host,
+            agentId: aid,
+            error: message,
+          })
+        } else {
+          console.warn(`[ssh-relay-manager] failed to initialize adapter for agent "${aid}" on ${profile.host}: ${message}`)
+        }
         return []
       }
     })
@@ -734,6 +753,7 @@ export class SshRelayManager {
       },
       agents: agentEntries,
       tools: buildRemoteDeviceTools(transport, remoteHome),
+      remoteTransport: transport,
       remoteFs: createRemoteFsBridge(transport, remoteHome),
       remoteTerminals: new RemoteTerminalRegistry(transport),
       remoteDiscovery: createRemoteDiscoveryBridge(transport, remoteHome, effectiveIds),
@@ -1042,6 +1062,29 @@ export class SshRelayManager {
   }
 
   /**
+   * Return the active in-process relayed `DeviceNode` for a Hub `deviceId` hosted by this desktop's `SshRelayManager`.
+   * Strictly verifies the relay is active (not disconnected/error/revoked) and bound to the current Hub URL so the
+   * desktop loopback gateway can execute read-only file/directory & workspace operations directly over local `ssh -T`
+   * without round-tripping through a remote Cloud Hub.
+   */
+  getDirectNode(deviceId: string): DeviceNode | undefined {
+    const cleanId = typeof deviceId === 'string' ? deviceId.trim() : ''
+    if (!cleanId) return undefined
+    const profile = this.profiles.find((p) => {
+      if (p.deviceId === cleanId) return true
+      return this.tokenStoreFor(p.id).load()?.deviceId === cleanId
+    })
+    if (!profile) return undefined
+    const act = this.active.get(profile.id)
+    if (!act || act.state === 'error') return undefined
+    const linkState = act.node.link.state()
+    if (linkState === 'idle' || linkState === 'stopped' || linkState === 'revoked') return undefined
+    const currentHubUrl = this.o.getHubUrl()?.trim()
+    if (currentHubUrl && act.hubUrl !== currentHubUrl) return undefined
+    return act.node
+  }
+
+  /**
    * Resolve local direct `ssh -tt` spawn parameters for a Hub `deviceId` hosted by this desktop's `SshRelayManager`.
    * Allows the local Electron desktop renderer to open a zero-hop IPC PTY directly to the remote SSH host
    * instead of round-tripping Renderer -> Cloud Hub HTTP polling -> Device WS -> local `ssh -tt`.
@@ -1054,7 +1097,18 @@ export class SshRelayManager {
       return this.tokenStoreFor(p.id).load()?.deviceId === cleanId
     })
     if (!profile) return undefined
+    const currentHubUrl = this.o.getHubUrl()?.trim()
     const act = this.active.get(profile.id)
+    if (act) {
+      const linkState = act.node.link.state()
+      if (act.state === 'error' || linkState === 'stopped' || linkState === 'revoked') return undefined
+      if (currentHubUrl && act.hubUrl !== currentHubUrl) return undefined
+    } else {
+      if (this.manuallyDisconnected.has(profile.id) || !profile.autoConnect) return undefined
+      const creds = this.tokenStoreFor(profile.id).load()
+      if (!creds || creds.deviceId !== cleanId) return undefined
+      if (currentHubUrl && creds.hubUrl !== currentHubUrl) return undefined
+    }
     const target = act ? act.transport.target : this.toTarget(profile)
     const remoteHome = profile.lastProbe?.home?.trim()
     const cleanHome = remoteHome && remoteHome.startsWith('/') && !/[\r\n\0]/.test(remoteHome) ? remoteHome : undefined
@@ -1087,15 +1141,27 @@ export class SshRelayManager {
     }
   }
 
+  /** Invalidate cached remote `which` binary lookups on one or all active SSH relay transports (e.g. on forced recheck). */
+  invalidateWhichCaches(id?: string): void {
+    if (id !== undefined) {
+      this.active.get(id)?.transport.invalidateWhichCache()
+      return
+    }
+    for (const relay of this.active.values()) {
+      relay.transport.invalidateWhichCache()
+    }
+  }
+
   /** Wake all active relayed device links after OS sleep/resume and immediately retry any pending auto-connect relays. */
-  wakeAll(): void {
+  wakeAll(opts?: { force?: boolean }): void {
     const currentHubUrl = this.o.getHubUrl()?.trim()
     let hasStaleHub = false
     for (const relay of this.active.values()) {
       if (currentHubUrl && relay.hubUrl !== currentHubUrl) {
         hasStaleHub = true
       } else {
-        relay.node.wake()
+        if (opts?.force) relay.transport.invalidateWhichCache()
+        relay.node.wake(opts)
         relay.transport.wakePersistentProcesses()
       }
     }

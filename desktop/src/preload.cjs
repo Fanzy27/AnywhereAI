@@ -121,13 +121,14 @@ contextBridge.exposeInMainWorld('aaSessionLog', {
   drop: (space, id) => call('aa:sessionlog:drop', { space: String(space), id: String(id) }),
 })
 contextBridge.exposeInMainWorld('aaSetup', {
-  ...Object.fromEntries(['status','disconnect','startLocal','connectRemote','scanAgents','scanSshHosts','configureModel','syncModelToServer','listModels','enableAgents','openAssistant','disconnectAgent','joinRemote','inspectMigration','connectRemoteWithMigrationCheck','completeRemoteSwitch','resolvePendingMigration','cancelPendingRemoteSwitch','vaultSyncStatus','probeServer','provisionServer','pickSshKeyFile','bootstrapStart','bootstrapSend','bootstrapStop','bootstrapSubmitSecret','bootstrapConfirm','bootstrapClose','listCustomAcp','saveCustomAcp','deleteCustomAcp','getInteropPrefs','setInteropPrefs'].map(method => [method, input => call('aa:setup:' + method, input)])),
+  ...Object.fromEntries(['status','disconnect','reconnect','startLocal','connectRemote','scanAgents','scanSshHosts','configureModel','syncModelToServer','listModels','enableAgents','openAssistant','disconnectAgent','joinRemote','inspectMigration','connectRemoteWithMigrationCheck','completeRemoteSwitch','resolvePendingMigration','cancelPendingRemoteSwitch','vaultSyncStatus','probeServer','provisionServer','pickSshKeyFile','bootstrapStart','bootstrapSend','bootstrapStop','bootstrapSubmitSecret','bootstrapConfirm','bootstrapClose','listCustomAcp','saveCustomAcp','deleteCustomAcp','getInteropPrefs','setInteropPrefs','personalServerStatus','personalServerProbeTailscale','personalServerEnable','personalServerDisable','personalServerVerifyTunnel','personalServerListLanInterfaces','personalServerSetPrefs'].map(method => [method, input => call('aa:setup:' + method, input)])),
   onProvisionProgress: (cb) => sub('aa:setup:provision-progress', cb),
   onMigrationProgress: (cb) => sub('aa:setup:migration-progress', cb),
   onPendingMigrationChanged: (cb) => sub('aa:setup:pending-migration-changed', cb),
   onVaultSyncState: (cb) => sub('aa:setup:vault-sync-state', cb),
   onBootstrapEvent: (cb) => sub('aa:setup:bootstrap-event', cb),
   onAgentsUpdated: (cb) => sub('aa:setup:agents-updated', cb),
+  onPersonalServerChanged: (cb) => sub('aa:setup:personal-server-changed', cb),
 })
 contextBridge.exposeInMainWorld('aaRemote', Object.fromEntries(['list','probe','add','update','connect','disconnect','disconnectAgent','remove','removeByDeviceId'].map(method => [method, input => call('aa:remote:' + method, input)])))
 // Cache browser secrets and small JSON stores in renderer memory so React `useSyncExternalStore`
@@ -292,9 +293,11 @@ contextBridge.exposeInMainWorld('aaUpdater', {
   } : {}),
   download: (opts) => call('aa:updater:download', opts && typeof opts === 'object' ? {
     ...(typeof opts.mirrorPrefix === 'string' ? { mirrorPrefix: opts.mirrorPrefix.slice(0, 512) } : {}),
+    ...(opts.allowDowngrade === true ? { allowDowngrade: true } : {}),
   } : {}),
   cancelDownload: () => call('aa:updater:cancel-download'),
   installAndRestart: (opts) => call('aa:updater:install', opts && typeof opts === 'object' ? {
+    ...(opts.allowDowngrade === true ? { allowDowngrade: true } : {}),
     ...(opts.serverUpgrade && typeof opts.serverUpgrade === 'object' ? {
       serverUpgrade: {
         triggered: Boolean(opts.serverUpgrade.triggered),
@@ -309,6 +312,10 @@ contextBridge.exposeInMainWorld('aaUpdater', {
   setAutoDownload: (enabled) => call('aa:updater:set-auto-download', {
     enabled: Boolean(enabled),
   }),
+  setChannel: (opts) => call('aa:updater:set-channel', opts && typeof opts === 'object' ? {
+    channel: typeof opts.channel === 'string' ? opts.channel.slice(0, 24) : 'stable',
+    ...(typeof opts.checkNow === 'boolean' ? { checkNow: opts.checkNow } : {}),
+  } : { channel: 'stable' }),
   applyWebHotUpdate: (opts) => call('aa:updater:web-apply', opts && typeof opts === 'object' ? {
     ...(typeof opts.mirrorPrefix === 'string' ? { mirrorPrefix: opts.mirrorPrefix.slice(0, 512) } : {}),
     ...(opts.deferReload === true ? { deferReload: true } : {}),
@@ -362,6 +369,27 @@ contextBridge.exposeInMainWorld('aaDiagnostics', {
     ...(typeof entry.method === 'string' ? { method: entry.method.slice(0, 16) } : {}),
     ...(typeof entry.path === 'string' ? { path: entry.path.slice(0, 240) } : {}),
     ...(typeof entry.stack === 'string' ? { stack: entry.stack.slice(0, 1200) } : {}),
+  } : {}),
+})
+
+// Hardened `aa-plugin://` sandboxed Webview protocol bridge (separate global so `aaNative` 21-key allowlist stays intact; main-frame only).
+contextBridge.exposeInMainWorld('aaPlugin', {
+  prepareWebview: (input) => call('aa:plugin:prepare-webview', input && typeof input === 'object' ? {
+    pluginId: typeof input.pluginId === 'string' ? input.pluginId.slice(0, 85) : '',
+    slug: typeof input.slug === 'string' ? input.slug.slice(0, 24) : '',
+    hubUrl: typeof input.hubUrl === 'string' ? input.hubUrl.slice(0, 500) : '',
+    token: typeof input.token === 'string' ? input.token.slice(0, 500) : '',
+    sessionId: typeof input.sessionId === 'string' ? input.sessionId.slice(0, 128) : '',
+    sessionPrivacy: typeof input.sessionPrivacy === 'string' ? input.sessionPrivacy.slice(0, 24) : 'normal',
+    trustTier: typeof input.trustTier === 'string' ? input.trustTier.slice(0, 24) : 'community_local',
+  } : {}),
+  revokeWebview: (input) => call('aa:plugin:revoke-webview', input && typeof input === 'object' ? {
+    origin: typeof input.origin === 'string' ? input.origin.slice(0, 160) : '',
+    nonce: typeof input.nonce === 'string' ? input.nonce.slice(0, 128) : '',
+  } : {}),
+  clearStorage: (input) => call('aa:plugin:clear-storage', input && typeof input === 'object' ? {
+    slug: typeof input.slug === 'string' ? input.slug.slice(0, 24) : '',
+    hubUrl: typeof input.hubUrl === 'string' ? input.hubUrl.slice(0, 500) : '',
   } : {}),
 })
 

@@ -6,13 +6,51 @@
 import { ApiError, errorFromResponse } from './client'
 import { getHub } from './hub'
 import { hubClient } from './index'
+import { onTransportReset } from './transportReset'
 import { compressImageIfNeeded, inferAttachmentMediaType, normalizeAttachmentName } from './attachments'
-import { classifyImageSource, encodeAssetUrlPath } from '../../pages/docs/docMedia'
+import { classifyImageSource, encodeAssetUrlPath } from '../../kernel/docMedia'
 
 const BLOB_LRU_MAX = 120
 const DATA_LRU_MAX = 60
 const DEMO_LRU_MAX = 120
 const ALIAS_LRU_MAX = 480
+const DOC_ASSET_READ_TIMEOUT_MS = 30_000
+const DOC_ASSET_UPLOAD_TIMEOUT_MS = 60_000
+const DOC_ASSET_DELETE_TIMEOUT_MS = 15_000
+
+const activeDocAssetReadCtls = new Set<AbortController>()
+onTransportReset(() => {
+  for (const ctl of [...activeDocAssetReadCtls]) {
+    try { ctl.abort() } catch { /* ignore */ }
+  }
+  activeDocAssetReadCtls.clear()
+})
+
+function createDocAssetFetchControl(
+  timeoutMs: number,
+  externalSignal?: AbortSignal,
+  registerForReset = true,
+): { ctl: AbortController; isTimedOut: () => boolean; cleanup: () => void } {
+  const ctl = new AbortController()
+  let timedOut = false
+  if (registerForReset) activeDocAssetReadCtls.add(ctl)
+  const onExternalAbort = () => ctl.abort()
+  if (externalSignal) {
+    if (externalSignal.aborted) ctl.abort()
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+  }
+  const timer = setTimeout(() => { timedOut = true; ctl.abort() }, Math.max(1_000, timeoutMs))
+  ;(timer as unknown as { unref?: () => void }).unref?.()
+  return {
+    ctl,
+    isTimedOut: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer)
+      if (registerForReset) activeDocAssetReadCtls.delete(ctl)
+      externalSignal?.removeEventListener('abort', onExternalAbort)
+    },
+  }
+}
 
 export interface UploadedDocAsset {
   path: string
@@ -36,6 +74,7 @@ interface DemoAssetEntry {
   path: string
   blobUrl: string
   dataUrl: string
+  bytes?: Uint8Array
   mediaType: string
   size: number
 }
@@ -204,20 +243,29 @@ async function fetchDocAssetBlob(
 ): Promise<{ blob: Blob; canonicalPath: string }> {
   const { token } = client.connection()
   const url = client.urlOf(`/api/v1/docs/assets/${encodeAssetUrlPath(assetPath)}`, fromDoc ? { from: fromDoc } : undefined)
-  const res = await fetch(url, {
-    headers: { authorization: `Bearer ${token}` },
-    cache: 'no-cache',
-  })
-  if (!res.ok) {
-    const json = await res.json().catch(() => null)
-    throw errorFromResponse(res.status, json)
+  const bounded = createDocAssetFetchControl(DOC_ASSET_READ_TIMEOUT_MS)
+  try {
+    const res = await fetch(url, {
+      headers: { authorization: `Bearer ${token}` },
+      cache: 'no-cache',
+      signal: bounded.ctl.signal,
+    })
+    if (!res.ok) {
+      const json = await res.json().catch(() => null)
+      throw errorFromResponse(res.status, json)
+    }
+    const rawCanonical = res.headers.get('x-doc-asset-path')
+    let canonicalPath = assetPath
+    if (rawCanonical) {
+      try { canonicalPath = decodeURIComponent(rawCanonical) } catch { canonicalPath = rawCanonical }
+    }
+    return { blob: await res.blob(), canonicalPath }
+  } catch (err) {
+    if (bounded.isTimedOut()) throw new ApiError('E_TIMEOUT', 'document asset fetch timed out', 0)
+    throw err
+  } finally {
+    bounded.cleanup()
   }
-  const rawCanonical = res.headers.get('x-doc-asset-path')
-  let canonicalPath = assetPath
-  if (rawCanonical) {
-    try { canonicalPath = decodeURIComponent(rawCanonical) } catch { canonicalPath = rawCanonical }
-  }
-  return { blob: await res.blob(), canonicalPath }
 }
 
 /**
@@ -346,13 +394,19 @@ export async function fetchDocAssetDataUrl(
         const path = classified.ref.startsWith('/api/v1/attachments/')
           ? classified.ref
           : `/api/v1/attachments/${encodeURIComponent(classified.id)}`
-        const res = await fetch(client.urlOf(path), {
-          headers: { authorization: `Bearer ${token}` },
-          cache: 'force-cache',
-        })
-        if (!res.ok) return null
-        blob = await res.blob()
-        if (reqEpoch !== cacheEpoch) return null
+        const bounded = createDocAssetFetchControl(DOC_ASSET_READ_TIMEOUT_MS)
+        try {
+          const res = await fetch(client.urlOf(path), {
+            headers: { authorization: `Bearer ${token}` },
+            cache: 'force-cache',
+            signal: bounded.ctl.signal,
+          })
+          if (!res.ok) return null
+          blob = await res.blob()
+          if (reqEpoch !== cacheEpoch) return null
+        } finally {
+          bounded.cleanup()
+        }
       } else {
         const out = await fetchDocAssetBlob(classified.path, docPath, client)
         if (reqEpoch !== cacheEpoch) return null
@@ -433,14 +487,25 @@ export async function uploadDocAsset(
   if (opts.docPath) headers['x-doc-path'] = encodeURIComponent(opts.docPath)
   if (opts.assetPath) headers['x-asset-path'] = encodeURIComponent(opts.assetPath)
 
-  const res = await fetch(hubClient.urlOf('/api/v1/docs/assets'), {
-    method: 'POST',
-    headers,
-    body: compressed.blob,
-    ...(opts.signal ? { signal: opts.signal } : {}),
-  })
+  const bounded = createDocAssetFetchControl(DOC_ASSET_UPLOAD_TIMEOUT_MS, opts.signal, false)
+  let res: Response
+  let text = ''
+  try {
+    res = await fetch(hubClient.urlOf('/api/v1/docs/assets'), {
+      method: 'POST',
+      headers,
+      body: compressed.blob,
+      signal: bounded.ctl.signal,
+    })
+    text = await res.text()
+  } catch (err) {
+    if (opts.signal?.aborted) throw new ApiError('E_ABORTED', 'document asset upload aborted')
+    if (bounded.isTimedOut()) throw new ApiError('E_TIMEOUT', 'document asset upload timed out', 0)
+    throw err
+  } finally {
+    bounded.cleanup()
+  }
   let json: unknown = null
-  const text = await res.text()
   if (text) { try { json = JSON.parse(text) } catch { json = null } }
   if (!res.ok) throw errorFromResponse(res.status, json)
 
@@ -455,4 +520,140 @@ export async function uploadDocAsset(
     setBlobLru(canonicalKey(hubUrl, asset.path), warmUrl)
   }
   return asset
+}
+
+/**
+ * Upload a raw PDF binary to the Vault document asset library (`POST /api/v1/docs/assets`).
+ * Skips raster image compression and validates `%PDF-` header locally before uploading.
+ */
+export async function uploadVaultPdfAsset(
+  file: File | Blob,
+  opts: { fileName?: string; docPath?: string; assetPath: string; signal?: AbortSignal },
+): Promise<{ asset: UploadedDocAsset; bytes: Uint8Array }> {
+  const buf = await file.arrayBuffer()
+  const bytes = new Uint8Array(buf)
+  const isPdfHeader =
+    bytes.length >= 5 &&
+    bytes[0] === 0x25 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x44 &&
+    bytes[3] === 0x46 &&
+    bytes[4] === 0x2d
+  if (!isPdfHeader) {
+    throw new ApiError('E_VALIDATION', 'File does not have a valid %PDF- signature', 400)
+  }
+  const safePath = opts.assetPath.trim().replace(/^\/+|\/+$/g, '')
+  const rawName = (opts.fileName ?? ('name' in file && typeof file.name === 'string' ? file.name : 'paper.pdf')) || 'paper.pdf'
+  const safeName = rawName.toLowerCase().endsWith('.pdf') ? rawName : `${rawName}.pdf`
+
+  if (!getHub()) {
+    const reqEpoch = cacheEpoch
+    if (reqEpoch === cacheEpoch) {
+      const blob = new Blob([bytes], { type: 'application/pdf' })
+      const blobUrl = typeof URL.createObjectURL === 'function' ? URL.createObjectURL(blob) : ''
+      setDemoAssetLru(safePath, {
+        path: safePath,
+        blobUrl,
+        dataUrl: '',
+        bytes,
+        mediaType: 'application/pdf',
+        size: bytes.byteLength,
+      })
+    }
+    return {
+      asset: {
+        path: safePath,
+        mediaType: 'application/pdf',
+        size: bytes.byteLength,
+        sha256: 'demo',
+        url: `/api/v1/docs/assets/${encodeAssetUrlPath(safePath)}`,
+        updatedAt: Date.now(),
+      },
+      bytes,
+    }
+  }
+
+  const { token } = hubClient.connection()
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${token}`,
+    'content-type': 'application/pdf',
+    'x-asset-name': encodeURIComponent(safeName),
+    'x-asset-path': encodeURIComponent(safePath),
+  }
+  if (opts.docPath) headers['x-doc-path'] = encodeURIComponent(opts.docPath)
+
+  const bounded = createDocAssetFetchControl(DOC_ASSET_UPLOAD_TIMEOUT_MS, opts.signal, false)
+  let res: Response
+  let text = ''
+  try {
+    res = await fetch(hubClient.urlOf('/api/v1/docs/assets'), {
+      method: 'POST',
+      headers,
+      body: bytes,
+      signal: bounded.ctl.signal,
+    })
+    text = await res.text()
+  } catch (err) {
+    if (opts.signal?.aborted) throw new ApiError('E_ABORTED', 'PDF asset upload aborted')
+    if (bounded.isTimedOut()) throw new ApiError('E_TIMEOUT', 'PDF asset upload timed out', 0)
+    throw err
+  } finally {
+    bounded.cleanup()
+  }
+  let json: unknown = null
+  if (text) { try { json = JSON.parse(text) } catch { json = null } }
+  if (!res.ok) throw errorFromResponse(res.status, json)
+
+  const asset = (json as { asset?: UploadedDocAsset } | null)?.asset
+  if (!asset || typeof asset.path !== 'string') {
+    throw new ApiError('E_VALIDATION', 'invalid document asset response', res.status)
+  }
+  return { asset, bytes }
+}
+
+/**
+ * Fetch raw binary bytes of a Vault document asset (e.g. a stored PDF at `literature/_assets/<id>.pdf`).
+ * Works seamlessly in both Live Hub mode (Bearer auth) and Demo mode (in-memory store).
+ */
+export async function fetchVaultAssetBytes(
+  assetPath: string,
+  fromDoc?: string,
+  client: { connection(): { url: string; token: string }; urlOf(path: string, query?: Record<string, string | undefined>): string } = hubClient,
+): Promise<Uint8Array> {
+  if (!getHub()) {
+    const demo = lookupDemoAsset(assetPath, fromDoc)
+    if (demo?.bytes) return demo.bytes.slice()
+    throw new ApiError('E_NOT_FOUND', 'document asset not found', 404)
+  }
+  const { blob } = await fetchDocAssetBlob(assetPath, fromDoc, client)
+  return new Uint8Array(await blob.arrayBuffer())
+}
+
+/**
+ * Best-effort delete a Vault document binary asset (e.g. when deleting a paper with an uploaded PDF).
+ */
+export async function deleteVaultDocAsset(
+  assetPath: string,
+  client: { connection(): { url: string; token: string }; urlOf(path: string): string } = hubClient,
+): Promise<void> {
+  const safePath = assetPath.trim().replace(/^\/+|\/+$/g, '')
+  if (!safePath) return
+  invalidateDocAssetUrl(safePath)
+  if (!getHub()) {
+    const prev = demoAssets.get(safePath)
+    if (prev?.blobUrl && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(prev.blobUrl)
+    demoAssets.delete(safePath)
+    return
+  }
+  const { token } = client.connection()
+  const bounded = createDocAssetFetchControl(DOC_ASSET_DELETE_TIMEOUT_MS, undefined, false)
+  try {
+    await fetch(client.urlOf(`/api/v1/docs/assets/${encodeAssetUrlPath(safePath)}`), {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${token}` },
+      signal: bounded.ctl.signal,
+    }).catch(() => undefined)
+  } finally {
+    bounded.cleanup()
+  }
 }

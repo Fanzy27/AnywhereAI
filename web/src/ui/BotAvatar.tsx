@@ -25,6 +25,7 @@ export function BotCatIcon({
   tone = 'terra',
   size = 18,
   mono = false,
+  showDot = true,
   className,
   style,
   title,
@@ -33,6 +34,8 @@ export function BotCatIcon({
   tone?: BotDotToneId
   size?: number | string
   mono?: boolean
+  /** Hide the decorative Morandi dot when the parent container already overlays a corner presence/status dot. */
+  showDot?: boolean
   className?: string
   style?: CSSProperties
   title?: string
@@ -40,7 +43,7 @@ export function BotCatIcon({
   const spec = BOT_CAT_POSES[pose] ?? BOT_CAT_POSES.chief
   const palette = BOT_DOT_TONE_MAP[tone] ?? BOT_DOT_TONE_MAP.terra
   const dotFill = mono ? 'currentColor' : 'var(--bot-dot, ' + palette.color + ')'
-  const cssVars = mono
+  const cssVars = mono || !showDot
     ? style
     : ({
         '--bot-dot-light': palette.color,
@@ -54,14 +57,14 @@ export function BotCatIcon({
       width={size}
       height={size}
       viewBox="0 0 24 24"
-      className={['aa-cat-ic', `aa-cat-${spec.id}`, !mono && `aa-tone-${palette.id}`, className].filter(Boolean).join(' ')}
+      className={['aa-cat-ic', `aa-cat-${spec.id}`, !mono && showDot && `aa-tone-${palette.id}`, className].filter(Boolean).join(' ')}
       style={cssVars}
       role={title ? 'img' : undefined}
       aria-label={title}
       aria-hidden={title ? undefined : true}
     >
       <path fill="currentColor" fillRule="evenodd" d={spec.d} />
-      <circle cx={spec.dot.cx} cy={spec.dot.cy} r={spec.dot.r} fill={dotFill} />
+      {showDot && <circle className="aa-cat-dot" cx={spec.dot.cx} cy={spec.dot.cy} r={spec.dot.r} fill={dotFill} />}
     </svg>
   )
 }
@@ -71,18 +74,20 @@ export function BotAvatar({
   agent,
   size = 18,
   mono = false,
+  showDot = true,
   className,
   style,
 }: {
   agent?: Partial<Pick<Agent, 'id' | 'botId' | 'color' | 'name' | 'role' | 'kind'>>
   size?: number | string
   mono?: boolean
+  showDot?: boolean
   className?: string
   style?: CSSProperties
 }) {
   useAvatarRevision()
   const { pose, tone } = resolveBotAvatar(agent)
-  return <BotCatIcon pose={pose} tone={tone} size={size} mono={mono} className={className} style={style} />
+  return <BotCatIcon pose={pose} tone={tone} size={size} mono={mono} showDot={showDot} className={className} style={style} />
 }
 
 /** Reactive helper returning the resolved Quiet Cat Clan avatar spec for an agent. */

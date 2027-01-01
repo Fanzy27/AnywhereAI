@@ -134,9 +134,10 @@ export function installLiveIngest(): void {
       const hub = getHub()
       if (hub && state === 'live' && lastState !== 'live') {
         const hk = hubKey(hub)
-        // When SSE reconnected with a valid replay cursor (`?after=`), Postgres replay streams all missed frames
-        // directly to `onFrame`; only mark stale & refetch snapshots on cursor-less connects or explicit `reset`.
-        if (!stream.lastConnectUsedCursor) {
+        // When SSE reconnected with a valid replay cursor (`?after=`) across a short disconnect, Postgres replay
+        // streams all missed frames directly to `onFrame`; on cursor-less connects, long disconnects, manual
+        // reconnects, or explicit `reset`, mark stale & refetch open session snapshots.
+        if (stream.shouldReconcileRest()) {
           storeMarkAllStale(hk)
           refreshOpenSessions(hk)
         }

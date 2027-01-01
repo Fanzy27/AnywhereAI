@@ -7,7 +7,7 @@ import type { AgentEvent, ApprovalDecision } from './agentEvents'
 import type { Lang } from '../data/types'
 import { matchSkill } from './skills'
 import { attachGuides } from './guides'
-import { BODIES } from '../pages/docs/data'
+import { BODIES } from '../kernel/demoDocs'
 
 export interface MockRunOptions {
   lang: Lang

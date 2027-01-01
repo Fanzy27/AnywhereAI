@@ -1,8 +1,9 @@
 /**
- * Cross-platform native "Reveal in Finder / Show in File Explorer / Show in File Manager" React hook & executor (0.1.x).
+ * Cross-platform native "Reveal in Finder / Show in File Explorer / Show in File Manager" React hook & executor.
  */
 import { useCallback, useEffect, useState } from 'react'
-import { getHub, onHubChange, type HubConfig } from './api'
+import { getHub, hubClient, onHubChange, type HubConfig } from './api'
+import { isApiError } from './api/client'
 import { copyText } from './clipboard'
 import { useT } from './i18n'
 import { kind as runtimeKind } from './native'
@@ -12,6 +13,7 @@ import {
   ASCII_CONTROL_RE,
   UNC_OR_DEVICE_PREFIX_RE,
   evaluateRevealCapability,
+  isLoopbackLocation,
   isUnsafeRevealPath,
   normalizeDesktopRevealOs,
   resolveRevealOsPlatform,
@@ -27,6 +29,7 @@ import {
 export {
   UNC_OR_DEVICE_PREFIX_RE,
   evaluateRevealCapability,
+  isLoopbackLocation,
   isUnsafeRevealPath,
   normalizeDesktopRevealOs,
   resolveRevealOsPlatform,
@@ -124,36 +127,71 @@ export async function executeFileReveal(opts: {
     return { ok: false, code: 'E_VALIDATION', message: 'Unsafe file path' }
   }
 
-  const bridge = typeof window !== 'undefined' ? window.aaFileReveal : undefined
-  if (!bridge?.reveal) {
+  if (opts.capability.mode === 'electron-local') {
+    const bridge = typeof window !== 'undefined' ? window.aaFileReveal : undefined
+    if (!bridge?.reveal) {
+      await copyText(resolved)
+      return { ok: true, mode: 'copied', path: resolved, reason: 'unsupported' }
+    }
+    try {
+      const res = await bridge.reveal({
+        path: resolved,
+        ...(opts.deviceId ? { deviceId: opts.deviceId } : {}),
+        ...(getHub() ? { liveConnected: true } : {}),
+      })
+      if (res?.ok) {
+        return { ok: true, mode: 'revealed', path: res.value.path || resolved }
+      }
+      const code = res?.error?.code || 'E_IO'
+      if (code === 'E_REMOTE_DEVICE' || code === 'E_UNSUPPORTED_METHOD') {
+        await copyText(resolved)
+        return {
+          ok: true,
+          mode: 'copied',
+          path: resolved,
+          reason: code === 'E_REMOTE_DEVICE' ? 'remote_device' : 'unsupported',
+        }
+      }
+      return { ok: false, code, message: res?.error?.message }
+    } catch (e) {
+      return { ok: false, code: 'E_IO', message: e instanceof Error ? e.message : String(e) }
+    }
+  }
+
+  // `node-rpc` via Hub (`/api/v1/devices/:id/files/reveal` or `/api/v1/sessions/:id/files/reveal`)
+  const endpoint = opts.deviceId
+    ? `/api/v1/devices/${encodeURIComponent(opts.deviceId)}/files/reveal`
+    : opts.sessionId
+      ? `/api/v1/sessions/${encodeURIComponent(opts.sessionId)}/files/reveal`
+      : null
+  if (!endpoint) {
     await copyText(resolved)
     return { ok: true, mode: 'copied', path: resolved, reason: 'unsupported' }
   }
   try {
-    const res = await bridge.reveal({
-      path: resolved,
-      ...(opts.deviceId ? { deviceId: opts.deviceId } : {}),
-      ...(getHub() ? { liveConnected: true } : {}),
-    })
-    if (res?.ok) {
-      return { ok: true, mode: 'revealed', path: res.value.path || resolved }
-    }
-    const code = res?.error?.code || 'E_IO'
-    if (code === 'E_REMOTE_DEVICE' || code === 'E_UNSUPPORTED_METHOD') {
-      await copyText(resolved)
+    const res = await hubClient.post<{ path: string; revealed: boolean; platform: string }>(endpoint, { path: resolved })
+    return { ok: true, mode: 'revealed', path: res?.path || resolved }
+  } catch (e) {
+    if (isApiError(e)) {
+      if (e.code === 'E_UNSUPPORTED_METHOD' || e.status === 404 || e.status === 405 || e.status === 501) {
+        await copyText(resolved)
+        return { ok: true, mode: 'copied', path: resolved, reason: 'unsupported' }
+      }
       return {
-        ok: true,
-        mode: 'copied',
-        path: resolved,
-        reason: code === 'E_REMOTE_DEVICE' ? 'remote_device' : 'unsupported',
+        ok: false,
+        code: e.code,
+        message: e.message,
+        ...(e.details && typeof e.details === 'object' ? { details: e.details as Record<string, unknown> } : {}),
       }
     }
-    return { ok: false, code, message: res?.error?.message }
-  } catch (e) {
-    return { ok: false, code: 'E_IO', message: e instanceof Error ? e.message : String(e) }
+    return { ok: false, code: 'E_NETWORK', message: e instanceof Error ? e.message : undefined }
   }
 }
 
+/**
+ * React hook giving any Inspector / Workspace / Git component cross-platform reveal labels,
+ * graceful remote/Web fallback, and toast feedback in one line.
+ */
 export function useFileReveal(opts: {
   deviceId?: string | null
   sessionId?: string | null
@@ -189,6 +227,7 @@ export function useFileReveal(opts: {
     return storeBox.subscribe(sync)
   }, [storeBox])
 
+  const hubUrl = hub?.url ?? null
   const hubTokenKey = hub ? `${hub.url}|${hub.token.slice(0, 8)}` : ''
   const deviceCount = devices.length
 
@@ -205,6 +244,9 @@ export function useFileReveal(opts: {
     storeBox?.get().toast(text, toastOpts)
   }, [storeBox])
 
+  const onlineDesktopDeviceCount = devices.filter(
+    (d) => d.state !== 'offline' && !d.isRemoteRelay && normalizeDesktopRevealOs(d.platform) !== null,
+  ).length
   const targetDevice = opts.deviceId ? devices.find((d) => d.id === opts.deviceId) ?? null : null
   const rt = typeof window !== 'undefined' ? runtimeKind() : 'web'
   const computeCapability = useCallback((override?: { deviceId?: string | null; attachmentOnly?: boolean }) => {
@@ -219,8 +261,10 @@ export function useFileReveal(opts: {
       sessionId: opts.sessionId,
       attachmentOnly: override?.attachmentOnly ?? opts.attachmentOnly,
       liveConnected: Boolean(hub),
+      hubUrl,
+      onlineDesktopDeviceCount,
     })
-  }, [opts.deviceId, opts.sessionId, opts.attachmentOnly, devices, targetDevice, rt, localDeviceId, hub])
+  }, [opts.deviceId, opts.sessionId, opts.attachmentOnly, devices, targetDevice, rt, localDeviceId, hub, hubUrl, onlineDesktopDeviceCount])
 
   const capability = computeCapability()
 

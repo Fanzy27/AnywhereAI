@@ -6,7 +6,7 @@
  */
 import { createHash, randomBytes } from 'node:crypto'
 import { createReadStream, existsSync, type ReadStream } from 'node:fs'
-import { mkdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { ProtocolError } from '@anywhereai/protocol'
 import { decodeBasicHtmlEntities, IMAGE_ASSET_EXT_BY_MIME, imageMimeFromPath, isImageAssetPath, MAX_PATH_LEN, MAX_SEGMENTS } from '@anywhereai/docs'
@@ -717,5 +717,10 @@ export class DocAssetStore {
       }
     }
     return true
+  }
+
+  /** Post-commit purge cleanup: remove all on-disk document asset blobs (`${AA_DATA_DIR}/doc-assets`). */
+  async purgeAllBlobs(): Promise<void> {
+    await rm(this.rootDir, { recursive: true, force: true }).catch(() => undefined)
   }
 }

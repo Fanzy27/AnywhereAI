@@ -6,12 +6,14 @@
  * straight to the child Work Agent session via `查看执行会话 →`.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowUpRight, ExternalLink, Inbox as InboxIcon, Loader2, PackageCheck, RefreshCw } from 'lucide-react'
+import { ArrowUpRight, ExternalLink, Inbox as InboxIcon, Loader2, Maximize2, Minimize2, PackageCheck, RefreshCw } from 'lucide-react'
 import type { PageProps } from '../../App'
 import type { InboxItem } from '../../data/types'
+import { useActivePage } from '../../lib/active'
 import { docBackend, useDemoMode, useLiveMode } from '../../lib/api'
 import { fetchAttachmentBlobUrl } from '../../lib/api/attachments'
 import { fetchDocAssetDataUrl } from '../../lib/api/docAssets'
+import { useTrueFullscreen } from '../../lib/fullscreen'
 import {
   errorCodeOf,
   isAcceptanceActiveForUser,
@@ -30,7 +32,7 @@ import {
 import { useT } from '../../lib/i18n'
 import { openExternal } from '../../lib/native'
 import { useStore } from '../../lib/store'
-import { Button, Overlay, cx } from '../../ui'
+import { Button, IconButton, Overlay, cx } from '../../ui'
 import { AcceptanceCard } from '../extraction/ExtractionCards'
 import { CompletedInboxDetail } from '../extraction/CompletedInboxDetail'
 import { openDocQuickPreview } from '../docs/docQuickPreview'
@@ -224,12 +226,24 @@ export function AcceptanceTab({
     return open.filter((item) => item.agentId === cur.agentId || (linkedProposalId && item.id === linkedProposalId))
   }, [live, demo, inbox, handledIds, isSuper, sessionId, sessions, tasks])
 
+  const activePage = useActivePage()
   const [internalId, setInternalId] = useState<string | null>(selectedAcceptanceId ?? null)
   const [refreshing, setRefreshing] = useState(false)
   const [lightbox, setLightbox] = useState<{ image: AcceptanceImage; src?: string } | null>(null)
   const [previewDoc, setPreviewDoc] = useState<{ path: string; title: string; body: string | null; loading: boolean; error: string | null } | null>(null)
+  const [previewDocFullscreen, setPreviewDocFullscreen] = useState(false)
   const previewDocSeqRef = useRef(0)
   const cardWrapRef = useRef<HTMLDivElement>(null)
+  const closePreviewDoc = useCallback(() => {
+    setPreviewDoc(null)
+    setPreviewDocFullscreen(false)
+  }, [])
+  const previewDocFs = useTrueFullscreen({
+    active: previewDocFullscreen && previewDoc !== null,
+    onChange: setPreviewDocFullscreen,
+    enabled: activePage,
+    ownDialogSelector: '[role="dialog"]:has([data-testid="acceptance-html-doc-preview"])',
+  })
 
   useEffect(() => {
     if (selectedAcceptanceId) {
@@ -582,12 +596,34 @@ export function AcceptanceTab({
       {/* Inline HTML deliverable preview overlay (never leaves Chat) */}
       <Overlay
         open={previewDoc !== null}
-        onClose={() => setPreviewDoc(null)}
+        onClose={closePreviewDoc}
         title={previewDoc?.title ?? ''}
+        draggable={!previewDocFullscreen}
+        headerActions={previewDoc ? (
+          <div className="orca-overlay-head-actions">
+            <button
+              type="button"
+              className="orca-overlay-doc-btn"
+              onClick={() => { const p = previewDoc.path; closePreviewDoc(); go('docs', p) }}
+            >
+              <ExternalLink size={12} aria-hidden />
+              <span>{t('nav.docs')}</span>
+            </button>
+            <IconButton
+              icon={previewDocFullscreen ? Minimize2 : Maximize2}
+              size={16}
+              label={t(previewDocFullscreen ? 'wb.panel.exitFullscreen' : 'wb.panel.fullscreen')}
+              aria-pressed={previewDocFullscreen}
+              data-testid="acceptance-doc-preview-fullscreen"
+              onClick={previewDocFs.toggle}
+            />
+          </div>
+        ) : undefined}
+        className={cx('orca-preview-overlay', previewDocFullscreen && 'is-fullscreen')}
         wide
       >
         {previewDoc && (
-          <div className="orca-modal-preview" data-testid="acceptance-html-doc-preview">
+          <div className="orca-modal-preview" data-testid="acceptance-html-doc-preview" data-fullscreen={previewDocFullscreen ? 'true' : 'false'}>
             {previewDoc.loading ? (
               <div className="orca-pane-empty">
                 <Loader2 size={16} className="cx-spin" aria-hidden />
@@ -596,7 +632,7 @@ export function AcceptanceTab({
             ) : previewDoc.error || previewDoc.body === null ? (
               <div className="orca-pane-empty">
                 <span>{previewDoc.error ? errText(t, previewDoc.error) : t('insp.files.unreadable')}</span>
-                <Button size="sm" variant="secondary" onClick={() => { const p = previewDoc.path; setPreviewDoc(null); go('docs', p) }}>
+                <Button size="sm" variant="secondary" onClick={() => { const p = previewDoc.path; closePreviewDoc(); go('docs', p) }}>
                   {t('inbox.extract.acceptance.openDoc', { title: t('nav.docs') })}
                 </Button>
               </div>
@@ -605,16 +641,6 @@ export function AcceptanceTab({
                 filePath={previewDoc.path}
                 text={previewDoc.body}
                 resolveLocalImage={resolvePreviewDocImage}
-                extraActions={(
-                  <button
-                    type="button"
-                    className="orca-html-script-btn"
-                    onClick={() => { const p = previewDoc.path; setPreviewDoc(null); go('docs', p) }}
-                  >
-                    <ExternalLink size={12} aria-hidden />
-                    <span>{t('nav.docs')}</span>
-                  </button>
-                )}
               />
             )}
           </div>

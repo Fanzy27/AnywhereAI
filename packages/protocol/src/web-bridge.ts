@@ -137,7 +137,17 @@ export function createAgentEventProjector(): AgentEventProjector {
           out.push({t:'question.resolve',requestId,answers:reply.answers,by:'user',...base});pending.delete(requestId);persistent.delete(requestId);settle();break
         }
         const from = e.origin?.source === 'chief' ? ('chief' as const) : ('you' as const)
-        out.push({ t: 'user', id: e.inputId ?? e.nativeMessageId ?? `u${String(('seq' in e && e.seq) || e.receivedAt)}`, text: e.input, from, ...(e.origin ? { origin: e.origin } : {}), ...(e.attachments ? { attachments: e.attachments.map((x) => ({ id: x.id, name: x.name, kind: x.kind, ...(x.mediaType !== undefined ? { mediaType: x.mediaType } : {}), ...(x.size !== undefined ? { size: x.size } : {}), ...(x.ref !== undefined ? { ref: x.ref } : {}) })) } : {}), ...base })
+        out.push({
+          t: 'user',
+          id: e.inputId ?? e.nativeMessageId ?? `u${String(('seq' in e && e.seq) || e.receivedAt)}`,
+          text: e.input,
+          from,
+          ...(e.origin ? { origin: e.origin } : {}),
+          ...(e.attachments ? { attachments: e.attachments.map((x) => ({ id: x.id, name: x.name, kind: x.kind, ...(x.mediaType !== undefined ? { mediaType: x.mediaType } : {}), ...(x.size !== undefined ? { size: x.size } : {}), ...(x.ref !== undefined ? { ref: x.ref } : {}) })) } : {}),
+          ...(e.reviewComments?.length ? { reviewComments: e.reviewComments } : {}),
+          ...(e.quoteRefs?.length ? { quoteRefs: e.quoteRefs } : {}),
+          ...base,
+        })
         break
       }
       case 'turn_started': if (root) startTurn(e.turn, true, e.trigger); break
@@ -318,7 +328,7 @@ export function createAgentEventProjector(): AgentEventProjector {
       case 'plan': out.push({ t: 'plan', entries: e.entries, ...base }); break
       case 'message': out.push({ t: 'message', id: e.id, role: e.role, text: e.text, ...(e.agentId ? { agentId: e.agentId } : {}), ...(e.from ? { from: e.from } : {}), ...(e.result !== undefined ? { result: e.result } : {}), ...(e.card !== undefined ? { card: e.card } : {}), ...(e.executedOn !== undefined ? { executedOn: e.executedOn } : {}), ...base }); break
       case 'result_marked': out.push({ t: 'result', messageId: e.messageId, on: e.on, ...base }); break
-      case 'notice': out.push({ t: 'notice', tone: e.tone, ...(e.code ? { code: e.code } : {}), ...(e.text ? { text: e.text } : {}), ...base }); break
+      case 'notice': out.push({ t: 'notice', tone: e.tone, ...(e.code ? { code: e.code } : {}), ...(e.text ? { text: e.text } : {}), ...(e.details !== undefined ? { details: e.details } : {}), ...base }); break
       case 'doc_written': out.push({ t: 'doc.write', path: e.path, revision: e.revision, changesetId: e.changesetId, change: e.change, ...(e.session ? { session: e.session } : {}), ...base }); break
       case 'commands_updated': out.push({ t: 'commands.updated', commands: e.commands, ...(e.modes ? { modes: e.modes } : {}), ...base }); break
       case 'mode_changed': out.push({ t: 'mode.changed', ...(e.planMode !== undefined ? { planMode: e.planMode } : {}), ...(e.modeId !== undefined ? { modeId: e.modeId } : {}), ...(e.permissionMode !== undefined ? { permissionMode: e.permissionMode } : {}), ...(e.reason !== undefined ? { reason: e.reason } : {}), ...base }); break
@@ -347,7 +357,17 @@ export function fromAgentEvent(a: AgentEvent, ctx: FromAgentEventContext): Sessi
   const one = (body: object): SessionEventDraft[] => [{ ...body, ...env } as SessionEventDraft]
   switch (a.t) {
     case 'doc.write': return one({ kind: 'doc_written', path: a.path, revision: a.revision, changesetId: a.changesetId, change: a.change, ...(a.session ? { session: a.session } : {}) })
-    case 'user': return one({ kind: 'user_message', input: a.text, inputId: a.id, evidence: 'conversation', ...(a.origin ? { origin: a.origin } : {}), ...(a.from === 'chief' ? { origin: { kind: 'automation', source: 'chief' } } : {}), ...(a.attachments ? { attachments: a.attachments.map((x) => ({ id: x.id, name: x.name, kind: x.kind, ...(x.mediaType !== undefined ? { mediaType: x.mediaType } : {}), ...(x.size !== undefined ? { size: x.size } : {}), ...(x.ref !== undefined ? { ref: x.ref } : {}) })) } : {}) })
+    case 'user': return one({
+      kind: 'user_message',
+      input: a.text,
+      inputId: a.id,
+      evidence: 'conversation',
+      ...(a.origin ? { origin: a.origin } : {}),
+      ...(a.from === 'chief' ? { origin: { kind: 'automation', source: 'chief' } } : {}),
+      ...(a.attachments ? { attachments: a.attachments.map((x) => ({ id: x.id, name: x.name, kind: x.kind, ...(x.mediaType !== undefined ? { mediaType: x.mediaType } : {}), ...(x.size !== undefined ? { size: x.size } : {}), ...(x.ref !== undefined ? { ref: x.ref } : {}) })) } : {}),
+      ...(a.reviewComments?.length ? { reviewComments: a.reviewComments } : {}),
+      ...(a.quoteRefs?.length ? { quoteRefs: a.quoteRefs } : {}),
+    })
     case 'message': return one({ kind: 'message', id: a.id, role: a.role, text: a.text, ...(a.agentId ? { agentId: a.agentId } : {}), ...(a.from ? { from: a.from } : {}), ...(a.result !== undefined ? { result: a.result } : {}), ...(a.card !== undefined ? { card: a.card } : {}), ...(a.executedOn !== undefined ? { executedOn: a.executedOn } : {}) })
     case 'turn.start': return one({ kind: 'turn_started', turn: a.turn, ...(a.trigger ? { trigger: a.trigger } : {}) })
     case 'turn.yield': return one({ kind: 'turn_yielded', mode: a.mode, ...(a.activeTasks !== undefined ? { activeTasks: a.activeTasks } : {}) })
@@ -401,7 +421,7 @@ export function fromAgentEvent(a: AgentEvent, ctx: FromAgentEventContext): Sessi
       ...(a.model ? one({ kind: 'model', model: a.model }) : []), ...(a.effort ? one({ kind: 'effort', effort: a.effort }) : []),
       ...(a.serviceTier ? one({ kind: 'service_tier', serviceTier: a.serviceTier }) : []), ...(a.goal !== undefined ? one({ kind: 'goal_changed', goal: a.goal }) : []),
     ]
-    case 'notice': return one({ kind: 'notice', tone: a.tone === 'stopped' ? 'info' : a.tone === 'overflow' ? 'warn' : a.tone, ...(a.code ? { code: a.code } : {}), ...(a.text ? { text: a.text } : {}) })
+    case 'notice': return one({ kind: 'notice', tone: a.tone === 'stopped' ? 'info' : a.tone === 'overflow' ? 'warn' : a.tone, ...(a.code ? { code: a.code } : {}), ...(a.text ? { text: a.text } : {}), ...(a.details !== undefined ? { details: a.details } : {}) })
     case 'commands.updated': return one({ kind: 'commands_updated', commands: a.commands, ...(a.modes ? { modes: a.modes } : {}) })
     case 'mode.changed': return one({ kind: 'mode_changed', ...(a.planMode !== undefined ? { planMode: a.planMode } : {}), ...(a.modeId !== undefined ? { modeId: a.modeId } : {}), ...(a.permissionMode !== undefined ? { permissionMode: a.permissionMode } : {}), ...(a.reason !== undefined ? { reason: a.reason } : {}) })
     case 'command.result': return one({ kind: 'command_result', command: a.command, ...(a.args !== undefined ? { args: a.args } : {}), ok: a.ok, ...(a.output !== undefined ? { output: a.output } : {}), ...(a.error !== undefined ? { error: a.error } : {}), ...(a.planMode !== undefined ? { planMode: a.planMode } : {}), ...(a.modeId !== undefined ? { modeId: a.modeId } : {}) })

@@ -8,24 +8,12 @@
  * Uses 4-tier lossless budgeted compression (`compress.ts`) and section-aware Markdown folding
  * so no agent, session, or trailing journal section is ever silently dropped.
  */
-import { MEMORY_PATH, botMemoryPath, extractBotMemoryText, extractCuratedMemoryText } from '@anywhereai/docs'
+import { botMemoryPath } from '@anywhereai/protocol'
+import { MEMORY_PATH, extractBotMemoryText, extractCuratedMemoryText } from '@anywhereai/docs'
 import type { Db } from '../db/pool.ts'
 import { compressMarkdownDoc } from '../digest/compress.ts'
-import {
-  isoWeekDates,
-  isoWeekKey,
-  journalDayPath,
-  journalMonthPath,
-  journalWeekPath,
-  loadCompressedSessionBriefing,
-  loadProjectSummaryBlock,
-  localDayStart,
-  localParts,
-  monthKey,
-  monthRangeDates,
-  nextDate,
-  prevDate,
-} from '../digest/daily.ts'
+import { loadCompressedSessionBriefing, loadProjectSummaryBlock } from '../digest/daily.ts'
+import { isoWeekDates, isoWeekKey, journalDayPath, journalMonthPath, journalWeekPath, localDayStart, localParts, monthKey, monthRangeDates, nextDate, prevDate } from '../util/time.ts'
 
 export type ReportKind = 'morning_brief' | 'evening_brief' | 'daily_digest' | 'weekly_review' | 'monthly_review'
 export type ReportScopeKind = 'daily' | 'weekly' | 'monthly'

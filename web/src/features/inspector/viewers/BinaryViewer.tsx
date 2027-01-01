@@ -46,7 +46,7 @@ export function BinaryViewer({
   revealHint?: string
 }) {
   const t = useT()
-  const osRevealLabel = revealLabel || t(revealLabelKeyForOs(resolveRevealOsPlatform({})))
+  const osRevealLabel = revealLabel || t(revealLabelKeyForOs(resolveRevealOsPlatform()))
   const name = baseName(filePath)
   const sizeText = byteSize !== undefined && byteSize > 0 ? formatFileBytes(byteSize) : ''
   const exceedsDownloadCap = byteSize !== undefined && byteSize > MAX_DOWNLOAD_BYTES
@@ -116,7 +116,7 @@ export function BinaryViewer({
           {downloadState?.savedPath && onReveal && (
             <button type="button" className="orca-viewer-btn" onClick={onReveal}>
               <FolderOpen size={13} aria-hidden />
-              <span>{t(revealLabelKeyForOs(resolveRevealOsPlatform({})))}</span>
+              <span>{t(revealLabelKeyForOs(resolveRevealOsPlatform()))}</span>
             </button>
           )}
           {!downloadState?.savedPath && onRevealInOs && (

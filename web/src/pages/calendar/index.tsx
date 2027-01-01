@@ -15,6 +15,7 @@ import { syncProviderName, useCalendarSync } from '../../lib/api/calendarSync'
 import { useBreakpoint } from '../../lib/router'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
+import { usePluginEnabled } from '../../kernel/uiRegistry'
 import { relTime, dayLabel } from '../../lib/format'
 import { Button, ConfirmDialog, ContextMenu, Dot, EmptyState, IconButton, Overlay, Segmented, cx, useListLongPress, type ContextMenuAnchor, type ContextMenuEntry } from '../../ui'
 import { SwipeBackLayer } from '../../ui/SwipeBackLayer'
@@ -38,8 +39,22 @@ type Side = null | { kind: 'event'; id: string; edit?: 'full' | 'reschedule' } |
 const range = (from: Date, n: number) => Array.from({ length: n }, (_, i) => addDays(from, i))
 
 export default function Page(props: PageProps) {
+  const dailyEnabled = usePluginEnabled('anywhere.daily')
+  const t = useT()
   const live = useLiveMode()
   const demo = useDemoMode()
+  if (!dailyEnabled) {
+    return (
+      <div className="page-pad" data-testid="plugin-disabled-calendar">
+        <EmptyState
+          icon={CalendarDays}
+          title={t('plugins.disabled.dailyTitle')}
+          body={t('plugins.disabled.dailyBody')}
+          action={<Button onClick={() => props.go('settings', 'mcp')}>{t('plugins.disabled.manageAction')}</Button>}
+        />
+      </div>
+    )
+  }
   if (!live && !demo) {
     return <ServerRequiredState icon={CalendarDays} titleKey="offline.calendar.title" bodyKey="offline.calendar.body" go={props.go} />
   }

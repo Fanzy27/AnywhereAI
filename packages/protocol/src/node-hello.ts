@@ -5,7 +5,7 @@
  * Contains NO secrets: tokens travel only in the handshake params, never in the declaration.
  */
 import { z } from 'zod'
-import { looseObject, Id, EpochMs, JsonObject, Seq } from './common.ts'
+import { looseObject, Id, EpochMs, Json, JsonObject, Seq } from './common.ts'
 import { WorkingModeSchema } from './background-tasks.ts'
 import { AgentModeDeclSchema } from './commands.ts'
 
@@ -72,8 +72,8 @@ export const AgentCapabilitiesSchema = looseObject({
   resume: z.boolean().optional(),
   /** Read-only concurrent resume was verified (gates `readonly_resume`). */
   resumeReadonlyVerified: z.boolean().optional(),
-  /** Extended runtime capability flags (Orca-aligned, add-only). */
-  transport: z.enum(['sdk', 'app-server', 'acp', 'rpc', 'cli']).optional(),
+  /** Extended runtime capability flags (Orca-aligned, add-only). Open string for forward compatibility with future transports. */
+  transport: z.union([z.enum(['sdk', 'app-server', 'acp', 'rpc', 'cli']), z.string().min(1).max(64)]).optional(),
   forkProbe: z.string().max(64).optional(),
   compact: z.boolean().optional(),
   rewind: z.boolean().optional(),
@@ -102,6 +102,28 @@ export const AgentCapabilitiesSchema = looseObject({
 export type AgentCapabilities = z.infer<typeof AgentCapabilitiesSchema>
 
 export const AgentReadinessSchema = z.enum(['ready', 'busy', 'offline', 'needs_login', 'unavailable'])
+export const CLI_COMPAT_STATUSES = ['supported', 'outdated', 'too_old', 'unknown'] as const
+/** Unknown compatibility status strings from newer 1.x peers degrade to `unknown` (open vocabulary, version.ts rule 4). */
+export const CliCompatStatusSchema = z
+  .enum(CLI_COMPAT_STATUSES)
+  .or(z.string().min(1).max(60).transform((): 'unknown' => 'unknown'))
+export type CliCompatStatus = z.infer<typeof CliCompatStatusSchema>
+
+export const CLI_PROBE_STATUSES = ['ok', 'refused', 'missing', 'timeout', 'cwd_access_denied', 'output_limit', 'unprobed'] as const
+export const CliProbeStatusSchema = z
+  .enum(CLI_PROBE_STATUSES)
+  .or(z.string().min(1).max(60).transform((): 'unprobed' => 'unprobed'))
+export type CliProbeStatus = z.infer<typeof CliProbeStatusSchema>
+
+/** Structured non-secret diagnostic emitted by CLI capability negotiation / runtime degradation (Orca-aligned observability). */
+export const CliDiagnosticSchema = looseObject({
+  code: z.string().min(1).max(80),
+  level: z.enum(['info', 'warn', 'error']),
+  message: z.string().max(300),
+  at: EpochMs.optional(),
+  detail: z.record(z.string(), Json).optional(),
+})
+export type CliDiagnostic = z.infer<typeof CliDiagnosticSchema>
 
 export const AgentDeclSchema = looseObject({
   id: Id,
@@ -110,8 +132,20 @@ export const AgentDeclSchema = looseObject({
   engine: looseObject({
     /** OAR runtime id, e.g. `claude`, `codex`, `dsh`; open vocabulary. */
     runtime: z.string().min(1).max(60),
-    version: z.string().max(100).optional(),
+    version: z.string().max(200).optional(),
     model: z.string().max(200).optional(),
+    /** CLI version compatibility status evaluated on the device node (additive; absent on older nodes). */
+    compatStatus: CliCompatStatusSchema.optional(),
+    /** Minimum supported CLI version floor when known (additive). */
+    minimumVersion: z.string().max(100).optional(),
+    /** Actionable compatibility warning when the installed CLI is outdated or too old (additive). */
+    compatWarning: z.string().max(500).optional(),
+    /** Actionable upgrade command or instruction (e.g. `npm install -g @anthropic-ai/claude-code`) (additive). */
+    upgradeHint: z.string().max(300).optional(),
+    /** Outcome of the latest CLI version/binary probe (additive). */
+    probeStatus: CliProbeStatusSchema.optional(),
+    /** Bounded list of active runtime degradation / negotiation diagnostics for this agent (additive). */
+    diagnostics: z.array(CliDiagnosticSchema).max(16).optional(),
   }),
   state: AgentReadinessSchema,
   name: z.string().max(200).optional(),

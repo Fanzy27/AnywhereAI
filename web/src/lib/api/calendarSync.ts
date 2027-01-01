@@ -9,6 +9,7 @@ import { hubClient } from './index'
 import { useHub } from './hub'
 import { clientStream } from './clientStream'
 import { docSync } from '../../features/live/docSync'
+import { usePluginEnabled } from '../../kernel/uiRegistry'
 import type { TFn } from '../i18n'
 
 export type CalSyncProvider = 'ics' | 'caldav' | 'feishu' | 'lark' | 'unknown'
@@ -379,6 +380,7 @@ class CalendarSyncStore {
   private teardown: (() => void) | null = null
   private inflight: Promise<void> | null = null
   private again = false
+  private againForce = false
   private everLoaded = false
   private pushTimer: ReturnType<typeof setTimeout> | null = null
   private lastAt = 0
@@ -400,14 +402,18 @@ class CalendarSyncStore {
     this.lastDocHydrated = docSync.state.hydrated
     this.set({ data: EMPTY_DATA(), loading: true, hydrated: false, hubKey: this.key, error: null })
     void this.load()
-    const poll = setInterval(() => { void this.load() }, CALENDAR_SYNC_POLL_MS)
+    const stream = clientStream()
+    const poll = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      if (stream.state === 'offline' || stream.isRestDegraded) return
+      void this.load(true)
+    }, CALENDAR_SYNC_POLL_MS)
     const onVisible = (): void => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'hidden' && Date.now() - this.lastAt > CALENDAR_SYNC_POLL_MS / 2) {
-        this.schedule()
+        if (stream.state !== 'offline' && !stream.isRestDegraded) this.schedule()
       }
     }
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible)
-    const stream = clientStream()
     let last = stream.state
     const offInbox = stream.subscribeInbox(() => this.schedule())
     const offReset = stream.subscribeReset(() => this.schedule(1_600))
@@ -435,7 +441,7 @@ class CalendarSyncStore {
 
   private stop(): void {
     this.teardown?.(); this.teardown = null
-    this.inflight = null; this.again = false
+    this.inflight = null; this.again = false; this.againForce = false
     this.everLoaded = false
     if (this.snap.data.accounts.length || this.snap.data.conflicts.length || this.snap.loading || this.snap.hydrated || this.snap.hubKey !== '' || this.snap.error) {
       this.set({ data: EMPTY_DATA(), loading: false, hydrated: false, hubKey: '', error: null })
@@ -444,13 +450,18 @@ class CalendarSyncStore {
 
   private schedule(delayMs = PUSH_DEBOUNCE_MS): void {
     if (this.pushTimer !== null) return
-    this.pushTimer = setTimeout(() => { this.pushTimer = null; void this.load() }, delayMs)
+    this.pushTimer = setTimeout(() => { this.pushTimer = null; void this.load(true) }, delayMs)
   }
 
-  load = async (): Promise<void> => {
+  load = async (background = false): Promise<void> => {
     if (this.key === '') return
-    if (this.inflight) { this.again = true; return this.inflight }
+    if (this.inflight) {
+      this.again = true
+      if (!background) this.againForce = true
+      return this.inflight
+    }
     const key = this.key
+    let succeeded = false
     const run = (async () => {
       try {
         const [accountsNext, conflictsNext] = await Promise.all([
@@ -458,6 +469,7 @@ class CalendarSyncStore {
           calendarSyncApi.listConflicts('pending'),
         ])
         if (this.key !== key) return
+        succeeded = true
         const prev = this.snap
         const accounts = reuseRows(prev.data.accounts, accountsNext)
         const conflicts = reuseRows(prev.data.conflicts, conflictsNext)
@@ -470,6 +482,10 @@ class CalendarSyncStore {
       } catch (e) {
         if (this.key !== key) return
         const err = isApiError(e) ? e : new ApiError('E_NETWORK', 'hub unreachable')
+        if (err.code === 'E_ABORTED') {
+          if (this.snap.loading) this.set({ ...this.snap, loading: false })
+          return
+        }
         if (!this.everLoaded || this.snap.error?.code !== err.code) {
           this.set({ ...this.snap, loading: false, hydrated: this.everLoaded, hubKey: key, error: err })
         }
@@ -477,8 +493,13 @@ class CalendarSyncStore {
     })()
     this.inflight = run
     await run
-    this.inflight = null
-    if (this.again) { this.again = false; await this.load() }
+    if (this.inflight === run) this.inflight = null
+    if (this.again) {
+      const force = this.againForce
+      this.again = false
+      this.againForce = false
+      if (succeeded || force) await this.load(force ? false : background)
+    }
   }
 }
 
@@ -486,17 +507,18 @@ const calendarSyncStore = new CalendarSyncStore()
 
 export function useCalendarSync(): LiveCalendarSyncState {
   const hub = useHub()
-  const key = hub ? `${hub.url}\u0000${hub.token}` : ''
+  const dailyEnabled = usePluginEnabled('anywhere.daily')
+  const key = hub && dailyEnabled ? `${hub.url}\u0000${hub.token}` : ''
   useEffect(() => (key ? calendarSyncStore.acquire(key) : undefined), [key])
   const snap = useSyncExternalStore(calendarSyncStore.subscribe, calendarSyncStore.getSnapshot)
-  const refresh = useCallback(() => calendarSyncStore.load(), [])
+  const refresh = useCallback(() => (dailyEnabled ? calendarSyncStore.load() : Promise.resolve()), [dailyEnabled])
   const live = key !== ''
   const sameHub = live && snap.hubKey === key
   return {
     accounts: sameHub ? snap.data.accounts : [],
     conflicts: sameHub ? snap.data.conflicts : [],
     loading: live ? (sameHub ? snap.loading : true) : false,
-    hydrated: sameHub ? snap.hydrated : false,
+    hydrated: dailyEnabled ? (sameHub ? snap.hydrated : false) : true,
     error: sameHub ? snap.error : null,
     refresh,
     count: sameHub ? snap.data.conflicts.length : 0,

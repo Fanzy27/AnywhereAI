@@ -14,7 +14,9 @@ import { App } from './App'
 import { installBackButton, installChrome } from './lib/native'
 import { installGlobalCopyShortcut } from './lib/clipboard'
 import { installGlobalErrorCollector } from './lib/diagnostics'
-import { applyAccent, applyFontSize, applyMobileInboxStyle, applyMobileLayoutStyle, applySidebarStyle, getPrefs } from './pages/settings/prefs'
+import { applyAccent, applyFontSize, applyMobileInboxStyle, applyMobileLayoutStyle, applySidebarStyle, getPrefs } from './kernel/prefs'
+import { registerMarkdownRendererLoader } from './kernel/markdownBridge'
+registerMarkdownRendererLoader(() => import('./pages/docs/markdown').then((m) => m.Markdown))
 applyFontSize(getPrefs().fontSize)
 applyAccent(getPrefs().accent)
 applySidebarStyle(getPrefs().sidebarStyle)

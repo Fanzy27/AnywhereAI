@@ -3,7 +3,18 @@
  * (Claude SDK/stream-json, Codex Shared Pool, built-in ACP Dialects, and user-defined custom ACP agents).
  */
 import { homedir } from 'node:os'
-import { findExecutable, probeVersion, refreshSearchDirs } from './env.ts'
+import type { CliCompatStatus, CliProbeStatus } from '@anywhereai/protocol'
+import { cleanEnv, findExecutable, probeVersion, refreshSearchDirs } from './env.ts'
+import { buildVersionProbeArgs } from './cli-specs.ts'
+import {
+  evaluateCliVersionCompat,
+  findExecutablePastNamesakes,
+  isAntigravityIdeLauncher,
+  isVsCodeCopilotShim,
+  parseAgentCliVersion,
+  probeCliVersion,
+  sanitizeEngineVersion,
+} from './cli-version.ts'
 import {
   ACP_LAUNCH_SPECS,
   commandsForAcpSpec,
@@ -17,6 +28,7 @@ import {
   type CustomAcpAgentConfig,
 } from './acp-dialects.ts'
 import {
+  loadAgentProfilesFile,
   mergeAgentCapabilities,
   resolveStructuredProfile,
   resolveVersionedAcpSpec,
@@ -37,6 +49,11 @@ export interface ScannedAcpAgent {
   installed: boolean
   path?: string
   version?: string
+  compatStatus?: CliCompatStatus
+  minimumVersion?: string
+  compatWarning?: string
+  upgradeHint?: string
+  probeStatus?: CliProbeStatus
   signedIn?: 'yes' | 'no' | 'unknown'
   transport: 'acp'
   custom?: boolean
@@ -65,18 +82,34 @@ export function isKnownAgentId(
     || getAcpAgentSpec(id, customSpecs, profiles) !== undefined
 }
 
+function excludeCandidateForAcpSpec(spec: AcpAgentSpec): ((candidate: string) => boolean) | undefined {
+  switch (spec.namesakePolicy) {
+    case 'skip_refused_version': return isBundledDshRuntimePath
+    case 'exclude_antigravity_ide': return isAntigravityIdeLauncher
+    case 'exclude_vscode_copilot': return isVsCodeCopilotShim
+    default: return undefined
+  }
+}
+
+function skipRefusedVersionForSpec(spec: AcpAgentSpec): boolean {
+  return spec.namesakePolicy === 'skip_refused_version' || spec.refusedVersionIsAnotherProgram === true
+}
+
 /** Resolve the first installed executable path across a spec's primary command and any aliases. */
 export function resolveAcpExecutable(
   spec: AcpAgentSpec,
-  opts: { homeDir?: string; searchPath?: string; includeShellPath?: boolean; extraSearchDirs?: readonly string[] } = {},
+  opts: { homeDir?: string; searchPath?: string; includeShellPath?: boolean; extraSearchDirs?: readonly string[]; env?: Record<string, string> } = {},
 ): { command: string; path: string } | undefined {
   const home = opts.homeDir ?? homedir()
   const searchPath = opts.searchPath ?? (process.env['PATH'] ?? process.env['Path'] ?? '')
   const extraDirs = [
     ...(opts.extraSearchDirs ?? []),
-    ...extraSearchDirsForAcp(spec, home, { includeShellPath: opts.includeShellPath ?? true }),
+    ...extraSearchDirsForAcp(spec, home, {
+      includeShellPath: opts.includeShellPath ?? true,
+      ...(opts.env ? { env: { ...process.env, ...opts.env } } : {}),
+    }),
   ]
-  const exclude = spec.id === 'dsh-acp' ? isBundledDshRuntimePath : undefined
+  const exclude = excludeCandidateForAcpSpec(spec)
   for (const cmd of commandsForAcpSpec(spec)) {
     const bin = findExecutable(cmd, searchPath, extraDirs, exclude)
     if (bin !== undefined) {
@@ -86,27 +119,139 @@ export function resolveAcpExecutable(
   return undefined
 }
 
-async function probeAcpInstall(bin: string, custom?: boolean): Promise<{ installed: boolean; version?: string }> {
-  const probed = await probeVersion(bin).catch(() => ({ ok: false, version: undefined as string | undefined, spawnErrorCode: 'UNKNOWN', exitCode: null as number | null, timedOut: false }))
-  if (probed.ok) {
-    return { installed: true, ...(probed.version ? { version: probed.version } : {}) }
+async function resolveAcpExecutableAsync(
+  spec: AcpAgentSpec,
+  opts: {
+    homeDir?: string
+    searchPath?: string
+    includeShellPath?: boolean
+    extraSearchDirs?: readonly string[]
+    env?: Record<string, string>
+  } = {},
+): Promise<{ command: string; path: string } | undefined> {
+  const home = opts.homeDir ?? homedir()
+  const searchPath = opts.searchPath ?? (process.env['PATH'] ?? process.env['Path'] ?? '')
+  const extraDirs = [
+    ...(opts.extraSearchDirs ?? []),
+    ...extraSearchDirsForAcp(spec, home, {
+      includeShellPath: opts.includeShellPath ?? true,
+      ...(opts.env ? { env: { ...process.env, ...opts.env } } : {}),
+    }),
+  ]
+  return findExecutablePastNamesakes({
+    commands: commandsForAcpSpec(spec),
+    homeDir: home,
+    searchPath,
+    extraDirs,
+    includeShellPath: opts.includeShellPath ?? true,
+    exclude: excludeCandidateForAcpSpec(spec),
+    skipRefusedVersion: skipRefusedVersionForSpec(spec),
+    ...(spec.versionArgs ? { versionArgs: spec.versionArgs } : {}),
+    ...(opts.env ? { env: opts.env } : {}),
+    ...(spec.stripEnv && spec.stripEnv.length > 0 ? { stripEnv: spec.stripEnv } : {}),
+  })
+}
+
+function stripEnvKeys(env: Record<string, string>, stripKeys?: readonly string[]): Record<string, string> {
+  if (!stripKeys || stripKeys.length === 0) return env
+  const out = { ...env }
+  if (process.platform === 'win32') {
+    const lowerSet = new Set(stripKeys.map((k) => k.toLowerCase()))
+    for (const k of Object.keys(out)) {
+      if (lowerSet.has(k.toLowerCase())) delete out[k]
+    }
+  } else {
+    for (const k of stripKeys) delete out[k]
   }
-  // Fatal launch failure (broken symlink, non-executable, missing interpreter, timeout) means unusable.
-  const fatalLaunch = Boolean(probed.spawnErrorCode) || probed.exitCode === 126 || probed.exitCode === 127 || Boolean(probed.timedOut)
-  if (fatalLaunch) {
-    return { installed: false }
+  return out
+}
+
+const EXPLICIT_VERSION_TOKEN_RE = /^(?:--version|-v|-V|version)$/
+
+function buildAltShortVersionArgs(versionArgs: readonly string[] | undefined): string[] {
+  if (!versionArgs || versionArgs.length === 0) return ['-V']
+  const prefix = versionArgs.filter((a) => !EXPLICIT_VERSION_TOKEN_RE.test(a))
+  return [...prefix, '-V']
+}
+
+async function probeAcpInstall(
+  spec: AcpAgentSpec,
+  bin: string,
+  env?: Record<string, string>,
+): Promise<{ installed: boolean; version?: string; parsedVersion?: string; probeStatus: CliProbeStatus }> {
+  const agentId = spec.extendsId ?? spec.id
+  const overrideEnv = stripEnvKeys({ ...(env ?? {}), ...(spec.env ?? {}) }, spec.stripEnv)
+  const fullProbeEnv = stripEnvKeys(cleanEnv(process.env, overrideEnv), spec.stripEnv)
+
+  const probed = await probeCliVersion({
+    agentId,
+    executable: bin,
+    ...(spec.versionArgs ? { versionArgs: spec.versionArgs } : {}),
+    ...(spec.parseVersion ? { customParser: spec.parseVersion } : {}),
+    ...(Object.keys(overrideEnv).length > 0 ? { env: overrideEnv } : {}),
+    ...(spec.stripEnv && spec.stripEnv.length > 0 ? { stripEnv: spec.stripEnv } : {}),
+    ...(spec.scrubWindowsShell ? { scrubWindowsShell: true } : {}),
+  }).catch(() => ({
+    ok: false,
+    status: 'missing' as const,
+    rawVersion: undefined as string | undefined,
+    parsedVersion: undefined as string | undefined,
+  }))
+  const primaryOk = probed.ok
+  const primaryStatus: CliProbeStatus = probed.status
+  const primaryParsed = probed.parsedVersion
+  const primaryRaw = probed.rawVersion
+
+  if (primaryOk) {
+    const version = primaryParsed ?? primaryRaw
+    return {
+      installed: true,
+      ...(version ? { version } : {}),
+      ...(primaryParsed ? { parsedVersion: primaryParsed } : {}),
+      probeStatus: 'ok',
+    }
+  }
+  // Fatal launch failure (missing binary, broken interpreter, timeout, output overflow, cwd permission) means unusable.
+  if (primaryStatus !== 'refused') {
+    return { installed: false, probeStatus: primaryStatus }
   }
   // Some CLIs don't accept `--version` (only `-V` or `--help`). Probe lightweight fallbacks before giving up.
-  const altV = await probeVersion(bin, ['-V']).catch(() => ({ ok: false, version: undefined as string | undefined }))
-  if (altV.ok) {
-    return { installed: true, ...(altV.version ? { version: altV.version } : {}) }
+  const primaryArgs = buildVersionProbeArgs(spec.versionArgs)
+  const altVArgs = buildAltShortVersionArgs(spec.versionArgs)
+  if (altVArgs.join('\0') !== primaryArgs.join('\0')) {
+    const altV = await probeVersion(bin, altVArgs, fullProbeEnv, 6_000, {
+      maxOutputBytes: 16_384,
+      killOnOutputLimit: false,
+      noAutoInstall: true,
+    }).catch(() => ({ ok: false, version: undefined as string | undefined, rawOutput: undefined as string | undefined }))
+    if (altV.ok) {
+      const text = altV.rawOutput ?? altV.version ?? ''
+      const parsedVersion = parseAgentCliVersion(agentId, text, {
+        command: bin,
+        ...(spec.parseVersion ? { customParser: spec.parseVersion } : {}),
+      })
+      const rawVersion = sanitizeEngineVersion(altV.version ?? parsedVersion)
+      const version = parsedVersion ?? rawVersion
+      return {
+        installed: true,
+        ...(version ? { version } : {}),
+        ...(parsedVersion ? { parsedVersion } : {}),
+        probeStatus: 'ok',
+      }
+    }
   }
-  const altHelp = await probeVersion(bin, ['--help']).catch(() => ({ ok: false }))
-  if (altHelp.ok) {
-    return { installed: true }
+  if (!skipRefusedVersionForSpec(spec)) {
+    const altHelp = await probeVersion(bin, ['--help'], fullProbeEnv, 6_000, {
+      maxOutputBytes: 16_384,
+      killOnOutputLimit: false,
+      noAutoInstall: true,
+    }).catch(() => ({ ok: false }))
+    if (altHelp.ok) {
+      return { installed: true, probeStatus: 'ok' }
+    }
   }
   // Custom ACP wrappers sometimes only speak stdio ACP without version/help flags, yet spawned cleanly.
-  return { installed: Boolean(custom) }
+  return { installed: Boolean(spec.custom), probeStatus: 'refused' }
 }
 
 /** Concurrently probe all built-in ACP coding agents, profile overrides/extensions, and user-defined custom ACP agents. */
@@ -129,11 +274,20 @@ export async function scanInstalledAcpAgents(opts: {
   const allSpecs = resolveAllAcpSpecs(opts.customSpecs, opts.profiles)
   const results = await Promise.all(
     allSpecs.map(async (spec): Promise<ScannedAcpAgent> => {
-      const resolved = resolveAcpExecutable(spec, {
+      const baseProbeEnv = stripEnvKeys(
+        {
+          HOME: home,
+          ...(opts.env ?? {}),
+          ...(spec.env ?? {}),
+        },
+        spec.stripEnv,
+      )
+      const resolved = await resolveAcpExecutableAsync(spec, {
         homeDir: home,
         ...(opts.searchPath !== undefined ? { searchPath: opts.searchPath } : {}),
         ...(opts.extraSearchDirs !== undefined ? { extraSearchDirs: opts.extraSearchDirs } : {}),
         includeShellPath,
+        env: baseProbeEnv,
       })
       const base: ScannedAcpAgent = {
         id: spec.id,
@@ -141,6 +295,7 @@ export async function scanInstalledAcpAgents(opts: {
         command: resolved?.command ?? spec.command,
         args: spec.args({}),
         installed: false,
+        probeStatus: 'missing',
         transport: 'acp',
         ...(spec.custom ? { custom: true } : {}),
         ...(spec.extendsId ? { extends: spec.extendsId } : {}),
@@ -151,27 +306,50 @@ export async function scanInstalledAcpAgents(opts: {
         ...(spec.interop ? { interop: spec.interop } : {}),
       }
       if (!resolved) return base
-      const probed = await probeAcpInstall(resolved.path, spec.custom)
-      const effectiveSpec = probed.installed && probed.version
-        ? resolveVersionedAcpSpec(spec, probed.version)
+      const probed = await probeAcpInstall(spec, resolved.path, baseProbeEnv)
+      const versionForRules = probed.parsedVersion ?? probed.version
+      const effectiveSpec = probed.installed && versionForRules
+        ? resolveVersionedAcpSpec(spec, versionForRules)
         : spec
-      const probeEnv: Record<string, string> = {
-        HOME: home,
-        ...(opts.env ?? {}),
-        ...(effectiveSpec.env ?? {}),
-      }
+      const compat = probed.installed
+        ? evaluateCliVersionCompat(versionForRules, {
+            agentId: effectiveSpec.extendsId ?? effectiveSpec.id,
+            agentName: effectiveSpec.name,
+            command: resolved.path,
+            ...(effectiveSpec.parseVersion ? { customParser: effectiveSpec.parseVersion } : {}),
+            minimumVersions: effectiveSpec.minimumVersions,
+            outdatedBelow: effectiveSpec.outdatedBelow,
+            ignoreMinimumVersion: effectiveSpec.ignoreMinimumVersion,
+            installHint: effectiveSpec.installHint,
+          })
+        : undefined
+      const probeEnv = stripEnvKeys(
+        {
+          HOME: home,
+          ...(opts.env ?? {}),
+          ...(effectiveSpec.env ?? {}),
+        },
+        effectiveSpec.stripEnv,
+      )
       const signedIn = probed.installed
         ? await probeAcpAuthStatus(effectiveSpec, resolved.path, { env: probeEnv })
         : 'unknown'
+      const effectiveUpgradeHint = probed.installed ? compat?.upgradeHint : undefined
       return {
         ...base,
         args: effectiveSpec.args({}),
         ...(effectiveSpec.loginHint ? { loginHint: effectiveSpec.loginHint } : {}),
         ...(effectiveSpec.loginCommand ? { loginCommand: effectiveSpec.loginCommand } : {}),
         ...(effectiveSpec.resumeCommand ? { resumeCommand: effectiveSpec.resumeCommand } : {}),
+        ...(effectiveSpec.installHint ? { installHint: effectiveSpec.installHint } : {}),
         installed: probed.installed,
         path: resolved.path,
+        probeStatus: probed.probeStatus,
         ...(probed.version ? { version: probed.version.slice(0, 200) } : {}),
+        ...(compat ? { compatStatus: compat.status } : {}),
+        ...(compat?.minimumVersion ? { minimumVersion: compat.minimumVersion } : {}),
+        ...(compat?.warning ? { compatWarning: compat.warning } : {}),
+        ...(effectiveUpgradeHint ? { upgradeHint: effectiveUpgradeHint } : {}),
         ...(probed.installed && signedIn !== 'unknown' ? { signedIn } : {}),
       }
     }),
@@ -179,11 +357,13 @@ export async function scanInstalledAcpAgents(opts: {
   return opts.includeMissing ? results : results.filter((r) => r.installed)
 }
 
-function wrapStructuredAdapterWithProfile(
+export function wrapStructuredAdapterWithProfile(
   inner: AgentAdapter,
   initial: ResolvedStructuredProfile,
-  profiles: readonly AgentProfileConfig[],
+  initialProfiles: readonly AgentProfileConfig[],
+  reloadProfiles?: () => readonly AgentProfileConfig[],
 ): AgentAdapter {
+  let profiles = initialProfiles
   let current = initial
   const listeners = new Set<() => void>()
   const fingerprint = (r: ResolvedStructuredProfile): string =>
@@ -195,31 +375,61 @@ function wrapStructuredAdapterWithProfile(
     }
   }
 
+  const syncCurrentFromVersion = (version?: string): boolean => {
+    const effectiveVersion = version ?? inner.version?.()
+    const next = resolveStructuredProfile(initial.id, profiles, effectiveVersion)
+    if (next && fingerprint(next) !== fingerprint(current)) {
+      current = next
+      return true
+    }
+    return false
+  }
+
+  // Subscribe once to inner runtime capability/version updates so `current` is ALWAYS refreshed
+  // BEFORE any downstream listener reads `capabilities()` or `metadata()`.
+  let innerUnsub: (() => void) | undefined
+  if (typeof inner.onCapabilitiesChanged === 'function') {
+    innerUnsub = inner.onCapabilitiesChanged(() => {
+      syncCurrentFromVersion()
+      emitChanged()
+    })
+  }
+
   return {
     get kind() { return inner.kind },
     async detect() {
       const res = await inner.detect()
-      if (res.version) {
-        const next = resolveStructuredProfile(initial.id, profiles, res.version)
-        if (next && fingerprint(next) !== fingerprint(current)) {
-          current = next
-          emitChanged()
-        }
+      if (syncCurrentFromVersion(res.version ?? inner.version?.())) {
+        emitChanged()
       }
       return res
     },
     listModels: () => inner.listModels(),
-    ...(inner.catalog ? { catalog: () => inner.catalog!() } : {}),
+    ...(inner.catalog ? { catalog: (opts) => inner.catalog!(opts) } : {}),
     ...(inner.defaultModel ? { defaultModel: () => inner.defaultModel!() } : {}),
     capabilities() {
       return mergeAgentCapabilities(inner.capabilities(), current.capabilityOverrides)
     },
+    ...(inner.version ? { version: () => inner.version!() } : {}),
+    ...(inner.compatibility ? { compatibility: () => inner.compatibility!() } : {}),
+    ...(inner.diagnostics ? { diagnostics: () => inner.diagnostics!() } : {}),
+    ...(inner.refreshVersion
+      ? {
+          async refreshVersion() {
+            if (reloadProfiles) {
+              profiles = reloadProfiles()
+            }
+            await inner.refreshVersion!()
+            if (syncCurrentFromVersion()) {
+              emitChanged()
+            }
+          },
+        }
+      : {}),
     onCapabilitiesChanged(cb: () => void): () => void {
       listeners.add(cb)
-      const unsubInner = inner.onCapabilitiesChanged?.(cb)
       return () => {
         listeners.delete(cb)
-        unsubInner?.()
       }
     },
     metadata(): AgentAdapterMetadata {
@@ -234,6 +444,7 @@ function wrapStructuredAdapterWithProfile(
     },
     ...(inner.listSessions ? { listSessions: (cwd?: string) => inner.listSessions!(cwd) } : {}),
     ...(inner.askSide ? { askSide: (opts) => inner.askSide!(opts) } : {}),
+    ...(inner.forkOffline ? { forkOffline: (ref, boundary, opts) => inner.forkOffline!(ref, boundary, opts) } : {}),
     ...(inner.probeCapabilities ? { probeCapabilities: () => inner.probeCapabilities!() } : {}),
     ...(inner.listCommands ? { listCommands: (opts) => inner.listCommands!(opts) } : {}),
     open: (opts) => inner.open(opts),
@@ -241,7 +452,13 @@ function wrapStructuredAdapterWithProfile(
     ...(inner.suggestTitle ? { suggestTitle: (snapshot) => inner.suggestTitle!(snapshot) } : {}),
     ...(inner.syncTitle ? { syncTitle: (engineRef, title, cwd) => inner.syncTitle!(engineRef, title, cwd) } : {}),
     ...(inner.loadHistory ? { loadHistory: (engineRef, opts) => inner.loadHistory!(engineRef, opts) } : {}),
-    dispose: () => inner.dispose(),
+    ...(inner.prepareTerminalHandoff ? { prepareTerminalHandoff: (opts) => inner.prepareTerminalHandoff!(opts) } : {}),
+    async dispose() {
+      try { innerUnsub?.() } catch { /* ignore */ }
+      innerUnsub = undefined
+      listeners.clear()
+      await inner.dispose()
+    },
   }
 }
 
@@ -262,52 +479,88 @@ export function createRegisteredAdapter(
   id: string,
   opts: {
     command?: string
+    args?: string[]
     env?: Record<string, string>
     mode?: PermissionTier
     ownership?: ProviderOwnershipJournal
     customSpecs?: readonly CustomAcpAgentConfig[]
     profiles?: readonly AgentProfileConfig[]
+    reloadProfiles?: (() => readonly AgentProfileConfig[]) | undefined
     remote?: RemoteSpawnTransport
     defaultCwd?: string
     extraSearchDirs?: readonly string[]
   } = {},
 ): AgentAdapter {
+  const effectiveReloadProfiles = opts.reloadProfiles ?? (opts.profiles === undefined ? () => loadAgentProfilesFile() : undefined)
   const structuredProfile = resolveStructuredProfile(id, opts.profiles)
   if (structuredProfile) {
-    const mergedEnv = { ...(structuredProfile.env ?? {}), ...(opts.env ?? {}) }
-    const cmd = opts.command ?? structuredProfile.command ?? structuredProfile.baseRuntime
+    // Pass ONLY caller `opts.env` in `spec.env` (never pre-bake `structuredProfile.env`), so
+    // `claude.ts` and `codex.ts` cleanly layer `base profile.env -> versionRules[].env -> caller spec.env`.
+    const callerEnv = opts.env && Object.keys(opts.env).length > 0 ? { ...opts.env } : undefined
     const baseAdapter = structuredProfile.baseRuntime === 'claude'
       ? createClaudeAdapter(
-          { command: cmd, ...(Object.keys(mergedEnv).length > 0 ? { env: mergedEnv } : {}) },
+          {
+            command: opts.command ?? structuredProfile.baseRuntime,
+            ...(opts.args && opts.args.length > 0 ? { args: [...opts.args] } : {}),
+            ...(callerEnv ? { env: callerEnv } : {}),
+          },
           {
             ...(opts.ownership ? { ownership: opts.ownership } : {}),
             ...(opts.remote ? { remote: opts.remote, transport: 'stream-json' } : {}),
+            ...(opts.extraSearchDirs ? { extraSearchDirs: opts.extraSearchDirs } : {}),
+            profile: structuredProfile.profile,
+            profileId: structuredProfile.id,
+            ...(effectiveReloadProfiles ? { reloadProfiles: effectiveReloadProfiles } : {}),
           },
         )
       : createCodexAdapter(
-          { command: cmd, ...(Object.keys(mergedEnv).length > 0 ? { env: mergedEnv } : {}) },
+          {
+            command: opts.command ?? structuredProfile.baseRuntime,
+            ...(opts.args && opts.args.length > 0 ? { args: [...opts.args] } : {}),
+            ...(callerEnv ? { env: callerEnv } : {}),
+          },
           {
             ...(opts.ownership ? { ownership: opts.ownership } : {}),
             ...(opts.remote ? { remote: opts.remote } : {}),
+            ...(opts.extraSearchDirs ? { extraSearchDirs: opts.extraSearchDirs } : {}),
+            profile: structuredProfile,
+            ...(effectiveReloadProfiles ? { reloadProfiles: effectiveReloadProfiles } : {}),
           },
         )
-    return wrapStructuredAdapterWithProfile(baseAdapter, structuredProfile, opts.profiles ?? [])
+    return wrapStructuredAdapterWithProfile(
+      baseAdapter,
+      structuredProfile,
+      opts.profiles ?? [],
+      effectiveReloadProfiles,
+    )
   }
   if (id === 'claude') {
     return createClaudeAdapter(
-      { command: opts.command ?? 'claude', ...(opts.env ? { env: opts.env } : {}) },
+      {
+        command: opts.command ?? 'claude',
+        ...(opts.args && opts.args.length > 0 ? { args: [...opts.args] } : {}),
+        ...(opts.env ? { env: opts.env } : {}),
+      },
       {
         ...(opts.ownership ? { ownership: opts.ownership } : {}),
         ...(opts.remote ? { remote: opts.remote, transport: 'stream-json' } : {}),
+        ...(opts.extraSearchDirs ? { extraSearchDirs: opts.extraSearchDirs } : {}),
+        ...(effectiveReloadProfiles ? { reloadProfiles: effectiveReloadProfiles } : {}),
       },
     )
   }
   if (id === 'codex') {
     return createCodexAdapter(
-      { command: opts.command ?? 'codex', ...(opts.env ? { env: opts.env } : {}) },
+      {
+        command: opts.command ?? 'codex',
+        ...(opts.args && opts.args.length > 0 ? { args: [...opts.args] } : {}),
+        ...(opts.env ? { env: opts.env } : {}),
+      },
       {
         ...(opts.ownership ? { ownership: opts.ownership } : {}),
         ...(opts.remote ? { remote: opts.remote } : {}),
+        ...(opts.extraSearchDirs ? { extraSearchDirs: opts.extraSearchDirs } : {}),
+        ...(effectiveReloadProfiles ? { reloadProfiles: effectiveReloadProfiles } : {}),
       },
     )
   }
@@ -315,7 +568,10 @@ export function createRegisteredAdapter(
     throw new Error("Agent id 'dsh' is reserved for the built-in DSH Super Agent host; use 'dsh-acp' for a locally installed DeepSeek Harness CLI")
   }
   if (getAcpAgentSpec(id, opts.customSpecs, opts.profiles)) {
-    return createDialectAcpAdapter(id, opts)
+    return createDialectAcpAdapter(id, {
+      ...opts,
+      ...(effectiveReloadProfiles ? { reloadProfiles: effectiveReloadProfiles } : {}),
+    })
   }
   throw new Error(`Unsupported agent id: ${id}`)
 }

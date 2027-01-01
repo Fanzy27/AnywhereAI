@@ -28,3 +28,4 @@ desktop/runtime/
 
 # Packaged app build outputs (large, reproducible)
 desktop/dist-*/
+/release-artifacts/

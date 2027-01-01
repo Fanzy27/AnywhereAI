@@ -1,0 +1,210 @@
+name: Registry Publish (3-Stage Isolated)
+
+# 3-Stage Zero-Blast-Radius Pipeline (OPUS-M-P0-3 / P2-2):
+#   Stage 1: scan-untrusted     — root permissions: {}, job contents: read, zero secrets; validates entries & live 12h watchdog
+#   Stage 2a: open-review-issues — issues: write, zero signing key; deduplicates stale/ownership alert issues
+#   Stage 2b: sign-and-publish  — protected Environment `registry-signing` (holds ONLY AA_REGISTRY_SIGN_KEY),
+#                                 computes monotonic serials, refreshes revoked.json + index.json, validates & verifies
+#                                 Ed25519 signatures, deploys GitHub Pages.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: registry-publish-main
+  cancel-in-progress: false
+
+jobs:
+  scan-untrusted:
+    name: Stage 1 - Scan & Watchdog (Zero Secrets)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      needs_issue: ${{ steps.scan.outputs.needs_issue }}
+      issue_title: ${{ steps.scan.outputs.issue_title }}
+      issue_reason: ${{ steps.scan.outputs.issue_reason }}
+      live_index_serial: ${{ steps.scan.outputs.live_index_serial }}
+      live_revoked_serial: ${{ steps.scan.outputs.live_revoked_serial }}
+    steps:
+      - name: Checkout main (read-only)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+
+      - name: Validate entries & check live 12h freshness watchdog
+        id: scan
+        env:
+          LIVE_BASE_URL: ${{ vars.AA_REGISTRY_LIVE_URL || 'https://registry.anywhereai.dev/v1/' }}
+        run: |
+          node scripts/validate-registry.mjs --report-json scan-report.json --report-md scan-report.md
+          node -e '
+            const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            async function fetchJsonSafe(url) {
+              try {
+                const res = await fetch(url, { signal: AbortSignal.timeout(10000), redirect: "follow" });
+                if (!res.ok) return null;
+                return await res.json();
+              } catch {
+                return null;
+              }
+            }
+            (async () => {
+              const base = (process.env.LIVE_BASE_URL || "https://registry.anywhereai.dev/v1/").replace(/\/?$/, "/");
+              const liveIdx = await fetchJsonSafe(`${base}index.json`);
+              const liveRev = await fetchJsonSafe(`${base}revoked.json`);
+              const mainIdx = fs.existsSync("index.json") ? JSON.parse(fs.readFileSync("index.json", "utf8")) : null;
+              const mainRev = fs.existsSync("revoked.json") ? JSON.parse(fs.readFileSync("revoked.json", "utf8")) : null;
+
+              const liveIndexSerial = Math.max(Number(liveIdx?.serial) || 0, Number(mainIdx?.serial) || 0);
+              const liveRevokedSerial = Math.max(Number(liveRev?.serial) || 0, Number(mainRev?.serial) || 0);
+
+              let stale = false;
+              let reason = "";
+              if (liveIdx && typeof liveIdx.generatedAt === "string") {
+                const ageHours = (Date.now() - Date.parse(liveIdx.generatedAt)) / 3600000;
+                if (Number.isFinite(ageHours) && ageHours > 12) {
+                  stale = true;
+                  reason = `Live published index.json is ${ageHours.toFixed(1)}h old (>12h watchdog threshold).`;
+                }
+              }
+
+              const writeOutput = (k, v) => {
+                const delim = `__AA_EOF_${crypto.randomBytes(8).toString("hex")}__`;
+                fs.appendFileSync(process.env.GITHUB_OUTPUT, `${k}<<${delim}\n${String(v)}\n${delim}\n`);
+              };
+              writeOutput("needs_issue", stale ? "true" : "false");
+              writeOutput("issue_title", stale ? "registry-stale: index refresh overdue" : "");
+              writeOutput("issue_reason", reason);
+              writeOutput("live_index_serial", liveIndexSerial);
+              writeOutput("live_revoked_serial", liveRevokedSerial);
+            })();
+          '
+
+  open-review-issues:
+    name: Stage 2a - Open or Update Watchdog Issue (Zero Signing Key)
+    needs: [scan-untrusted]
+    if: needs.scan-untrusted.outputs.needs_issue == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Create or update deduplicated watchdog issue
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          ISSUE_TITLE: ${{ needs.scan-untrusted.outputs.issue_title }}
+          ISSUE_REASON: ${{ needs.scan-untrusted.outputs.issue_reason }}
+        with:
+          script: |
+            const title = process.env.ISSUE_TITLE || 'registry-stale: index refresh overdue';
+            const body = process.env.ISSUE_REASON || 'Automated registry watchdog alert.';
+            const existing = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'registry-stale',
+              per_page: 10,
+            });
+            if (existing.data.length > 0) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: existing.data[0].number,
+                body,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+                labels: ['registry-stale'],
+              });
+            }
+
+  sign-and-publish:
+    name: Stage 2b - Build Merkle Index, Ed25519 Sign & Deploy Pages
+    needs: [scan-untrusted]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: registry-signing
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+
+      - name: Build deterministic Merkle index, refresh revoked.json, validate & Ed25519 sign
+        env:
+          AA_REGISTRY_SIGN_KEY: ${{ secrets.AA_REGISTRY_SIGN_KEY }}
+          AA_REGISTRY_KEY_ID: ${{ vars.AA_REGISTRY_KEY_ID || 'aa-reg-2026-v1' }}
+          AA_REGISTRY_CNAME: ${{ vars.AA_REGISTRY_CNAME || '' }}
+          LIVE_INDEX_SERIAL: ${{ needs.scan-untrusted.outputs.live_index_serial }}
+          LIVE_REVOKED_SERIAL: ${{ needs.scan-untrusted.outputs.live_revoked_serial }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          if [ -z "$AA_REGISTRY_SIGN_KEY" ]; then
+            echo "ERROR: AA_REGISTRY_SIGN_KEY secret is required in environment registry-signing" >&2
+            exit 1
+          fi
+          mkdir -p _site/v1/plugins
+          cp plugins/*.json _site/v1/plugins/
+          if [ -n "$AA_REGISTRY_CNAME" ]; then
+            printf '%s\n' "$AA_REGISTRY_CNAME" > _site/CNAME
+          fi
+
+          NEXT_INDEX_SERIAL=$(node -e 'const a = Number(process.env.LIVE_INDEX_SERIAL)||0; const r = Number(process.env.RUN_NUMBER)||0; console.log(Math.max(a, r) + 1)')
+          NEXT_REVOKED_SERIAL=$(node -e 'const a = Number(process.env.LIVE_REVOKED_SERIAL)||0; const r = Number(process.env.RUN_NUMBER)||0; console.log(Math.max(a, r) + 1)')
+
+          # Build index.json strictly over staged _site/v1/plugins/*.json and refresh revoked.json (+24h TTL & keyId)
+          node scripts/build-index.mjs --dir _site/v1 --out _site/v1/index.json --serial "$NEXT_INDEX_SERIAL" --key-id "$AA_REGISTRY_KEY_ID"
+          node scripts/build-index.mjs --refresh-revoked revoked.json --out _site/v1/revoked.json --serial "$NEXT_REVOKED_SERIAL" --key-id "$AA_REGISTRY_KEY_ID" --ttl-hours 24
+
+          # Validate staged _site/v1 output before signing
+          node scripts/validate-registry.mjs --dir _site/v1
+
+          # Sign index.json & revoked.json (and optional mirrors.json / channels.json)
+          node scripts/sign-registry.mjs sign --file _site/v1/index.json --out _site/v1/index.json.sig --key-id "$AA_REGISTRY_KEY_ID"
+          node scripts/sign-registry.mjs sign --file _site/v1/revoked.json --out _site/v1/revoked.json.sig --key-id "$AA_REGISTRY_KEY_ID"
+          for opt in mirrors.json channels.json; do
+            if [ -f "$opt" ]; then
+              cp "$opt" "_site/v1/$opt"
+              node scripts/sign-registry.mjs sign --file "_site/v1/$opt" --out "_site/v1/$opt.sig" --key-id "$AA_REGISTRY_KEY_ID"
+            fi
+          done
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5.0.0
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
+        with:
+          path: _site
+
+      - name: Deploy GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5

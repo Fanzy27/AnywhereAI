@@ -12,7 +12,7 @@ import { commit, type DocDeps } from '../docs/commit.ts'
 import { getDoc } from '../docs/query.ts'
 import { timelineSink } from '../docs/timeline.ts'
 import { sourceView, type SourceRow } from '../sources/types.ts'
-import { isoWeekKey, journalWeekPath, localParts } from './daily.ts'
+import { isoWeekKey, journalWeekPath, localParts } from '../util/time.ts'
 
 export const WeeklyDigestQuery = z.object({
   days: z.coerce.number().int().min(1).max(90).default(7),
@@ -126,7 +126,7 @@ function classifyChangesetSource(session: string): WeeklyDigestHighlight['source
 
 export async function buildWeeklyDigest(
   db: Db,
-  hub: Pick<Hub, 'isOnline'>,
+  hub: Pick<Hub, 'isOnline'> & { plugins?: Hub['plugins'] | undefined },
   opts: { days?: number | undefined; silentHours?: number | undefined; timezone?: string | undefined; now?: number | undefined } = {},
 ): Promise<WeeklyDigestResponse> {
   const windowDays = opts.days ?? 7
@@ -138,6 +138,7 @@ export async function buildWeeklyDigest(
   const local = localParts(now, timezone)
   const periodKey = isoWeekKey(local.date)
   const reviewPath = journalWeekPath(periodKey)
+  const sourcesActive = hub.plugins ? hub.plugins.isActiveOrUnbootstrapped('anywhere.sources') : true
 
   const [
     csRow,
@@ -181,23 +182,29 @@ export async function buildWeeklyDigest(
           AND COALESCE(dr.agent_access, 'open') <> 'none'`,
       [fromAt, toAt],
     ),
-    db.query<{ applied: number; auto_applied: number; rejected: number; pending: number }>(
-      `SELECT
-         count(*) FILTER (WHERE status = 'applied' AND COALESCE(decided_at, created_at) >= $1 AND COALESCE(decided_at, created_at) <= $2)::int AS applied,
-         count(*) FILTER (WHERE status = 'applied' AND decided_by = 'system' AND COALESCE(decided_at, created_at) >= $1 AND COALESCE(decided_at, created_at) <= $2)::int AS auto_applied,
-         count(*) FILTER (WHERE status = 'rejected' AND COALESCE(decided_at, created_at) >= $1 AND COALESCE(decided_at, created_at) <= $2)::int AS rejected,
-         count(*) FILTER (WHERE status IN ('pending', 'needs_review'))::int AS pending
-       FROM candidates`,
-      [fromAt, toAt],
-    ),
-    db.query<{ done: number }>(
-      `SELECT count(*)::int AS done FROM proposals WHERE status = 'done' AND updated_at >= $1 AND updated_at <= $2`,
-      [fromAt, toAt],
-    ),
-    db.query<{ accepted: number }>(
-      `SELECT count(*)::int AS accepted FROM acceptances WHERE status = 'accepted' AND COALESCE(decided_at, created_at) >= $1 AND COALESCE(decided_at, created_at) <= $2`,
-      [fromAt, toAt],
-    ),
+    sourcesActive
+      ? db.query<{ applied: number; auto_applied: number; rejected: number; pending: number }>(
+          `SELECT
+             count(*) FILTER (WHERE status = 'applied' AND COALESCE(decided_at, created_at) >= $1 AND COALESCE(decided_at, created_at) <= $2)::int AS applied,
+             count(*) FILTER (WHERE status = 'applied' AND decided_by = 'system' AND COALESCE(decided_at, created_at) >= $1 AND COALESCE(decided_at, created_at) <= $2)::int AS auto_applied,
+             count(*) FILTER (WHERE status = 'rejected' AND COALESCE(decided_at, created_at) >= $1 AND COALESCE(decided_at, created_at) <= $2)::int AS rejected,
+             count(*) FILTER (WHERE status IN ('pending', 'needs_review'))::int AS pending
+           FROM candidates`,
+          [fromAt, toAt],
+        )
+      : Promise.resolve({ rows: [{ applied: 0, auto_applied: 0, rejected: 0, pending: 0 }] }),
+    (hub?.plugins?.isActiveOrUnbootstrapped('anywhere.inbox') ?? true)
+      ? db.query<{ done: number }>(
+          `SELECT count(*)::int AS done FROM proposals WHERE status = 'done' AND updated_at >= $1 AND updated_at <= $2`,
+          [fromAt, toAt],
+        )
+      : Promise.resolve({ rows: [{ done: 0 }] }),
+    (hub?.plugins?.isActiveOrUnbootstrapped('anywhere.inbox') ?? true)
+      ? db.query<{ accepted: number }>(
+          `SELECT count(*)::int AS accepted FROM acceptances WHERE status = 'accepted' AND COALESCE(decided_at, created_at) >= $1 AND COALESCE(decided_at, created_at) <= $2`,
+          [fromAt, toAt],
+        )
+      : Promise.resolve({ rows: [{ accepted: 0 }] }),
     db.query<{ done: number; active: number }>(
       `SELECT
          count(*) FILTER (WHERE state = 'done' AND updated_at >= $1 AND updated_at <= $2)::int AS done,
@@ -253,12 +260,16 @@ export async function buildWeeklyDigest(
         LIMIT 12`,
       [fromAt, toAt],
     ),
-    db.query<SourceRow>(
-      `SELECT * FROM information_sources WHERE paused = false ORDER BY created_at ASC, id ASC`,
-    ),
-    db.query<{ source_id: string; n: number }>(
-      `SELECT source_id, count(*)::int AS n FROM source_windows WHERE state = 'failed' GROUP BY source_id`,
-    ),
+    sourcesActive
+      ? db.query<SourceRow>(
+          `SELECT * FROM information_sources WHERE paused = false ORDER BY created_at ASC, id ASC`,
+        )
+      : Promise.resolve({ rows: [] as SourceRow[] }),
+    sourcesActive
+      ? db.query<{ source_id: string; n: number }>(
+          `SELECT source_id, count(*)::int AS n FROM source_windows WHERE state = 'failed' GROUP BY source_id`,
+        )
+      : Promise.resolve({ rows: [] as Array<{ source_id: string; n: number }> }),
     db.query<{
       id: string
       provider: string

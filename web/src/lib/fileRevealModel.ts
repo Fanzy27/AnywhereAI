@@ -1,17 +1,11 @@
 /**
- * Pure, zero-React cross-platform OS file manager reveal model for the 0.1.x desktop/web shell.
- *
- * Strictly fail-closed across devices:
- * - Only Electron desktop shell viewing THIS local computer (`localDeviceId === targetDeviceId` in live mode,
- *   or unattributed local demo mode) enables native `shell.showItemInFolder`.
- * - Remote paired devices, SSH relays, Hub-hosted attachments, mobile Capacitor, and plain web browsers
- *   degrade cleanly to copy-path and NEVER feed remote or UNC paths to local Finder / Explorer / File Manager.
+ * Pure, zero-React cross-platform OS file manager reveal model (unit-tested directly in Node.js).
  */
 import type { Device, Platform } from '../data/types.ts'
 
 export type DesktopRevealOs = 'darwin' | 'win32' | 'linux'
 
-export type RevealMode = 'electron-local' | 'copy-only'
+export type RevealMode = 'electron-local' | 'node-rpc' | 'copy-only'
 
 export type RevealDegradeReason =
   | 'remote_device'
@@ -81,6 +75,19 @@ export function revealLabelKeyForOs(os: DesktopRevealOs): 'wb.reveal.macos' | 'w
   return 'wb.reveal.linux'
 }
 
+/** True when a browser URL is on loopback (`localhost`, `127.0.0.1`, `[::1]`). */
+export function isLoopbackLocation(rawUrl?: string | null): boolean {
+  const href = rawUrl ?? (typeof window !== 'undefined' ? window.location?.href : '')
+  if (!href) return false
+  try {
+    const u = new URL(href)
+    const host = u.hostname.toLowerCase()
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]'
+  } catch {
+    return false
+  }
+}
+
 /** Resolve a possibly relative path (e.g. from Git diff) against a base directory without introducing `..` traversal or UNC prefixes. */
 export function resolveRevealTargetPath(rawPath: string, baseDir?: string | null): string {
   const trimmed = rawPath.trim()
@@ -108,17 +115,22 @@ export interface EvaluateRevealCapabilityInput {
   electronPlatform?: string | null
   localDeviceId?: string | null
   targetDeviceId?: string | null
-  targetDevice?: (Pick<Device, 'id' | 'platform' | 'state'> & { isRemoteRelay?: boolean; capabilities?: readonly string[] }) | null
+  targetDevice?: Pick<Device, 'id' | 'platform' | 'state' | 'capabilities' | 'isRemoteRelay'> | null
   sessionId?: string | null
   attachmentOnly?: boolean
   liveConnected?: boolean
+  /** Configured Hub base URL (`''` or `'/'` = same-origin as current browser window). */
+  hubUrl?: string | null
+  /** Count of currently online non-relay desktop devices paired to the Hub (used in pure Web loopback mode). */
+  onlineDesktopDeviceCount?: number
+  loopbackBrowser?: boolean
   navigatorPlatform?: string | null
   userAgent?: string | null
 }
 
 /**
  * Pure decision function for how "Reveal in Finder / Explorer / File Manager" behaves across
- * local Electron desktop, remote paired devices, web browsers, and mobile on `main` (v0.1.x).
+ * local Electron desktop, remote paired devices, loopback web preview, remote browsers, and mobile.
  */
 export function evaluateRevealCapability(input: EvaluateRevealCapabilityInput): RevealCapability {
   const rt = input.runtime ?? 'web'
@@ -158,9 +170,43 @@ export function evaluateRevealCapability(input: EvaluateRevealCapabilityInput): 
     return { mode: 'copy-only', os, labelKey, canRevealNative: false, reason: 'remote_device' }
   }
 
-  // Plain web browser on v0.1.x cleanly degrades to copy-path.
-  if (input.targetDevice?.state === 'offline') {
+  // Desktop browser mode: allow node-side reveal ONLY when browsing loopback (`localhost` / `127.0.0.1`),
+  // talking to a loopback Hub, and there is a single unambiguous online desktop node (never pop Finder
+  // on a remote computer or an ambiguous multi-node Hub from a plain browser tab).
+  const isLoopback = input.loopbackBrowser ?? isLoopbackLocation()
+  if (!isLoopback) {
+    return { mode: 'copy-only', os, labelKey, canRevealNative: false, reason: 'remote_browser' }
+  }
+  if (!input.liveConnected) {
     return { mode: 'copy-only', os, labelKey, canRevealNative: false, reason: 'offline' }
   }
-  return { mode: 'copy-only', os, labelKey, canRevealNative: false, reason: 'remote_browser' }
+  const trimmedHubUrl = typeof input.hubUrl === 'string' ? input.hubUrl.trim() : ''
+  if (trimmedHubUrl && trimmedHubUrl !== '/' && !isLoopbackLocation(trimmedHubUrl)) {
+    return { mode: 'copy-only', os, labelKey, canRevealNative: false, reason: 'remote_device' }
+  }
+  if (typeof input.onlineDesktopDeviceCount === 'number' && input.onlineDesktopDeviceCount !== 1) {
+    return {
+      mode: 'copy-only',
+      os,
+      labelKey,
+      canRevealNative: false,
+      reason: input.onlineDesktopDeviceCount > 1 ? 'remote_device' : 'offline',
+    }
+  }
+  if (input.targetDevice) {
+    if (input.targetDevice.state === 'offline') {
+      return { mode: 'copy-only', os, labelKey, canRevealNative: false, reason: 'offline' }
+    }
+    if (normalizeDesktopRevealOs(input.targetDevice.platform) === null) {
+      return { mode: 'copy-only', os, labelKey, canRevealNative: false, reason: 'unsupported' }
+    }
+  }
+  const devCaps = input.targetDevice?.capabilities
+  if (Array.isArray(devCaps) && devCaps.length > 0 && !devCaps.includes('file.reveal.v1')) {
+    return { mode: 'copy-only', os, labelKey, canRevealNative: false, reason: 'unsupported' }
+  }
+  if (input.sessionId || input.targetDeviceId || input.targetDevice?.id) {
+    return { mode: 'node-rpc', os, labelKey, canRevealNative: true }
+  }
+  return { mode: 'copy-only', os, labelKey, canRevealNative: false, reason: 'unsupported' }
 }

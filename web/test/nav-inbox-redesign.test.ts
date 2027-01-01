@@ -108,7 +108,7 @@ test('Phase 1 Shell NAV removes standalone calendar, maps shortcuts 1-4 cleanly,
   const navMatch = shellSrc.match(/export const NAV[\s\S]*?=\s*\[([\s\S]*?)\]/)
   assert.ok(navMatch?.[1], 'Shell.tsx must export NAV array')
   const navIds = [...navMatch[1].matchAll(/id:\s*'([a-z]+)'/g)].map((m) => m[1])
-  assert.deepEqual(navIds, ['chat', 'inbox', 'today', 'docs', 'sources', 'settings'])
+  assert.deepEqual(navIds, ['chat', 'inbox', 'today', 'docs', 'plugins', 'settings'])
 
   // Phone primary tabs must all resolve inside NAV without missing entries
   for (const layout of ['roster', 'direct'] as const) {
@@ -119,8 +119,8 @@ test('Phase 1 Shell NAV removes standalone calendar, maps shortcuts 1-4 cleanly,
   assert.equal(ph.phoneTabOf('calendar', 'roster'), 'more')
   assert.deepEqual(ph.phoneBackOf('calendar'), { page: 'settings', label: 'nav.more' })
 
-  // Desktop numeric shortcuts map strictly 1..4
-  assert.match(shellSrc, /if \(idx >= 1 && idx <= 4\) navGo\(PAGES\[idx - 1\]\)/)
+  // Desktop numeric shortcuts map strictly to visible core nav entries (1..visibleCoreNav.length, <= 4)
+  assert.match(shellSrc, /if \(idx >= 1 && idx <= visibleCoreNav\.length\) navGo\(visibleCoreNav\[idx - 1\]!\.id\)/)
 
   // App.tsx keeps desktop/tablet bare launch on chat while preserving phone roster landing on today
   const appSrc = readSrc('src/App.tsx')

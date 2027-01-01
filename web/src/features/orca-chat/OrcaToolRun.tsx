@@ -12,9 +12,9 @@
  *      • Shell tools offer 1-click Terminal tab launch; web URLs open in the Browser tab.
  *  - Every row and group is `React.memo`-isolated on Copy-on-Write `TNode` references from `TranscriptFolder`.
  */
-import { Fragment, createContext, memo, useContext, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
-import { AlertCircle, Brain, Check, CircleHelp, Copy, ExternalLink, FilePen, Layers, ListChecks, PanelRightOpen, TerminalSquare, Wrench } from 'lucide-react'
-import { Bot, FileText, Globe, Search, Terminal } from '../../ui/icons'
+import { Fragment, createContext, memo, useContext, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
+import { AlertCircle, Brain, Check, CircleHelp, Copy, ExternalLink, FilePen, Files, Layers, ListChecks, PanelRightOpen, TerminalSquare, Wrench } from 'lucide-react'
+import { Bot, ChevronRight, FileText, Globe, Search, Terminal } from '../../ui/icons'
 import { StateDot, TerminalBlock, ReadBlock, DiffBlock, JsonTree } from '@deepseek-ai/dsh-client-ui-primitives'
 import { copyText } from '../../lib/clipboard'
 import { OrcaDisclosureRow } from './OrcaDisclosureRow'
@@ -38,12 +38,28 @@ import { extractAcceptanceRef, extractDispatchedSessionRef } from '../chat/wikil
 import { Rich } from './OrcaRichText'
 import { ProjectReceiptRow, ProjectTranscriptContext, parseProjectToolReceipt } from './projectReceipts'
 import { TranscriptFileMenuContext } from './transcriptFileMenu'
+import {
+  buildDisambiguatedPathLabels,
+  commonDirectoryPrefix,
+  extractReadLineRange,
+  formatCompactTargetPreview,
+  formatSingleToolPath,
+  groupConsecutiveReadSteps,
+  isConcretePathLike,
+  resolveCommonFullDirectory,
+  splitRelativeToCommon,
+  summarizeShellChain,
+  type FormattedPathLabel,
+} from './toolProcessFormat'
 
 /** threadId -> display name of that sub-agent (derived from the folded agent groups), so a `collab.wait` row can name them. */
 export const SubagentNames = createContext<ReadonlyMap<string, string>>(new Map())
 
 /** parentToolCallId -> child subagent id (derived from folded `AgentGroupNode.parentCallId`), so spawn tool rows jump directly to their child lane. */
 export const SubagentToolLinks = createContext<ReadonlyMap<string, string>>(new Map())
+
+/** Active session working directory propagated from OrcaTranscript so tool rows strip redundant cwd prefixes. */
+export const TranscriptCwdContext = createContext<string | undefined>(undefined)
 
 function subagentCallForTool(n: ToolNode) {
   return subagentCallOf(n.name, n.input) ?? (n.rawTool ? subagentCallOf(n.rawTool, n.input) : undefined)
@@ -115,32 +131,240 @@ function useToolLabels() {
   }), [t])
 }
 
-function InlineCopyButton({ text, label, copiedLabel, testId }: { text: string; label: string; copiedLabel: string; testId?: string }) {
-  const [copied, setCopied] = useState(false)
+type CopyFeedbackState = 'idle' | 'copied' | 'failed'
+
+function useCopyFeedback(text: string, durationMs: number): [CopyFeedbackState, () => void] {
+  const [state, setState] = useState<CopyFeedbackState>('idle')
   const timerRef = useRef<number | undefined>(undefined)
-  useEffect(() => () => window.clearTimeout(timerRef.current), [])
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      window.clearTimeout(timerRef.current)
+    }
+  }, [])
+
+  // Reset feedback immediately if the copy target text changes (e.g. streaming commonDir updates) to prevent stale cross-state.
+  useEffect(() => {
+    window.clearTimeout(timerRef.current)
+    setState('idle')
+  }, [text])
+
+  const trigger = () => {
+    void copyText(text).then(
+      (ok) => {
+        if (!mountedRef.current) return
+        setState(ok ? 'copied' : 'failed')
+        window.clearTimeout(timerRef.current)
+        timerRef.current = window.setTimeout(() => {
+          if (mountedRef.current) setState('idle')
+        }, ok ? durationMs : 1800)
+      },
+      () => {
+        if (!mountedRef.current) return
+        setState('failed')
+        window.clearTimeout(timerRef.current)
+        timerRef.current = window.setTimeout(() => {
+          if (mountedRef.current) setState('idle')
+        }, 1800)
+      },
+    )
+  }
+
+  return [state, trigger]
+}
+
+function InlineCopyButton({
+  text,
+  label,
+  copiedLabel,
+  failedLabel,
+  testId,
+}: {
+  text: string
+  label: string
+  copiedLabel: string
+  failedLabel?: string
+  testId?: string
+}) {
+  const t = useT()
+  const [copyState, triggerCopy] = useCopyFeedback(text, 1600)
+  const errLabel = failedLabel ?? t('cx.tool.copyFailed')
+  const activeLabel = copyState === 'copied' ? copiedLabel : copyState === 'failed' ? errLabel : label
   return (
     <button
       type="button"
-      className={cx('cx-tool-copy-btn', copied && 'is-copied')}
+      className={cx('cx-tool-copy-btn', copyState === 'copied' && 'is-copied', copyState === 'failed' && 'is-copy-failed')}
       data-testid={testId}
-      aria-label={copied ? copiedLabel : label}
-      title={copied ? copiedLabel : label}
+      data-copy-state={copyState}
+      aria-label={activeLabel}
+      title={activeLabel}
       onClick={(e) => {
         e.stopPropagation()
-        void copyText(text).then((ok) => {
-          if (!ok) return
-          setCopied(true)
-          window.clearTimeout(timerRef.current)
-          timerRef.current = window.setTimeout(() => setCopied(false), 1600)
-        })
+        triggerCopy()
       }}
     >
-      {copied ? <Check size={12} aria-hidden /> : <Copy size={12} aria-hidden />}
-      <span>{copied ? copiedLabel : label}</span>
+      {copyState === 'copied'
+        ? <Check size={12} aria-hidden />
+        : copyState === 'failed'
+          ? <AlertCircle size={12} aria-hidden />
+          : <Copy size={12} aria-hidden />}
+      <span>{activeLabel}</span>
     </button>
   )
 }
+
+function RowIconCopyButton({
+  text,
+  label,
+  copiedLabel,
+  failedLabel,
+  testId,
+}: {
+  text: string
+  label: string
+  copiedLabel: string
+  failedLabel?: string
+  testId?: string
+}) {
+  const t = useT()
+  const [copyState, triggerCopy] = useCopyFeedback(text, 1500)
+  const errLabel = failedLabel ?? t('cx.tool.copyFailed')
+  const activeLabel = copyState === 'copied' ? copiedLabel : copyState === 'failed' ? errLabel : label
+  return (
+    <button
+      type="button"
+      className={cx('orca-row-copy-btn', copyState === 'copied' && 'is-copied', copyState === 'failed' && 'is-copy-failed')}
+      data-testid={testId}
+      data-copy-state={copyState}
+      aria-label={activeLabel}
+      title={activeLabel}
+      onClick={(e) => {
+        e.stopPropagation()
+        triggerCopy()
+      }}
+    >
+      {copyState === 'copied'
+        ? <Check size={12} aria-hidden />
+        : copyState === 'failed'
+          ? <AlertCircle size={12} aria-hidden />
+          : <Copy size={12} aria-hidden />}
+    </button>
+  )
+}
+
+/** True when a tool's primary `sem.target` represents a concrete filesystem path (not a search/glob regex or web query). */
+function isFileTargetCategory(category: string, kind: string): boolean {
+  return category === 'read'
+    || category === 'edit'
+    || category === 'write'
+    || category === 'notebook'
+    || category === 'list'
+    || (category === 'other' && (kind === 'read' || kind === 'edit'))
+}
+
+/**
+ * Concrete filesystem target path for file/directory tool calls ONLY (excludes search/glob patterns and web queries
+ * so regex patterns like `api/v1/sessions` or `foo.bar` are never scrambled as filenames or passed to `onOpenFile`).
+ */
+function toolFileTarget(n: ToolNode, opts?: { allowPartial?: boolean }): string | undefined {
+  const sem = toolSemantic(n)
+  if (!isFileTargetCategory(sem.category, n.kind)) return undefined
+  const allowPartial = opts?.allowPartial ?? true
+  const raw = sem.target
+    ?? toolField(n, 'path', 'file_path', 'filePath', 'Path', 'TargetFile', 'AbsolutePath')
+    ?? (allowPartial ? toolPartialField(n, 'path', 'file_path') : undefined)
+    ?? n.title
+  const trimmed = raw?.trim()
+  return trimmed || undefined
+}
+
+/** True when a step is a completed, healthy file-read tool eligible for Scheme C consecutive read-run folding. */
+function isEligibleReadRunNode(
+  n: TNode,
+  receiptById?: ReadonlyMap<string, unknown>,
+): n is ToolNode {
+  if (n.k !== 'tool') return false
+  if (isQuestionTool(n.name) || subagentCallForTool(n) !== undefined || receiptById?.has(n.id)) return false
+  // Never collapse running, partial-input, failed, stopped, or diff-bearing steps — eliminates streaming flicker and keeps live/error steps visible.
+  if (n.status !== 'done' || n.inputPartial === true || isToolCallFailed(n) || (n.diff && n.diff.length > 0)) return false
+  if (
+    extractDispatchedSessionRef(n.rawTool || n.name, n.input, n.output)
+    || extractAcceptanceRef(n.rawTool || n.name, n.input, n.output)
+  ) {
+    return false
+  }
+  const sem = toolSemantic(n)
+  const isRead = sem.category === 'read' || (sem.category === 'other' && n.kind === 'read')
+  if (!isRead) return false
+  const target = toolFileTarget(n, { allowPartial: false })
+  return Boolean(target && isConcretePathLike(target))
+}
+
+function buildSiblingPathLabels(nodes: readonly TNode[], cwd: string | undefined): Map<string, FormattedPathLabel> {
+  const entries: Array<{ id: string; path: string }> = []
+  for (const n of nodes) {
+    if (n.k !== 'tool' || n.inputPartial === true) continue
+    const p = toolFileTarget(n, { allowPartial: false })
+    if (p && isConcretePathLike(p)) entries.push({ id: n.id, path: p })
+  }
+  return buildDisambiguatedPathLabels(entries, cwd)
+}
+
+function sameNodePathLabels(
+  nodes: readonly TNode[],
+  a: ReadonlyMap<string, FormattedPathLabel> | undefined,
+  b: ReadonlyMap<string, FormattedPathLabel> | undefined,
+): boolean {
+  if (a === b) return true
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i]!
+    if (n.k !== 'tool') continue
+    const la = a?.get(n.id)
+    const lb = b?.get(n.id)
+    if (la === lb) continue
+    if (!la || !lb) return false
+    if (la.displayName !== lb.displayName || la.dir !== lb.dir || la.rel !== lb.rel || la.full !== lb.full) {
+      return false
+    }
+  }
+  return true
+}
+
+/** Insert `<wbr />` opportunities after `/` and `\` so unwrapped full paths break cleanly at directory boundaries first. */
+function renderBreakablePath(fullPath: string): ReactNode {
+  const parts = fullPath.split(/([\\/])/)
+  if (parts.length <= 1) return fullPath
+  return parts.map((part, i) =>
+    part === '/' || part === '\\'
+      ? <Fragment key={i}>{part}<wbr /></Fragment>
+      : <Fragment key={i}>{part}</Fragment>,
+  )
+}
+
+const ShellCommandSteps = memo(function ShellCommandSteps({ command }: { command: string }) {
+  const t = useT()
+  const shellChain = useMemo(() => summarizeShellChain(command), [command])
+  if (shellChain.segmentCount <= 1) return null
+  return (
+    <div className="orca-cmd-steps" data-testid="tool-command-steps">
+      {shellChain.segments.map((seg, idx) => (
+        <div key={`${idx}:${seg.op ?? 'lead'}`} className="orca-cmd-step-card">
+          <span className="orca-cmd-step-op cx-mono">{idx === 0 ? '#1' : seg.op}</span>
+          <code className="orca-cmd-step-code cx-mono">{seg.cmd}</code>
+          <InlineCopyButton
+            text={seg.cmd}
+            label={t('cx.copy')}
+            copiedLabel={t('cx.copied')}
+            testId={`tool-copy-cmd-seg-${idx}`}
+          />
+        </div>
+      ))}
+    </div>
+  )
+})
 
 function CopyablePre({ text, className, ariaLabel, copyLabel, copiedLabel }: { text: string; className?: string; ariaLabel?: string; copyLabel: string; copiedLabel: string }) {
   return (
@@ -242,6 +466,7 @@ function subagentWaitSummary(
 export function ToolDetails({ n, onOpenFile, onOpenSubagent }: { n: ToolNode } & SidebarLinks) {
   const t = useT()
   const labels = useToolLabels()
+  const ctxCwd = useContext(TranscriptCwdContext)
   const subNames = useContext(SubagentNames)
   const subToolLinks = useContext(SubagentToolLinks)
   const onFileContextMenu = useContext(TranscriptFileMenuContext)
@@ -344,6 +569,7 @@ export function ToolDetails({ n, onOpenFile, onOpenSubagent }: { n: ToolNode } &
             />
           ) : null}
         </div>
+        <ShellCommandSteps command={command} />
         <TerminalBlock
           command={command}
           cwd={field('cwd', 'workdir') ?? partialCwd}
@@ -378,27 +604,56 @@ export function ToolDetails({ n, onOpenFile, onOpenSubagent }: { n: ToolNode } &
     )
   }
 
+  const primaryPath = toolFileTarget(n, { allowPartial: false })
+  const detailPaths = filePaths.length > 0
+    ? filePaths
+    : primaryPath && isConcretePathLike(primaryPath)
+      ? [primaryPath]
+      : []
+  const readLineRange = extractReadLineRange(view.args)
+
   return (
     <>
-      {onOpenFile && filePaths.length > 0 && (
-        <div className="cx-tool-paths">
-          {filePaths.map((path) => (
-            <button
-              key={path}
-              type="button"
-              className="cx-path-link"
-              title={path}
-              onClick={() => onOpenFile({ path, text: n.output, eof: n.status !== 'running' })}
-              onContextMenu={onFileContextMenu ? (e) => onFileContextMenu({ path, text: n.output, eof: n.status !== 'running' }, e) : undefined}
-            >
-              {path}
-            </button>
+      {detailPaths.length > 0 && (
+        <div className="orca-detail-path-list" data-testid="tool-detail-paths">
+          {detailPaths.map((p) => (
+            <div key={p} className="orca-detail-path-bar">
+              <span className="orca-detail-path-text cx-mono">
+                {renderBreakablePath(p)}
+                {detailPaths.length === 1 && readLineRange ? (
+                  <span className="orca-detail-path-range"> · {readLineRange}</span>
+                ) : null}
+              </span>
+              <div className="orca-detail-path-actions">
+                <InlineCopyButton
+                  text={p}
+                  label={t('cx.tool.copyPath')}
+                  copiedLabel={t('cx.copied')}
+                  testId="tool-copy-path"
+                />
+                {onOpenFile && (
+                  <button
+                    type="button"
+                    className="cx-tool-copy-btn orca-detail-open-btn"
+                    title={p}
+                    onClick={() => onOpenFile({ path: p, text: n.output, eof: n.status !== 'running' })}
+                    onContextMenu={onFileContextMenu ? (e) => onFileContextMenu({ path: p, text: n.output, eof: n.status !== 'running' }, e) : undefined}
+                  >
+                    <PanelRightOpen size={12} aria-hidden />
+                    <span>{t('cx.tool.openFile')}</span>
+                  </button>
+                )}
+              </div>
+            </div>
           ))}
         </div>
       )}
       {(sem0.category === 'read' || (sem0.category === 'other' && n.kind === 'read')) && n.output ? (
         <ReadBlock
-          label={field('path', 'file_path') ?? n.title}
+          label={(() => {
+            const rawLabel = primaryPath ?? field('path', 'file_path') ?? n.title
+            return rawLabel && isConcretePathLike(rawLabel) ? formatSingleToolPath(rawLabel, ctxCwd).rel : rawLabel
+          })()}
           lines={n.output.split('\n').map((text, i) => ({ number: i + 1, text }))}
           totalLines={n.output.split('\n').length}
           labels={labels}
@@ -442,6 +697,8 @@ export function ToolDetails({ n, onOpenFile, onOpenSubagent }: { n: ToolNode } &
 
 export const ToolRow = memo(function ToolRow({
   n,
+  cwd,
+  pathLabel,
   onOpenFile,
   onOpenSubagent,
   onOpenDiff,
@@ -449,8 +706,10 @@ export const ToolRow = memo(function ToolRow({
   onOpenUrl,
   onOpenWorkSession,
   onOpenAcceptance,
-}: { n: ToolNode } & SidebarLinks) {
+}: { n: ToolNode; cwd?: string; pathLabel?: FormattedPathLabel } & SidebarLinks) {
   const t = useT()
+  const ctxCwd = useContext(TranscriptCwdContext)
+  const effectiveCwd = cwd ?? ctxCwd
   const [open, setOpen] = useState(false)
   const sem = useMemo(() => toolSemantic(n), [n.name, n.input, n.kind, n.locations, n.server])
   const dispatchedRef = useMemo(
@@ -473,17 +732,46 @@ export const ToolRow = memo(function ToolRow({
   const field = (...keys: string[]) => toolField(n, ...keys)
   const kind = sem.category === 'other' ? n.kind : sem.kind
   const command = kind === 'run' ? (sem.command ?? field('command', 'cmd') ?? toolPartialField(n, 'command', 'cmd') ?? n.title) : undefined
-  const path = kind === 'read' || kind === 'edit' || kind === 'search'
-    ? (sem.target ?? field('path', 'file_path') ?? toolPartialField(n, 'path', 'file_path') ?? n.title)
-    : sem.category === 'web_search' || sem.category === 'web_fetch'
-      ? sem.target
-      : sem.category === 'mcp' && sem.target && sem.target !== sem.mcp?.tool
+  const isFileTarget = isFileTargetCategory(sem.category, n.kind)
+  const isSearchOrGlob = sem.category === 'search' || sem.category === 'glob'
+  const path = isFileTarget
+    ? toolFileTarget(n, { allowPartial: true })
+    : isSearchOrGlob
+      ? (sem.target ?? field('pattern', 'query', 'glob') ?? n.title)
+      : sem.category === 'web_search' || sem.category === 'web_fetch'
         ? sem.target
-        : undefined
+        : sem.category === 'mcp' && sem.target && sem.target !== sem.mcp?.tool
+          ? sem.target
+          : undefined
   const filePaths = useMemo(() => toolFilePaths(n.input, n.locations), [n.input, n.locations])
-  const clickablePath = path && filePaths.includes(path) ? path : filePaths[0]
+  const clickablePath = isFileTarget
+    ? (path && filePaths.includes(path)
+      ? path
+      : (filePaths[0] ?? (sem.category !== 'list' && !n.inputPartial && path && isConcretePathLike(path) ? path : undefined)))
+    : undefined
   const webUrl = (sem.category === 'web_fetch' || sem.category === 'web_search') && path && HTTP_URL.test(path) ? path : undefined
   const args = toolArgsOf(n)
+  const cmdSummary = useMemo(
+    () => (command ? summarizeShellChain(command, effectiveCwd) : null),
+    [command, effectiveCwd],
+  )
+  const displayPath = isFileTarget ? (path ?? clickablePath) : undefined
+  const formattedPath = useMemo(() => {
+    if (webUrl || !isFileTarget || !displayPath || !isConcretePathLike(displayPath)) return null
+    if (pathLabel && pathLabel.full === displayPath) return pathLabel
+    return formatSingleToolPath(displayPath, effectiveCwd)
+  }, [webUrl, isFileTarget, displayPath, pathLabel, effectiveCwd])
+  const searchScopeDir = useMemo(() => {
+    if (!isSearchOrGlob) return undefined
+    const rawDir = field('path', 'directory', 'dir', 'SearchDirectory', 'SearchPath', 'DirectoryPath')
+    if (!rawDir || rawDir === path || !isConcretePathLike(rawDir)) return undefined
+    return formatSingleToolPath(rawDir, effectiveCwd).rel
+  }, [isSearchOrGlob, path, effectiveCwd, n.input])
+  const readLineRange = useMemo(
+    () => ((sem.category === 'read' || (sem.category === 'other' && n.kind === 'read')) ? extractReadLineRange(args.args) : undefined),
+    [sem.category, n.kind, args.args],
+  )
+  const quickCopyTarget = command ?? webUrl ?? (formattedPath ? formattedPath.full : undefined)
   const subNames = useContext(SubagentNames)
   const subToolLinks = useContext(SubagentToolLinks)
   const onFileContextMenu = useContext(TranscriptFileMenuContext)
@@ -513,8 +801,9 @@ export const ToolRow = memo(function ToolRow({
   const openFile = clickablePath && onOpenFile
     ? (e: ReactMouseEvent<HTMLButtonElement>) => { e.stopPropagation(); onOpenFile({ path: clickablePath, text: n.output, eof: n.status !== 'running' }) }
     : undefined
-  const onPathContextMenu = clickablePath && onFileContextMenu
-    ? (e: ReactMouseEvent<HTMLButtonElement>) => onFileContextMenu({ path: clickablePath, text: n.output, eof: n.status !== 'running' }, e)
+  const contextMenuPath = clickablePath ?? (formattedPath ? formattedPath.full : undefined)
+  const onPathContextMenu = contextMenuPath && onFileContextMenu
+    ? (e: ReactMouseEvent<HTMLElement>) => onFileContextMenu({ path: contextMenuPath, text: n.output, eof: n.status !== 'running' }, e)
     : undefined
 
   const tone = toolTone(sub !== undefined ? 'subagent' : sem.category, kind, n.status === 'running', failed)
@@ -524,6 +813,13 @@ export const ToolRow = memo(function ToolRow({
     || ((sem.category === 'read' || (sem.category === 'other' && n.kind === 'read')) && !!n.output)
     || rowDiffs.length > 0
   )
+
+  const pathChipInner = formattedPath ? (
+    <>
+      <span className="orca-file-base cx-mono">{formattedPath.displayName}</span>
+      {formattedPath.dir ? <span className="orca-file-dir cx-mono">{formattedPath.dir}</span> : null}
+    </>
+  ) : null
 
   return (
     <OrcaDisclosureRow
@@ -546,7 +842,19 @@ export const ToolRow = memo(function ToolRow({
           {summary && <span className="cx-step-title clamp-1">{summary}</span>}
           {todoList.length > 0 && <span className="cx-step-title orca-count-pill clamp-1">{todoList.filter((e) => e.status === 'done').length}/{todoList.length}</span>}
           {sem.category === 'subagent' && !summary && sem.target && sem.target !== subRoleLabel && <span className="cx-step-title clamp-1">{sem.target}</span>}
-          {command && <span className="cx-step-title orca-code-pill clamp-1 cx-mono">{command}</span>}
+          {cmdSummary && (cmdSummary.segmentCount > 1 ? (
+            <span className="orca-cmd-chain" title={command}>
+              <span className="cx-step-title orca-code-pill orca-cmd-lead clamp-1 cx-mono">{cmdSummary.lead}</span>
+              <span className="orca-chain-badge">
+                {cmdSummary.kind === 'pipe'
+                  ? t('cx.tool.cmd.pipe', { n: cmdSummary.segmentCount })
+                  : t('cx.tool.cmd.chain', { n: cmdSummary.segmentCount - 1 })}
+              </span>
+              {cmdSummary.tailPreview && <span className="orca-cmd-peek clamp-1 cx-mono">{cmdSummary.tailPreview}</span>}
+            </span>
+          ) : (
+            <span className="cx-step-title orca-code-pill clamp-1 cx-mono" title={command}>{cmdSummary.fullShort}</span>
+          ))}
           {webUrl ? (onOpenUrl ? (
             <button
               type="button"
@@ -554,7 +862,7 @@ export const ToolRow = memo(function ToolRow({
               title={webUrl}
               onClick={(e) => { e.stopPropagation(); onOpenUrl(webUrl) }}
             >
-              {webUrl}
+              {webUrl.replace(/^https?:\/\//i, '')}
             </button>
           ) : (
             <a
@@ -565,15 +873,30 @@ export const ToolRow = memo(function ToolRow({
               title={webUrl}
               onClick={(e) => e.stopPropagation()}
             >
-              {webUrl}
+              {webUrl.replace(/^https?:\/\//i, '')}
             </a>
-          )) : path && (openFile
-            ? <button type="button" className="cx-step-title orca-code-pill clamp-1 cx-mono cx-path-link" title={path} onClick={openFile} onContextMenu={onPathContextMenu}>{path}</button>
-            : <span className="cx-step-title orca-code-pill clamp-1 cx-mono">{path}</span>)}
-          {!path && clickablePath && openFile && (
-            <button type="button" className="cx-step-title orca-code-pill clamp-1 cx-mono cx-path-link" title={clickablePath} onClick={openFile} onContextMenu={onPathContextMenu}>{clickablePath}</button>
-          )}
+          )) : formattedPath ? (openFile ? (
+            <button
+              type="button"
+              className="cx-step-title orca-file-chip cx-path-link"
+              title={displayPath}
+              onClick={openFile}
+              onContextMenu={onPathContextMenu}
+            >
+              {pathChipInner}
+            </button>
+          ) : (
+            <span className="cx-step-title orca-file-chip" title={displayPath} onContextMenu={onPathContextMenu}>
+              {pathChipInner}
+            </span>
+          )) : path ? (
+            <span className="orca-search-chip" title={searchScopeDir ? `${path} · ${searchScopeDir}` : path}>
+              <span className="cx-step-title orca-code-pill clamp-1 cx-mono">{path}</span>
+              {searchScopeDir ? <span className="orca-file-dir cx-mono">{searchScopeDir}</span> : null}
+            </span>
+          ) : null}
           {n.status === 'stopped' && <span className="orca-status-pill is-stopped">{t('cx.tool.stopped')}</span>}
+          {readLineRange && <span className="orca-meta-pill cx-mono">{readLineRange}</span>}
           {totals && (onOpenDiff ? (
             <button
               type="button"
@@ -614,6 +937,14 @@ export const ToolRow = memo(function ToolRow({
               <span>{t('wb.tx.acceptInline')}</span>
             </button>
           )}
+          {quickCopyTarget && !sub && !dispatchedRef && !acceptanceRef && (
+            <RowIconCopyButton
+              text={quickCopyTarget}
+              label={command ? t('cx.tool.copyCommand') : t('cx.tool.copyPath')}
+              copiedLabel={t('cx.copied')}
+              testId="tool-row-copy"
+            />
+          )}
           {sub !== undefined && firstSubId && onOpenSubagent && (
             <button
               type="button"
@@ -648,7 +979,260 @@ export const ToolRow = memo(function ToolRow({
       )}
     </OrcaDisclosureRow>
   )
-}, (a, b) => a.n === b.n && sameLinks(a, b))
+}, (a, b) =>
+  a.n === b.n
+  && a.cwd === b.cwd
+  && a.pathLabel?.displayName === b.pathLabel?.displayName
+  && a.pathLabel?.dir === b.pathLabel?.dir
+  && a.pathLabel?.full === b.pathLabel?.full
+  && sameLinks(a, b))
+
+/**
+ * Scheme C homogeneous consecutive file-read aggregator:
+ *  - Collapsed: 1 crisp row ("读取了 N 个文件" + common dir pill + N 步) + compact filename preview strip.
+ *  - Expanded: shared common directory header printed ONCE (with 1-click Copy folder) + child rows showing
+ *    ONLY the shortest unique relative path, line range, hover copy, click-to-open, and inline read detail.
+ */
+export const ReadRunGroup = memo(function ReadRunGroup({
+  nodes,
+  cwd,
+  pathLabels,
+  ...links
+}: {
+  nodes: ToolNode[]
+  cwd?: string
+  pathLabels?: ReadonlyMap<string, FormattedPathLabel>
+} & SidebarLinks) {
+  const t = useT()
+  const ctxCwd = useContext(TranscriptCwdContext)
+  const effectiveCwd = cwd ?? ctxCwd
+  const onFileContextMenu = useContext(TranscriptFileMenuContext)
+  const [open, setOpen] = useState(false)
+  const [openChildIds, setOpenChildIds] = useState<Set<string>>(() => new Set())
+  const [highlightId, setHighlightId] = useState<string | null>(null)
+
+  const hasRunning = useMemo(() => nodes.some((n) => n.status === 'running'), [nodes])
+
+  const entries = useMemo(() => {
+    const localLabels = pathLabels ?? buildSiblingPathLabels(nodes, effectiveCwd)
+    return nodes.map((n, idx) => {
+      const entryKey = n.id || `idx:${idx}`
+      const fullPath = toolFileTarget(n, { allowPartial: false }) ?? toolFilePaths(n.input, n.locations)[0] ?? n.title ?? n.name
+      const label = localLabels.get(n.id) ?? formatSingleToolPath(fullPath, effectiveCwd)
+      const lineRange = extractReadLineRange(toolArgsOf(n).args)
+      return { n, entryKey, fullPath, label, lineRange }
+    })
+  }, [nodes, pathLabels, effectiveCwd])
+
+  const commonRelDir = useMemo(
+    () => commonDirectoryPrefix(entries.map((e) => e.label.rel)),
+    [entries],
+  )
+  const commonFullDir = useMemo(
+    () => resolveCommonFullDirectory(commonRelDir, effectiveCwd, entries.map((e) => e.fullPath)),
+    [commonRelDir, effectiveCwd, entries],
+  )
+  const commonPillText = commonRelDir ? commonRelDir.replace(/\/$/, '') : t('cx.tool.readRun.multiDir')
+
+  const previewLimit = 3
+  const shownPreview = useMemo(() => {
+    if (!hasRunning || entries.length <= previewLimit) return entries.slice(0, previewLimit)
+    // If ever rendered with live running entries, keep running files visible in preview rather than burying them behind `+N more`.
+    const running = entries.filter((e) => e.n.status === 'running')
+    const rest = entries.filter((e) => e.n.status !== 'running')
+    return [...running, ...rest].slice(0, previewLimit)
+  }, [entries, hasRunning])
+  const remainCount = entries.length - shownPreview.length
+  const activeHighlightId = highlightId && entries.some((e) => e.entryKey === highlightId) ? highlightId : null
+
+  const toggleGroup = () => {
+    setOpen((prev) => !prev)
+    setHighlightId(null)
+  }
+
+  const toggleChild = (id: string) => {
+    setOpenChildIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+    setHighlightId(null)
+  }
+
+  const onChildClick = (id: string) => {
+    const sel = typeof window !== 'undefined' ? window.getSelection() : null
+    if (sel && !sel.isCollapsed && sel.toString().length > 0) return
+    toggleChild(id)
+  }
+
+  const openFromPreviewChip = (id: string) => {
+    setOpen(true)
+    setOpenChildIds((prev) => {
+      const next = new Set(prev)
+      next.add(id)
+      return next
+    })
+    setHighlightId(id)
+  }
+
+  const onChildKeyDown = (id: string, e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.target !== e.currentTarget) {
+      const el = e.target as HTMLElement | null
+      if (el?.closest('button, a, input, textarea, select')) return
+    }
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault()
+      toggleChild(id)
+    }
+  }
+
+  return (
+    <div
+      className={cx('orca-row', 'orca-read-run-card', open && 'is-open', hasRunning && 'is-running')}
+      data-read-run={nodes.length}
+      data-testid="tool-read-run-group"
+    >
+      <OrcaDisclosureRow
+        className={cx('cx-step', 'orca-tool-step', 'orca-read-run-row', hasRunning && 'is-running')}
+        icon={
+          <IconPill tone={hasRunning ? 'running' : 'read'}>
+            {hasRunning ? <StateDot state="ongoing" /> : <Files size={13} aria-hidden />}
+          </IconPill>
+        }
+        title={t(hasRunning ? 'cx.tool.readRun.running' : 'cx.tool.readRun.done', { n: nodes.length })}
+        open={open}
+        expandable
+        onToggle={toggleGroup}
+        running={hasRunning}
+        keepContentWhenOpen
+        collapsedContent={
+          <>
+            <span
+              className="cx-step-title orca-code-pill orca-read-run-dir clamp-1 cx-mono"
+              title={commonFullDir ?? commonPillText}
+            >
+              {commonPillText}
+            </span>
+            <span className="orca-workrun-meta">
+              <span className="orca-count-pill">{t('cx.workrun.stepCount', { n: nodes.length })}</span>
+            </span>
+          </>
+        }
+      />
+
+      {!open && (
+        <div className="orca-read-run-preview" data-testid="read-run-preview">
+          {shownPreview.map((e) => (
+            <button
+              key={e.entryKey}
+              type="button"
+              className={cx('orca-read-run-chip', 'cx-mono', e.n.status === 'running' && 'is-running')}
+              data-testid="read-run-preview-chip"
+              title={e.fullPath}
+              onClick={() => openFromPreviewChip(e.entryKey)}
+              onContextMenu={onFileContextMenu ? (ev) => onFileContextMenu({ path: e.fullPath, text: e.n.output, eof: e.n.status !== 'running' }, ev) : undefined}
+            >
+              {e.n.status === 'running' && <StateDot state="ongoing" />}
+              <span className="orca-read-run-chip-label">{e.label.displayName}</span>
+            </button>
+          ))}
+          {remainCount > 0 && (
+            <button
+              type="button"
+              className="orca-read-run-more"
+              data-testid="read-run-preview-more"
+              onClick={() => setOpen(true)}
+            >
+              {t('cx.tool.readRun.more', { n: remainCount })}
+            </button>
+          )}
+        </div>
+      )}
+
+      {open && (
+        <div className="orca-read-run-body" data-testid="read-run-body">
+          {commonRelDir && (
+            <div className="orca-read-run-common-bar" data-testid="read-run-common-bar">
+              <span className="orca-read-run-common-text" title={commonFullDir ?? commonRelDir}>
+                <span className="orca-read-run-common-label">{t('cx.tool.readRun.commonDir')} · </span>
+                <span className="cx-mono">{commonRelDir}</span>
+              </span>
+              <InlineCopyButton
+                text={commonFullDir ?? commonRelDir}
+                label={t('cx.tool.copyDir')}
+                copiedLabel={t('cx.copied')}
+                testId="read-run-copy-dir"
+              />
+            </div>
+          )}
+          <div className="orca-read-run-list">
+            {entries.map((e) => {
+              const childOpen = openChildIds.has(e.entryKey)
+              const { file, subDir } = splitRelativeToCommon(e.label.rel, commonRelDir, e.label.displayName)
+              const hasFramedRead = Boolean(e.n.output)
+              const onChildFileContextMenu = onFileContextMenu
+                ? (ev: ReactMouseEvent<HTMLElement>) => onFileContextMenu({ path: e.fullPath, text: e.n.output, eof: e.n.status !== 'running' }, ev)
+                : undefined
+              return (
+                <div key={e.entryKey} className="orca-read-run-child" data-step-id={e.n.id}>
+                  <div
+                    className={cx('orca-read-run-child-head', activeHighlightId === e.entryKey && 'is-highlight')}
+                    role="button"
+                    tabIndex={0}
+                    aria-expanded={childOpen}
+                    onClick={() => onChildClick(e.entryKey)}
+                    onKeyDown={(ev) => onChildKeyDown(e.entryKey, ev)}
+                  >
+                    <span className="orca-read-run-child-path" title={e.fullPath} onContextMenu={onChildFileContextMenu}>
+                      {links.onOpenFile ? (
+                        <button
+                          type="button"
+                          className="orca-read-run-child-file cx-path-link cx-mono"
+                          title={e.fullPath}
+                          onClick={(ev) => {
+                            ev.stopPropagation()
+                            links.onOpenFile!({ path: e.fullPath, text: e.n.output, eof: e.n.status !== 'running' })
+                          }}
+                          onContextMenu={onChildFileContextMenu}
+                        >
+                          {file}
+                        </button>
+                      ) : (
+                        <span className="orca-read-run-child-file cx-mono">{file}</span>
+                      )}
+                      {subDir ? <span className="orca-read-run-child-dir cx-mono">{subDir}</span> : null}
+                    </span>
+                    <span className="orca-read-run-child-meta">
+                      {e.n.status === 'running' && <StateDot state="ongoing" />}
+                      {e.lineRange && <span className="orca-meta-pill cx-mono">{e.lineRange}</span>}
+                      <RowIconCopyButton
+                        text={e.fullPath}
+                        label={t('cx.tool.copyPath')}
+                        copiedLabel={t('cx.copied')}
+                        testId="read-run-child-copy"
+                      />
+                      <ChevronRight size={13} className={cx('orca-row-chev', childOpen && 'is-open')} aria-hidden />
+                    </span>
+                  </div>
+                  {childOpen && (
+                    <div className={cx('cx-step-body', 'orca-read-run-child-detail', hasFramedRead && 'is-framed')}>
+                      <ToolDetails n={e.n} {...links} />
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}, (a, b) =>
+  a.cwd === b.cwd
+  && sameNodeArray(a.nodes, b.nodes)
+  && sameNodePathLabels(a.nodes, a.pathLabels, b.pathLabels)
+  && sameLinks(a, b))
 
 export const ThoughtRow = memo(function ThoughtRow({ n }: { n: Extract<TNode, { k: 'thought' }> }) {
   const t = useT()
@@ -743,17 +1327,40 @@ function AgentCard({ n, onOpenSubagent }: { n: AgentGroupNode; onOpenSubagent?: 
   )
 }
 
-function ProcessList({ nodes, ...links }: { nodes: TNode[] } & SidebarLinks) {
+function ProcessList({ nodes, cwd, ...links }: { nodes: TNode[]; cwd?: string } & SidebarLinks) {
+  const ctxCwd = useContext(TranscriptCwdContext)
+  const effectiveCwd = cwd ?? ctxCwd
+  const pathLabels = useMemo(() => buildSiblingPathLabels(nodes, effectiveCwd), [nodes, effectiveCwd])
+  const grouped = useMemo(
+    () => groupConsecutiveReadSteps(nodes, (n) => isEligibleReadRunNode(n)),
+    [nodes],
+  )
   return (
-    <div className="cx-group">
-      {nodes.map((n) =>
-        n.k === 'tool' ? <ToolRow key={n.id} n={n} {...links} />
-          : n.k === 'thought' ? <ThoughtRow key={n.id} n={n} />
-            : n.k === 'plan' ? <PlanRow key={n.id} n={n} />
-              : n.k === 'agent' ? <AgentRow key={n.id} n={n} {...links} />
-                : n.k === 'assistant' && n.text ? <div key={n.id} className="cx-thought"><Rich text={n.text} /></div>
-                  : <SubStatus key={n.id} n={n} />)}
-    </div>
+    <TranscriptCwdContext.Provider value={effectiveCwd}>
+      <div className="cx-group">
+        {grouped.map((entry, idx) => {
+          if (entry.kind === 'read_run') {
+            const readTools = entry.items as ToolNode[]
+            return (
+              <ReadRunGroup
+                key={`rr:${readTools[0]!.id || idx}`}
+                nodes={readTools}
+                cwd={effectiveCwd}
+                pathLabels={pathLabels}
+                {...links}
+              />
+            )
+          }
+          const n = entry.item
+          return n.k === 'tool' ? <ToolRow key={n.id} n={n} cwd={effectiveCwd} pathLabel={pathLabels.get(n.id)} {...links} />
+            : n.k === 'thought' ? <ThoughtRow key={n.id} n={n} />
+              : n.k === 'plan' ? <PlanRow key={n.id} n={n} />
+                : n.k === 'agent' ? <AgentRow key={n.id} n={n} {...links} />
+                  : n.k === 'assistant' && n.text ? <div key={n.id} className="cx-thought"><Rich text={n.text} /></div>
+                    : <SubStatus key={n.id} n={n} />
+        })}
+      </div>
+    </TranscriptCwdContext.Provider>
   )
 }
 
@@ -834,7 +1441,7 @@ export const AgentRow = memo(function AgentRow({ n, ...links }: { n: AgentGroupN
       {isOpen && (
         <div className="cx-agent-body">
           <AgentCard n={n} onOpenSubagent={links.onOpenSubagent} />
-          <ProcessList nodes={n.nodes} {...links} />
+          <ProcessList nodes={n.nodes} cwd={n.cwd} {...links} />
           {n.summary && !running && <div className="cx-thought"><Rich text={n.summary} /></div>}
         </div>
       )}
@@ -910,9 +1517,18 @@ const ACTION_PRIORITY: Record<string, number> = {
 export const ToolGroup = memo(function ToolGroup({
   nodes,
   live = false,
+  cwd,
+  pathLabels,
   ...links
-}: { nodes: WorkStepNode[]; live?: boolean } & SidebarLinks) {
+}: {
+  nodes: WorkStepNode[]
+  live?: boolean
+  cwd?: string
+  pathLabels?: ReadonlyMap<string, FormattedPathLabel>
+} & SidebarLinks) {
   const t = useT()
+  const ctxCwd = useContext(TranscriptCwdContext)
+  const effectiveCwd = cwd ?? ctxCwd
   const [open, setOpen] = useState(false)
 
   const toolNodes = useMemo(() => nodes.filter((n): n is ToolNode => n.k === 'tool'), [nodes])
@@ -1001,7 +1617,10 @@ export const ToolGroup = memo(function ToolGroup({
       const sem = toolSemantic(latestNode)
       const kind = sem.category === 'other' ? latestNode.kind : sem.kind
       headerTitle = toolTitle(latestNode, t)
-      liveTarget = toolPreviewTarget(latestNode)
+      const rawLive = toolPreviewTarget(latestNode)
+      liveTarget = rawLive
+        ? formatCompactTargetPreview(rawLive, { kind, category: sem.category, cwd: effectiveCwd, maxLen: 72 })
+        : undefined
       tone = toolTone(sem.category, kind, true, false)
     } else if (latestNode.k === 'thought') {
       headerTitle = t('chat.thinking')
@@ -1033,6 +1652,15 @@ export const ToolGroup = memo(function ToolGroup({
                   : Layers
     iconEl = <DoneIcon size={13} aria-hidden />
   }
+
+  const groupedBody = useMemo(
+    () => groupConsecutiveReadSteps(nodes, (n) => isEligibleReadRunNode(n)),
+    [nodes],
+  )
+  const bodyPathLabels = useMemo(
+    () => pathLabels ?? buildSiblingPathLabels(nodes, effectiveCwd),
+    [pathLabels, nodes, effectiveCwd],
+  )
 
   return (
     <OrcaDisclosureRow
@@ -1103,28 +1731,47 @@ export const ToolGroup = memo(function ToolGroup({
     >
       {open && (
         <div className="cx-tool-group-body orca-workrun-body">
-          {nodes.map((n) =>
-            n.k === 'tool' ? <ToolRow key={n.id} n={n} {...links} />
+          {groupedBody.map((entry, idx) => {
+            if (entry.kind === 'read_run') {
+              const readTools = entry.items as ToolNode[]
+              return (
+                <ReadRunGroup
+                  key={`rr:${readTools[0]!.id || idx}`}
+                  nodes={readTools}
+                  cwd={effectiveCwd}
+                  pathLabels={bodyPathLabels}
+                  {...links}
+                />
+              )
+            }
+            const n = entry.item
+            return n.k === 'tool' ? <ToolRow key={n.id} n={n} cwd={effectiveCwd} pathLabel={bodyPathLabels.get(n.id)} {...links} />
               : n.k === 'thought' ? <ThoughtRow key={n.id} n={n} />
-                : <PlanRow key={n.id} n={n} />,
-          )}
+                : <PlanRow key={n.id} n={n} />
+          })}
         </div>
       )}
     </OrcaDisclosureRow>
   )
-}, (a, b) => a.live === b.live && sameNodeArray(a.nodes, b.nodes) && sameLinks(a, b))
+}, (a, b) =>
+  a.live === b.live
+  && a.cwd === b.cwd
+  && sameNodeArray(a.nodes, b.nodes)
+  && sameNodePathLabels(a.nodes, a.pathLabels, b.pathLabels)
+  && sameLinks(a, b))
 
 /** Concise single-line live headline for a Bot bubble's collapsed working drawer header. */
-export function botStepHeadline(node: ProcNode, t: ReturnType<typeof useT>): string {
+export function botStepHeadline(node: ProcNode, t: ReturnType<typeof useT>, cwd?: string): string {
   if (node.k === 'thought') return t('chat.thinking')
   if (node.k === 'plan') return t('cx.bot.turn.planning')
   if (node.k === 'agent') return node.name || t('cx.tool.subagent.spawnRunning')
   const verb = isQuestionTool(node.name) ? t('cx.question.title') : toolTitle(node, t)
   const rawTarget = toolPreviewTarget(node)?.trim()
   if (rawTarget && rawTarget !== verb) {
-    const clean = rawTarget.replace(/\s+/g, ' ')
-    const short = clean.length > 42 ? clean.slice(0, 41) + '…' : clean
-    return `${verb} · ${short}`
+    const sem = toolSemantic(node)
+    const kind = sem.category === 'other' ? node.kind : sem.kind
+    const short = formatCompactTargetPreview(rawTarget, { kind, category: sem.category, cwd, maxLen: 48 })
+    return short ? `${verb} · ${short}` : verb
   }
   return verb
 }
@@ -1133,6 +1780,7 @@ export const ProcessGroup = memo(function ProcessGroup({
   nodes,
   live,
   flatBotTimeline = false,
+  cwd,
   onOpenFile,
   onOpenSubagent,
   onOpenDiff,
@@ -1145,7 +1793,10 @@ export const ProcessGroup = memo(function ProcessGroup({
   live: boolean
   /** Bot-only drawer mode: render steps directly as a clean vertical timeline (avoids double-folding inside the already-collapsed Bot drawer). */
   flatBotTimeline?: boolean
+  cwd?: string
 } & SidebarLinks) {
+  const ctxCwd = useContext(TranscriptCwdContext)
+  const effectiveCwd = cwd ?? ctxCwd
   const links: SidebarLinks = { onOpenFile, onOpenSubagent, onOpenDiff, onOpenTerminal, onOpenUrl, onOpenWorkSession, onOpenAcceptance }
   const projectEnv = useContext(ProjectTranscriptContext)
   const isBotProj = Boolean(projectEnv?.botProject)
@@ -1161,13 +1812,21 @@ export const ProcessGroup = memo(function ProcessGroup({
     return map
   }, [nodes, isBotProj, isAnywhere])
 
+  const pathLabels = useMemo(() => buildSiblingPathLabels(nodes, effectiveCwd), [nodes, effectiveCwd])
+
   const grouped = useMemo(() => {
     const isSubTool = (n: ProcNode): boolean => n.k === 'tool' && subagentCallForTool(n) !== undefined
     const isReceipt = (n: ProcNode): boolean => n.k === 'tool' && receiptById.has(n.id)
     const isWorkStep = (n: ProcNode): n is WorkStepNode =>
       (n.k === 'tool' && !isQuestionTool(n.name) && !isSubTool(n) && !isReceipt(n)) || n.k === 'thought' || n.k === 'plan'
 
-    const out: Array<ProcNode[] | { workflow: AgentGroupNode[]; calls: ToolNode[] }> = []
+    type GroupEntry =
+      | { kind: 'single'; node: ProcNode }
+      | { kind: 'work_run'; nodes: WorkStepNode[] }
+      | { kind: 'read_run'; nodes: ToolNode[] }
+      | { kind: 'workflow'; workflow: AgentGroupNode[]; calls: ToolNode[] }
+
+    const out: GroupEntry[] = []
     let i = 0
     while (i < nodes.length) {
       const n = nodes[i]!
@@ -1185,6 +1844,7 @@ export const ProcessGroup = memo(function ProcessGroup({
             if (cid) representedAgentIds.add(cid)
           }
           out.push({
+            kind: 'workflow',
             workflow: agents,
             calls: span.filter((x): x is ToolNode => {
               if (x.k !== 'tool') return false
@@ -1204,21 +1864,30 @@ export const ProcessGroup = memo(function ProcessGroup({
         }
       }
       // Collapse consecutive work steps (tools + intermediate thoughts/plans) into ONE work run when at least 1 tool is present.
-      // In Bot drawer timeline mode (`flatBotTimeline`), render each step directly so expanding the bubble drawer shows steps in 1 click.
+      // Scheme C:
+      //  - Pure consecutive read-file spans (>= 2) fold directly into a single `ReadRunGroup` (zero double-folding).
+      //  - In Bot drawer timeline mode (`flatBotTimeline`), keep individual steps visible in 1 click while folding consecutive
+      //    read-file runs (>= 2) into compact `ReadRunGroup` cards.
       if (isWorkStep(n)) {
         let j = i
         const span: WorkStepNode[] = []
         while (j < nodes.length && isWorkStep(nodes[j]!)) span.push(nodes[j++]! as WorkStepNode)
         const hasTool = span.some((x) => x.k === 'tool')
-        if (!flatBotTimeline && span.length > 1 && hasTool) {
-          out.push(span)
+        const allEligibleReads = span.length >= 2 && span.every((x) => isEligibleReadRunNode(x, receiptById))
+        if (allEligibleReads) {
+          out.push({ kind: 'read_run', nodes: span as ToolNode[] })
+        } else if (!flatBotTimeline && span.length > 1 && hasTool) {
+          out.push({ kind: 'work_run', nodes: span })
         } else {
-          for (const item of span) out.push([item])
+          for (const sub of groupConsecutiveReadSteps(span, (x) => isEligibleReadRunNode(x, receiptById))) {
+            if (sub.kind === 'read_run') out.push({ kind: 'read_run', nodes: sub.items as ToolNode[] })
+            else out.push({ kind: 'single', node: sub.item })
+          }
         }
         i = j
         continue
       }
-      out.push([n])
+      out.push({ kind: 'single', node: n })
       i++
     }
     return out
@@ -1227,17 +1896,43 @@ export const ProcessGroup = memo(function ProcessGroup({
   const onlyReceipts = nodes.length > 0 && nodes.every((n) => n.k === 'tool' && receiptById.has(n.id))
 
   return (
-    <div className={cx('cx-group', onlyReceipts && 'is-receipts-only', flatBotTimeline && 'is-bot-timeline')}>
-      {grouped.map((g, idx) =>
-        !Array.isArray(g) ? (
-          <Fragment key={g.workflow[0]!.id || `wf-${idx}`}>
-            <AgentWorkflow agents={g.workflow} {...links} />
-            {g.calls.map((c, ci) => <ToolRow key={c.id || `call-${idx}-${ci}`} n={c} {...links} />)}
-          </Fragment>
-        ) : g.length > 1 ? (
-          <ToolGroup key={g[0]!.id || `grp-${idx}`} nodes={g as WorkStepNode[]} live={live && idx === grouped.length - 1} {...links} />
-        ) : (() => {
-          const n = g[0]!
+    <TranscriptCwdContext.Provider value={effectiveCwd}>
+      <div className={cx('cx-group', onlyReceipts && 'is-receipts-only', flatBotTimeline && 'is-bot-timeline')}>
+        {grouped.map((g, idx) => {
+          if (g.kind === 'workflow') {
+            return (
+              <Fragment key={g.workflow[0]!.id || `wf-${idx}`}>
+                <AgentWorkflow agents={g.workflow} {...links} />
+                {g.calls.map((c, ci) => (
+                  <ToolRow key={c.id || `call-${idx}-${ci}`} n={c} cwd={effectiveCwd} pathLabel={pathLabels.get(c.id)} {...links} />
+                ))}
+              </Fragment>
+            )
+          }
+          if (g.kind === 'read_run') {
+            return (
+              <ReadRunGroup
+                key={`rr:${g.nodes[0]!.id || idx}`}
+                nodes={g.nodes}
+                cwd={effectiveCwd}
+                pathLabels={pathLabels}
+                {...links}
+              />
+            )
+          }
+          if (g.kind === 'work_run') {
+            return (
+              <ToolGroup
+                key={g.nodes[0]!.id || `grp-${idx}`}
+                nodes={g.nodes}
+                live={live && idx === grouped.length - 1}
+                cwd={effectiveCwd}
+                pathLabels={pathLabels}
+                {...links}
+              />
+            )
+          }
+          const n = g.node
           const rowKey = n.id || `node-${idx}`
           if (n.k === 'tool') {
             const receipt = receiptById.get(n.id)
@@ -1252,14 +1947,14 @@ export const ProcessGroup = memo(function ProcessGroup({
                 />
               )
             }
-            return <ToolRow key={rowKey} n={n} {...links} />
+            return <ToolRow key={rowKey} n={n} cwd={effectiveCwd} pathLabel={pathLabels.get(n.id)} {...links} />
           }
           return n.k === 'thought' ? <ThoughtRow key={rowKey} n={n} />
             : n.k === 'agent' ? <AgentRow key={rowKey} n={n} {...links} />
               : <PlanRow key={rowKey} n={n} />
-        })(),
-      )}
-      <TurnDiffRollup nodes={nodes} onOpenFile={onOpenFile} onOpenDiff={onOpenDiff} />
-    </div>
+        })}
+        <TurnDiffRollup nodes={nodes} onOpenFile={onOpenFile} onOpenDiff={onOpenDiff} />
+      </div>
+    </TranscriptCwdContext.Provider>
   )
-}, (a, b) => a.live === b.live && a.flatBotTimeline === b.flatBotTimeline && sameLinks(a, b) && sameNodeArray(a.nodes, b.nodes))
+}, (a, b) => a.live === b.live && a.flatBotTimeline === b.flatBotTimeline && a.cwd === b.cwd && sameLinks(a, b) && sameNodeArray(a.nodes, b.nodes))

@@ -281,17 +281,25 @@ function localized(t: ReturnType<typeof useT>, key: string, params: Record<strin
   return s === key ? undefined : s
 }
 
-/** Persistent banner shown while there are unresolved conflicts; zero-height when nothing to show. */
+/** Persistent floating banner shown while there are unresolved conflicts; fixed-positioned (styled via .doc-unsynced-banner) so it never overflows #root or occludes mobile tabbar / chat composer. */
 export function UnsyncedBanner() {
   const t = useT()
   const s = useSyncExternalStore(docSync.subscribe, () => docSync.state)
   const n = s.unsyncedConflicts.length
   if (!n) return null
   return (
-    <div role="status" aria-live="polite" style={{ padding: '7px 14px', fontSize: 'var(--fs-xs)', color: 'var(--warn)', background: 'var(--warn-soft)', borderBottom: '1px solid var(--line)' }}>
-      {t('live.doc.conflict.banner', { n })}
-      {' '}
-      <button type="button" style={{ background: 'none', border: 'none', cursor: 'pointer', textDecoration: 'underline', fontSize: 'inherit', color: 'inherit' }} onClick={() => { void docSync.reopenConflicts() }}>
+    <div
+      role="status"
+      aria-live="polite"
+      data-testid="doc-unsynced-banner"
+      className="doc-unsynced-banner"
+    >
+      <span className="doc-unsynced-banner-text">{t('live.doc.conflict.banner', { n })}</span>
+      <button
+        type="button"
+        className="doc-unsynced-banner-btn"
+        onClick={() => { void docSync.reopenConflicts() }}
+      >
         {t('live.doc.conflict.bannerReview')}
       </button>
     </div>

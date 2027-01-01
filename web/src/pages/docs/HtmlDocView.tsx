@@ -5,15 +5,17 @@
  * preserves internal `#anchor` links, and offers an explicit opt-in toggle for interactive scripts.
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type ReactNode } from 'react'
-import { Columns2, Download, Eye, FileCode2, Loader2, Maximize2, Minimize2, ShieldCheck, ShieldOff } from 'lucide-react'
+import { Columns2, Download, Eye, FileCode2, Loader2, Maximize2, Minimize2, RotateCw, ShieldCheck, ShieldOff, X } from 'lucide-react'
 import { AlertTriangle, Check } from '../../ui/icons'
+import { useActivePage } from '../../lib/active'
+import { useTrueFullscreen } from '../../lib/fullscreen'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { Segmented, cx } from '../../ui'
 import { docSync } from '../../features/live/docSync'
 import { extractFilesFromDataTransfer, inferAttachmentMediaType, isImageFile } from '../../lib/api/attachments'
 import { fetchDocAssetDataUrl, uploadDocAsset } from '../../lib/api/docAssets'
-import { SandboxedHtmlFrame, type HtmlScrollHeadingTarget } from '../../features/inspector/viewers/SandboxedHtmlFrame'
+import { SandboxedHtmlFrame, type HtmlSandboxDiagnostic, type HtmlScrollHeadingTarget } from '../../features/inspector/viewers/SandboxedHtmlFrame'
 import { merge3 } from './liveEdit'
 import {
   extractHtmlTitle,
@@ -43,11 +45,15 @@ function escapeHtmlAttr(s: string): string {
 
 export function HtmlDocView({ path, body, onSave, readOnly, live, phone, scrollHeading = null }: HtmlDocViewProps) {
   const t = useT()
+  const activePage = useActivePage()
   const { toast } = useStore()
   const [draft, setDraftState] = useState(body)
   const [previewHtml, setPreviewHtml] = useState(body)
   const [mode, setMode] = useState<HtmlViewMode>('preview')
   const [allowScripts, setAllowScripts] = useState(true)
+  const [retryNonce, setRetryNonce] = useState(0)
+  const [diag, setDiag] = useState<HtmlSandboxDiagnostic | null>(null)
+  const [diagDismissed, setDiagDismissed] = useState(false)
   const [fullscreen, setFullscreen] = useState(false)
   const [status, setStatus] = useState<'saved' | 'pending' | 'conflict'>('saved')
   const [uploading, setUploading] = useState(false)
@@ -109,12 +115,13 @@ export function HtmlDocView({ path, body, onSave, readOnly, live, phone, scrollH
 
   useEffect(() => { if (!conflict && status === 'conflict') schedule() }, [conflict, status, schedule])
 
-  useEffect(() => {
-    if (!fullscreen) return
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setFullscreen(false) }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [fullscreen])
+  const docFs = useTrueFullscreen({
+    active: fullscreen,
+    onChange: setFullscreen,
+    enabled: activePage,
+    // Prevent shrunk desktop windows (<720px on a >=720px monitor) from crossing the docs-phone breakpoint and remounting HtmlDocView.
+    allowNative: !phone || typeof window === 'undefined' || window.screen.width < 720,
+  })
 
   // Remote body update (another device, agent, or disk vault edit)
   useLayoutEffect(() => {
@@ -176,6 +183,27 @@ export function HtmlDocView({ path, body, onSave, readOnly, live, phone, scrollH
     () => hardenHtmlForSandbox(previewHtml, resolvedImgs),
     [previewHtml, resolvedImgs],
   )
+
+  useEffect(() => {
+    setDiag(null)
+    setDiagDismissed(false)
+  }, [path, previewHtml, allowScripts, retryNonce])
+
+  const retryRunner = useCallback(() => {
+    setDiag(null)
+    setDiagDismissed(false)
+    setAllowScripts(true)
+    setRetryNonce((n) => n + 1)
+  }, [])
+
+  const isRunnerFallback = Boolean(hasScripts && allowScripts && diag?.runnerFallback)
+  const diagnosticSummary = useMemo(() => {
+    if (diagDismissed || !diag) return null
+    if (diag.runnerFallback) return t('wb.html.diagRunnerFallback')
+    const runtimeErr = diag.errors[0]
+    if (runtimeErr) return t('wb.html.diagScriptError', { error: runtimeErr.slice(0, 140) })
+    return null
+  }, [diagDismissed, diag, t])
 
   // Upload images pasted/dropped into HTML source editor
   const insertHtmlImages = useCallback(async (rawFiles: File[]) => {
@@ -267,13 +295,26 @@ export function HtmlDocView({ path, body, onSave, readOnly, live, phone, scrollH
         {hasScripts && (
           <button
             type="button"
-            className={cx('docs-html-script-btn', allowScripts && 'is-on')}
-            aria-pressed={allowScripts}
-            onClick={() => setAllowScripts((v) => !v)}
-            title={t(allowScripts ? 'docs.html.scriptsOnHint' : 'docs.html.scriptsOffHint')}
+            className={cx('docs-html-script-btn', isRunnerFallback ? 'is-warn' : (allowScripts && 'is-on'))}
+            aria-pressed={allowScripts && !isRunnerFallback}
+            data-testid="docs-html-scripts-toggle"
+            data-runner-state={isRunnerFallback ? 'fallback' : (allowScripts ? 'active' : 'off')}
+            onClick={() => {
+              if (isRunnerFallback) retryRunner()
+              else setAllowScripts((v) => !v)
+            }}
+            title={t(
+              isRunnerFallback
+                ? 'wb.html.scriptsFallbackHint'
+                : (allowScripts ? 'docs.html.scriptsOnHint' : 'docs.html.scriptsOffHint'),
+            )}
           >
-            {allowScripts ? <ShieldCheck size={13} aria-hidden /> : <ShieldOff size={13} aria-hidden />}
-            <span>{t(allowScripts ? 'docs.html.scriptsOn' : 'docs.html.scriptsOff')}</span>
+            {isRunnerFallback
+              ? <AlertTriangle size={13} aria-hidden />
+              : allowScripts
+                ? <ShieldCheck size={13} aria-hidden />
+                : <ShieldOff size={13} aria-hidden />}
+            <span>{t(isRunnerFallback ? 'wb.html.scriptsFallback' : (allowScripts ? 'docs.html.scriptsOn' : 'docs.html.scriptsOff'))}</span>
           </button>
         )}
         <span className="grow" />
@@ -294,13 +335,42 @@ export function HtmlDocView({ path, body, onSave, readOnly, live, phone, scrollH
         <button
           type="button"
           className="docs-html-icbtn"
-          onClick={() => setFullscreen((v) => !v)}
+          onClick={docFs.toggle}
+          aria-pressed={fullscreen}
           title={t(fullscreen ? 'docs.html.exitFullscreen' : 'docs.html.fullscreen')}
           aria-label={t(fullscreen ? 'docs.html.exitFullscreen' : 'docs.html.fullscreen')}
         >
           {fullscreen ? <Minimize2 size={14} aria-hidden /> : <Maximize2 size={14} aria-hidden />}
         </button>
       </div>
+
+      {diagnosticSummary && (
+        <div className="docs-html-diag" role="status" data-testid="docs-html-diagnostic">
+          <AlertTriangle size={13} className="docs-html-diag-ic" aria-hidden />
+          <span className="docs-html-diag-msg">{diagnosticSummary}</span>
+          {isRunnerFallback && (
+            <button type="button" className="docs-html-diag-btn" data-testid="docs-html-runner-retry" onClick={retryRunner}>
+              <RotateCw size={12} aria-hidden />
+              <span>{t('wb.html.retryRunner')}</span>
+            </button>
+          )}
+          {!readOnly && effectiveMode === 'preview' && (
+            <button type="button" className="docs-html-diag-btn" onClick={() => setMode('source')}>
+              <FileCode2 size={12} aria-hidden />
+              <span>{t('wb.preview.showSource')}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="docs-html-diag-x"
+            onClick={() => setDiagDismissed(true)}
+            aria-label={t('wb.preview.close')}
+            title={t('wb.preview.close')}
+          >
+            <X size={12} aria-hidden />
+          </button>
+        </div>
+      )}
 
       <div className={cx('docs-html-body', effectiveMode === 'split' && 'is-split')}>
         {(effectiveMode === 'source' || effectiveMode === 'split') && !readOnly && (
@@ -327,7 +397,9 @@ export function HtmlDocView({ path, body, onSave, readOnly, live, phone, scrollH
                 html={hardenedHtml}
                 title={docTitle}
                 allowScripts={hasScripts && allowScripts}
+                retryNonce={retryNonce}
                 scrollHeading={scrollHeading}
+                onDiagnostic={setDiag}
                 className="docs-html-frame"
               />
             ) : (

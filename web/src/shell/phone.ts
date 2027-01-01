@@ -1,9 +1,9 @@
 // Phone (iOS-first) chrome rules shared by the shell (top bar) and the page slots (large titles).
 import { useSyncExternalStore } from 'react'
 import type { PageId } from '../lib/router'
-import type { MobileLayoutStyle } from '../pages/settings/prefs'
+import type { MobileLayoutStyle } from '../kernel/prefs'
 
-const SETTINGS_SECTIONS = new Set(['server', 'notifications', 'widgets', 'voice', 'autonomy', 'daily', 'devices', 'agents', 'mcp', 'console', 'tokens', 'sources', 'home', 'appearance', 'data', 'about'])
+const SETTINGS_SECTIONS = new Set(['server', 'notifications', 'widgets', 'voice', 'autonomy', 'daily', 'devices', 'agents', 'mcp', 'plugins', 'console', 'tokens', 'sources', 'home', 'appearance', 'data', 'about'])
 
 /* Reactive signal for Scheme A (direct layout): true only when the user explicitly drills down into
  * a non-keeper detail/CLI terminal from direct chat, so the shell can switch to full-screen pushed chrome. */
@@ -34,8 +34,14 @@ export function isDirectSecondaryChatParam(param?: string): boolean {
  */
 export function phoneLargeTitle(page: PageId, param?: string): string | null {
   if (page === 'sources') return 'nav.sources'
+  if (page === 'plugins') return param ? null : 'nav.plugins'
   if (page === 'docs') return param ? null : 'nav.docs'
-  if (page === 'settings') return !param ? 'nav.more' : SETTINGS_SECTIONS.has(param) ? `settings.sec.${param}` : null
+  if (page === 'settings') {
+    if (!param) return 'nav.more'
+    if (param === 'plugins-overview') return 'settings.installedPlugins.overview'
+    if (param.startsWith('plugin:')) return null
+    return SETTINGS_SECTIONS.has(param) ? `settings.sec.${param}` : null
+  }
   return null
 }
 
@@ -66,17 +72,31 @@ export function phoneOwnBar(
   param?: string,
   opts?: { layout?: MobileLayoutStyle },
 ): boolean {
+  if (page === 'p') return true
   if (page === 'docs') return Boolean(param)
   if (page === 'chat') return opts?.layout === 'direct' ? true : !param
   return page === 'today' || page === 'inbox' || (page === 'settings' && !param)
 }
 
-/** Bottom primary tabs (the 4th tab "More" always follows in Shell):
+export interface PhoneTabVisibility {
+  hasToday?: boolean
+  inboxEnabled?: boolean
+}
+
+/** Bottom primary tabs (the last tab "More" always follows in Shell):
  *  - 'roster' (Scheme C, default): Today · Inbox · Keepers · More (clean roster)
- *  - 'direct' (Scheme A): Keepers · Inbox · Today · More (chat-first) */
+ *  - 'direct' (Scheme A): Keepers · Inbox · Today · More (chat-first)
+ *  Adaptively collapses disabled plugin surfaces (`today`, `inbox`) while always keeping core `'chat'`. */
 export const PHONE_TABS: PageId[] = ['today', 'inbox', 'chat']
-export function phoneTabsFor(layout: MobileLayoutStyle = 'roster'): PageId[] {
-  return layout === 'roster' ? ['today', 'inbox', 'chat'] : ['chat', 'inbox', 'today']
+export function phoneTabsFor(layout: MobileLayoutStyle = 'roster', visibility?: PhoneTabVisibility): PageId[] {
+  const base: PageId[] = layout === 'roster' ? ['today', 'inbox', 'chat'] : ['chat', 'inbox', 'today']
+  const hasToday = visibility?.hasToday !== false
+  const inboxEnabled = visibility?.inboxEnabled !== false
+  return base.filter((id) => {
+    if (id === 'today' && !hasToday) return false
+    if (id === 'inbox' && !inboxEnabled) return false
+    return true
+  })
 }
 
 /** Tab label i18n key tailored to the keeper-first mobile vocabulary. */
@@ -87,13 +107,20 @@ export function phoneTabLabelKey(id: PageId): string {
 }
 
 /** Which tab is lit: the last tab ("More") owns every page that is not one of the primary tabs. */
-export function phoneTabOf(page: PageId, layout: MobileLayoutStyle = 'roster'): PageId | 'more' {
-  return (phoneTabsFor(layout) as string[]).includes(page) ? page : 'more'
+export function phoneTabOf(
+  page: PageId,
+  layout: MobileLayoutStyle = 'roster',
+  visibility?: PhoneTabVisibility,
+): PageId | 'more' {
+  return (phoneTabsFor(layout, visibility) as string[]).includes(page) ? page : 'more'
 }
 
 /** A back target for pushed pages inside the "More" tab. */
 export function phoneBackOf(page: PageId, param?: string): { page: PageId; param?: string; label: string } | null {
+  if (page === 'p') return { page: 'settings', label: 'nav.more' }
   if (page === 'settings' && param && param !== 'onboarding') return { page: 'settings', label: 'nav.more' }
+  if (page === 'plugins' && param) return { page: 'plugins', label: 'nav.plugins' }
+  if (page === 'plugins') return { page: 'settings', label: 'nav.more' }
   if (page === 'docs' && !param) return { page: 'settings', label: 'nav.more' }
   if (page === 'calendar' || page === 'sources' || page === 'console') return { page: 'settings', label: 'nav.more' }
   return null

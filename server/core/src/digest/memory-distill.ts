@@ -11,27 +11,17 @@
  * - Every edit commits through `docs/commit.ts` so changes sync to PostgreSQL + local Vault Markdown with full
  *   one-click revision rollback.
  */
-import {
-  BOT_ORG_PATH,
-  CHIEF_BOT_ID,
-  MEMORY_PATH,
-  VAULT_ATLAS_START,
-  botMemoryPath,
-  extractMemoryUntilDate,
-  isMemoryLinePinned,
-  parseBotOrgDoc,
-  renderMemorySeedDoc,
-  type Lang,
-} from '@anywhereai/docs'
+import { BOT_ORG_PATH, CHIEF_BOT_ID, botMemoryPath } from '@anywhereai/protocol'
+import { MEMORY_PATH, VAULT_ATLAS_START, extractMemoryUntilDate, isMemoryLinePinned, parseBotOrgDoc, renderMemorySeedDoc, type Lang } from '@anywhereai/docs'
 import type { Config } from '../config.ts'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { Tokenizer } from '../docs/tokenize.ts'
 import type { DocEventSink } from '../docs/types.ts'
-import type { SecretVault } from '../sources/secrets.ts'
+import type { SecretVault } from '../kernel/secrets.ts'
 import { commit, SYSTEM_SESSION } from '../docs/commit.ts'
 import { DigestAiSettingsStore, GatewaySummaryClient } from './memory-ai.ts'
-import { localDayStart, localParts, nextDate } from './daily.ts'
+import { localDayStart, localParts, nextDate } from '../util/time.ts'
 
 export const GLOBAL_MEMORY_MAX_CHARS = 1_800
 export const BOT_MEMORY_MAX_CHARS = 1_200

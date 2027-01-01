@@ -6,14 +6,8 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import {
-  BOT_GUIDE_PATH,
-  BOT_ORG_PATH,
-  CHIEF_MEMORY_PATH,
-  MEMORY_PATH,
-  isHtmlDocPath,
-  merge3,
-} from '@anywhereai/docs'
+import { BOT_GUIDE_PATH, BOT_ORG_PATH, CHIEF_MEMORY_PATH } from '@anywhereai/protocol'
+import { MEMORY_PATH, isHtmlDocPath, merge3 } from '@anywhereai/docs'
 import { ProtocolError } from '@anywhereai/protocol'
 import type { Config } from '../config.ts'
 import type { Db } from '../db/pool.ts'
@@ -22,12 +16,12 @@ import type { Log } from '../util/logger.ts'
 import type { Tokenizer } from '../docs/tokenize.ts'
 import type { ChiefService } from '../chief/service.ts'
 import { newId, sha256hex } from '../util/ids.ts'
-import { scrubText } from '../digest/scrub.ts'
+import { scrubText } from '../util/scrub.ts'
 import { commit, type DocDeps } from '../docs/commit.ts'
 import { createFolder, listFolders } from '../docs/folders.ts'
 import { timelineSink } from '../docs/timeline.ts'
 import type { AgentAccess } from '../docs/types.ts'
-import { SecretVault } from '../sources/secrets.ts'
+import { SecretVault } from '../kernel/secrets.ts'
 import type {
   ChiefMigrationPolicy,
   DocConflictPolicy,

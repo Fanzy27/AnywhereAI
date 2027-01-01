@@ -139,6 +139,7 @@ export type CustomBotDefaultToolName = (typeof CUSTOM_BOT_DEFAULT_TOOL_NAMES)[nu
 /** All canonical tool names registered on the core MCP endpoint (`/api/v1/mcp`). */
 export const AGENT_TOOL_NAMES = [
   ...CHIEF_TOOL_NAMES,
+  'ask_user',
   'project_escalate',
   'notify_anywhere',
   'report_deliver',

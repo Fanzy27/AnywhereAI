@@ -45,10 +45,10 @@ import {
 import type { Config } from '../config.ts'
 import type { Db } from '../db/pool.ts'
 import type { Hub } from '../hub/hub.ts'
-import type { SecretVault } from '../sources/secrets.ts'
+import type { SecretVault } from '../kernel/secrets.ts'
 import { newId, sha256hex } from '../util/ids.ts'
 import type { Log } from '../util/logger.ts'
-import { safeErrMsg } from '../sources/connectors/types.ts'
+import { safeErrMsg } from '../util/http.ts'
 import {
   decryptOAuthTokens,
   decryptSecrets,
@@ -63,7 +63,7 @@ import {
   assertSecureMcpEndpoint,
   createSsrfGuardedFetch,
   type AddressLookup,
-} from './ssrf.ts'
+} from '../util/ssrf.ts'
 
 export const OAUTH_ATTEMPT_TTL_MS = 5 * 60_000
 export const OAUTH_REFRESH_MARGIN_MS = 60_000

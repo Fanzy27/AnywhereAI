@@ -6,6 +6,8 @@
  */
 import { hubClient } from '../../../lib/api'
 import { ApiError, isApiError } from '../../../lib/api/client'
+import { clientStream } from '../../../lib/api/clientStream'
+import { onTransportReset } from '../../../lib/api/transportReset'
 import { isUnsupportedRouteError } from '../../live/errors'
 import { hasNativeDownload, kind as nativeKind, onNativeDownloadProgress } from '../../../lib/native'
 import { baseName } from '../model'
@@ -160,9 +162,70 @@ interface RawFileBytesResult {
   notModified?: boolean
 }
 
+const RAW_FILE_FETCH_TIMEOUT_MS = 30_000
+const PREFETCH_FILE_TIMEOUT_MS = 10_000
+const FALLBACK_DOWNLOAD_TIMEOUT_MS = 60_000
+
+interface InflightRawEntry {
+  promise: Promise<RawFileBytesResult>
+  ctl: AbortController
+  waiters: number
+}
+
 const fileContentCache = new Map<string, CachedFileContent>()
 let fileContentCacheBytes = 0
-const inflightRawRequests = new Map<string, Promise<RawFileBytesResult>>()
+const inflightRawRequests = new Map<string, InflightRawEntry>()
+const activeFileFetchCtls = new Set<AbortController>()
+let activePrefetchCount = 0
+
+/**
+ * Abort every in-flight raw/range/prefetch/fallback file fetch immediately.
+ * Called on manual "Reconnect now", network interface switches, and automatic REST-outage self-heal so
+ * stalled `/files/raw` requests can never pin Chromium's 6-connection HTTP/1.1 per-origin pool.
+ */
+export function abortAllInflightFileFetches(): number {
+  let count = 0
+  for (const ctl of [...activeFileFetchCtls]) {
+    try { ctl.abort() } catch { /* ignore */ }
+    count++
+  }
+  activeFileFetchCtls.clear()
+  inflightRawRequests.clear()
+  return count
+}
+
+onTransportReset(() => {
+  abortAllInflightFileFetches()
+})
+
+function createBoundedFetchController(timeoutMs: number, externalSignal?: AbortSignal): {
+  ctl: AbortController
+  isTimedOut: () => boolean
+  cleanup: () => void
+} {
+  const ctl = new AbortController()
+  let timedOut = false
+  activeFileFetchCtls.add(ctl)
+  const onExternalAbort = () => ctl.abort()
+  if (externalSignal) {
+    if (externalSignal.aborted) ctl.abort()
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+  }
+  const timer = setTimeout(() => {
+    timedOut = true
+    ctl.abort()
+  }, Math.max(1_000, timeoutMs))
+  ;(timer as unknown as { unref?: () => void }).unref?.()
+  return {
+    ctl,
+    isTimedOut: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer)
+      activeFileFetchCtls.delete(ctl)
+      externalSignal?.removeEventListener('abort', onExternalAbort)
+    },
+  }
+}
 
 function fileCacheKeyOf(target: FileApiTarget, path: string): string {
   let hubUrl = 'disconnected'
@@ -238,87 +301,128 @@ function parseRawResponseMeta(res: Response): { mtimeMs?: number; etag?: string;
   }
 }
 
+function attachDedupedWaiter(
+  dedupeKey: string,
+  entry: InflightRawEntry,
+  signal?: AbortSignal,
+): Promise<RawFileBytesResult> {
+  if (!signal) {
+    entry.waiters++
+    return entry.promise
+  }
+  if (signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'))
+  entry.waiters++
+  return new Promise<RawFileBytesResult>((resolve, reject) => {
+    let settled = false
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      entry.waiters = Math.max(0, entry.waiters - 1)
+      // If the LAST active caller aborted (e.g. rapid file-switching in inspector), immediately cancel the
+      // underlying `/files/raw` fetch so Chromium HTTP/1.1 connection slots are never pinned for 30s.
+      if (entry.waiters === 0) {
+        if (inflightRawRequests.get(dedupeKey) === entry) inflightRawRequests.delete(dedupeKey)
+        try { entry.ctl.abort() } catch { /* ignore */ }
+      }
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    entry.promise.then(
+      (val) => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        resolve(val)
+      },
+      (err) => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      },
+    )
+  })
+}
+
 /** Fetch full raw file bytes over authenticated HTTP (`/files/raw`), with optional ETag revalidation and in-flight deduplication. */
 export async function fetchSessionFileBytes(
   target: FileApiTarget,
   path: string,
   signal?: AbortSignal,
-  opts?: { ifNoneMatch?: string; deduplicate?: boolean },
+  opts?: { ifNoneMatch?: string; deduplicate?: boolean; timeoutMs?: number },
 ): Promise<RawFileBytesResult> {
   const canDedupe = opts?.deduplicate !== false && !opts?.ifNoneMatch
   const dedupeKey = canDedupe ? fileCacheKeyOf(target, path) : ''
   if (canDedupe) {
     const existing = inflightRawRequests.get(dedupeKey)
     if (existing) {
-      if (!signal) return existing
-      if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
-      return new Promise<RawFileBytesResult>((resolve, reject) => {
-        const onAbort = () => reject(new DOMException('Aborted', 'AbortError'))
-        signal.addEventListener('abort', onAbort, { once: true })
-        existing.then(
-          (val) => { signal.removeEventListener('abort', onAbort); resolve(val) },
-          (err) => { signal.removeEventListener('abort', onAbort); reject(err) },
-        )
-      })
+      return attachDedupedWaiter(dedupeKey, existing, signal)
     }
   }
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
 
+  // Even deduped/shared fetches MUST carry a bounded timeout + transport-reset AbortController so a stalled
+  // `/files/raw` response can never permanently pin a slot in Chromium's 6-connection HTTP/1.1 pool.
+  const bounded = createBoundedFetchController(
+    opts?.timeoutMs ?? RAW_FILE_FETCH_TIMEOUT_MS,
+    canDedupe ? undefined : signal,
+  )
   const run = (async (): Promise<RawFileBytesResult> => {
     const { url, token } = rawFileUrl(target, path, false)
     const headers: Record<string, string> = { authorization: `Bearer ${token}` }
     if (opts?.ifNoneMatch) headers['if-none-match'] = opts.ifNoneMatch
-    const res = await fetch(url, {
-      method: 'GET',
-      headers,
-      // Shared deduped fetches intentionally stay uncancellable by a single hover-out so an overlapping click inherits them.
-      signal: canDedupe ? undefined : signal,
-      cache: 'no-store',
-    })
-    const meta = parseRawResponseMeta(res)
-    if (res.status === 304) {
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        headers,
+        signal: bounded.ctl.signal,
+        cache: 'no-store',
+      })
+      const meta = parseRawResponseMeta(res)
+      if (res.status === 304) {
+        return {
+          bytes: new Uint8Array(0),
+          mimeType: res.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream',
+          size: meta.headerSize ?? 0,
+          ...(meta.mtimeMs !== undefined ? { mtimeMs: meta.mtimeMs } : {}),
+          ...(meta.etag ? { etag: meta.etag } : {}),
+          ...(meta.resolvedPath ? { resolvedPath: meta.resolvedPath } : {}),
+          notModified: true,
+        }
+      }
+      if (!res.ok) {
+        const err = await parseErrorPayload(res)
+        throw new ApiError(err.code, err.message ?? `file raw fetch failed (${res.status})`, res.status, err.details)
+      }
+      const buf = await res.arrayBuffer()
+      const bytes = new Uint8Array(buf)
+      const mimeType = res.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream'
       return {
-        bytes: new Uint8Array(0),
-        mimeType: res.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream',
-        size: meta.headerSize ?? 0,
+        bytes,
+        mimeType,
+        size: bytes.byteLength,
         ...(meta.mtimeMs !== undefined ? { mtimeMs: meta.mtimeMs } : {}),
         ...(meta.etag ? { etag: meta.etag } : {}),
         ...(meta.resolvedPath ? { resolvedPath: meta.resolvedPath } : {}),
-        notModified: true,
       }
-    }
-    if (!res.ok) {
-      const err = await parseErrorPayload(res)
-      throw new ApiError(err.code, err.message ?? `file raw fetch failed (${res.status})`, res.status, err.details)
-    }
-    const buf = await res.arrayBuffer()
-    const bytes = new Uint8Array(buf)
-    const mimeType = res.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream'
-    return {
-      bytes,
-      mimeType,
-      size: bytes.byteLength,
-      ...(meta.mtimeMs !== undefined ? { mtimeMs: meta.mtimeMs } : {}),
-      ...(meta.etag ? { etag: meta.etag } : {}),
-      ...(meta.resolvedPath ? { resolvedPath: meta.resolvedPath } : {}),
+    } catch (err) {
+      if (bounded.isTimedOut()) {
+        throw new ApiError('E_TIMEOUT', 'file raw fetch timed out', 0)
+      }
+      throw err
+    } finally {
+      bounded.cleanup()
     }
   })()
 
   if (!canDedupe) return run
 
-  inflightRawRequests.set(dedupeKey, run)
+  const entry: InflightRawEntry = { promise: run, ctl: bounded.ctl, waiters: 0 }
+  inflightRawRequests.set(dedupeKey, entry)
   void run.finally(() => {
-    if (inflightRawRequests.get(dedupeKey) === run) inflightRawRequests.delete(dedupeKey)
+    if (inflightRawRequests.get(dedupeKey) === entry) inflightRawRequests.delete(dedupeKey)
   }).catch(() => undefined)
-  if (!signal) return run
-  if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
-  return new Promise<RawFileBytesResult>((resolve, reject) => {
-    const onAbort = () => reject(new DOMException('Aborted', 'AbortError'))
-    signal.addEventListener('abort', onAbort, { once: true })
-    run.then(
-      (val) => { signal.removeEventListener('abort', onAbort); resolve(val) },
-      (err) => { signal.removeEventListener('abort', onAbort); reject(err) },
-    )
-  })
+  return attachDedupedWaiter(dedupeKey, entry, signal)
 }
 
 const PREFETCHABLE_TEXT_KINDS = new Set<ViewerKind>(['code', 'text', 'markdown', 'json', 'html', 'svg', 'csv', 'ipynb', 'mermaid'])
@@ -338,8 +442,15 @@ export async function prefetchSessionFile(
     if (meta?.mtimeMs !== undefined && cached.mtimeMs === meta.mtimeMs) return
     if (meta?.mtimeMs === undefined && Date.now() - cached.cachedAt < 15_000) return
   }
+  // Never run speculative hover prefetches when disconnected/degraded or when another hover prefetch is already in flight.
+  if (typeof window !== 'undefined') {
+    const cs = clientStream()
+    if (cs.state === 'offline' || cs.state === 'auth' || cs.isRestDegraded) return
+  }
+  if (activePrefetchCount >= 1) return
+  activePrefetchCount++
   try {
-    const raw = await fetchSessionFileBytes(target, path, undefined, { deduplicate: true })
+    const raw = await fetchSessionFileBytes(target, path, undefined, { deduplicate: true, timeoutMs: PREFETCH_FILE_TIMEOUT_MS })
     if (raw.notModified) return
     if (raw.size > FILE_PREFETCH_MAX_BYTES) return
     if (isBinaryBytes(raw.bytes)) {
@@ -373,6 +484,8 @@ export async function prefetchSessionFile(
     })
   } catch {
     /* hover prefetch is strictly best-effort */
+  } finally {
+    activePrefetchCount = Math.max(0, activePrefetchCount - 1)
   }
 }
 
@@ -386,20 +499,28 @@ export async function fetchSessionFileRange(
 ): Promise<Uint8Array> {
   const { url, token } = rawFileUrl(target, path, false)
   const inclusiveEnd = Math.max(begin, endExclusive - 1)
-  const res = await fetch(url, {
-    method: 'GET',
-    headers: {
-      authorization: `Bearer ${token}`,
-      range: `bytes=${String(begin)}-${String(inclusiveEnd)}`,
-    },
-    signal,
-    cache: 'no-store',
-  })
-  if (!res.ok) {
-    throw new ApiError(await parseErrorCode(res), `file range fetch failed (${res.status})`, res.status)
+  const bounded = createBoundedFetchController(RAW_FILE_FETCH_TIMEOUT_MS, signal)
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        authorization: `Bearer ${token}`,
+        range: `bytes=${String(begin)}-${String(inclusiveEnd)}`,
+      },
+      signal: bounded.ctl.signal,
+      cache: 'no-store',
+    })
+    if (!res.ok) {
+      throw new ApiError(await parseErrorCode(res), `file range fetch failed (${res.status})`, res.status)
+    }
+    const buf = await res.arrayBuffer()
+    return new Uint8Array(buf)
+  } catch (err) {
+    if (bounded.isTimedOut()) throw new ApiError('E_TIMEOUT', 'file range fetch timed out', 0)
+    throw err
+  } finally {
+    bounded.cleanup()
   }
-  const buf = await res.arrayBuffer()
-  return new Uint8Array(buf)
 }
 
 /** Create an authenticated object URL (`blob:...`) for binary image/audio/video previews. Caller must revoke it. */
@@ -554,10 +675,11 @@ export async function downloadAttachmentFile(
       }
     }
     // Older Hub fallback without `/api/v1/files/download-ticket`: authenticated fetch with explicit error propagation.
+    const bounded = createBoundedFetchController(FALLBACK_DOWNLOAD_TIMEOUT_MS)
     try {
       const { token } = hubClient.connection()
       const url = hubClient.urlOf(`/api/v1/attachments/${encodeURIComponent(attachmentId)}`, { download: '1' })
-      const res = await fetch(url, { headers: { authorization: `Bearer ${token}` }, cache: 'no-store' })
+      const res = await fetch(url, { headers: { authorization: `Bearer ${token}` }, signal: bounded.ctl.signal, cache: 'no-store' })
       if (!res.ok) {
         const err = await parseErrorPayload(res)
         return { ok: false, ...err }
@@ -568,7 +690,13 @@ export async function downloadAttachmentFile(
       window.setTimeout(() => URL.revokeObjectURL(objUrl), 30_000)
       return { ok: true, name: fallbackName, size: blob.size, method: 'blob' }
     } catch (err) {
-      return { ok: false, code: 'E_NETWORK', message: err instanceof Error ? err.message : 'download failed' }
+      return {
+        ok: false,
+        code: bounded.isTimedOut() ? 'E_TIMEOUT' : 'E_NETWORK',
+        message: bounded.isTimedOut() ? 'download timed out' : (err instanceof Error ? err.message : 'download failed'),
+      }
+    } finally {
+      bounded.cleanup()
     }
   }
 }
@@ -618,11 +746,13 @@ export async function downloadSessionFile(
       return { ok: false, code: 'E_NETWORK', message: e instanceof Error ? e.message : 'download failed' }
     }
     // Older Hub fallback without `/api/v1/files/download-ticket`
+    const bounded = createBoundedFetchController(FALLBACK_DOWNLOAD_TIMEOUT_MS)
     try {
       const { url, token } = rawFileUrl(target, path, true)
       const res = await fetch(url, {
         method: 'GET',
         headers: { authorization: `Bearer ${token}` },
+        signal: bounded.ctl.signal,
         cache: 'no-store',
       })
       if (!res.ok) {
@@ -642,7 +772,13 @@ export async function downloadSessionFile(
         window.setTimeout(() => URL.revokeObjectURL(objUrl), 30_000)
         return { ok: true, name, size: blob.size, method: 'blob' }
       }
-      return { ok: false, code: 'E_NETWORK', message: err instanceof Error ? err.message : 'download failed' }
+      return {
+        ok: false,
+        code: bounded.isTimedOut() ? 'E_TIMEOUT' : 'E_NETWORK',
+        message: bounded.isTimedOut() ? 'download timed out' : (err instanceof Error ? err.message : 'download failed'),
+      }
+    } finally {
+      bounded.cleanup()
     }
   }
 }

@@ -5,7 +5,7 @@
  * assistant snapshots fill a missing suffix; they never replay streamed text.
  */
 import type { DraftBody } from './emitter.ts'
-import { boundText, canonicalizeToolStart, utf8ByteLength } from '@anywhereai/protocol'
+import { boundText, canonicalizeToolStart, DEFAULT_TOOL_OUTPUT_MAX_BYTES, utf8ByteLength } from '@anywhereai/protocol'
 
 const MAX_TOOL_INPUT_BYTES = 700 * 1024
 
@@ -42,18 +42,47 @@ function parseInputForSemantics(raw: unknown): unknown {
 const record = (v: unknown): Record<string, unknown> | undefined =>
   v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : undefined
 
+const isToolUseBlockType = (type: unknown): boolean =>
+  type === 'tool_use' || type === 'server_tool_use' || type === 'mcp_tool_use'
+
+const isInlineToolResultBlockType = (type: unknown): boolean =>
+  typeof type === 'string' && type !== 'tool_result' && type.endsWith('_tool_result')
+
+/**
+ * True when a streaming `*_tool_result` block already carries non-empty payload (non-empty string,
+ * non-empty array, or non-empty object). Streaming `content_block_start` frames frequently carry
+ * empty placeholders (`content: []`, `""`, or `{}`) before the finalized `assistant` snapshot delivers
+ * the real result; treating placeholders as empty prevents premature finalization and dropped output.
+ */
+function hasNonEmptyInlineResultContent(raw: unknown): boolean {
+  if (raw === undefined || raw === null) return false
+  if (typeof raw === 'string') return raw.trim() !== ''
+  if (Array.isArray(raw)) return raw.length > 0
+  if (typeof raw === 'object') return Object.keys(raw as object).length > 0
+  return true
+}
+
+function isInlineToolResultErrorItem(raw: unknown): boolean {
+  const rec = record(raw)
+  if (!rec) return false
+  const recType = typeof rec.type === 'string' ? rec.type : ''
+  return recType.endsWith('_error') || (typeof rec.return_code === 'number' && rec.return_code !== 0)
+}
+
 type Block = { type: string; text: string; finalized: boolean; callId?: string; /** Running UTF-8 byte length of `text` (tool input only). */ bytes?: number }
 type Message = { id?: string; blocks: Map<number, Block> }
 
 export class ClaudeStreamProjection {
   private readonly lanes = new Map<string, Message>()
   private readonly announcedTools = new Set<string>()
+  private readonly endedTools = new Set<string>()
   private readonly streamedToolInputs = new Map<string, string>()
   private readonly finalizedToolInputs = new Set<string>()
 
   reset(): void {
     this.lanes.clear()
     this.announcedTools.clear()
+    this.endedTools.clear()
     this.streamedToolInputs.clear()
     this.finalizedToolInputs.clear()
   }
@@ -85,9 +114,14 @@ export class ClaudeStreamProjection {
       }
       const body = record(event.type === 'content_block_start' ? event.content_block : event.type === 'content_block_delta' ? event.delta : undefined)
       if (body === undefined) return []
-      if (body.type === 'tool_use' && typeof body.id === 'string') {
+      if (isToolUseBlockType(body.type) && typeof body.id === 'string') {
         message.blocks.set(event.index, { type: 'tool_use', callId: body.id, text: '', finalized: false })
         return this.startTool(body)
+      }
+      if (event.type === 'content_block_start' && isInlineToolResultBlockType(body.type) && typeof body.tool_use_id === 'string') {
+        const hasContent = hasNonEmptyInlineResultContent(body.content)
+        message.blocks.set(event.index, { type: 'inline_tool_result', callId: body.tool_use_id, text: '', finalized: hasContent })
+        return hasContent ? this.endInlineTool(body) : []
       }
       const previous = message.blocks.get(event.index)
       if (body.type === 'input_json_delta' && typeof body.partial_json === 'string' && previous?.callId !== undefined) {
@@ -122,7 +156,7 @@ export class ClaudeStreamProjection {
     content.forEach((raw, index) => {
       const body = record(raw)
       if (body === undefined) return
-      if (body.type === 'tool_use') {
+      if (isToolUseBlockType(body.type)) {
         output.push(...this.startTool(body))
         if (typeof body.id === 'string') {
           if (isNonEmptyToolInput(body.input)) {
@@ -140,6 +174,10 @@ export class ClaudeStreamProjection {
         }
         return
       }
+      if (isInlineToolResultBlockType(body.type)) {
+        output.push(...this.endInlineTool(body))
+        return
+      }
       if (body.type === 'redacted_thinking') { output.push({ kind: 'reasoning', content: { kind: 'redacted' }, ...(id ? { messageId: id } : {}) }); return }
       if (body.type !== 'text' && body.type !== 'thinking') return
       const full = typeof body[body.type] === 'string' ? body[body.type] as string : ''
@@ -152,6 +190,13 @@ export class ClaudeStreamProjection {
       if (prior?.type === body.type) {
         if (prior.finalized) return
         prior.finalized = true
+        // Newer Claude Code / adaptive thinking may finalize a thinking block with empty/omitted
+        // `thinking` text (signature-only) after streaming deltas; keep streamed text instead of
+        // reporting a false stream mismatch.
+        if (body.type === 'thinking' && full === '' && prior.text !== '') {
+          if (message !== undefined) message.blocks.set(candidate?.[0] ?? index, { type: 'thinking', text: prior.text, finalized: true })
+          return
+        }
         // A divergent snapshot cannot be represented as an append. Surface
         // the mismatch instead of silently concatenating two conflicting texts.
         if (!full.startsWith(prior.text)) { output.push({ kind: 'notice', tone: 'error', code: 'E_CLAUDE_STREAM_MISMATCH' }); return }
@@ -174,7 +219,11 @@ export class ClaudeStreamProjection {
     this.announcedTools.add(id)
     const raw = body.input
     const hasInput = isNonEmptyToolInput(raw)
-    const tool = typeof body.name === 'string' ? body.name : 'tool'
+    const rawName = typeof body.name === 'string' ? body.name : 'tool'
+    const serverName = body.type === 'mcp_tool_use' && typeof body.server_name === 'string' && body.server_name.trim() !== ''
+      ? body.server_name.trim()
+      : undefined
+    const tool = serverName && !rawName.startsWith('mcp__') ? `mcp__${serverName}__${rawName}` : rawName
     const canon = canonicalizeToolStart(tool, hasInput ? parseInputForSemantics(raw) : undefined)
     return [{
       kind: 'tool_call_started',
@@ -186,6 +235,47 @@ export class ClaudeStreamProjection {
       ...(canon.server ? { server: canon.server } : {}),
       ...(canon.toolName ? { toolName: canon.toolName } : {}),
       ...(hasInput ? { input: serializeToolInput(raw) } : {}),
+    }]
+  }
+
+  /**
+   * Project inline server/MCP tool result blocks (`web_search_tool_result`, `web_fetch_tool_result`,
+   * `code_execution_tool_result`, `mcp_tool_result`, etc.) delivered inside `assistant` or `stream_event`
+   * frames into `tool_call_ended` (deduplicated per `tool_use_id`).
+   */
+  private endInlineTool(body: Record<string, unknown>): DraftBody[] {
+    const callId = body.tool_use_id
+    if (typeof callId !== 'string' || callId === '' || this.endedTools.has(callId)) return []
+    this.endedTools.add(callId)
+    const isError = body.is_error === true
+      || isInlineToolResultErrorItem(body.content)
+      || (Array.isArray(body.content) && body.content.some((item) => isInlineToolResultErrorItem(item)))
+    const rawContent = body.content
+    let rawText: string | undefined
+    if (typeof rawContent === 'string') {
+      rawText = rawContent
+    } else if (Array.isArray(rawContent)) {
+      const allTextBlocks = rawContent.length > 0 && rawContent.every((item) => {
+        if (typeof item === 'string') return true
+        const rec = record(item)
+        return rec !== undefined && rec.type === 'text' && typeof rec.text === 'string'
+      })
+      if (allTextBlocks) {
+        rawText = rawContent
+          .map((item) => (typeof item === 'string' ? item : String((item as Record<string, unknown>).text)))
+          .join('\n')
+      } else {
+        try { rawText = JSON.stringify(rawContent) } catch { rawText = String(rawContent) }
+      }
+    } else if (rawContent !== undefined) {
+      try { rawText = JSON.stringify(rawContent) } catch { rawText = String(rawContent) }
+    }
+    const bounded = rawText !== undefined ? boundText(rawText, DEFAULT_TOOL_OUTPUT_MAX_BYTES) : undefined
+    return [{
+      kind: 'tool_call_ended',
+      callId,
+      result: isError ? 'failed' : 'ok',
+      ...(bounded !== undefined ? { content: [{ type: 'text', text: bounded.text }] } : {}),
     }]
   }
 

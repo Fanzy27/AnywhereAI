@@ -38,8 +38,18 @@ export async function registerDocSync(app:FastifyInstance,hub:Hub):Promise<void>
   if(!set)return
   for(const close of [...set])close()
  })
- app.addHook('preClose',async()=>{offCommit();offFolders();offAccessRevoked();offRevoked();wakers.clear();folderPushers.clear();revokePushers.clear();for(const close of [...streams])close();streams.clear();streamProbes.clear();streamsByDevice.clear()})
- const authorize=async(req:FastifyRequest):Promise<Principal>=>{rest.hit(req.ip);return hub.auth.authenticate(bearer(req),req.ip)}
+ const assertDocsEnabled=()=>{
+  if(!hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')){
+   throw new ProtocolError('E_PLUGIN_DISABLED','Plugin "anywhere.docs" is disabled or uninstalled',{pluginId:'anywhere.docs',feature_disabled:true})
+  }
+ }
+ const offPluginDisabled=hub.plugins.onLifecycle((ev)=>{
+  if(ev.pluginId==='anywhere.docs'&&(ev.action==='disabled'||ev.action==='uninstalled')){
+   for(const close of [...streams])close()
+  }
+ })
+ app.addHook('preClose',async()=>{offCommit();offFolders();offAccessRevoked();offRevoked();offPluginDisabled();wakers.clear();folderPushers.clear();revokePushers.clear();for(const close of [...streams])close();streams.clear();streamProbes.clear();streamsByDevice.clear()})
+ const authorize=async(req:FastifyRequest):Promise<Principal>=>{rest.hit(req.ip);const p=await hub.auth.authenticate(bearer(req),req.ip);assertDocsEnabled();return p}
  const isAgent=(p:Principal):boolean=>p.kind==='token'&&(p.role==='device'||p.agent===true)
  // A superseded non-delete revision whose body retention dropped (maint/retention.ts) is skipped: a later change for the same
  // path follows, and a NULL body would otherwise read as a transient delete on clients and device replicas.
@@ -49,9 +59,14 @@ export async function registerDocSync(app:FastifyInstance,hub:Hub):Promise<void>
  }
  const maxSeq=async():Promise<number>=>(await hub.db.query<{seq:number}>('SELECT COALESCE(max(seq),0)::bigint seq FROM document_changes')).rows[0]?.seq??0
  app.get('/api/v1/docs/sync',async(req,reply)=>{
-  const p=await authorize(req)
-  const excludeSealed=isAgent(p)
+  rest.hit(req.ip)
+  const p=await hub.auth.authenticate(bearer(req),req.ip)
   reply.header('cache-control','no-store')
+  if(!hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')){
+   // Compatibility contract (design-final.md §6.1): authenticated callers receive empty snapshot + feature_disabled.
+   return{asOfSeq:0,docs:[],folders:[],redirects:{},feature_disabled:true}
+  }
+  const excludeSealed=isAgent(p)
   return hub.db.tx(async c=>{
    const watermark=(await c.query<{seq:number}>('SELECT COALESCE(max(seq),0)::bigint seq FROM document_changes')).rows[0]?.seq??0
    const docs=(await c.query<DocumentSnapshot['docs'][number]>(`SELECT path,revision,body,lang,updated_at AS "updatedAt" FROM documents${excludeSealed?" WHERE agent_access <> 'none' AND lower(path) <> 'sealed' AND lower(path) NOT LIKE 'sealed/%'":''} ORDER BY path COLLATE "C"`)).rows
@@ -78,6 +93,7 @@ export async function registerDocSync(app:FastifyInstance,hub:Hub):Promise<void>
    const valid=await hub.db.query('SELECT 1 FROM device_tokens t JOIN devices d ON d.id=t.device_id WHERE t.id=$1 AND t.revoked_at IS NULL AND d.revoked_at IS NULL',[ticket.principal.tokenId])
    if(!valid.rowCount)throw new ProtocolError('E_TOKEN_REVOKED','document stream token was revoked')
   }
+  assertDocsEnabled()
   const latestSeq=await maxSeq()
   const streamId='dsse_'+randomBytes(8).toString('hex')
   const ownerKey=ownerKeyOf(ticket.principal)
@@ -117,6 +133,7 @@ export async function registerDocSync(app:FastifyInstance,hub:Hub):Promise<void>
   }
   const tick=async()=>{
    if(closed)return
+   if(!hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')){close();return}
    if(busy){pending=true;return}
    busy=true
    try{

@@ -4,7 +4,7 @@
  */
 import type { LedgerEntry, LedgerKind } from '@anywhereai/protocol'
 import type { Db, Tx } from '../db/pool.ts'
-import { scrubText } from '../digest/scrub.ts'
+import { scrubText } from '../util/scrub.ts'
 import { truncateText } from '../digest/summarize.ts'
 
 export interface LedgerCtx {

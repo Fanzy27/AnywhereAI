@@ -1087,11 +1087,12 @@ main()
 
 const REMOTE_BRIDGE_B64 = Buffer.from(REMOTE_BRIDGE_PY, 'utf8').toString('base64')
 
-/** Build the remote POSIX command that launches our Python 3 persistent bridge via base64 (zero temp files, zero shell-quote bloat). */
+/** Build the remote POSIX command that launches our Python 3 persistent bridge via base64 (shell-agnostic for sh/bash/zsh/fish/csh/tcsh, avoiding double-base64 bloat). */
 export function buildRemoteBridgeShellCommand(remotePathPrefix: string): string {
-  const pyBootstrap = `import base64,os;s=base64.b64decode('${REMOTE_BRIDGE_B64}').decode('utf-8');os.environ['AA_BR_SRC']=s;exec(compile(s,'<aa-ssh-bridge>','exec'))`
-  const quoted = `'${pyBootstrap.replace(/'/g, `'\\''`)}'`
-  return `${remotePathPrefix} && exec python3 -u -c ${quoted}`
+  const prefixB64 = Buffer.from(remotePathPrefix, 'utf8').toString('base64')
+  // Zero single quotes, zero backslashes, zero newlines, zero `!` inside the outer `'...'` so it works verbatim under sh/bash/zsh/fish/csh/tcsh.
+  const pyCode = 'import base64,os,sys;s=base64.b64decode(sys.argv[1]).decode();os.environ[sys.argv[2]]=s;exec(compile(s,sys.argv[3],sys.argv[4]))'
+  return `exec /bin/sh -c 'eval "$(printf %s ${prefixB64} | (base64 -d 2>/dev/null || base64 -D 2>/dev/null || openssl base64 -d -A 2>/dev/null))" && exec python3 -u -c "${pyCode}" ${REMOTE_BRIDGE_B64} AA_BR_SRC aa-ssh-bridge exec'`
 }
 
 interface PendingStdinEntry {

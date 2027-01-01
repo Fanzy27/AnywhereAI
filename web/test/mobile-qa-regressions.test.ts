@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
@@ -206,8 +206,16 @@ test('M5 Native Android/iOS Shell & Widget Contracts: manifest hardening, UTC IS
   assert.ok(manifest.includes('android:usesCleartextTraffic="false"'), 'AndroidManifest must explicitly disable cleartext traffic down to minSdk 23')
   assert.ok(manifest.includes('android.hardware.camera') && manifest.includes('android:required="false"'), 'AndroidManifest must mark camera hardware optional so camera-less devices are not excluded')
 
-  const androidParser = readFileSync(resolve(repoDir, 'mobile/android/app/src/main/java/app/anywhereai/mobile/widget/WidgetMarkdownParser.java'), 'utf8')
-  assert.ok(androidParser.includes('TimeZone.getTimeZone("UTC")'), 'WidgetMarkdownParser.formatIsoUtc must explicitly use UTC timezone before appending Z')
+  // Phase 3 retired the ~1,208-line legacy mobile Markdown parsers in favor of structured JSON APIs
+  assert.equal(existsSync(resolve(repoDir, 'mobile/android/app/src/main/java/app/anywhereai/mobile/widget/WidgetMarkdownParser.java')), false, 'Android WidgetMarkdownParser.java must be retired')
+  assert.equal(existsSync(resolve(repoDir, 'mobile/ios/App/WidgetShared/WidgetMarkdownParser.swift')), false, 'iOS WidgetMarkdownParser.swift must be retired')
+
+  const androidModels = readFileSync(resolve(repoDir, 'mobile/android/app/src/main/java/app/anywhereai/mobile/widget/WidgetModels.java'), 'utf8')
+  assert.ok(androidModels.includes('TimeZone.getTimeZone("UTC")'), 'WidgetModels.formatIsoUtc must explicitly use UTC timezone before appending Z')
+  assert.ok(androidModels.includes('buildFromStructuredApi'), 'WidgetModels must build snapshots from structured JSON APIs')
+
+  const androidFetcher = readFileSync(resolve(repoDir, 'mobile/android/app/src/main/java/app/anywhereai/mobile/widget/WidgetHubFetcher.java'), 'utf8')
+  assert.ok(androidFetcher.includes('/api/v1/daily/summary') && androidFetcher.includes('/api/v1/hitl/pending'), 'Android WidgetHubFetcher must consume structured daily & Kernel HITL JSON APIs')
 
   const androidProvider = readFileSync(resolve(repoDir, 'mobile/android/app/src/main/java/app/anywhereai/mobile/widget/BaseAnywhereWidgetProvider.java'), 'utf8')
   assert.ok(androidProvider.includes('sanitizeWidgetDeepLink'), 'BaseAnywhereWidgetProvider must validate ACTION_OPEN_DEEP_LINK payloads against allow-list')

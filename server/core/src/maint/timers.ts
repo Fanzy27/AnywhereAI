@@ -28,7 +28,7 @@ export interface MaintOpts {
   retention?: boolean | undefined
   now?: () => number
 }
-export interface MaintDeps { db: Db; log: Log; store: SessionStore; auth: AuthService; tickets: TicketStore; downloadTickets?: DownloadTicketStore; reconcileSessions?: () => Promise<number> }
+export interface MaintDeps { db: Db; log: Log; store: SessionStore; auth: AuthService; tickets: TicketStore; downloadTickets?: DownloadTicketStore; reconcileSessions?: () => Promise<number>; pruneOutbox?: (now: number) => Promise<number> }
 
 /** Document history packing (`docs/history.ts`): older revisions become reverse deltas, undo data becomes references. */
 async function packHistoryCount(db: Db): Promise<number> {
@@ -85,6 +85,10 @@ export class Maintenance {
       const reconFn = this.d.reconcileSessions
       this.every('reconcileSessions', Math.max(5_000, this.o.reconcileIntervalMs ?? 120_000), async () => reconFn())
     }
+    if (this.d.pruneOutbox) {
+      const outboxFn = this.d.pruneOutbox
+      this.every('kernelOutbox', this.o.intervalMs, async () => outboxFn(this.now))
+    }
     if (this.o.dataDir) {
       const dataDir = this.o.dataDir
       this.every('attachments', this.o.intervalMs, async () => purgeExpiredAttachments(this.d.db, dataDir, this.now))
@@ -133,6 +137,7 @@ export class Maintenance {
         ['attachments', async () => purgeExpiredAttachments(this.d.db, this.o.dataDir!, this.now)] as [string, () => Promise<number>],
         ['pushDedupe', async () => purgePushDedupe(this.d.db, this.now)] as [string, () => Promise<number>],
       ] : []),
+      ...(this.d.pruneOutbox ? [['kernelOutbox', async () => this.d.pruneOutbox!(this.now)] as [string, () => Promise<number>]] : []),
       ['pruneRaw', async () => this.d.store.pruneRaw(this.o.rawRetentionDays * 86_400_000)],
       ['pairingCodes', async () => this.d.auth.purgeExpired(this.o.pairingRetentionHours * 3_600_000)],
       ['idempotencyKeys', async () => purgeIdempotency(this.d.db, this.o.idempotencyTtlHours * 3_600_000, this.now)],

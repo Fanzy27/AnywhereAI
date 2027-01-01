@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
-import { ProtocolError, NodeHelloSchema, TerminalInfoSchema, TerminalReadResultSchema } from '@anywhereai/protocol'
+import { ProtocolError, NodeHelloSchema, TerminalInfoSchema, TerminalReadResultSchema, TerminalHandoffResultSchema } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
 import type { Principal } from '../auth/service.ts'
 
@@ -124,6 +124,22 @@ export function terminalRoutes(app: FastifyInstance, hub: Hub, auth: (req: Fasti
     const ownerId = await owner(req), { id, terminalId } = parse(Target, req.params)
     forgetRoute(`ses:${id}`, terminalId)
     return hub.callDevice(await target(id), 'node.terminal.close', { sessionId: id, terminalId, ownerId })
+  })
+
+  // Device-side terminal handoff preparation (e.g. Antigravity `session/fork` + atomic export into `~/.gemini/antigravity-cli`).
+  app.post('/api/v1/sessions/:id/terminal-handoff', async req => {
+    await owner(req)
+    const { id } = parse(Session, req.params)
+    const session = await hub.store.require(id)
+    if (session.state === 'archived') throw new ProtocolError('E_FORBIDDEN', 'the session is archived')
+    if (session.bot_id) throw new ProtocolError('E_FORBIDDEN', 'isolated Bot sessions cannot be handed off to personal CLI')
+    if (!session.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session device is offline')
+    await hub.ensureDeviceOnline(session.device_id)
+    const device = (await hub.db.query<{ revoked_at: string | null }>('SELECT revoked_at FROM devices WHERE id=$1', [session.device_id])).rows[0]
+    if (!device || device.revoked_at) throw new ProtocolError('E_NOT_FOUND', 'unknown device')
+    return TerminalHandoffResultSchema.parse(
+      await hub.callDevice(session.device_id, 'node.session.prepare_terminal_handoff', { sessionId: id }, 45_000),
+    )
   })
 
   // Device-scoped terminals (e.g. interactive CLI login on local or remote SSH devices before any session exists).

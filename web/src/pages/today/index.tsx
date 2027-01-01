@@ -30,8 +30,10 @@ import { NOW, currentTime, ymd } from '../../lib/clock'
 import { takeLegacyLayout } from '../../lib/workbench'
 import { WORKBENCH_PATH, WORKBENCH_MOBILE_PATH, defaultMobileWorkbenchText, defaultWorkbenchText, extractSection, parseWorkbench, serializeWorkbench, soleWidget } from '../../lib/workbenchDoc'
 import { getPrefs, setPrefs, usePrefs, type TodayDesktopView } from '../settings/prefs'
-import { WidgetSchedule, WidgetTodos } from '../../widgets'
-import { IconButton, Overlay, cx } from '../../ui'
+import { WidgetSchedule, WidgetTodos, WidgetWeeklyDigest } from '../../widgets'
+import { IconButton, Overlay, cx, EmptyState, Button } from '../../ui'
+import { isPluginEnabled, useHasActiveTodayWidgets, usePluginEnabled, useUiContributions } from '../../kernel/uiRegistry'
+import { SduiPanel } from '../../features/plugins/sdui/SduiPanel'
 import { HomeCardView, useDocLookup, useHomeCtx } from './Cards'
 import { ShellNotificationBell } from '../../shell/ShellNotificationContext'
 import { HomeLayoutEditor } from './HomeLayoutEditor'
@@ -79,8 +81,52 @@ function WeekStrip({
 // ---- main page --------------------------------------------------------------
 
 export default function Page(props: PageProps) {
+  const dailyEnabled = usePluginEnabled('anywhere.daily')
+  const reportsEnabled = usePluginEnabled('anywhere.reports')
+  const inboxEnabled = usePluginEnabled('anywhere.inbox')
+  const hasToday = useHasActiveTodayWidgets()
+  const uiContrib = useUiContributions()
+  const t = useT()
   const live = useLiveMode()
   const demo = useDemoMode()
+  if (!hasToday) {
+    return null
+  }
+  if (!dailyEnabled) {
+    const pluginHomeWidgets = (uiContrib.serverManifest?.homeWidgets ?? []).filter(
+      (w) => isPluginEnabled(w.pluginId) && Boolean(w.sdui),
+    )
+    return (
+      <div className="page-pad" data-testid="today-adaptive-widgets">
+        {reportsEnabled && <WidgetWeeklyDigest go={props.go} />}
+        {inboxEnabled && (
+          <EmptyState
+            icon={House}
+            title={t('nav.inbox')}
+            body={t('plugins.adaptive.inboxOnlyBody')}
+            action={<Button onClick={() => props.go('inbox')}>{t('nav.inbox')}</Button>}
+          />
+        )}
+        {pluginHomeWidgets.map((w) => (
+          w.sdui ? (
+            <SduiPanel
+              key={`${w.pluginId}:${w.id}`}
+              pluginId={w.pluginId}
+              spec={w.sdui}
+            />
+          ) : null
+        ))}
+        {!reportsEnabled && !inboxEnabled && pluginHomeWidgets.length === 0 && (
+          <EmptyState
+            icon={House}
+            title={t('plugins.disabled.dailyTitle')}
+            body={t('plugins.disabled.dailyBody')}
+            action={<Button onClick={() => props.go('settings', 'mcp')}>{t('plugins.disabled.manageAction')}</Button>}
+          />
+        )}
+      </div>
+    )
+  }
   if (!live && !demo) {
     return <ServerRequiredState icon={House} titleKey="offline.today.title" bodyKey="offline.today.body" go={props.go} />
   }
@@ -95,6 +141,11 @@ function TodayPageInner({ param, query, go }: PageProps) {
   const bp = useBreakpoint()
   const live = useLiveMode()
   const prefs = usePrefs()
+  const uiContrib = useUiContributions()
+  const pluginHomeWidgets = useMemo(
+    () => (uiContrib.serverManifest?.homeWidgets ?? []).filter((w) => isPluginEnabled(w.pluginId) && Boolean(w.sdui)),
+    [uiContrib],
+  )
   const phoneHome = bp === 'phone'
   const routeTodoId = useMemo(() => {
     const raw = parseRouteQuery(query).get('todo')?.trim()
@@ -222,6 +273,22 @@ function TodayPageInner({ param, query, go }: PageProps) {
       return d >= startIso && d <= endIso
     }).length
   }, [s.events, weekDays])
+  const weekPulseLevels = useMemo(() => {
+    const counts = weekDays.map((d) => {
+      const evs = s.events.filter((e) => e.status !== 'cancelled' && e.start.slice(0, 10) === d.iso).length
+      const dues = s.todos.filter((item) => item.due === d.iso).length
+      return evs + dues
+    })
+    const peak = Math.max(1, ...counts)
+    return weekDays.map((d, i) => ({
+      iso: d.iso,
+      label: d.weekday,
+      count: counts[i] ?? 0,
+      dots: counts[i] > 0 ? Math.max(1, Math.min(5, Math.round((counts[i]! / peak) * 5))) : 1,
+      isToday: d.isToday,
+      isSelected: d.iso === selectedDate,
+    }))
+  }, [weekDays, s.events, s.todos, selectedDate])
   const openTodosCount = useMemo(() => s.todos.filter((x) => !x.done).length, [s.todos])
   const weekEndIso = ymd(7)
   const weekDueTodosCount = useMemo(
@@ -443,6 +510,17 @@ function TodayPageInner({ param, query, go }: PageProps) {
               />
             </section>
           ) : null}
+          {pluginHomeWidgets.length > 0 && (
+            <section className="wb-plugin-home-widgets" data-testid="today-plugin-home-widgets">
+              {pluginHomeWidgets.map((w) => (
+                w.sdui ? (
+                  <div key={`${w.pluginId}:${w.id}`} className="wb-widget" data-plugin-id={w.pluginId}>
+                    <SduiPanel pluginId={w.pluginId} spec={w.sdui} />
+                  </div>
+                ) : null
+              ))}
+            </section>
+          )}
         </main>
         <Overlay open={customizeOpen} onClose={() => setCustomizeOpen(false)} title={t('home.customize.title')}>
           <HomeLayoutEditor compact onOpenSource={() => { setCustomizeOpen(false); go('docs', WORKBENCH_PATH) }} />
@@ -647,6 +725,17 @@ function TodayPageInner({ param, query, go }: PageProps) {
                     </div>
                   </section>
                 )}
+                {pluginHomeWidgets.length > 0 && (
+                  <section className="wb-plugin-home-widgets" data-testid="today-plugin-home-widgets">
+                    {pluginHomeWidgets.map((w) => (
+                      w.sdui ? (
+                        <div key={`${w.pluginId}:${w.id}`} className="wb-widget" data-plugin-id={w.pluginId}>
+                          <SduiPanel pluginId={w.pluginId} spec={w.sdui} />
+                        </div>
+                      ) : null
+                    ))}
+                  </section>
+                )}
               </main>
 
               <aside className="wb-b-rail" aria-label={t('home.widget.schedule')}>
@@ -732,6 +821,34 @@ function TodayPageInner({ param, query, go }: PageProps) {
                         {t('home.pulse.count', { n: doneTodosCount })}
                       </span>
                     </button>
+                  </div>
+                  <div className="wb-pulse-dot-viz" aria-hidden="true" data-testid="wb-pulse-dot-viz">
+                    {weekPulseLevels.map((day) => (
+                      <button
+                        key={day.iso}
+                        type="button"
+                        tabIndex={-1}
+                        className={cx('wb-pdot-col', day.isSelected && 'is-sel')}
+                        onClick={() => setSelectedDate(day.iso)}
+                        title={`${day.iso} · ${day.count}`}
+                      >
+                        {[1, 2, 3, 4, 5].map((k) => (
+                          k <= day.dots ? (
+                            <span
+                              key={k}
+                              className={cx(
+                                'wb-pdot',
+                                (day.isSelected || day.isToday) && day.count > 0
+                                  ? 'is-hot'
+                                  : day.count > 0 && k >= 3
+                                    ? 'is-mid'
+                                    : '',
+                              )}
+                            />
+                          ) : null
+                        ))}
+                      </button>
+                    ))}
                   </div>
                 </section>
               </aside>

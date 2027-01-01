@@ -149,12 +149,15 @@ test('Creation-mode executor picker blocks ssh-relay, rebound-Chief fake DSH, st
     makeAgent({ id: 'dev_local_standby:claude', deviceId: 'dev_local_standby', kind: 'cli', name: 'Claude Code', runtime: 'claude', mcpServers: true }),
     makeAgent({ id: 'dev_local_standby:codex-acp', deviceId: 'dev_local_standby', kind: 'cli', name: 'Codex (ACP)', transport: 'acp', dialect: 'codex-acp' }),
     makeAgent({ id: 'dev_local_standby:bare-claude', deviceId: 'dev_local_standby', kind: 'cli', name: 'Bare Claude', runtime: 'claude', mcpServers: false }),
+    // Rebound Chief lives on Work Mac with executorKind: 'acp' — MUST NOT synthesize a fake DSH option on Work Mac!
     makeAgent({ id: 'dev_mac_rebound:chief', deviceId: 'dev_mac_rebound', kind: 'super', name: 'Anywhere', executorKind: 'acp', executorEngine: 'antigravity' }),
     makeAgent({ id: 'dev_mac_rebound:antigravity', deviceId: 'dev_mac_rebound', kind: 'cli', name: 'Antigravity', transport: 'acp', dialect: 'antigravity', mcpServers: true }),
     makeAgent({ id: 'dev_ssh_gpu:claude', deviceId: 'dev_ssh_gpu', kind: 'cli', name: 'Claude Code', runtime: 'claude', mcpServers: true }),
   ]
 
   const model = buildEqualExecutorGroups({ devices, agents })
+
+  // Standby DSH is NOT treated as defaultDshDeviceId, and rebound Chief is NOT treated as DSH
   assert.equal(model.defaultDshDeviceId, null)
 
   const standbyDev = model.devices.find((d) => d.deviceId === 'dev_local_standby')!
@@ -174,15 +177,18 @@ test('Creation-mode executor picker blocks ssh-relay, rebound-Chief fake DSH, st
   assert.equal(bareClaude.selectable, false)
   assert.equal(bareClaude.unavailableReason, 'no_mcp')
 
+  // Work Mac MUST NOT have a fabricated DSH option; Antigravity IS selectable
   const reboundDev = model.devices.find((d) => d.deviceId === 'dev_mac_rebound')!
   assert.equal(reboundDev.agents.some((a) => a.executorKind === 'dsh-builtin'), false)
   assert.equal(reboundDev.agents.find((a) => a.agentId === 'antigravity')?.selectable, true)
 
+  // SSH-relay GPU box marks its CLI agent as ssh_relay (non-selectable)
   const sshDev = model.devices.find((d) => d.deviceId === 'dev_ssh_gpu')!
   const sshClaude = sshDev.agents.find((a) => a.agentId === 'claude')!
   assert.equal(sshClaude.selectable, false)
   assert.equal(sshClaude.unavailableReason, 'ssh_relay')
 
+  // Default selection skips standby DSH and picks a genuinely ready executor
   const def = pickDefaultExecutorSelection(model)
   const defRes = resolveExecutorSelection(model, def)
   assert.equal(defRes.isValidForCreate, true)
@@ -211,6 +217,7 @@ test('errText surfaces exact actionable zh/en guidance for E_CAPABILITY_UNSUPPOR
     assert.doesNotMatch(zh, /拒绝切换/, `generic switch-only wording must not appear for ${c.reason}`)
   }
 
+  // Fallback without structured details also avoids misleading switch-only wording
   const fallbackZh = errText(tZh, 'E_CAPABILITY_UNSUPPORTED')
   assert.doesNotMatch(fallbackZh, /拒绝切换/)
   assert.match(fallbackZh, /登录状态|MCP/)

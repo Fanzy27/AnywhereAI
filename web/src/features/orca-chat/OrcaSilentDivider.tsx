@@ -32,6 +32,7 @@ export interface OrcaSilentDividerProps {
   run: SilentRunBlock
   groupIndex: number
   sessions?: Session[]
+  cwd?: string
   go: PageProps['go']
   onBeforeExpand?: () => void
   onOpenFile?: (target: FileOpenRequest) => void
@@ -86,6 +87,7 @@ function SilentKindIcon({ kind }: { kind: SilentActionKind }) {
 function SilentItemDetail({
   item,
   sessions,
+  cwd,
   go,
   onOpenFile,
   onOpenSubagent,
@@ -97,6 +99,7 @@ function SilentItemDetail({
 }: {
   item: SilentTurnItem
   sessions?: Session[]
+  cwd?: string
   go: PageProps['go']
   onOpenFile?: (target: FileOpenRequest) => void
   onOpenSubagent?: (id: string) => void
@@ -123,6 +126,7 @@ function SilentItemDetail({
           nodes={item.procNodes}
           live={false}
           flatBotTimeline
+          cwd={cwd}
           onOpenFile={onOpenFile}
           onOpenSubagent={onOpenSubagent}
           onOpenDiff={onOpenDiff}
@@ -142,6 +146,7 @@ export const OrcaSilentDivider = memo(function OrcaSilentDivider({
   run,
   groupIndex,
   sessions,
+  cwd,
   go,
   onBeforeExpand,
   onOpenFile,
@@ -220,6 +225,7 @@ export const OrcaSilentDivider = memo(function OrcaSilentDivider({
           <SilentItemDetail
             item={single}
             sessions={sessions}
+            cwd={cwd}
             go={go}
             onOpenFile={onOpenFile}
             onOpenSubagent={onOpenSubagent}
@@ -268,6 +274,7 @@ export const OrcaSilentDivider = memo(function OrcaSilentDivider({
                     <SilentItemDetail
                       item={item}
                       sessions={sessions}
+                      cwd={cwd}
                       go={go}
                       onOpenFile={onOpenFile}
                       onOpenSubagent={onOpenSubagent}

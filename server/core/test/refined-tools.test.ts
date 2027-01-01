@@ -156,7 +156,7 @@ test('Refined Hub MCP surface: exact per-role tool counts, zero removed tools, C
     // 6. Reporter calling `reminder`: action="list" allowed; action="create"|"cancel" forbidden
     const repRemList = await mcpCall(env, repTok, 'reminder', { action: 'list' })
     assert.equal(repRemList.ok, true, JSON.stringify(repRemList))
-    const repRemCreate = await mcpCall(env, repTok, 'reminder', { action: 'create', title: 'Nope', fire_at: '2026-12-10T10:00:00Z' })
+    const repRemCreate = await mcpCall(env, repTok, 'reminder', { action: 'create', title: 'Nope', at: '2026-12-10T10:00:00Z' })
     assert.equal(repRemCreate.ok, false)
     assert.equal(repRemCreate.code, 'E_FORBIDDEN')
     const repRemCancel = await mcpCall(env, repTok, 'reminder', { action: 'cancel', id: 'rem_1' })
@@ -164,12 +164,14 @@ test('Refined Hub MCP surface: exact per-role tool counts, zero removed tools, C
     assert.equal(repRemCancel.code, 'E_FORBIDDEN')
 
     // 7. Consolidated `reminder` tool works end-to-end for Chief (create -> list -> cancel)
+    const futureIso = new Date(Date.now() + 3_600_000).toISOString()
     const remCreate = await mcpCall(env, chiefTok, 'reminder', {
       action: 'create',
       title: '测试精简提醒工具',
-      fire_at: new Date(Date.now() + 3_600_000).toISOString(),
+      at: futureIso,
     })
     assert.equal(remCreate.ok, true, JSON.stringify(remCreate))
+    assert.ok(Date.parse(remCreate.reminder.due_at) > Date.now() + 1_800_000, 'reminder at must not be silently dropped')
     const remId = remCreate.reminder.id as string
     const remList = await mcpCall(env, chiefTok, 'reminder', { action: 'list' })
     assert.ok((remList.reminders as any[]).some((x) => x.id === remId))

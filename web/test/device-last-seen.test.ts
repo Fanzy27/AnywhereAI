@@ -53,7 +53,7 @@ function makeShimPlugin(): Plugin {
       }))
       b.onLoad({ filter: /src\/features\/update\/useAppUpdate\.ts$/ }, () => ({
         contents: `
-          export const useAppUpdate = () => ({ state: { currentVersion: '0.1.9', latestVersion: '0.1.9', phase: 'up-to-date' }, waitForIdle: false, bannerDismissedThisSession: false, isElectron: false })
+          export const useAppUpdate = () => ({ state: { currentVersion: '0.2.0', latestVersion: '0.2.0', phase: 'up-to-date' }, waitForIdle: false, bannerDismissedThisSession: false, isElectron: false })
         `,
         loader: 'js',
       }))

@@ -246,14 +246,21 @@ export async function exchangeConnectionCode(value: ConnectionCode, info: { devi
   const platform = info.platform ?? (typeof navigator !== 'undefined' && /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) ? (/Android/i.test(navigator.userAgent) ? 'android' : 'ios') : 'web')
   const appVersion = (typeof info.appVersion === 'string' && info.appVersion.trim()) || getAppVersion()
   let response: Response
+  const ctl = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => { timedOut = true; ctl.abort() }, 15_000)
+  ;(timer as unknown as { unref?: () => void }).unref?.()
   try {
     response = await fetch(`${value.url}/api/v1/join`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
       body: JSON.stringify({ code: value.code, deviceName: info.deviceName ?? 'AnywhereAI', platform, appVersion }),
+      signal: ctl.signal,
     })
   } catch {
-    throw new ApiError('E_NETWORK', 'server unreachable')
+    throw timedOut ? new ApiError('E_TIMEOUT', 'server request timed out') : new ApiError('E_NETWORK', 'server unreachable')
+  } finally {
+    clearTimeout(timer)
   }
   const body = await response.json().catch(() => null) as { error?: { code?: string; message?: string }; deviceToken?: string; clientToken?: string; role?: 'device' | 'client'; scope?: string; deviceId?: string } | null
   if (!response.ok) {

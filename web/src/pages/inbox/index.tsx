@@ -13,9 +13,11 @@ import { Inbox as InboxIcon, RefreshCw, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { useStore } from '../../lib/store'
 import { useLang, useT, type TFn } from '../../lib/i18n'
+import { usePluginEnabled } from '../../kernel/uiRegistry'
 import { useBreakpoint } from '../../lib/router'
 import { relTime, clock, dayLabel } from '../../lib/format'
 import { useActivePage } from '../../lib/active'
+import { useTrueFullscreen } from '../../lib/fullscreen'
 import { docBackend, getHub, HubClient, useDemoMode, useLiveMode } from '../../lib/api'
 import { ServerRequiredState } from '../../features/live/ServerRequiredState'
 import { clientStream } from '../../lib/api/clientStream'
@@ -145,6 +147,20 @@ const matches = (f: Filter, i: InboxItem) =>
 
 /** Proposal cards read projects/agents/devices from one provider instead of subscribing per card. */
 export default function Page(props: PageProps) {
+  const inboxEnabled = usePluginEnabled('anywhere.inbox')
+  const t = useT()
+  if (!inboxEnabled) {
+    return (
+      <div className="page-pad" data-testid="plugin-disabled-inbox">
+        <EmptyState
+          icon={InboxIcon}
+          title={t('plugins.disabled.inboxTitle')}
+          body={t('plugins.disabled.inboxBody')}
+          action={<Button onClick={() => props.go('settings', 'mcp')}>{t('plugins.disabled.manageAction')}</Button>}
+        />
+      </div>
+    )
+  }
   return <ProposalLiveProvider><InboxPage {...props} /></ProposalLiveProvider>
 }
 
@@ -1073,7 +1089,19 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     allowedTabs: inboxInspectorTabs,
   })
 
-  useEffect(() => { setModalFileOpen(false) }, [inspectorSessionId, desktop])
+  const [modalFileFullscreen, setModalFileFullscreen] = useState(false)
+  const modalFileFullscreenRef = useRef(modalFileFullscreen)
+  modalFileFullscreenRef.current = modalFileFullscreen
+
+  useEffect(() => {
+    setModalFileOpen(false)
+    setModalFileFullscreen(false)
+  }, [inspectorSessionId])
+  useEffect(() => {
+    if (desktop && !modalFileFullscreenRef.current) {
+      setModalFileOpen(false)
+    }
+  }, [desktop])
 
   const handleOpenAcceptanceFile = useCallback((file: AcceptanceFileLink, opts?: { newTab?: boolean }) => {
     const displayPath = file.path || file.name || file.attachmentId || 'file'
@@ -1151,17 +1179,35 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     [previewDoc?.path],
   )
 
-  const [modalFileFullscreen, setModalFileFullscreen] = useState(false)
+  const [previewDocFullscreen, setPreviewDocFullscreen] = useState(false)
   const [liveCtxMenu, setLiveCtxMenu] = useState<{ title: string; subtitle?: string; anchor: ContextMenuAnchor | null; mode: 'auto' | 'sheet'; items: ContextMenuEntry[] } | null>(null)
-  const modalActiveFile = !desktop && modalFileOpen && inspector.activePath
+  // `modalFileOpen` is only set when `!desktop` and cleared on desktop resize while not fullscreen;
+  // avoiding a redundant `!desktop` gate here prevents a 1-frame unmount/iframe-reload race while exiting native fullscreen back to <1100px.
+  const modalActiveFile = modalFileOpen && inspector.activePath
     ? inspector.files.find((f) => openFileKey(f) === inspector.activePath)
     : undefined
+
+  const modalFileFs = useTrueFullscreen({
+    active: modalFileFullscreen && modalActiveFile !== undefined,
+    onChange: setModalFileFullscreen,
+    enabled: onActive,
+    ownDialogSelector: '[role="dialog"]:has([data-testid="inbox-mobile-file-preview"])',
+  })
+  const previewDocFs = useTrueFullscreen({
+    active: previewDocFullscreen && previewDoc !== null,
+    onChange: setPreviewDocFullscreen,
+    enabled: onActive,
+    ownDialogSelector: '[role="dialog"]:has([data-testid="inbox-html-doc-preview"])',
+  })
 
   const closeModalFile = useCallback(() => {
     setModalFileOpen(false)
     setModalFileFullscreen(false)
   }, [])
-  const closePreviewDoc = useCallback(() => setPreviewDoc(null), [])
+  const closePreviewDoc = useCallback(() => {
+    setPreviewDoc(null)
+    setPreviewDocFullscreen(false)
+  }, [])
   const closeLightbox = useCallback(() => setLightbox(null), [])
 
   // System Back Layer 2 (phone only): unwind nested preview overlays before dismissing the detail sheet/push view.
@@ -1175,6 +1221,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     setModalFileOpen(false)
     setModalFileFullscreen(false)
     setPreviewDoc(null)
+    setPreviewDocFullscreen(false)
     setLightbox(null)
   }, [phone, mobileOpenKey])
 
@@ -1184,6 +1231,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
         open={modalActiveFile !== undefined}
         onClose={closeModalFile}
         title={modalActiveFile ? (modalActiveFile.title?.trim() || baseName(modalActiveFile.path)) : ''}
+        draggable={!modalFileFullscreen}
         headerActions={
           <IconButton
             icon={modalFileFullscreen ? Minimize2 : Maximize2}
@@ -1191,7 +1239,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
             label={t(modalFileFullscreen ? 'wb.panel.exitFullscreen' : 'wb.panel.fullscreen')}
             aria-pressed={modalFileFullscreen}
             data-testid="mobile-preview-fullscreen"
-            onClick={() => setModalFileFullscreen((v) => !v)}
+            onClick={modalFileFs.toggle}
           />
         }
         className={cx('orca-preview-overlay', modalFileFullscreen && 'is-fullscreen')}
@@ -1207,10 +1255,32 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
         open={previewDoc !== null}
         onClose={closePreviewDoc}
         title={previewDoc?.title ?? ''}
+        draggable={!previewDocFullscreen}
+        headerActions={previewDoc ? (
+          <div className="orca-overlay-head-actions">
+            <button
+              type="button"
+              className="orca-overlay-doc-btn"
+              onClick={() => { const p = previewDoc.path; closePreviewDoc(); go('docs', p) }}
+            >
+              <ExternalLink size={12} aria-hidden />
+              <span>{t('nav.docs')}</span>
+            </button>
+            <IconButton
+              icon={previewDocFullscreen ? Minimize2 : Maximize2}
+              size={16}
+              label={t(previewDocFullscreen ? 'wb.panel.exitFullscreen' : 'wb.panel.fullscreen')}
+              aria-pressed={previewDocFullscreen}
+              data-testid="inbox-doc-preview-fullscreen"
+              onClick={previewDocFs.toggle}
+            />
+          </div>
+        ) : undefined}
+        className={cx('orca-preview-overlay', previewDocFullscreen && 'is-fullscreen')}
         wide
       >
         {previewDoc && (
-          <div className="orca-modal-preview" data-testid="inbox-html-doc-preview">
+          <div className="orca-modal-preview" data-testid="inbox-html-doc-preview" data-fullscreen={previewDocFullscreen ? 'true' : 'false'}>
             {previewDoc.loading ? (
               <div className="orca-pane-empty">
                 <Loader2 size={16} className="cx-spin" aria-hidden />
@@ -1219,7 +1289,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
             ) : previewDoc.error || previewDoc.body === null ? (
               <div className="orca-pane-empty">
                 <span>{previewDoc.error ? errText(t, previewDoc.error) : t('insp.files.unreadable')}</span>
-                <Button size="sm" variant="secondary" onClick={() => { const p = previewDoc.path; setPreviewDoc(null); go('docs', p) }}>
+                <Button size="sm" variant="secondary" onClick={() => { const p = previewDoc.path; closePreviewDoc(); go('docs', p) }}>
                   {t('inbox.extract.acceptance.openDoc', { title: t('nav.docs') })}
                 </Button>
               </div>
@@ -1228,16 +1298,6 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                 filePath={previewDoc.path}
                 text={previewDoc.body}
                 resolveLocalImage={resolvePreviewDocImage}
-                extraActions={(
-                  <button
-                    type="button"
-                    className="orca-html-script-btn"
-                    onClick={() => { const p = previewDoc.path; setPreviewDoc(null); go('docs', p) }}
-                  >
-                    <ExternalLink size={12} aria-hidden />
-                    <span>{t('nav.docs')}</span>
-                  </button>
-                )}
               />
             )}
           </div>
@@ -2021,6 +2081,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
               onOpenDoc={(path) => openDocQuickPreview({ path })}
               onPreviewDoc={handlePreviewAcceptanceDoc}
               onOpenLink={hasBrowserSidebar ? inspector.openUrl : undefined}
+              onOpenSession={(sid) => go('chat', sid)}
             />
             <div className="row gap-2">
               <Button variant="primary" size="sm" onClick={() => void decideReview(entry.review, 'accept')}>{t('inbox.review.accept')}</Button>
@@ -2527,6 +2588,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
       )
     }
     return (
+      <>
       <div ref={setInboxSplitEl} className="page-full inbox-split">
         <aside className="inbox-rail" aria-label={t('inbox.live.title')}>
           <div className="inbox-rail-head">
@@ -2924,6 +2986,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                     onOpenDoc={(path) => openDocQuickPreview({ path })}
                     onPreviewDoc={handlePreviewAcceptanceDoc}
                     onOpenLink={hasBrowserSidebar ? inspector.openUrl : undefined}
+                    onOpenSession={(sid) => go('chat', sid)}
                   />
                   <div className="row gap-2">
                     <Button variant="primary" size="sm" onClick={() => void decideReview(activeEntry.review, 'accept')}>{t('inbox.review.accept')}</Button>
@@ -3014,9 +3077,10 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
             go={go}
           />
         )}
-        {previewOverlays}
-        {liveCtxMenuEl}
       </div>
+      {previewOverlays}
+      {liveCtxMenuEl}
+      </>
     )
   }
 
@@ -3052,6 +3116,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     ) : null
 
     return (
+      <>
       <div className="page page-narrow">
         <MobileInboxView
           style={mobileInboxStyle}
@@ -3144,14 +3209,16 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
           onOpenKeyChange={handleMobileOpenKeyChange}
           onActive={onActive}
         />
-        {previewOverlays}
-        {liveCtxMenuEl}
       </div>
+      {previewOverlays}
+      {liveCtxMenuEl}
+      </>
     )
   }
 
   /* Tablet / Loading / Empty stacked view */
   return (
+    <>
     <div className="page page-narrow">
       <div className="inbox-head">
         <div className="row between gap-3 wrap">
@@ -3270,6 +3337,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                         muted
                         onOpenDoc={(path) => openDocQuickPreview({ path })}
                         onPreviewDoc={handlePreviewAcceptanceDoc}
+                        onOpenSession={(sid) => go('chat', sid)}
                       />
                       <div className="row gap-2">
                         <Button variant="primary" size="sm" onClick={() => void decideReview(n, 'accept')}>{t('inbox.review.accept')}</Button>
@@ -3312,9 +3380,10 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                 />
               )}
             </div>}
-      {previewOverlays}
-      {liveCtxMenuEl}
     </div>
+    {previewOverlays}
+    {liveCtxMenuEl}
+    </>
   )
 }
 

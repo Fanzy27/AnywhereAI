@@ -1,0 +1,6 @@
+# Standard GitHub CODEOWNERS location (never place CODEOWNERS inside nested subdirectories).
+* @Fanzy27
+/.github/ @Fanzy27
+/revoked.json @Fanzy27
+/schemas/ @Fanzy27
+/scripts/ @Fanzy27

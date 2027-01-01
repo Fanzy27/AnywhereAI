@@ -130,12 +130,12 @@ test('scanInstalledAcpAgents finds antigravity in ~/.gemini/bin, aliases, nvm/vo
     assert.equal(byId.get('codebuddy')?.installed, true)
     assert.equal(byId.get('codebuddy')?.path, codebuddyBin)
     assert.equal(byId.get('codebuddy')?.command, 'codebuddy-code')
-    assert.equal(byId.get('codebuddy')?.version, 'codebuddy-code 0.9.1')
+    assert.equal(byId.get('codebuddy')?.version, '0.9.1')
 
     assert.equal(byId.get('kilo')?.installed, true)
     assert.equal(byId.get('kilo')?.path, kiloBin)
     assert.equal(byId.get('kilo')?.command, 'kilocode')
-    assert.equal(byId.get('kilo')?.version, 'kilocode 2.0.3')
+    assert.equal(byId.get('kilo')?.version, '2.0.3')
 
     assert.equal(byId.get('hermes')?.installed, true)
     assert.equal(byId.get('hermes')?.path, hermesBin)

@@ -16,6 +16,7 @@
  */
 import { MESSAGE_MENTION_LIMIT, type MessageMentionRef, type NodeHello } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
+import { isSilentPreviewArtifact } from '../store/rows.ts'
 
 const ENVELOPE_TAG_RE = /\[\/?(?:Anywhere\s+Pre-Turn\s+Context|Referenced\s+Sessions|Referenced\s+Agents)\]/gi
 const MAX_MENTION_BLOCK_CHARS = 4_000
@@ -340,7 +341,8 @@ export async function resolveMentionRefs(
       const agent = sanitizeMentionField(row.agent_id, 120)
       const device = sanitizeMentionField(row.device_name ?? row.device_id, 120)
       const state = sanitizeMentionField(row.state, 40)
-      const latest = sanitizeMentionField(row.last_reply_summary || row.last_preview || row.last_query_summary, MAX_SUMMARY_CHARS)
+      const safePreview = row.last_preview && !isSilentPreviewArtifact(row.last_preview) ? row.last_preview : null
+      const latest = sanitizeMentionField(row.last_reply_summary || safePreview || row.last_query_summary, MAX_SUMMARY_CHARS)
 
       authorizedRefs.push({
         kind: 'session',

@@ -21,7 +21,7 @@
 | Claude Code | `plan` | `acceptEdits` | `bypassPermissions` | CLI 原生 | 另有 `default`（全部询问）；CLI 还接受 `dontAsk`、`auto`。启动参数始终带 `--allow-dangerously-skip-permissions`，所以会话中途可切到 `bypassPermissions` |
 | Codex | `read-only` | `workspace-write` | `danger-full-access` | CLI 原生 | 沙箱 + 审批策略成对下发：前两档 `approvalPolicy=on-request`，`full` 为 `never` |
 | DSH / Super Agent | `read-only` | `workspace-write` | `danger-full-access` | CLI 原生 | 通过运行时 `setSandboxMode` 生效（全局默认 `danger-full-access`） |
-| Antigravity (`agy acp`) | `default` | **`auto`** | **`turbo`**（wire `auto` + `--dangerously-skip-permissions` + 平台自动批准） | 启动参数 + 平台自动批准 | 模式列表：`default` / `accept-edits` / `auto` / `plan` / `turbo`。`turbo` 为完全访问模式（Run all commands without restrictions），底层向 `agy` 下发 `auto` 并由平台自动批准权限请求（提问类 `interaction_*` 仍发给用户）。见 §3 |
+| Antigravity (`agy acp`) | `default` | **`auto`**（不可用时回退 `accept-edits`） | **`turbo`**（wire `accept-edits` / 回退 `default` + `--dangerously-skip-permissions` + 平台自动批准） | 启动参数 + 平台自动批准 | 模式列表：`default` / `accept-edits` / `auto` / `plan` / `turbo`。`turbo` 为完全访问模式（Run all commands without restrictions），底层向 `agy` 下发 `accept-edits`（不可用时回退 `default`）并由平台自动批准权限请求（不依赖 `auto` 的 OS 终端沙箱与灰度开放；提问类 `interaction_*` 仍发给用户）。见 §3 |
 | Gemini CLI | `plan` | `autoEdit` | `yolo` | CLI 原生 | `yolo` 需要启动参数 |
 | 其他 ACP Agent | 各 dialect 的 `permissionModes` | 同左 | 同左 | 平台自动批准 | 见 `node/src/adapters/acp-dialects.ts` |
 

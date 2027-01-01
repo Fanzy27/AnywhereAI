@@ -7,6 +7,7 @@
 import { createHash } from 'node:crypto'
 import { BUILTIN_MONITOR_AGENT_ID, BUILTIN_REPORTER_AGENT_ID, LIMITS, isBuiltinWorkerBotName } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
+import { queryActivePluginsMap } from '../kernel/plugins/manager.ts'
 import { truncateText } from '../digest/summarize.ts'
 import { effectiveSessionIdentitySql, sessionNotChiefSql } from '../bots/session-identity.ts'
 
@@ -94,14 +95,20 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
       LIMIT 100`)).rows
   const tasks = (await db.query<{ id: string; title: string; state: string; session_ids: string[] | null; proposal_id: string | null }>(
     `SELECT id, title, state, session_ids, proposal_id FROM tasks WHERE state NOT IN ('done','cancelled','failed') ORDER BY updated_at DESC, id LIMIT 30`)).rows
-  const pendingCards = (await db.query<{
-    id: string; card_kind: string | null; turn_state: string | null; title: string | null; session_id: string | null; linked_todos: unknown; owner_agent_id: string | null
-  }>(
-    `SELECT id, card_kind, turn_state, title, session_id, linked_todos, owner_agent_id
-       FROM acceptances
-      WHERE status = 'pending'
-      ORDER BY (turn_state IN ('waiting_agent', 'stale_no_reply')) DESC, updated_at DESC, id ASC
-      LIMIT 8`)).rows
+  const pluginFlags = await queryActivePluginsMap(db, ['anywhere.inbox', 'anywhere.sources', 'anywhere.docs'])
+  const inboxActive = pluginFlags.get('anywhere.inbox') ?? true
+  const sourcesActive = pluginFlags.get('anywhere.sources') ?? true
+  const docsActive = pluginFlags.get('anywhere.docs') ?? true
+  const pendingCards = inboxActive
+    ? (await db.query<{
+        id: string; card_kind: string | null; turn_state: string | null; title: string | null; session_id: string | null; linked_todos: unknown; owner_agent_id: string | null
+      }>(
+        `SELECT id, card_kind, turn_state, title, session_id, linked_todos, owner_agent_id
+           FROM acceptances
+          WHERE status = 'pending'
+          ORDER BY (turn_state IN ('waiting_agent', 'stale_no_reply')) DESC, updated_at DESC, id ASC
+          LIMIT 8`)).rows
+    : []
   // Durable delivery summaries survive the in-memory wake feed's restart gap (excluding archived sessions).
   const deliveries = (await db.query<{request_id:string;agent_id:string;session_id:string;session_privacy:string|null;completion:{outcome:string;replySummary?:string;privacy?:string}}>(
     `SELECT r.request_id,r.agent_id,r.session_id,s.privacy AS session_privacy,r.completion
@@ -169,13 +176,19 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
   if (notices.length > 0) head.push(`notices(${String(notices.length)}): ${notices.map((n) => `${n.from_agent}/${n.kind} ${truncateText(n.subject, 40)}${n.text ? ': ' + truncateText(n.text, 80) : ''}`).join('; ')}`)
   if (o.markRead === true && notices.length > 0) await db.query(`UPDATE chief_notices SET read_at=$1 WHERE id = ANY($2::text[])`, [now, notices.map((n) => n.id)])
   // Extraction pipeline: candidates waiting for Anywhere's decision, and proposals stuck before/after dispatch.
-  const candidates = (await db.query<{ id: string; title: string; kind: string }>(
-    `SELECT id, title, kind FROM candidates WHERE status='pending' ORDER BY created_at, id LIMIT 5`)).rows
-  const candidateTotal = (await db.query<{ n: string }>(`SELECT count(*)::text AS n FROM candidates WHERE status='pending'`)).rows[0]
-  const proposalCounts = (await db.query<{ pending: string; dispatching: string; awaiting: string }>(
-    `SELECT count(*) FILTER (WHERE status='pending')::text AS pending,
-            count(*) FILTER (WHERE status IN ('approved','dispatched','running'))::text AS dispatching,
-            count(*) FILTER (WHERE status='awaiting_acceptance')::text AS awaiting FROM proposals`)).rows[0]
+  const candidates = sourcesActive
+    ? (await db.query<{ id: string; title: string; kind: string }>(
+        `SELECT id, title, kind FROM candidates WHERE status='pending' ORDER BY created_at, id LIMIT 5`)).rows
+    : []
+  const candidateTotal = sourcesActive
+    ? (await db.query<{ n: string }>(`SELECT count(*)::text AS n FROM candidates WHERE status='pending'`)).rows[0]
+    : { n: '0' }
+  const proposalCounts = inboxActive
+    ? (await db.query<{ pending: string; dispatching: string; awaiting: string }>(
+        `SELECT count(*) FILTER (WHERE status='pending')::text AS pending,
+                count(*) FILTER (WHERE status IN ('approved','dispatched','running'))::text AS dispatching,
+                count(*) FILTER (WHERE status='awaiting_acceptance')::text AS awaiting FROM proposals`)).rows[0]
+    : { pending: '0', dispatching: '0', awaiting: '0' }
   const candN = Number(candidateTotal?.n ?? 0), propPending = Number(proposalCounts?.pending ?? 0)
   if (candN > 0) head.push(`candidates pending(${String(candN)}): ${candidates.map((c) => `${c.id} ${c.kind} "${truncateText(c.title, 32)}"`).join('; ')}${candN > 5 ? ' …' : ''}`)
   const dispatching = Number(proposalCounts?.dispatching ?? 0), awaiting = Number(proposalCounts?.awaiting ?? 0)
@@ -209,7 +222,7 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
       const pDev = devName.get(p.device_id) ?? p.device_id
       const botSess = p.bot_session_id ? sessionById.get(p.bot_session_id) : undefined
       const botState = botSess ? botSess.state : 'idle'
-      managedLines.push(`[${p.id}] ${truncateText(p.name, 28)} · ${pDev}:${shortPath(p.root_path)} · bot=${p.bot_agent_id ?? '?'}(${botState})${p.doc_path ? ` · doc=${p.doc_path}` : ''}`)
+      managedLines.push(`[${p.id}] ${truncateText(p.name, 28)} · ${pDev}:${shortPath(p.root_path)} · bot=${p.bot_agent_id ?? '?'}(${botState})${docsActive && p.doc_path ? ` · doc=${p.doc_path}` : ''}`)
       if (p.status_summary.trim()) {
         managedLines.push(`  status: ${truncateText(p.status_summary.trim().replace(/\/Users\/[^\s]+/g, '~'), 90)}`)
       }

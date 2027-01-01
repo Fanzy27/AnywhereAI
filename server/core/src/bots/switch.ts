@@ -7,7 +7,7 @@
  * Switching ONLY rebinds the execution layer `(execution_mode, executor_kind, host_device_id, host_agent_id, engine_ref)`
  * after passing the mandatory Capability Parity Gate (`evaluateCapabilityParity`).
  */
-import { CHIEF_BOT_ID } from '@anywhereai/docs'
+import { CHIEF_BOT_ID } from '@anywhereai/protocol'
 import {
   ProtocolError,
   isExternalBotRoleAllowed,
@@ -24,7 +24,9 @@ import {
   type NodeHello,
 } from '@anywhereai/protocol'
 import type { DocDeps } from '../docs/commit.ts'
+import { assertBotUpdateWithinPolicyFloor, resolveEffectiveBotPolicy } from './policy.ts'
 import type { Hub } from '../hub/hub.ts'
+import { injectionScopesForBotKind } from '../kernel/plugins/index.ts'
 import type { SessionRow } from '../store/rows.ts'
 import { newId } from '../util/ids.ts'
 import { evaluateCapabilityParity, filterAdaptivePlatformTools, resolveAcpDialectId, resolveExecutorCapabilities, resolveExecutorEngine } from './capabilities.ts'
@@ -179,18 +181,65 @@ export async function executeBotModeSwitch(
     throw new ProtocolError('E_NOT_FOUND', 'bot not found in server registry', { botId })
   }
   const isBackgroundWorkerBot = bot.kind === 'monitor' || bot.kind === 'reporter'
+  const isEphemeralWorker = isBackgroundWorkerBot || bot.sessionMode === 'ephemeral_worker'
+  const projectPolicyRow = bot.projectId
+    ? (await hub.db.query<{ id: string; code_write_policy: string | null }>(
+        `SELECT id, code_write_policy FROM projects WHERE id = $1 LIMIT 1`,
+        [bot.projectId],
+      ).catch(() => ({ rows: [] as Array<{ id: string; code_write_policy: string | null }> }))).rows[0]
+    : undefined
+  const currentPolicy = resolveEffectiveBotPolicy({
+    bot,
+    project: projectPolicyRow ? { id: projectPolicyRow.id, codeWritePolicy: projectPolicyRow.code_write_policy } : null,
+    docsEnabled: hub.plugins.isActiveOrUnbootstrapped('anywhere.docs'),
+    plugins: hub.plugins,
+    capabilities: hub.plugins?.capabilities,
+  })
+  const isFollowEligibleWorker = isBackgroundWorkerBot || currentPolicy.botTier === 'plugin_worker'
 
   if ((req.permissionMode !== undefined || req.permissionModeId !== undefined || req.executionStance !== undefined) && isBackgroundWorkerBot) {
     throw new ProtocolError('E_FORBIDDEN', 'built-in worker bot permission mode or execution stance is locked', { botId: bot.id, kind: bot.kind })
   }
-  if (req.executionStance !== undefined && !isBackgroundWorkerBot && req.executionStance !== 'delegate_only' && req.executionStance !== 'hands_on') {
-    throw new ProtocolError('E_VALIDATION', 'interactive bots only support executionStance delegate_only or hands_on', { botId: bot.id, executionStance: req.executionStance })
+  const reqTargetEnginePre: string = req.executorKind === 'dsh-builtin'
+    ? 'dsh'
+    : (typeof req.executorEngine === 'string' && req.executorEngine
+        ? req.executorEngine
+        : (bot.executorKind === 'dsh-builtin' ? 'dsh' : (bot.executorEngine ?? 'dsh')))
+  const rawReqModeIdPre = req.permissionModeId === undefined
+    ? undefined
+    : (req.permissionModeId === null ? null : (req.permissionModeId.trim() || null))
+  const modeIdPermPre = rawReqModeIdPre ? resolveTierForNativeMode(reqTargetEnginePre, rawReqModeIdPre) : undefined
+  const permRankPre = (m: BotPermissionMode): number => (m === 'read' ? 0 : m === 'write' ? 1 : 2)
+  const widestReqPermPre: BotPermissionMode | undefined =
+    req.permissionMode && modeIdPermPre
+      ? (permRankPre(modeIdPermPre) > permRankPre(req.permissionMode) ? modeIdPermPre : req.permissionMode)
+      : (req.permissionMode ?? modeIdPermPre)
+  if (!isBackgroundWorkerBot && (req.executionStance !== undefined || widestReqPermPre !== undefined || rawReqModeIdPre)) {
+    const floorCheck = assertBotUpdateWithinPolicyFloor(currentPolicy, {
+      ...(req.executionStance !== undefined ? { executionStance: req.executionStance } : {}),
+      ...(widestReqPermPre !== undefined ? { permissionMode: widestReqPermPre } : {}),
+    })
+    if (!floorCheck.ok) {
+      const isStanceInvalid = req.executionStance !== undefined && !currentPolicy.allowedStances.includes(req.executionStance)
+      throw new ProtocolError(
+        isStanceInvalid && currentPolicy.botTier !== 'plugin_worker' ? 'E_VALIDATION' : 'E_FORBIDDEN',
+        floorCheck.reason,
+        { botId: bot.id, botTier: currentPolicy.botTier, allowedStances: [...currentPolicy.allowedStances] },
+      )
+    }
+    if (
+      rawReqModeIdPre
+      && modeIdPermPre === undefined
+      && (currentPolicy.nativeToolPolicy === 'deny_all' || currentPolicy.nativeToolPolicy === 'readonly_sandbox' || currentPolicy.vaultOnlyClamped)
+    ) {
+      throw new ProtocolError('E_FORBIDDEN', `unrecognized permissionModeId "${rawReqModeIdPre}" rejected on read-only bot`, { botId: bot.id })
+    }
   }
 
-  // Fast path: built-in system worker bots (`monitor` / `reporter`) resetting back to dynamically follow Chief.
+  // Fast path: system or plugin worker bots resetting back to dynamically follow Chief.
   if (req.followChiefConfig === true) {
-    if (!isBackgroundWorkerBot) {
-      throw new ProtocolError('E_VALIDATION', 'followChiefConfig is only supported for built-in system worker bots', { botId: bot.id, kind: bot.kind })
+    if (!isFollowEligibleWorker) {
+      throw new ProtocolError('E_VALIDATION', 'followChiefConfig is only supported for system or plugin worker bots', { botId: bot.id, kind: bot.kind, botTier: currentPolicy.botTier })
     }
     const prevTokenRow = (await hub.db.query<{ active_executor_token_id: string | null }>(
       `SELECT active_executor_token_id FROM bots WHERE id = $1`,
@@ -218,7 +267,9 @@ export async function executeBotModeSwitch(
     } else {
       hub.clearHydratedBotSessionsForBot(bot.id)
     }
-    await registry.ensureBuiltinWorkerToolPolicies(bot.id, bot.kind as 'monitor' | 'reporter').catch(() => undefined)
+    if (isBackgroundWorkerBot) {
+      await registry.ensureBuiltinWorkerToolPolicies(bot.id, bot.kind as 'monitor' | 'reporter').catch(() => undefined)
+    }
     if (bot.kind === 'reporter') {
       await registry.retireActiveReportWorkerSessions().catch(() => undefined)
     }
@@ -254,8 +305,13 @@ export async function executeBotModeSwitch(
         executionMode: updatedBot.executionMode,
         executorKind: updatedBot.executorKind,
         declared: resolvedDecl,
-        allowedTools: filterAdaptivePlatformTools(updatedBot.permissionProfile.allowedTools, resolvedDecl),
+        allowedTools: filterAdaptivePlatformTools(
+          updatedBot.permissionProfile.allowedTools.filter((t) => !hub.plugins.isOfficialToolDisabled(t)),
+          resolvedDecl,
+        ),
         vaultWriteScope: updatedBot.permissionProfile.vaultWriteScope,
+        inboxEnabled: hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
+        docsEnabled: hub.plugins.isActiveOrUnbootstrapped('anywhere.docs'),
         now,
       })
     })()
@@ -417,15 +473,24 @@ export async function executeBotModeSwitch(
     targetAgentId,
   })
   const hasIsolatedBotAuth = Boolean(bot.executorAuth?.configured && bot.executorAuth.engine === targetExecutorEngine)
-  if (
-    targetDeviceId !== null
-    && targetDecl
+  const needsTooOldRecheck = targetDecl?.engine?.compatStatus === 'too_old'
+  const needsAuthRecheck =
+    targetDecl !== undefined
     && !hasIsolatedBotAuth
     && req.declaredCapabilities?.authReady !== false
     && (targetDecl.state === 'needs_login' || targetDecl.state === 'unavailable')
+  if (
+    targetDeviceId !== null
+    && targetDecl
+    && (needsTooOldRecheck || needsAuthRecheck)
     && hub.isOnline(targetDeviceId)
   ) {
-    const refreshed = await hub.callDevice(targetDeviceId, 'node.agent.recheck', { agentId: targetDecl.id }, 8_000).catch(() => undefined)
+    const refreshed = await hub.callDevice(
+      targetDeviceId,
+      'node.agent.recheck',
+      { agentId: targetDecl.id, ...(needsTooOldRecheck ? { force: true } : {}) },
+      8_000,
+    ).catch(() => undefined)
     const updated = refreshed?.agents?.find((a) => a.id === targetDecl!.id)
       ?? ((await hub.auth.getDevice(targetDeviceId))?.node_hello as NodeHello | null | undefined)?.agents?.find((a) => a.id === targetDecl!.id)
     if (updated) targetDecl = updated
@@ -471,9 +536,15 @@ export async function executeBotModeSwitch(
       executionMode: targetMode,
       executorKind: targetExecutorKind,
       declared,
+      agentDecl: targetDecl,
       ...(targetExecutorKind === 'acp' ? { dialectId: resolveAcpDialectId(targetDecl, targetAgentId) } : {}),
-      allowedTools: filterAdaptivePlatformTools(bot.permissionProfile.allowedTools, declared),
+      allowedTools: filterAdaptivePlatformTools(
+        bot.permissionProfile.allowedTools.filter((t) => !hub.plugins.isOfficialToolDisabled(t)),
+        declared,
+      ),
       vaultWriteScope: bot.permissionProfile.vaultWriteScope,
+      inboxEnabled: hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
+      docsEnabled: hub.plugins.isActiveOrUnbootstrapped('anywhere.docs'),
     })
 
     if (parity.status === 'rejected') {
@@ -495,8 +566,8 @@ export async function executeBotModeSwitch(
   let { declared, parity } = checkCapabilities(targetDecl, targetAgentId)
 
   // Locate primary session to preserve
-  let sessionId = isBackgroundWorkerBot ? null : bot.primarySessionId ?? null
-  if (!sessionId && !isBackgroundWorkerBot) {
+  let sessionId = isEphemeralWorker ? null : bot.primarySessionId ?? null
+  if (!sessionId && !isEphemeralWorker) {
     const found = (await hub.db.query<{ id: string }>(
       `SELECT id FROM sessions
         WHERE (bot_id = $1 OR (bot_id IS NULL AND (agent_id = $1 OR agent_id = $2)))
@@ -559,18 +630,21 @@ export async function executeBotModeSwitch(
     preservedQueue = await loadPreservedQueueEntries(hub, sess)
   }
 
+  const inboxActive = hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')
   const [accCountRes, wakeCountRes] = await Promise.all([
-    hub.db.query<{ n: string }>(
-      `SELECT count(*)::text AS n
-         FROM acceptances
-        WHERE status = 'pending'
-          AND (
-            ($1::text IS NOT NULL AND owner_session_id = $1)
-            OR ($2 = 'chief' AND owner_agent_id IS NULL)
-            OR owner_agent_id = $2
-          )`,
-      [sessionId, bot.id],
-    ),
+    inboxActive
+      ? hub.db.query<{ n: string }>(
+          `SELECT count(*)::text AS n
+             FROM acceptances
+            WHERE status = 'pending'
+              AND (
+                ($1::text IS NOT NULL AND owner_session_id = $1)
+                OR ($2 = 'chief' AND owner_agent_id IS NULL)
+                OR owner_agent_id = $2
+              )`,
+          [sessionId, bot.id],
+        )
+      : Promise.resolve({ rows: [{ n: '0' }] }),
     hub.db.query<{ n: string }>(
       `SELECT count(*)::text AS n
          FROM chief_wakes
@@ -633,6 +707,13 @@ export async function executeBotModeSwitch(
   const rawReqModeId = req.permissionModeId === undefined
     ? undefined
     : (req.permissionModeId === null ? null : (req.permissionModeId.trim() || null))
+  if (targetDeviceId && targetExecutorKind !== 'external-mcp') {
+    await hub.assertDeviceSupportsBotPolicyAsync(targetDeviceId, {
+      ...bot,
+      executorKind: targetExecutorKind,
+      executorEngine: targetExecutorEngine,
+    })
+  }
   let effectiveBotPermission: BotPermissionMode
   let effectiveBotModeId: string | null
   if (targetExecutorKind === 'external-mcp') {
@@ -665,7 +746,33 @@ export async function executeBotModeSwitch(
     : bot.kind === 'reporter'
       ? 'vault_mcp_only'
       : (req.executionStance ?? bot.executionStance ?? (bot.kind === 'chief' || bot.kind === 'project' ? 'delegate_only' : 'hands_on'))
-  if (!sess && !isBackgroundWorkerBot) {
+  const activeVaultMcpOnly =
+    (bot.kind === 'reporter' || effectiveExecutionStance === 'vault_mcp_only')
+    && currentPolicy.pluginActive
+    && !currentPolicy.vaultOnlyClamped
+  const lockedReadOnly = !activeVaultMcpOnly && (
+    !currentPolicy.pluginActive
+    || currentPolicy.nativeToolPolicy === 'deny_all'
+    || currentPolicy.nativeToolPolicy === 'readonly_sandbox'
+    || effectiveExecutionStance === 'readonly_mcp'
+    || effectiveExecutionStance === 'scoped_mcp_only'
+    || currentPolicy.vaultOnlyClamped
+  )
+  if (activeVaultMcpOnly && effectiveBotPermission === 'full') {
+    effectiveBotPermission = 'write'
+    effectiveBotModeId = bot.kind === 'reporter' ? null : (nativeModeForTier(targetPermEngine, 'write') ?? null)
+  } else if (lockedReadOnly && effectiveBotPermission !== 'read') {
+    effectiveBotPermission = 'read'
+    effectiveBotModeId = nativeModeForTier(targetPermEngine, 'read') ?? null
+  } else if (effectiveBotModeId) {
+    const resolvedTier = resolveTierForNativeMode(targetPermEngine, effectiveBotModeId)
+    if (effectiveBotPermission === 'read' && resolvedTier !== 'read') {
+      effectiveBotModeId = nativeModeForTier(targetPermEngine, 'read') ?? null
+    } else if (effectiveBotPermission === 'write' && resolvedTier === 'full') {
+      effectiveBotModeId = nativeModeForTier(targetPermEngine, 'write') ?? null
+    }
+  }
+  if (!sess && !isEphemeralWorker) {
     sess = await hub.store.createBotPrimarySession({
       botId: bot.id,
       agentId: targetAgentId,
@@ -689,10 +796,10 @@ export async function executeBotModeSwitch(
 
   // Platform Handoff Document: persist a structured Markdown handoff archive in Vault (`bots/<seg>/handoffs/...`)
   // BEFORE rebinding (commits with `session: 'bot-switch'` so `sessions.last_seq` stays untouched).
-  const handoffMode: BotSwitchHandoffMode = sameRuntime || isBackgroundWorkerBot
+  const handoffMode: BotSwitchHandoffMode = sameRuntime || isEphemeralWorker
     ? 'skipped'
     : (outgoingMemo ? 'graceful' : 'platform_snapshot')
-  const writtenHandoff = !sameRuntime && !isBackgroundWorkerBot
+  const writtenHandoff = !sameRuntime && !isEphemeralWorker
     ? await writeSwitchHandoffDocument(hub, {
         bot,
         switchId,
@@ -739,6 +846,7 @@ export async function executeBotModeSwitch(
       modeId: effectiveBotModeId,
       noticeText: `Execution mode switched: ${fromLabel} → ${toLabel}（${handoffMeta}会话历史、长期记忆、卡片与队列已无损保留${docHint}）。`,
     })
+    hub.clearTrackedQueuedWakesForSession(sess.id)
     sessionRebound = true
     preservedLastSeq = rebound.previous.lastSeq
     preservedTurnCount = rebound.previous.turnCount
@@ -870,7 +978,7 @@ export async function executeBotModeSwitch(
 
   let queueReplayed = 0
   let queuePendingOffline = 0
-  if (sess && !isBackgroundWorkerBot && targetDeviceId && targetExecutorKind !== 'external-mcp') {
+  if (sess && !isEphemeralWorker && targetDeviceId && targetExecutorKind !== 'external-mcp') {
     if (hub.isOnline(targetDeviceId)) {
       await hub.ensureDeviceSession(sess.id, { forceOpen: true }).catch((err: unknown) => {
         hub.log.warn({ sessionId: sess.id, targetDeviceId, err: err instanceof Error ? err.message : String(err) }, 'ensureDeviceSession after mode switch deferred until first send')
@@ -910,7 +1018,7 @@ export async function executeBotModeSwitch(
   // (skipped when preserved queue items are already replaying, since the first replayed item already carries the handoff).
   let wakeEnqueued = false
   let wakeId: number | undefined
-  if (!sameRuntime && !isBackgroundWorkerBot && req.notifyNewExecutor === true && preservedQueue.length === 0 && hub.wakes) {
+  if (!sameRuntime && !isEphemeralWorker && req.notifyNewExecutor === true && preservedQueue.length === 0 && hub.wakes) {
     const enq = await hub.wakes.enqueueWithResult({
       kind: 'executor_handoff',
       priority: 82,
@@ -943,6 +1051,22 @@ export async function executeBotModeSwitch(
 
   // Kick wake dispatcher so any wakes held while the previous executor was offline or circuit_open (plus takeover wake) resume immediately!
   hub.onBotExecutorRecovered?.(bot.id)
+  // Refresh frozen session tool epoch on executor switch (design-final.md §3.4.B; no live_notify).
+  if (sessionId && hub.toolEpochs) {
+    const sessRow = await hub.store.getRow(sessionId).catch(() => undefined)
+    await hub.toolEpochs.reloadEpoch(sessionId, {
+      reason: 'executor_switch',
+      sessionPrivacy: sessRow?.privacy ?? 'normal',
+      botId: bot.id,
+      botTemplateId: bot.templateId
+        ?? (bot.kind === 'reporter'
+          ? 'anywhere.reports:reporter'
+          : bot.kind === 'monitor'
+            ? 'anywhere.sources:monitor'
+            : null),
+      scopes: injectionScopesForBotKind(bot.kind),
+    }).catch(() => undefined)
+  }
   // Built-in system worker bots following Chief dynamically inherit Chief's new executor on next run.
   if (bot.id === CHIEF_BOT_ID) {
     await registry.notifyChiefFollowers({ revokeStaleTokens: !sameRuntime, retireReporterWorkers: true }).catch(() => undefined)

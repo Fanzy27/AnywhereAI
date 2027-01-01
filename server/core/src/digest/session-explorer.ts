@@ -12,7 +12,7 @@ import { ProtocolError } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { SessionRow } from '../store/rows.ts'
 import { nativeQuestionReply } from '@anywhereai/protocol'
-import { scrubText } from './scrub.ts'
+import { scrubText } from '../util/scrub.ts'
 import { compressText } from './summarize.ts'
 import { originLabel } from './capture.ts'
 
@@ -1020,7 +1020,8 @@ export async function sessionGrep(db: Db, opts: SessionGrepOpts): Promise<Record
   }
   if (opts.excludeAgents && opts.excludeAgents.length > 0) {
     args.push(opts.excludeAgents)
-    where.push(`NOT (s.agent_id = ANY($${String(args.length)}::text[]))`)
+    const idx = String(args.length)
+    where.push(`NOT (s.agent_id = ANY($${idx}::text[])) AND NOT (COALESCE(s.bot_id, '') = ANY($${idx}::text[]))`)
   }
   if (opts.agent) { args.push(opts.agent); where.push(`s.agent_id = $${String(args.length)}`) }
   if (opts.device) { args.push(opts.device); where.push(`s.device_id = $${String(args.length)}`) }

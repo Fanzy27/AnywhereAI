@@ -16,6 +16,12 @@ import { FailureClassSchema, TurnOutcomeSchema } from './failure.ts'
 import { SessionStateSchema } from './session.ts'
 import { SlashCommandDeclSchema, AgentModeDeclSchema } from './commands.ts'
 import { WorkingModeSchema, TurnTriggerSchema, TurnYieldModeSchema } from './background-tasks.ts'
+import {
+  MESSAGE_QUOTE_REF_LIMIT,
+  MESSAGE_REVIEW_COMMENT_LIMIT,
+  MessageQuoteRefSchema,
+  MessageReviewCommentSchema,
+} from './review-annotations.ts'
 
 // ── pieces ────────────────────────────────────────────────────────────────────────────────────────────────────────
 export const InputOriginSchema = looseObject({ kind: z.enum(['user', 'notification', 'automation']), source: z.string().max(200).optional() })
@@ -92,6 +98,8 @@ export const EVENT_BODY_SCHEMAS = [
       id: Id, name: z.string().max(500), kind: z.enum(['image', 'file', 'paste']),
       mediaType: z.string().max(100).optional(), size: z.number().min(0).optional(), ref: z.string().max(2_000).optional(),
     })).max(50).optional(),
+    reviewComments: z.array(MessageReviewCommentSchema).max(MESSAGE_REVIEW_COMMENT_LIMIT).optional(),
+    quoteRefs: z.array(MessageQuoteRefSchema).max(MESSAGE_QUOTE_REF_LIMIT).optional(),
   }),
   looseObject({ kind: k('turn_started'), requestId: Id.optional(), input: LongText.optional(), /** hub-assigned turn number */ turn: z.number().int().min(0).optional(), trigger: TurnTriggerSchema.optional() }),
   looseObject({ kind: k('turn_active'), inputId: Id.optional() }),

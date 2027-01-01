@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://registry.anywhereai.dev/schemas/index.schema.json",
+  "title": "AnywhereAI Signed Registry Merkle Index",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "serial", "generatedAt", "expiresAt", "keyId", "plugins"],
+  "properties": {
+    "schemaVersion": { "type": "string", "const": "1.0" },
+    "serial": { "type": "integer", "minimum": 1 },
+    "generatedAt": { "type": "string", "format": "date-time" },
+    "expiresAt": { "type": "string", "format": "date-time" },
+    "keyId": { "type": "string", "pattern": "^[A-Za-z0-9._-]{2,64}$" },
+    "plugins": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "slug",
+          "trustTier",
+          "capabilityTier",
+          "latestVersion",
+          "channels",
+          "metaPath",
+          "detailSha256",
+          "detailSize"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{2,80}$",
+            "not": { "anyOf": [{ "pattern": "^anywhere\\." }, { "pattern": "\\.\\." }] }
+          },
+          "slug": { "type": "string", "pattern": "^[a-z0-9]{2,16}$" },
+          "trustTier": { "type": "string", "enum": ["verified", "community"] },
+          "capabilityTier": { "type": "string", "enum": ["high_risk_human_gate", "low_risk_auto_index"] },
+          "latestVersion": { "type": "string", "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z.-]+)?$" },
+          "reviewed": { "type": "boolean" },
+          "channels": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "stable": { "type": "string", "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$" },
+              "prerelease": { "type": "string", "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z.-]+)?$" }
+            }
+          },
+          "metaPath": {
+            "type": "string",
+            "pattern": "^plugins/[a-z0-9][a-z0-9._-]{2,80}\\.json$",
+            "not": { "anyOf": [{ "pattern": "^plugins/anywhere\\." }, { "pattern": "\\.\\." }] }
+          },
+          "detailSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "detailSize": { "type": "integer", "minimum": 1 },
+          "categories": { "type": "array", "items": { "type": "string" } },
+          "tags": { "type": "array", "items": { "type": "string" } },
+          "engines": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": { "anywhereai": { "type": "string" } }
+          },
+          "localization": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "zh": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name", "summary"],
+                "properties": { "name": { "type": "string" }, "summary": { "type": "string" } }
+              },
+              "en": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name", "summary"],
+                "properties": { "name": { "type": "string" }, "summary": { "type": "string" } }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -16,7 +16,8 @@
  * - Tool surface strictly mirrors `ToolRouter.listFor(principal)` and blocks external MCP for `monitor`/`reporter`.
  */
 import { createHash } from 'node:crypto'
-import { CHIEF_BOT_ID, CHIEF_BOT_NAME, projectConfigDocPath } from '@anywhereai/docs'
+import { CHIEF_BOT_ID, CHIEF_BOT_NAME, projectConfigDocPath } from '@anywhereai/protocol'
+import { resolveEffectiveBotPolicy } from './policy.ts'
 import {
   AGENT_TOOL_NAMES,
   BOT_MEMORY_ALL_TOOLS,
@@ -44,8 +45,10 @@ import type { Hub } from '../hub/hub.ts'
 import type { Principal } from '../auth/service.ts'
 import type { ToolRouter } from '../chief/tools.ts'
 import { buildChiefBoard } from '../chief/board.ts'
-import { buildVaultOverview } from '../extract/structure.ts'
+import { buildVaultOverview } from '../docs/structure.ts'
 import { buildBotMemoryContext } from '../docs/memory.ts'
+import { compilePromptAsync } from '../kernel/prompt-compiler.ts'
+import { injectionScopesForBotKind, type SessionToolEpoch } from '../kernel/plugins/index.ts'
 import { newId } from '../util/ids.ts'
 import {
   evaluateCapabilityParity,
@@ -64,7 +67,6 @@ import {
   type ProjectContractMeta,
 } from './contract.ts'
 import { buildPostRebindHandoffSnapshot } from './handoff.ts'
-import { expectedMemoryToolsForKind } from './memory-mcp.ts'
 import type { BotRegistryService } from './registry.ts'
 
 export const UNIFIED_INJECTION_CONTRACT_VERSION = UNIFIED_CONTRACT_VERSION
@@ -124,15 +126,20 @@ function boundText(text: string, maxChars: number, marker: string): string {
   return cut + marker
 }
 
-export function formatScopedProjectBoard(board: Record<string, unknown>, maxChars: number): string {
+export function formatScopedProjectBoard(
+  board: Record<string, unknown>,
+  maxChars: number,
+  opts: { docsEnabled?: boolean } = {},
+): string {
   const p = (board['project'] ?? {}) as Record<string, unknown>
   const docOverview = (board['docOverview'] ?? null) as Record<string, unknown> | null
   const statusMeta = (p['statusMeta'] ?? {}) as Record<string, unknown>
   const lines: string[] = []
   const devName = typeof p['deviceName'] === 'string' && p['deviceName'] !== '' ? `${p['deviceName']} (${String(p['deviceId'] ?? '')})` : String(p['deviceId'] ?? '')
   lines.push(`[Project Board] ${String(p['name'] ?? '')} (id=${String(p['id'] ?? '')}, slug=${String(p['slug'] ?? '')}) · status=${String(p['status'] ?? 'active')} · device=${devName} [${board['deviceOnline'] === true ? 'online' : 'offline'}] · tier=${String(board['effectiveTier'] ?? 'read')} · autonomy=${String(p['autonomyMode'] ?? 'auto_low_risk')}`)
+  const docsOn = opts.docsEnabled !== false
   const docPath = typeof docOverview?.['path'] === 'string' ? docOverview['path'] : (typeof p['docPath'] === 'string' ? p['docPath'] : null)
-  lines.push(`root=${String(p['rootPath'] ?? '')} · doc=${docPath ?? '(unbound)'}`)
+  lines.push(docsOn ? `root=${String(p['rootPath'] ?? '')} · doc=${docPath ?? '(unbound)'}` : `root=${String(p['rootPath'] ?? '')}`)
   const defaultAgent = stripDevicePrefix(p['defaultAgentId']) || 'auto'
   const defaultModel = typeof p['defaultModel'] === 'string' && p['defaultModel'] ? p['defaultModel'] : 'default'
   const defaultEffort = typeof p['defaultEffort'] === 'string' && p['defaultEffort'] ? p['defaultEffort'] : 'default'
@@ -359,7 +366,9 @@ export class BotInjectionService {
       deviceName: row.device_name,
       rootPath: row.root_path,
       docPath: row.doc_path,
-      configDocPath: projectConfigDocPath(row.doc_path, row.slug),
+      configDocPath: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')
+        ? projectConfigDocPath(row.doc_path, row.slug)
+        : null,
       defaultAgentId: row.default_agent_id,
       defaultModel: row.default_model,
       defaultEffort: row.default_effort,
@@ -367,7 +376,10 @@ export class BotInjectionService {
       defaultModeId: row.default_mode_id,
       routingHint: row.routing_hint,
       autonomyMode: row.autonomy_mode,
-      codeWritePolicy: row.code_write_policy,
+      codeWritePolicy:
+        row.code_write_policy === 'vault_only' && !this.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')
+          ? 'read_only'
+          : row.code_write_policy,
     }
   }
 
@@ -379,6 +391,7 @@ export class BotInjectionService {
       subordinates: Array<{ id: string; name: string; kind: BotKind }>
       diskless: boolean
       projectMeta?: ProjectContractMeta | null
+      includeSlots?: boolean
     },
   ): string {
     return buildUnifiedRoleContract({
@@ -388,23 +401,55 @@ export class BotInjectionService {
       subordinates: opts.subordinates,
       diskless: opts.diskless,
       projectMeta: opts.projectMeta ?? null,
+      plugins: this.hub.plugins,
+      includeSlots: opts.includeSlots,
       compact: false,
     })
   }
 
   private buildConventionsBlock(bot: BotRegistryRecord, toolSurface: InjectionToolSurface, diskless: boolean): string {
     const stance = resolveEffectiveExecutionStance(bot)
+    const docsEnabled = this.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')
+    const dailyEnabled = this.hub.plugins.isActiveOrUnbootstrapped('anywhere.daily')
+    const inboxEnabled = this.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')
     const rules: string[] = [
       '[Anywhere 统一行为约定]',
       '- `[NO_REPLY]` 静默约定：若本轮唤醒仅属内部回声/确认/无实质进展且无需向用户回复，完成内部记录后仅输出 `[NO_REPLY]` 结束本轮，切勿刷屏。',
-      '- 发卡与待办铁律：有 `todo_add` 权限时，派发实质执行任务前先 `todo_add` 建待办再传 `todo_id` 调 `agent_send`；严禁直接将未完成待办改为 `- [x]` 或 `state=done`；仅在任务完工交付时调用 `review_request` 发验收卡（未完工禁提前发卡）；产出可交互 `.html` 原型/演示/报告时必须原样附在 `files`（或 Vault `docs`）直发收件箱供用户交互预览，严禁用静态截图代替可交互 HTML（HTML 须离线自包含，勿依赖外网 CDN 脚本）；已有未结卡必须传原 `card="acc_xxx"` 原地更新，严禁另开新卡；刚派单/处理中严禁向原卡发「收到/已派发/处理中」类纯进度回复（会误将原卡状态翻成「已回复」）。',
-      '- 会话复用铁律：派单前必先 `session_list(query=..., include_archived=true)` 检索历史；命中可续会话优先传 `session="ses_xxx"` 或省略 `session` 触发自动热复用；仅确认无合适会话时传 `session="new"`（同任务有空闲热会话须提供 `new_session_reason`），新开必继承历史探索摘要。',
-      `- 记忆归属与读写：专属长期记忆位于 \`${bot.memoryPath}\`（共享背景在 \`memory\`）；${diskless ? `请直接调用 \`anywhere-memory\` MCP 工具（\`memory_read\` / \`memory_write\` / \`doc_list\` / \`doc_read\` / \`doc_write\`，接口 \`${toolSurface.memoryMcpEndpoint ?? toolSurface.memoryEndpoint}\`）读写记忆与受控文档。` : `可通过本地 Vault 或服务端接口 \`${toolSurface.memoryEndpoint}\` 读写。`}`,
     ]
+    if (dailyEnabled && inboxEnabled) {
+      rules.push(
+        '- 发卡与待办铁律：有 `todo_add` 权限时，派发实质执行任务前先 `todo_add` 建待办再传 `todo_id` 调 `agent_send`；严禁直接将未完成待办改为 `- [x]` 或 `state=done`；仅在任务完工交付时调用 `review_request` 发验收卡（未完工禁提前发卡）；产出可交互 `.html` 原型/演示/报告时必须原样附在 `files`' + (docsEnabled ? '（或 Vault `docs`）' : '') + '直发收件箱供用户交互预览，严禁用静态截图代替可交互 HTML（HTML 须离线自包含，勿依赖外网 CDN 脚本）；已有未结卡必须传原 `card="acc_xxx"` 原地更新，严禁另开新卡；刚派单/处理中严禁向原卡发「收到/已派发/处理中」类纯进度回复（会误将原卡状态翻成「已回复」）。',
+      )
+    } else if (inboxEnabled) {
+      rules.push(
+        '- 发卡铁律：仅在任务完工交付时调用 `review_request` 发验收卡（未完工禁提前发卡）；已有未结卡必须传原 `card="acc_xxx"` 原地更新，严禁另开新卡；刚派单/处理中严禁向原卡发纯进度回复。',
+      )
+    } else if (dailyEnabled) {
+      rules.push(
+        '- 待办铁律：有 `todo_add` 权限时，派发实质执行任务前先 `todo_add` 建待办再传 `todo_id` 调 `agent_send`；严禁直接将未完成待办标记为完成。',
+      )
+    } else {
+      rules.push(
+        '- 交互与汇报约定：任务完成并核验后直接在对话中清晰汇报最终结果与产物路径；需人工决策或澄清时调用 `ask_user`。',
+      )
+    }
+    rules.push(
+      '- 会话复用铁律：派单前必先 `session_list(query=..., include_archived=true)` 检索历史；命中可续会话优先传 `session="ses_xxx"` 或省略 `session` 触发自动热复用；仅确认无合适会话时传 `session="new"`（同任务有空闲热会话须提供 `new_session_reason`），新开必继承历史探索摘要。',
+      `- 精确参数名约束（未知参数会被 \`E_VALIDATION\` 拒绝）：\`agent_send\` 必用 \`message\`（禁 \`prompt\`/\`text\`/\`body\`）+ \`todo_id\` + \`attachments\`（\`["att_xxx"]\` 或 \`{ attachment_id, media_type?, name? }\` / \`{ path, device? }\`）；${inboxEnabled ? '`review_request` 完工摘要必用 `result`、更新必用 `card`+`reply`、绑待办用 `todo`；' : ''}${dailyEnabled ? '`todo_add` 用 `text`/`notes`/`acceptance`；' : ''}\`agent_ask\` 必用 \`question\`。`,
+    )
+    if (docsEnabled) {
+      rules.push(
+        `- 记忆归属与读写：专属长期记忆位于 \`${bot.memoryPath}\`（共享背景在 \`memory\`）；${diskless ? `请直接调用 \`anywhere-memory\` MCP 工具（\`memory_read\` / \`memory_write\` / \`doc_list\` / \`doc_read\` / \`doc_write\`，接口 \`${toolSurface.memoryMcpEndpoint ?? toolSurface.memoryEndpoint}\`）读写记忆与受控文档。` : `可通过本地 Vault 或服务端接口 \`${toolSurface.memoryEndpoint}\` 读写。`}`,
+      )
+    } else {
+      rules.push(
+        `- 记忆归属与读写：请通过 \`anywhere-memory\` MCP 工具（\`memory_read\` / \`memory_write\`，接口 \`${toolSurface.memoryMcpEndpoint ?? toolSurface.memoryEndpoint}\`）或服务端记忆接口 \`${toolSurface.memoryEndpoint}\` 读写内核持久化 KV 记忆。`,
+      )
+    }
     if (stance === 'delegate_only') {
       rules.push('- 管家不下场铁律：任何项目代码读码、调研、改码与命令执行必须派给执行会话，绝不自己用引擎原生工具或子代理直接代做。')
     }
-    if (bot.kind !== 'chief') {
+    if (bot.kind !== 'chief' && docsEnabled) {
       rules.push('- 组织关系约束：`bots/org.md` 仅总管 Anywhere 与人类用户可写，下级 Bot 严禁修改组织架构。')
     }
     return rules.join('\n')
@@ -455,15 +500,24 @@ export class BotInjectionService {
     ])
 
     const hasIsolatedBotAuth = Boolean(bot.executorAuth?.configured && bot.executorAuth.engine === bot.executorEngine)
-    if (
-      bot.hostDeviceId
-      && agentDecl
+    const needsTooOldRecheck = agentDecl?.engine?.compatStatus === 'too_old'
+    const needsAuthRecheck =
+      agentDecl !== undefined
       && !hasIsolatedBotAuth
       && rawReq.declaredCapabilities?.authReady !== false
       && (agentDecl.state === 'needs_login' || agentDecl.state === 'unavailable')
+    if (
+      bot.hostDeviceId
+      && agentDecl
+      && (needsTooOldRecheck || needsAuthRecheck)
       && this.hub.isOnline(bot.hostDeviceId)
     ) {
-      const refreshed = await this.hub.callDevice(bot.hostDeviceId, 'node.agent.recheck', { agentId: agentDecl.id }, 8_000).catch(() => undefined)
+      const refreshed = await this.hub.callDevice(
+        bot.hostDeviceId,
+        'node.agent.recheck',
+        { agentId: agentDecl.id, ...(needsTooOldRecheck ? { force: true } : {}) },
+        8_000,
+      ).catch(() => undefined)
       const updated = refreshed?.agents?.find((a) => a.id === agentDecl!.id)
         ?? ((await this.hub.auth.getDevice(bot.hostDeviceId))?.node_hello as NodeHello | null | undefined)?.agents?.find((a) => a.id === agentDecl!.id)
       if (updated) agentDecl = updated
@@ -508,14 +562,20 @@ export class BotInjectionService {
     const omittedAdaptiveTools = effectiveTools.omittedAdaptiveTools
     const nativeCapabilities = extractNativeCapabilities(effectiveTools.nativeCapabilities)
 
+    const docsEnabled = this.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')
+    const inboxEnabled = this.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')
+
     const parity = evaluateCapabilityParity({
       botKind: bot.kind,
       executionMode,
       executorKind,
       declared,
+      agentDecl,
       ...(executorKind === 'acp' ? { dialectId: resolveAcpDialectId(agentDecl, bot.hostAgentId ?? bot.id) } : {}),
       allowedTools,
       vaultWriteScope: bot.permissionProfile.vaultWriteScope,
+      inboxEnabled,
+      docsEnabled,
       now: this.now(),
     })
 
@@ -532,17 +592,68 @@ export class BotInjectionService {
       })
     }
 
-    const expectedMemoryTools = [...expectedMemoryToolsForKind(bot.kind)]
+    let botProject: { id: string; codeWritePolicy?: string | null } | null = null
+    if (bot.projectId) {
+      const pRow = (await this.db.query<{ id: string; code_write_policy: string | null }>(
+        `SELECT id, code_write_policy FROM projects WHERE id = $1 LIMIT 1`,
+        [bot.projectId],
+      ).catch(() => ({ rows: [] as Array<{ id: string; code_write_policy: string | null }> }))).rows[0]
+      if (pRow) botProject = { id: pRow.id, codeWritePolicy: pRow.code_write_policy }
+    }
+    const effPolicyForMem = resolveEffectiveBotPolicy({
+      bot,
+      project: botProject,
+      docsEnabled,
+      plugins: this.hub.plugins,
+      capabilities: this.hub.plugins?.capabilities,
+    })
+    const expectedMemoryTools = [...effPolicyForMem.allowedMemoryTools]
+    const kernelTools = allowedTools.filter((t) => !this.hub.plugins?.isPluginOwnedOfficialTool(t))
+    const botScopes = injectionScopesForBotKind(bot.kind)
+    const botTemplateId = bot.templateId
+      ?? (bot.kind === 'reporter'
+        ? 'anywhere.reports:reporter'
+        : bot.kind === 'monitor'
+          ? 'anywhere.sources:monitor'
+          : null)
+    // Security (ADR-4): resolve authoritative `sessions.privacy` from DB (fail-closed to 'sensitive' on DB error).
+    const targetSessionId = sessionId ?? bot.primarySessionId ?? undefined
+    let sessionPrivacy: 'normal' | 'private' | 'sensitive' = 'normal'
+    if (targetSessionId) {
+      try {
+        const sRow = await this.hub.store.getRow(targetSessionId)
+        if (sRow) sessionPrivacy = sRow.privacy
+      } catch {
+        sessionPrivacy = 'sensitive'
+      }
+    }
+    let activeEpoch: SessionToolEpoch | null = null
+    if (sessionId && this.hub.toolEpochs) {
+      activeEpoch = await this.hub.toolEpochs.ensureActiveEpoch({
+        sessionId,
+        sessionPrivacy,
+        kernelTools,
+        scopes: botScopes,
+        botId: bot.id,
+        botTemplateId,
+      }).catch(() => null)
+    }
     const toolSurfaceCore = {
       mcpEndpoint: '/api/v1/mcp',
       memoryMcpEndpoint: `/api/v1/bots/${encodeURIComponent(bot.id)}/mcp`,
       memoryEndpoint: `/api/v1/bots/${encodeURIComponent(bot.id)}/memory`,
       docsEndpoint: `/api/v1/bots/${encodeURIComponent(bot.id)}/docs`,
       allowedTools,
+      kernelTools,
+      ...(activeEpoch ? {
+        epochId: activeEpoch.epochId,
+        directPluginTools: activeEpoch.directPluginTools.map((t) => t.gatewayToolName),
+        foldedReadonlyTools: activeEpoch.foldedReadonlyTools.map((t) => t.gatewayToolName),
+      } : {}),
       expectedMemoryTools,
       externalMcpServers,
       docWriteScope: bot.permissionProfile.vaultWriteScope,
-      serverDocApiAvailable: true,
+      serverDocApiAvailable: docsEnabled,
       nativeCapabilities,
       ...(omittedAdaptiveTools.length > 0 ? { omittedAdaptiveTools } : {}),
     }
@@ -558,14 +669,33 @@ export class BotInjectionService {
       .filter((b) => b.reportsTo === bot.id && b.kind !== 'monitor' && b.kind !== 'reporter')
       .map((b) => ({ id: b.id, name: b.name, kind: b.kind }))
 
-    const diskless = !declared.localVaultMirror
+    const diskless = !declared.localVaultMirror || !docsEnabled
     const projectMeta = bot.kind === 'project' ? await this.loadProjectContractMeta(bot.projectId) : null
-    const contractText = this.buildRoleContract(bot, toolSurface, {
+    const rawRoleContract = this.buildRoleContract(bot, toolSurface, {
       supervisorName: supervisor?.name ?? (bot.reportsTo === CHIEF_BOT_ID ? CHIEF_BOT_NAME : bot.reportsTo),
       subordinates,
       diskless,
       projectMeta,
+      includeSlots: Boolean(this.hub.plugins?.isBootstrapped),
     })
+    // Always compile through Core's single slotted Prompt Compiler when plugins are bootstrapped so
+    // slots (`{{work_tracking_rule}}`, `{{delivery_rule}}`, `{{memory_rule}}`) always resolve cleanly
+    // (to active plugins OR domain-neutral defaults with zero leaked placeholders).
+    const compiled = this.hub.plugins?.isBootstrapped
+      ? await compilePromptAsync({
+          lang: 'zh',
+          sessionId: targetSessionId,
+          sessionPrivacy,
+          botIdentityText: rawRoleContract,
+          epoch: activeEpoch,
+          officialAllowedTools: allowedTools,
+          officialToolStyle: executorKind === 'dsh-builtin' ? 'bare' : 'mcp',
+          scopes: botScopes,
+          botTemplateId,
+          plugins: this.hub.plugins,
+        })
+      : null
+    const contractText = compiled ? compiled.text : rawRoleContract
     const contractHash = sha256(contractText)
     const reset = rawReq.clientState?.reset === true
     const prevHashes = reset ? {} : (rawReq.clientState?.sectionHashes ?? {})
@@ -610,6 +740,7 @@ export class BotInjectionService {
         projectName: projectMeta?.name ?? null,
         nativeToolDriftCount: rawReq.clientState?.nativeToolDriftCount,
         recentNativeTools: rawReq.clientState?.recentNativeTools,
+        plugins: this.hub.plugins,
       })
       if (anchor) {
         pushSection('steward_anchor', 'anywhere-steward-anchor', anchor, {
@@ -627,34 +758,46 @@ export class BotInjectionService {
           isOnline: (id) => this.hub.isOnline(id),
           offlineSince: (id) => this.hub.offlineSinceOf(id),
         }),
-        (async () => {
-          const botTeamSummary = await this.hub.botOrg?.buildChiefTeamOverview().catch(() => undefined)
-          return buildVaultOverview(this.db, {
-            maxChars: this.cfg.AA_CHIEF_VAULT_CHARS,
-            vaultPath: this.cfg.AA_VAULT,
-            compact: true,
-            includeCuratedMemory: false,
-            ...(botTeamSummary ? { botTeamSummary } : {}),
-          })
-        })(),
-        buildBotMemoryContext(this.db, { botId: CHIEF_BOT_ID, includeActiveProjects: false }),
+        docsEnabled
+          ? (async () => {
+              const botTeamSummary = await this.hub.botOrg?.buildChiefTeamOverview().catch(() => undefined)
+              return buildVaultOverview(this.db, {
+                maxChars: this.cfg.AA_CHIEF_VAULT_CHARS,
+                vaultPath: this.cfg.AA_VAULT,
+                compact: true,
+                includeCuratedMemory: false,
+                ...(botTeamSummary ? { botTeamSummary } : {}),
+              })
+            })()
+          : Promise.resolve(null),
+        docsEnabled
+          ? buildBotMemoryContext(this.db, { botId: CHIEF_BOT_ID, includeActiveProjects: false })
+          : this.hub.botKvMemory.buildFallbackMemoryContext({ botId: CHIEF_BOT_ID, includeShared: true }),
       ])
       pushSection('board', 'anywhere-digest', board.text)
-      pushSection('vault_overview', 'anywhere-vault', vaultOverview.text)
+      if (vaultOverview?.text) pushSection('vault_overview', 'anywhere-vault', vaultOverview.text)
       if (mem.text) pushSection('memory', 'anywhere-memory', mem.text)
     } else if (bot.kind === 'project') {
       const [projBoard, mem] = await Promise.all([
         bot.projectId && this.hub.projects
           ? this.hub.projects.getBoard(bot.projectId, effectivePrincipal).catch(() => undefined)
           : Promise.resolve(undefined),
-        buildBotMemoryContext(this.db, { botId: bot.id, includeActiveProjects: true }),
+        docsEnabled
+          ? buildBotMemoryContext(this.db, { botId: bot.id, includeActiveProjects: true })
+          : this.hub.botKvMemory.buildFallbackMemoryContext({ botId: bot.id, projectId: bot.projectId, includeShared: true }),
       ])
       if (projBoard) {
-        pushSection('project_board', 'anywhere-digest', formatScopedProjectBoard(projBoard as unknown as Record<string, unknown>, this.cfg.AA_CHIEF_BOARD_CHARS))
+        pushSection(
+          'project_board',
+          'anywhere-digest',
+          formatScopedProjectBoard(projBoard as unknown as Record<string, unknown>, this.cfg.AA_CHIEF_BOARD_CHARS, { docsEnabled }),
+        )
       }
       if (mem.text) pushSection('memory', 'anywhere-memory', mem.text)
     } else if (bot.kind === 'custom' || bot.kind === 'external') {
-      const mem = await buildBotMemoryContext(this.db, { botId: bot.id, includeActiveProjects: true })
+      const mem = docsEnabled
+        ? await buildBotMemoryContext(this.db, { botId: bot.id, includeActiveProjects: true })
+        : await this.hub.botKvMemory.buildFallbackMemoryContext({ botId: bot.id, projectId: bot.projectId, includeShared: true })
       if (mem.text) pushSection('memory', 'anywhere-memory', mem.text)
     }
 
@@ -736,9 +879,9 @@ export class BotInjectionService {
       conventions: {
         noReplyToken: '[NO_REPLY]',
         silentAbsorb: isInteractive,
-        cardRulesRequired: isInteractive,
+        cardRulesRequired: isInteractive && inboxEnabled,
         memoryPath: bot.memoryPath,
-        orgDocReadOnly: bot.kind !== 'chief',
+        orgDocReadOnly: bot.kind !== 'chief' && docsEnabled,
       },
     }
   }
@@ -775,10 +918,20 @@ export class BotInjectionService {
     const expectedTools = Array.isArray(row.expected_tools) ? row.expected_tools : []
     const expectedSet = new Set(expectedTools)
 
+    // Circuit Breaker Isolation (design-final.md §3.4.B):
+    // Distinguish `kernel_tools` from plugin-owned tools (both Tier 0 plugin aliases and `mcp__aa__*`
+    // third-party gateway tools) and dynamic HITL fallback (`ask_user`). Plugin enable/disable churn
+    // or plugin gateway errors MUST NEVER trip the host Bot's `E_BOT_CIRCUIT_OPEN` breaker!
+    const isPluginToolName = (t: string): boolean =>
+      t === 'ask_user' || t.startsWith('mcp__aa__') || this.hub.plugins?.isPluginOwnedOfficialTool(t) === true
+
     const normalizedMountedHubTools = new Set<string>()
     for (const rawName of input.mountedTools) {
       const clean = rawName.trim()
-      if (!clean) continue
+      if (!clean || clean.startsWith('mcp__aa__')) {
+        // Third-party plugin gateway tools (`aa`) are isolated from the `anywhere` hub surface check.
+        continue
+      }
       const normalized = normalizeHubMcpToolName(clean)
       if (normalized !== clean) {
         normalizedMountedHubTools.add(normalized)
@@ -788,7 +941,12 @@ export class BotInjectionService {
     }
 
     const missingTools = expectedTools.filter((t) => !normalizedMountedHubTools.has(t))
+    const missingKernelTools = missingTools.filter((t) => !isPluginToolName(t))
+    const missingPluginTools = missingTools.filter((t) => isPluginToolName(t))
+
     const unauthorizedExtraTools = [...normalizedMountedHubTools].filter((t) => !expectedSet.has(t))
+    const unauthorizedExtraKernelTools = unauthorizedExtraTools.filter((t) => !isPluginToolName(t))
+    const unauthorizedExtraPluginTools = unauthorizedExtraTools.filter((t) => isPluginToolName(t))
 
     // Verify per-Bot Memory MCP tools when reported by live-verified non-DSH executors (`claude`/`codex`)
     const expectedMemoryTools = Array.isArray(row.expected_memory_tools) ? row.expected_memory_tools : []
@@ -810,15 +968,24 @@ export class BotInjectionService {
       ? expectedMemoryTools.filter((t) => !normalizedMountedMemoryTools.has(t))
       : []
 
-    // Verify live MCP server connection statuses when reported
+    // Verify live MCP server connection statuses when reported.
+    // Plugin gateway (`aa`) or plugin sidecar errors are recorded as warnings, NEVER fatal kernel errors!
     const mcpServerErrors: string[] = []
+    const pluginMcpWarnings: string[] = []
+    const isPluginMcpServerName = (name: string): boolean => {
+      const lower = name.trim().toLowerCase()
+      return lower === 'aa' || lower.startsWith('plugin_') || lower.startsWith('aa_')
+    }
     if (Array.isArray(input.mcpServerStatuses)) {
       for (const st of input.mcpServerStatuses) {
         const statusLower = st.status.toLowerCase()
-        if (statusLower !== 'connected' && statusLower !== 'ok' && statusLower !== 'ready') {
-          mcpServerErrors.push(`${st.name}: ${st.status}${st.error ? ` (${st.error})` : ''}`)
-        } else if (st.error) {
-          mcpServerErrors.push(`${st.name}: ${st.error}`)
+        const bad = (statusLower !== 'connected' && statusLower !== 'ok' && statusLower !== 'ready') || Boolean(st.error)
+        if (!bad) continue
+        const msg = `${st.name}: ${st.status}${st.error ? ` (${st.error})` : ''}`
+        if (isPluginMcpServerName(st.name)) {
+          pluginMcpWarnings.push(msg)
+        } else {
+          mcpServerErrors.push(msg)
         }
       }
     }
@@ -826,18 +993,18 @@ export class BotInjectionService {
     const driftDetected = contractDrift
       || bundleDrift
       || missingSections.length > 0
-      || missingTools.length > 0
+      || missingKernelTools.length > 0
       || missingMemoryTools.length > 0
-      || unauthorizedExtraTools.length > 0
+      || unauthorizedExtraKernelTools.length > 0
       || mcpServerErrors.length > 0
 
     const issues: string[] = []
     if (contractDrift) issues.push('contract_hash_mismatch')
     if (bundleDrift) issues.push('bundle_hash_mismatch')
     if (missingSections.length > 0) issues.push(`missing_sections:${missingSections.join(',')}`)
-    if (missingTools.length > 0) issues.push(`missing_tools:${missingTools.join(',')}`)
+    if (missingKernelTools.length > 0) issues.push(`missing_tools:${missingKernelTools.join(',')}`)
     if (missingMemoryTools.length > 0) issues.push(`missing_memory_tools:${missingMemoryTools.join(',')}`)
-    if (unauthorizedExtraTools.length > 0) issues.push(`unauthorized_extra_tools:${unauthorizedExtraTools.join(',')}`)
+    if (unauthorizedExtraKernelTools.length > 0) issues.push(`unauthorized_extra_tools:${unauthorizedExtraKernelTools.join(',')}`)
     if (mcpServerErrors.length > 0) issues.push(`mcp_server_errors:${mcpServerErrors.join('; ')}`)
     const summary = driftDetected ? `drift detected: ${issues.join('; ')}` : 'ok: injection & tool surface verified'
 
@@ -849,10 +1016,13 @@ export class BotInjectionService {
       contractDrift,
       bundleDrift,
       missingSections,
-      missingTools,
+      missingTools: missingKernelTools,
+      ...(missingPluginTools.length > 0 ? { missingPluginTools } : {}),
       missingMemoryTools,
-      unauthorizedExtraTools,
+      unauthorizedExtraTools: unauthorizedExtraKernelTools,
+      ...(unauthorizedExtraPluginTools.length > 0 ? { unauthorizedExtraPluginTools } : {}),
       mcpServerErrors,
+      ...(pluginMcpWarnings.length > 0 ? { pluginMcpWarnings } : {}),
       liveVerified: input.liveVerified === true,
       ...(input.isolated !== undefined ? { isolated: input.isolated } : {}),
       ...(Array.isArray(input.probedNativeTools) && input.probedNativeTools.length > 0
@@ -899,13 +1069,13 @@ export class BotInjectionService {
       ).catch(() => undefined)
     }
 
-    // Runtime capability-loss circuit breaker (Rule #5):
-    // When a live-verified CLI executor (`claude` / `codex`) loses required tools, memory tools, MCP connection,
-    // unauthorized extra tools appear, or injected sections are dropped, trip the breaker immediately rather than
-    // silently degrading into a crippled chatbot!
-    const hasFatalCapabilityLoss = missingTools.length > 0
+    // Runtime capability-loss circuit breaker (Rule #5 + Phase 1 Isolation):
+    // ONLY kernel tool / memory tool / core MCP server (`anywhere` / `anywhere-memory`) loss,
+    // unauthorized extra kernel tools, dropped sections, or contract drift trips `E_BOT_CIRCUIT_OPEN`.
+    // Plugin enable/disable churn or `aa` gateway failures NEVER kill the host Bot!
+    const hasFatalCapabilityLoss = missingKernelTools.length > 0
       || missingMemoryTools.length > 0
-      || unauthorizedExtraTools.length > 0
+      || unauthorizedExtraKernelTools.length > 0
       || mcpServerErrors.length > 0
       || missingSections.length > 0
       || contractDrift
@@ -919,9 +1089,9 @@ export class BotInjectionService {
         code: 'E_BOT_CIRCUIT_OPEN',
         reason: summary,
         receiptId: row.id,
-        missingTools,
+        missingTools: missingKernelTools,
         missingMemoryTools,
-        unauthorizedExtraTools,
+        unauthorizedExtraTools: unauthorizedExtraKernelTools,
         missingSections,
         mcpServerErrors,
       })
@@ -930,6 +1100,8 @@ export class BotInjectionService {
 
     if (driftDetected) {
       this.log.warn({ botId, receiptId: row.id, issues, circuitTripped }, 'bot injection drift detected')
+    } else if (missingPluginTools.length > 0 || unauthorizedExtraPluginTools.length > 0 || pluginMcpWarnings.length > 0) {
+      this.log.info({ botId, receiptId: row.id, missingPluginTools, unauthorizedExtraPluginTools, pluginMcpWarnings }, 'plugin tool surface changed; host bot circuit breaker isolated')
     }
 
     return {
@@ -940,9 +1112,9 @@ export class BotInjectionService {
       contractDrift,
       bundleDrift,
       missingSections,
-      missingTools,
+      missingTools: missingKernelTools,
       ...(missingMemoryTools.length > 0 ? { missingMemoryTools } : {}),
-      unauthorizedExtraTools,
+      unauthorizedExtraTools: unauthorizedExtraKernelTools,
       ...(mcpServerErrors.length > 0 ? { mcpServerErrors } : {}),
       ...(circuitTripped ? { circuitTripped, circuitBreaker } : {}),
       summary,

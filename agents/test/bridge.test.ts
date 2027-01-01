@@ -417,16 +417,10 @@ test('busy-session safety net: queue-mode wakes defer with defer=true, SSE wakes
     assert.equal(chief.followups.length, 1)
     assert.match((chief.followups[0] as { text: string }).text, /User approved card/)
 
-    // 2) SSE wakes + dailyTick while Chief is busy: queue locally and flush in FIFO order on turn/end
+    // 2) SSE wakes while Chief is busy: queue locally and flush in FIFO order on turn/end
     const sseBridge = new AnywhereBridge({ config: cfg(hub.url, hub.token), host, locator: new StaticChiefLocator([chief.id]) })
-    let dailyCalls = 0
-    const dailyStub = (sseBridge as unknown as { hub: { dailyRun: () => Promise<{ prompt?: string }> } }).hub
-    dailyStub.dailyRun = async () => { dailyCalls += 1; return { prompt: 'Daily journal prompt' } }
 
     sseBridge.onSessionEvent(chief.id, { type: 'turn/start' })
-    await (sseBridge as unknown as { dailyTick(): Promise<void> }).dailyTick()
-    assert.equal(dailyCalls, 0, 'dailyTick skips while Chief is mid-turn')
-
     ;(sseBridge as unknown as { deliverWake(text: string, events: unknown[]): void }).deliverWake('Queued SSE event', [{ kind: 'dispatch_receipt' }])
     await sseBridge.drain()
     assert.equal(chief.followups.length, 1, 'SSE wake stayed queued during active turn')
@@ -435,11 +429,6 @@ test('busy-session safety net: queue-mode wakes defer with defer=true, SSE wakes
     await sseBridge.drain()
     assert.equal(chief.followups.length, 2, 'queued SSE wake flushed immediately after turn/end')
     assert.match((chief.followups[1] as { text: string }).text, /Queued SSE event/)
-
-    await (sseBridge as unknown as { dailyTick(): Promise<void> }).dailyTick()
-    assert.equal(dailyCalls, 1)
-    assert.equal(chief.followups.length, 3)
-    assert.match((chief.followups[2] as { text: string }).text, /Daily journal prompt/)
   } finally {
     await hub.close()
   }

@@ -20,6 +20,7 @@ import {
   attachGlobalToolRestriction,
   attachPromptAssemblyFilter,
   checkManagerProjectWritePolicy,
+  checkShellCommandSensitiveAccess,
   isAdaptivelyExcludedMcpTool,
   isMarkdownFilePath,
   isUserMcpToolName,
@@ -29,9 +30,14 @@ import {
   syncContractSection,
 } from './policy-core.mjs'
 import {
+  ATTACHMENT_FILE_READ_TOOLS,
+  DIRECTORY_SEARCH_READ_TOOLS,
   checkSensitiveHostPath,
+  isVaultAncestorOrRoot,
   extractNativeToolPaths,
+  isAllowedReadAttachmentPath,
   resolveCandidatePath,
+  validateBotVaultReadScope,
   validateBotVaultWriteScope,
   vaultRelativePosix,
 } from './path-guard.mjs'
@@ -93,6 +99,20 @@ export const PROJECT_BOT_DENY_REASON =
 export function isProjectBotToolAllowed(name, opts = {}) {
   if (typeof name !== 'string' || name === '') return false
   if (isAdaptivelyExcludedMcpTool(name, opts)) return false
+  const effectivePolicy = normalizeCodeWritePolicy(opts.codeWritePolicy, { docsEnabled: opts.docsEnabled })
+  if (effectivePolicy === 'read_only') {
+    if (PROJECT_BOT_NATIVE_WRITE_TOOLS.has(name) || PROJECT_BOT_NATIVE_EXEC_WEB_TOOLS.has(name)) {
+      return false
+    }
+    if (PROJECT_BOT_NATIVE_READ_TOOLS.has(name) || PROJECT_BOT_NATIVE_INTERACTION_TOOLS.has(name) || name === 'present') {
+      return true
+    }
+    if (PROJECT_BOT_MCP_TOOLS.has(name)) return true
+    if (typeof opts?.isUserMcpTool === 'function' && isUserMcpToolName(name)) {
+      return Boolean(opts.isUserMcpTool(name))
+    }
+    return false
+  }
   const isDelegateOnly = opts.executionStance === 'delegate_only'
   if (isDelegateOnly) {
     if (PROJECT_BOT_NATIVE_READ_TOOLS.has(name) || PROJECT_BOT_NATIVE_WRITE_TOOLS.has(name) || PROJECT_BOT_NATIVE_INTERACTION_TOOLS.has(name) || name === 'present') {
@@ -169,14 +189,16 @@ function readConfigDocCodeWritePolicy(vault, configDocPath) {
 }
 
 function resolveEffectiveCodeWritePolicy(state) {
-  if (state.explicitCodeWritePolicy) return state.explicitCodeWritePolicy
-  return readConfigDocCodeWritePolicy(state.vault, state.configDocPath) ?? DEFAULT_CODE_WRITE_POLICY
+  const raw = state.explicitCodeWritePolicy
+    ?? (state.docsEnabled !== false ? readConfigDocCodeWritePolicy(state.vault, state.configDocPath) : null)
+    ?? DEFAULT_CODE_WRITE_POLICY
+  return normalizeCodeWritePolicy(raw, { docsEnabled: state.docsEnabled })
 }
 
 function resolveProjectBotSandboxMode(codeWritePolicy) {
-  return normalizeCodeWritePolicy(codeWritePolicy) === 'vault_only'
-    ? 'workspace-write'
-    : 'danger-full-access'
+  const norm = normalizeCodeWritePolicy(codeWritePolicy)
+  if (norm === 'read_only') return 'read-only'
+  return norm === 'vault_only' ? 'workspace-write' : 'danger-full-access'
 }
 
 /**
@@ -202,6 +224,7 @@ export function enforceProjectBotPolicy({
   botId = null,
   codeWritePolicy,
   code_write_policy,
+  docsEnabled,
   browserPlugin,
   executionStance,
   nativeCapabilities,
@@ -209,10 +232,18 @@ export function enforceProjectBotPolicy({
   omittedAdaptiveTools,
   contractText,
   isUserMcpTool,
+  resolveSessionAttachmentAccess,
+  allowedReadFiles,
+  allowedReadDirs,
 } = {}) {
   const rawPolicyInput = codeWritePolicy !== undefined ? codeWritePolicy : code_write_policy
   const hasExplicitPolicy = rawPolicyInput !== undefined && rawPolicyInput !== null && String(rawPolicyInput).trim() !== ''
-  const normalizedExplicitPolicy = hasExplicitPolicy ? normalizeCodeWritePolicy(rawPolicyInput) : null
+  const normalizedVaultPre = typeof vault === 'string' && vault.trim() !== '' ? vault.trim() : null
+  // Fail-closed: when `docsEnabled` is omitted and no Vault is present, treat docs as disabled so `vault_only` clamps to `read_only`.
+  const normalizedDocsEnabled = docsEnabled === undefined ? Boolean(normalizedVaultPre) : docsEnabled !== false
+  const normalizedExplicitPolicy = hasExplicitPolicy
+    ? normalizeCodeWritePolicy(rawPolicyInput, { docsEnabled: normalizedDocsEnabled })
+    : null
 
   if (!agent || !agent.ctx) {
     return {
@@ -241,7 +272,12 @@ export function enforceProjectBotPolicy({
     const nextVault = normalizedVault ?? existing.vault
     const nextRootPath = rootPath !== undefined ? normalizedRootPath : existing.rootPath
     const nextBotId = normalizedBotId ?? existing.botId
-    const nextExplicitPolicy = rawPolicyInput !== undefined ? normalizedExplicitPolicy : existing.explicitCodeWritePolicy
+    const nextDocsEnabled = normalizedDocsEnabled
+    const nextExplicitPolicy = rawPolicyInput !== undefined
+      ? normalizedExplicitPolicy
+      : (existing.rawExplicitCodeWritePolicy !== undefined && existing.rawExplicitCodeWritePolicy !== null
+          ? normalizeCodeWritePolicy(existing.rawExplicitCodeWritePolicy, { docsEnabled: nextDocsEnabled })
+          : existing.explicitCodeWritePolicy)
     const nextBrowserPlugin = browserPlugin !== undefined ? browserPlugin : existing.browserPlugin
     const nextExecutionStance = executionStance !== undefined ? executionStance : existing.executionStance
     const nextNativeCapabilities = nativeCapabilities !== undefined ? nativeCapabilities : existing.nativeCapabilities
@@ -249,10 +285,13 @@ export function enforceProjectBotPolicy({
     const nextOmittedAdaptiveTools = omittedAdaptiveTools !== undefined ? omittedAdaptiveTools : existing.omittedAdaptiveTools
     const nextSetSandboxMode = typeof setSandboxMode === 'function' ? setSandboxMode : existing.setSandboxMode
     const nextSetApprovalPolicy = typeof setApprovalPolicy === 'function' ? setApprovalPolicy : existing.setApprovalPolicy
+    if (typeof resolveSessionAttachmentAccess === 'function') existing.resolveSessionAttachmentAccess = resolveSessionAttachmentAccess
+    if (allowedReadFiles !== undefined) existing.allowedReadFiles = allowedReadFiles
+    if (allowedReadDirs !== undefined) existing.allowedReadDirs = allowedReadDirs
     const docChanged = existing.docPath !== normalizedDocPath
     const cfgChanged = existing.configDocPath !== normalizedConfigDocPath
     const rootChanged = existing.rootPath !== nextRootPath || existing.vault !== nextVault || existing.botId !== nextBotId
-    const policyChanged = existing.explicitCodeWritePolicy !== nextExplicitPolicy
+    const policyChanged = existing.explicitCodeWritePolicy !== nextExplicitPolicy || existing.docsEnabled !== nextDocsEnabled
     const promptChanged = nextContract !== existing.contractText
     const surfaceChanged =
       nextUserMcpTool !== existing.isUserMcpTool ||
@@ -286,6 +325,8 @@ export function enforceProjectBotPolicy({
     existing.vault = nextVault
     existing.rootPath = nextRootPath
     existing.botId = nextBotId
+    existing.docsEnabled = nextDocsEnabled
+    if (rawPolicyInput !== undefined) existing.rawExplicitCodeWritePolicy = rawPolicyInput
     existing.explicitCodeWritePolicy = nextExplicitPolicy
     existing.browserPlugin = nextBrowserPlugin
     existing.executionStance = nextExecutionStance
@@ -305,7 +346,7 @@ export function enforceProjectBotPolicy({
       existing.setApprovalPolicy(agent, 'never')
       existing.approvalPolicy = 'never'
     }
-    if (surfaceChanged && typeof existing.reapplyRestriction === 'function') {
+    if ((surfaceChanged || policyChanged) && typeof existing.reapplyRestriction === 'function') {
       existing.reapplyRestriction()
     }
     if (promptChanged) {
@@ -332,6 +373,8 @@ export function enforceProjectBotPolicy({
     configDocPath: normalizedConfigDocPath,
     rootPath: normalizedRootPath,
     botId: normalizedBotId,
+    docsEnabled: normalizedDocsEnabled,
+    rawExplicitCodeWritePolicy: hasExplicitPolicy ? rawPolicyInput : null,
     explicitCodeWritePolicy: normalizedExplicitPolicy,
     browserPlugin,
     executionStance,
@@ -344,6 +387,9 @@ export function enforceProjectBotPolicy({
     approvalPolicy: null,
     contractText: typeof contractText === 'string' ? contractText : '',
     isUserMcpTool: typeof isUserMcpTool === 'function' ? isUserMcpTool : undefined,
+    resolveSessionAttachmentAccess: typeof resolveSessionAttachmentAccess === 'function' ? resolveSessionAttachmentAccess : undefined,
+    allowedReadFiles,
+    allowedReadDirs,
     reapplyRestriction: undefined,
     checkToolAllowed: null,
   }
@@ -351,6 +397,8 @@ export function enforceProjectBotPolicy({
     isUserMcpTool: state.isUserMcpTool,
     browserPlugin: state.browserPlugin,
     executionStance: state.executionStance,
+    codeWritePolicy: resolveEffectiveCodeWritePolicy(state),
+    docsEnabled: state.docsEnabled,
     nativeCapabilities: state.nativeCapabilities,
     excludedMcpTools: state.excludedMcpTools,
     omittedAdaptiveTools: state.omittedAdaptiveTools,
@@ -387,14 +435,74 @@ export function enforceProjectBotPolicy({
       }
       const rawArgs = exec?.input ?? exec?.args ?? exec?.arguments ?? exec?.params
       const baseDir = exec?.cwd ?? agent?.session?.cwd ?? state.rootPath ?? state.vault ?? process.cwd()
+      if (PROJECT_BOT_NATIVE_EXEC_WEB_TOOLS.has(name)) {
+        const lowerExec = name.toLowerCase()
+        const isShellExec = lowerExec === 'bash' || lowerExec === 'pwsh' || lowerExec === 'shell' || lowerExec === 'exec'
+        if (isShellExec) {
+          const effectivePolicy = resolveEffectiveCodeWritePolicy(state)
+          if (effectivePolicy === 'read_only') {
+            return {
+              kind: 'deny',
+              reason: '当前项目写权限策略已锁定为「严格只读」（read_only：文档库插件已停用，原 vault_only 严禁放宽）：禁止执行本机 shell 命令（bash/pwsh）。',
+            }
+          }
+          const shellCheck = checkShellCommandSensitiveAccess(extractExecArgs(exec), { isChief: false, botId: state.botId })
+          if (!shellCheck.ok) return { kind: 'deny', reason: shellCheck.reason }
+        }
+      }
       if (PROJECT_BOT_NATIVE_READ_TOOLS.has(name)) {
-        const targets = extractNativeToolPaths(name, rawArgs, 'read')
+        const isDirSearch = DIRECTORY_SEARCH_READ_TOOLS.has(String(name ?? '').toLowerCase())
+        const extracted = extractNativeToolPaths(name, rawArgs, 'read')
+        const targets = isDirSearch && extracted.length === 0 ? [baseDir] : extracted
+        const allowAttachmentRead = ATTACHMENT_FILE_READ_TOOLS.has(name)
+        const dyn = allowAttachmentRead && typeof state.resolveSessionAttachmentAccess === 'function'
+          ? (state.resolveSessionAttachmentAccess(agent) ?? {})
+          : {}
+        const attachmentAccess = allowAttachmentRead
+          ? {
+              allowedReadFiles: [
+                ...(state.allowedReadFiles ? state.allowedReadFiles : []),
+                ...(dyn.allowedReadFiles ? dyn.allowedReadFiles : []),
+              ],
+              allowedReadDirs: [
+                ...(state.allowedReadDirs ? state.allowedReadDirs : []),
+                ...(dyn.allowedReadDirs ? dyn.allowedReadDirs : []),
+              ],
+            }
+          : undefined
         for (const t of targets) {
           const resolved = resolveCandidatePath(t, baseDir)
-          const hostCheck = checkSensitiveHostPath(resolved, { mode: 'read', vaultRoot: state.vault })
+          const isSessionAttachmentRead =
+            allowAttachmentRead
+            && isAllowedReadAttachmentPath(resolved, {
+              mode: 'read',
+              rawPath: t,
+              ...attachmentAccess,
+            })
+          const hostCheck = checkSensitiveHostPath(resolved, {
+            mode: 'read',
+            vaultRoot: state.vault,
+            rawPath: t,
+            ...(isSessionAttachmentRead ? attachmentAccess : {}),
+          })
           if (!hostCheck.ok) return { kind: 'deny', reason: hostCheck.reason }
+          if (isDirSearch && state.vault && isVaultAncestorOrRoot(resolved, state.vault)) {
+            return {
+              kind: 'deny',
+              reason: '禁止在 Vault 根目录或其上级目录执行递归目录检索（请指定具体项目或文档子目录，避免越过 bots/ 与 sealed/ 隔离边界）。',
+            }
+          }
           const vaultRel = state.vault ? vaultRelativePosix(resolved, state.vault) : null
-          if (state.executionStance === 'delegate_only' && state.vault && vaultRel === null) {
+          if (vaultRel !== null) {
+            const readScope = validateBotVaultReadScope({
+              relPosix: vaultRel,
+              role: 'project_bot',
+              botId: state.botId,
+              isDirectorySearch: isDirSearch,
+            })
+            if (!readScope.ok) return { kind: 'deny', reason: readScope.reason }
+          }
+          if (state.executionStance === 'delegate_only' && state.vault && vaultRel === null && !isSessionAttachmentRead) {
             return {
               kind: 'deny',
               reason: `项目管家当前处于「仅调度不下场（delegate_only）」模式，禁止直接读取非 Vault 项目源码文件（${t}）；请先调 session_list 查历史再通过 agent_send 派给执行会话调研。`,
@@ -409,9 +517,15 @@ export function enforceProjectBotPolicy({
         const effectivePolicy = resolveEffectiveCodeWritePolicy(state)
         for (const t of targets) {
           const resolved = resolveCandidatePath(t, baseDir)
-          const hostCheck = checkSensitiveHostPath(resolved, { mode: 'write', vaultRoot: state.vault })
+          const hostCheck = checkSensitiveHostPath(resolved, { mode: 'write', vaultRoot: state.vault, rawPath: t })
           if (!hostCheck.ok) return { kind: 'deny', reason: hostCheck.reason }
-          const vaultRel = state.vault ? vaultRelativePosix(resolved, state.vault) : null
+          if (effectivePolicy === 'read_only') {
+            return {
+              kind: 'deny',
+              reason: `当前项目写权限策略已锁定为「严格只读」（read_only：文档库插件已停用，原 vault_only 严禁放宽）：禁止直接写入（${t}）。请重新启用文档库插件或在项目设置中显式选择新写权限策略。`,
+            }
+          }
+          const vaultRel = state.docsEnabled && state.vault ? vaultRelativePosix(resolved, state.vault) : null
           if (vaultRel !== null) {
             const scope = validateBotVaultWriteScope({
               relPosix: vaultRel,
@@ -434,6 +548,7 @@ export function enforceProjectBotPolicy({
             rawTarget: t,
             rootPath: state.rootPath,
             codeWritePolicy: effectivePolicy,
+            docsEnabled: state.docsEnabled,
             roleLabel: '项目管家',
           })
           if (!projectPolicy.ok) {
@@ -448,10 +563,12 @@ export function enforceProjectBotPolicy({
           const remoteTarget = String(
             callArgs?.args?.path ?? callArgs?.params?.path ?? callArgs?.path ?? '',
           ).trim()
-          if (effectivePolicy === 'vault_only') {
+          if (effectivePolicy === 'read_only' || effectivePolicy === 'vault_only') {
             return {
               kind: 'deny',
-              reason: `当前项目写权限策略为「仅 Vault 文档」（vault_only）：禁止通过 device_call(${remoteTool}) 直接修改远端项目目录文件（${remoteTarget || '未指定路径'}）。请通过 agent_send 派发执行会话处理，或在项目设置中调整写权限策略。`,
+              reason: effectivePolicy === 'read_only'
+                ? `当前项目写权限策略已锁定为「严格只读」（read_only：文档库插件已停用，原 vault_only 严禁放宽）：禁止通过 device_call(${remoteTool}) 直接修改远端文件（${remoteTarget || '未指定路径'}）。`
+                : `当前项目写权限策略为「仅 Vault 文档」（vault_only）：禁止通过 device_call(${remoteTool}) 直接修改远端项目目录文件（${remoteTarget || '未指定路径'}）。请通过 agent_send 派发执行会话处理，或在项目设置中调整写权限策略。`,
             }
           }
           if (effectivePolicy === 'repo_markdown' && !isMarkdownFilePath(remoteTarget)) {

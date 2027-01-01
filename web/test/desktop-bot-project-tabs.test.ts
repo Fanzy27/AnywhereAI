@@ -505,7 +505,11 @@ test('pages/chat/index.tsx keeps mobile PhoneKeepers/PhoneChat intact and wires 
   assert.ok(src.includes('pendingAcceptancesCount={pendingAcceptancesCount}'), 'Inspector and ProjectContextBar receive pendingAcceptancesCount')
   assert.ok(src.includes('onOpenWorkSession={onOpenWorkSession}'), 'Transcript receives onOpenWorkSession')
   assert.ok(src.includes('onOpenAcceptance={openAcceptanceInPlace}'), 'Transcript receives onOpenAcceptance')
-  assert.ok(src.includes('inspector.openAcceptance(acceptanceId)'), 'openAcceptanceInPlace opens Desktop Inspector AcceptanceTab')
+  assert.ok(
+    src.includes('inspector.openAcceptance(acceptanceId)')
+      || (src.includes('const { openAcceptance: openInspectorAcceptance } = inspector') && src.includes('openInspectorAcceptance(acceptanceId)')),
+    'openAcceptanceInPlace opens Desktop Inspector AcceptanceTab',
+  )
   assert.ok(src.includes('onOpenProjectSettings,'), 'BotInfoTab receives onOpenProjectSettings')
   assert.ok(src.includes('{!phone && !botProject && ownerProject && ('), 'ProjectContextBar renders strictly for Project child sessions (0px top bar on Project Bot)')
   assert.ok(src.includes('{(phone || !ownerProject) && ('), 'TodoStrip is merged into ProjectContextBar on desktop project child sessions')

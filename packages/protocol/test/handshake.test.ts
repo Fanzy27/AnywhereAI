@@ -80,6 +80,31 @@ describe('node.hello declaration', () => {
   test('fixtures contain no personal paths/usernames', () => {
     const s = JSON.stringify(nodeHello()); assert.ok(!/\/Users\/|\/home\/[a-z]|C:\\\\Users/i.test(s))
   })
+  test('compatStatus, probeStatus, upgradeHint, and diagnostics parse and degrade unknown future strings safely', () => {
+    const baseAgent = nodeHello().agents[0]!
+    const known = AgentDeclSchema.parse({
+      ...baseAgent,
+      engine: {
+        ...baseAgent.engine,
+        compatStatus: 'outdated',
+        upgradeHint: 'npm install -g @anthropic-ai/claude-code',
+        probeStatus: 'timeout',
+        diagnostics: [{ code: 'sdk_fallback', level: 'warn', message: 'Fell back to stream-json' }],
+      },
+    })
+    assert.equal(known.engine.compatStatus, 'outdated')
+    assert.equal(known.engine.upgradeHint, 'npm install -g @anthropic-ai/claude-code')
+    assert.equal(known.engine.probeStatus, 'timeout')
+    assert.equal(known.engine.diagnostics?.[0]?.code, 'sdk_fallback')
+    const future = AgentDeclSchema.parse({
+      ...baseAgent,
+      engine: { ...baseAgent.engine, compatStatus: 'deprecated_soon', probeStatus: 'future_probe_state' },
+    })
+    assert.equal(future.engine.compatStatus, 'unknown')
+    assert.equal(future.engine.probeStatus, 'unprobed')
+    assert.equal(AgentDeclSchema.safeParse({ ...baseAgent, engine: { ...baseAgent.engine, compatStatus: '' } }).success, false)
+    assert.equal(AgentDeclSchema.safeParse({ ...baseAgent, engine: { ...baseAgent.engine, compatStatus: 42 } }).success, false)
+  })
 })
 
 describe('token scopes', () => {

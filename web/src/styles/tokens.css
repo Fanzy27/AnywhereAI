@@ -1,4 +1,4 @@
-/* Design tokens — native macOS silver-porcelain light mode & Obsidian Frame dark mode.
+/* Design tokens — Scheme A Cool Mist light mode (#fafafa outer frame + #ffffff inset sheets) & Cool Obsidian dark mode.
  * Font family: Apple SF Pro / PingFang SC system typography for clean Latin/CJK optical balance. */
 @font-face {
   font-family: "Geist";
@@ -15,24 +15,31 @@
   --font: "Inter", "Geist", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", "Microsoft YaHei", sans-serif;
   --mono: "SF Mono", "JetBrains Mono", SFMono-Regular, ui-monospace, "Cascadia Code", Menlo, Consolas, "Liberation Mono", monospace;
 
-  /* neutrals (Light: #ededed left & user bubble · #f9f9f9 chat canvas · #fcfcfc right sidebar · delicate #e5e5e5 hairlines) */
-  --bg: #ededed;
-  --surface: #f9f9f9;
+  /* neutrals (Scheme A Cool Mist: #fafafa unified outer frame · #ffffff inset workspace sheet · #fcfcfd right inspector · #e2e2e6/#f0f0f2 2-tier hairlines) */
+  --bg: #fafafa;
+  --surface: #ffffff;
   --surface-card: #ffffff;
   --surface-float: #ffffff;
   --surface-input: #ffffff;
-  --surface-right: #fcfcfc;
-  --surface-2: #ededed;
-  --surface-3: #dfdfdf;
-  --code-bg: #eaeaea;
-  --code-fg: #222222;
-  --line: #e5e5e5;
-  --line-inner: #e8e8e8;
-  --line-strong: #d5d5d5;
-  --text: #141414;
-  --text-2: #484848;
-  --text-3: #5e5e5e;
-  --chat-ink: #222222;
+  --surface-right: #fcfcfd;
+  --surface-2: #f4f4f5;
+  --surface-3: #ececef;
+  --tray-bg: #f7f7f8;
+  --code-bg: #f4f4f5;
+  --code-fg: #18181b;
+  --line: #e2e2e6;
+  --line-inner: #f0f0f2;
+  --line-strong: #d4d4d8;
+  --rail-sep: rgba(9, 9, 11, 0.062);
+  --nav-hover-bg: rgba(9, 9, 11, 0.036);
+  --nav-active-bg: #ffffff;
+  --nav-active-border: rgba(9, 9, 11, 0.068);
+  --nav-active-shadow: 0 1px 3px rgba(0, 0, 0, 0.048), 0 0.5px 1px rgba(0, 0, 0, 0.028);
+  --sheet-shadow: 0 1px 2px rgba(0, 0, 0, 0.02);
+  --text: #0a0a0b;
+  --text-2: #3f3f47;
+  --text-3: #5e5e66;
+  --chat-ink: #18181b;
 
   /* typography weights (crisp Antigravity-matched 400 body · 500 selected/UI · 600 headings/strong) */
   --fw-body: 400;
@@ -69,9 +76,11 @@
   /* spacing (4px grid) */
   --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 20px; --s6: 24px; --s8: 32px; --s10: 40px; --s12: 48px;
 
-  /* shape */
+  /* shape (Scheme A concentric geometry: R_outer = R_inner + padding) */
   --border: var(--line); --text-muted: var(--text-3); --r1: 6px; --r2: 8px; --r3: 11px; --shadow-1: var(--shadow-card);
-  --r-control: 7px; --r-card: 12px; --r-sheet: 22px; --r-pill: 999px;
+  --r-control: 8px; --r-card: 12px; --r-sheet: 22px; --r-pill: 999px;
+  --r-tag: 6px; --r-tray: 16px; --tray-pad: 8px; --r-tray-item: 8px; --r-msg: 16px; --r-msg-inner: 10px;
+  --dot-idle: #e4e4df; --dot-mid: #c4c4be; --dot-hot: var(--terra);
 
   /* type scale (11px meta · 12px sub · 13px sidebar/list · 14px body/chat) */
   --fs-xs: 11px; --fs-sm: 12px; --fs-ui: 13px; --fs-md: 14px; --fs-lg: 16px; --fs-xl: 18px; --fs-2xl: 22px;
@@ -88,6 +97,17 @@
   --sidebar-w: 228px; --sidebar-w-compact: 50px; --tabbar-h: 50px; --topbar-h: 44px; --detail-w: 380px;
   --strip-h: 38px;
   --tap: 44px;
+
+  /* Settings v2 Scheme C immersive space tokens harmonized with Scheme A Cool Mist (#fafafa frame + #ffffff rounded canvas) */
+  --settings-frame: #fafafa;
+  --settings-canvas: #ffffff;
+  --settings-obj-bg: #fafafa;
+  --settings-obj-border: #e2e2e6;
+  --settings-hairline: #f0f0f2;
+  --settings-nav-hover: rgba(9, 9, 11, 0.036);
+  --settings-nav-active: #ffffff;
+  --settings-search-bg: #ffffff;
+  --settings-canvas-shadow: 0 1px 2px rgba(0, 0, 0, 0.02), 0 0 0 1px var(--line);
   /* env() on iOS/modern WebViews; Capacitor injects --safe-area-inset-* for older Android WebViews. Take the larger. */
   --safe-top: max(env(safe-area-inset-top, 0px), var(--safe-area-inset-top, 0px));
   --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--safe-area-inset-bottom, 0px));
@@ -95,28 +115,35 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --brand-ink: #f3f3f6; --brand-ivory: #070708;
+  --brand-ink: #f4f4f6; --brand-ivory: #0e0e10;
 
-  /* Dark: #111115 left sidebar · #070708 chat canvas & right sidebar · delicate #1d1d24 hairlines */
-  --bg: #111115;
-  --surface: #070708;
-  --surface-card: #111116;
-  --surface-float: #18181f;
-  --surface-input: #14141a;
-  --surface-right: #070708;
-  --surface-2: #14141a;
-  --surface-3: #22222a;
-  --code-bg: #1b1d26;
-  --code-fg: #c9d4ea;
-  --line: #1d1d24;
-  --line-inner: #1a1a21;
-  --line-strong: #2a2a34;
+  /* Dark (Scheme A Cool Obsidian: #0e0e10 unified outer frame · #151518 elevated workspace sheet · #121215 right inspector) */
+  --bg: #0e0e10;
+  --surface: #151518;
+  --surface-card: #1a1a1e;
+  --surface-float: #1f1f24;
+  --surface-input: #1a1a1e;
+  --surface-right: #121215;
+  --surface-2: #1f1f24;
+  --surface-3: #27272d;
+  --tray-bg: #111114;
+  --code-bg: #1d1d23;
+  --code-fg: #d4d8e8;
+  --line: #25252b;
+  --line-inner: #202026;
+  --line-strong: #34343c;
+  --rail-sep: rgba(255, 255, 255, 0.06);
+  --nav-hover-bg: rgba(255, 255, 255, 0.045);
+  --nav-active-bg: #1f1f24;
+  --nav-active-border: rgba(255, 255, 255, 0.085);
+  --nav-active-shadow: 0 1px 3px rgba(0, 0, 0, 0.42);
+  --sheet-shadow: 0 2px 10px rgba(0, 0, 0, 0.28);
 
   /* Crisp high-contrast text hierarchy (WCAG AA/AAA across dark surfaces) */
-  --text: #f3f3f6;
-  --text-2: #b4b4c0;
-  --text-3: #9494a3;
-  --chat-ink: #dcdce2;
+  --text: #f4f4f6;
+  --text-2: #b4b4bf;
+  --text-3: #9696a4;
+  --chat-ink: #e2e2e8;
 
   /* Electric cobalt primary CTA matching dark-mode ink-on-luminous-accent pattern (WCAG AA >= 5.7:1) */
   --accent: #4d8ef7;
@@ -143,6 +170,18 @@
 
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.55);
   --shadow-float: 0 16px 44px rgba(0, 0, 0, 0.72), 0 2px 10px rgba(0, 0, 0, 0.45);
+  --dot-idle: #292932; --dot-mid: #444452; --dot-hot: var(--terra);
+
+  /* Settings v2 Scheme C Dark Mode harmonized with Scheme A Cool Obsidian (#0e0e10 frame + #151518 rounded canvas) */
+  --settings-frame: #0e0e10;
+  --settings-canvas: #151518;
+  --settings-obj-bg: #1a1a1e;
+  --settings-obj-border: rgba(255, 255, 255, 0.085);
+  --settings-hairline: #202026;
+  --settings-nav-hover: rgba(255, 255, 255, 0.045);
+  --settings-nav-active: #1f1f24;
+  --settings-search-bg: rgba(255, 255, 255, 0.055);
+  --settings-canvas-shadow: 0 0 0 1px var(--line), 0 2px 10px rgba(0, 0, 0, 0.28);
 }
 
 /* ---------------- Curated Color Palettes (whisper-tinted paper + high-contrast accent) ---------------- */
@@ -295,4 +334,21 @@
 
 @media (prefers-reduced-motion: reduce) {
   :root { --t-micro: 1ms; --t-panel: 1ms; --t-page: 1ms; }
+}
+
+/* Harmonize curated accent palettes with Scheme A floating shell & Scheme C immersive Settings Space */
+:root:is([data-accent="terracotta"], [data-accent="sage"], [data-accent="cobalt"], [data-accent="iris"]) {
+  --tray-bg: color-mix(in srgb, var(--bg) 52%, var(--surface-card));
+  --nav-active-bg: var(--surface-card);
+  --settings-frame: var(--bg);
+  --settings-canvas: var(--surface-card);
+  --settings-obj-bg: color-mix(in srgb, var(--surface) 70%, var(--surface-card));
+  --settings-obj-border: var(--line);
+  --settings-hairline: var(--line);
+  --settings-nav-active: var(--surface-card);
+}
+:root[data-theme="dark"]:is([data-accent="terracotta"], [data-accent="sage"], [data-accent="cobalt"], [data-accent="iris"]) {
+  --tray-bg: var(--surface-2);
+  --nav-active-bg: var(--surface-3);
+  --settings-nav-active: var(--surface-3);
 }

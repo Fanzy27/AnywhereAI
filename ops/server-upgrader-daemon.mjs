@@ -433,6 +433,8 @@ export function createUpgraderDaemon(opts = {}) {
   const skipNativeCheck = opts.skipNativeCheck ?? (env.AA_UPGRADER_SKIP_NATIVE_CHECK === '1')
   const healthTimeoutSeconds = Number(opts.healthTimeoutSeconds || env.AA_HEALTH_TIMEOUT_SECONDS || 60) || 60
   const allowSelfRestart = opts.allowSelfRestart === true
+  const updateChannel = String(opts.updateChannel || env.AA_UPDATE_CHANNEL || 'stable').trim().toLowerCase()
+  const allowPrerelease = opts.allowPrerelease === true || updateChannel === 'prerelease' || updateChannel === 'beta'
 
   const sockDir = path.dirname(socketPath)
   const privateTmpDir = path.join(sockDir, '.tmp')
@@ -604,6 +606,11 @@ export function createUpgraderDaemon(opts = {}) {
         }
         const parsedVer = parseSemver(raw.version)
         if (!parsedVer) continue
+        const parsedTag = typeof raw.tag === 'string' ? parseSemver(raw.tag) : null
+        if (!allowPrerelease && (raw.prerelease === true || parsedVer.prerelease.length > 0 || (parsedTag && parsedTag.prerelease.length > 0))) {
+          lastErr = Object.assign(new Error(`Refusing prerelease server manifest ${parsedVer.raw} on stable channel`), { code: 'E_PRERELEASE_REJECTED' })
+          continue
+        }
         const srvBlock = raw.server && typeof raw.server === 'object' ? raw.server : null
         const asset = srvBlock?.[serverArch] && typeof srvBlock[serverArch] === 'object' ? srvBlock[serverArch] : null
         const bundleUrl = typeof asset?.url === 'string' ? asset.url.trim() : ''
@@ -642,11 +649,15 @@ export function createUpgraderDaemon(opts = {}) {
     if (rawMirror && !mirrorPrefix) {
       return { ok: false, code: 'E_UPDATE_MIRROR_INVALID', message: 'Invalid or disallowed HTTPS mirror prefix' }
     }
-    const requestedVersion = typeof body?.version === 'string' && body.version.trim()
-      ? parseSemver(body.version)?.raw ?? null
+    const parsedRequested = typeof body?.version === 'string' && body.version.trim()
+      ? parseSemver(body.version)
       : null
+    const requestedVersion = parsedRequested?.raw ?? null
     if (typeof body?.version === 'string' && body.version.trim() && !requestedVersion) {
       return { ok: false, code: 'E_VALIDATION', message: 'Invalid semver version hint' }
+    }
+    if (!allowPrerelease && parsedRequested && parsedRequested.prerelease.length > 0) {
+      return { ok: false, code: 'E_PRERELEASE_REJECTED', message: `Refusing prerelease version ${parsedRequested.raw} on stable channel` }
     }
     return {
       ok: true,

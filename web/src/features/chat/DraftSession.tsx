@@ -7,7 +7,7 @@
  * the real matching project (or temp/direct sessions when outside any project).
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Check, ChevronDown, Copy, KeyRound, RefreshCw, Terminal } from 'lucide-react'
+import { AlertTriangle, Check, ChevronDown, Copy, KeyRound, RefreshCw, Terminal } from 'lucide-react'
 import type { Agent, Device, ProjectView, Session } from '../../data/types'
 import type { Effort } from '../../lib/agentAdapter'
 import type { UserAttachment } from '../../lib/agentEvents'
@@ -15,7 +15,10 @@ import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { useLiveMode } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
+import { sameWorkspacePath } from '../../lib/api/projects'
 import { errText } from '../live/errors'
+import { CliCompatNoticeText, CliDiagnosticsToggle } from '../live/CliCompatBadges'
+import { formatCliCompatTooltip, isProbeFailureStatus, probeStatusLabelKey } from '../live/cliCompatUi'
 import { patchAgentPreferences, recheckAgentAuth, type AgentPreferencePatch } from '../live/useLive'
 import { useAgentCatalog } from '../../lib/api/catalog'
 import { useAgentCommands } from '../../lib/api/commands'
@@ -30,13 +33,27 @@ import { permissionEngineOf, permissionLabel, permissionView } from './permissio
 import { buildLoginTerminalCommand } from './terminalHandoff'
 import { defaultPrefs, type Draft } from './useChatRuns'
 import { normalizeMentionRefs, reconcileMentionReferences } from './mentionRefs'
-import { BrandIcon, Button, Dot, brandOfAgent, cx, platformIcon } from '../../ui'
+import { BrandIcon, Button, Dot, Pill, brandOfAgent, cx, platformIcon } from '../../ui'
 import { isBot } from './botUi'
+import {
+  DraftSessionOptionsSlot,
+  buildActiveDraftPluginOptionsPayload,
+  type DraftPluginOptionsMap,
+} from '../plugins/DraftSessionOptionsSlot'
+import {
+  GIT_WORKTREE_PLUGIN_ID,
+  GitWorktreeContextBar,
+  notifyAllocationsMutated,
+  releaseWorktree,
+  useGitWorktreeActive,
+  type WorkspaceAllocationView,
+} from '../git-worktree'
+import { useUiContributions } from '../../kernel/uiRegistry'
 import './chat-draft.css'
 import './chat-ext.css'
 
 /** What the user chose on the draft page; the chat page turns it into a real session in the background. */
-export interface DraftStart { cwd?: string; projectId?: string; permissionMode: 'read' | 'write' | 'full'; model?: string; effort?: string; planMode?: boolean; modeId?: string }
+export interface DraftStart { cwd?: string; projectId?: string; allocationId?: string; permissionMode: 'read' | 'write' | 'full'; model?: string; effort?: string; planMode?: boolean; modeId?: string; pluginOptions?: DraftPluginOptionsMap }
 
 /** Unsent draft state handed across an in-place agent switch on the draft page. */
 export interface DraftAgentSwitchCarry {
@@ -69,6 +86,7 @@ export function DraftSession({
   initialEffort,
   initialPlanMode,
   initialModeId,
+  initialPluginOptions,
   onStart,
   onSelectAgent,
   onTargetProjectChange,
@@ -94,6 +112,7 @@ export function DraftSession({
   initialEffort?: string
   initialPlanMode?: boolean
   initialModeId?: string
+  initialPluginOptions?: DraftPluginOptionsMap
   /** Send pressed: the chat page enters the conversation at once, then creates the session and delivers the message. */
   onStart: (start: DraftStart, firstMessage: string, attachments?: UserAttachment[], references?: MessageMentionRef[]) => void
   /** Switch to another execution agent while preserving unsent text, attachments, and same-device working directory. */
@@ -167,6 +186,16 @@ export function DraftSession({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftStorageKey])
   const [cwd, setCwd] = useState<string | undefined>(initialCwd ?? lockedProject?.rootPath)
+  const [pluginOptions, setPluginOptions] = useState<DraftPluginOptionsMap>(() => initialPluginOptions ?? {})
+  const [preAllocatedWorktree, setPreAllocatedWorktree] = useState<WorkspaceAllocationView | null>(null)
+  const draftOwnedAllocRef = useRef<WorkspaceAllocationView | null>(null)
+  const uiContrib = useUiContributions()
+  const gitWorktreeActive = useGitWorktreeActive('normal')
+
+  const handleSetPreAllocatedWorktree = useCallback((alloc: WorkspaceAllocationView | null, ownedByDraft = false) => {
+    setPreAllocatedWorktree(alloc)
+    draftOwnedAllocRef.current = alloc && ownedByDraft ? alloc : null
+  }, [])
 
   const deviceProjects = useMemo(
     () => (projects ?? []).filter((p) => p.status !== 'archived' && (!agent.deviceId || p.deviceId === agent.deviceId)),
@@ -177,6 +206,26 @@ export function DraftSession({
     () => resolveDraftMatchedProject({ cwd, deviceProjects, lockedProject }),
     [cwd, deviceProjects, lockedProject],
   )
+  // Reset pluginOptions whenever device, matched project, cwd, or connected Hub changes so stale
+  // worktree/branch selections from another workspace or hub never leak into the next session.
+  const pluginOptionsScopeKey = `${agent.deviceId ?? ''}|${matchedProject?.id ?? ''}|${cwd ?? ''}|${uiContrib.hubUrl ?? ''}`
+  const prevPluginOptionsScopeRef = useRef(pluginOptionsScopeKey)
+  useEffect(() => {
+    if (prevPluginOptionsScopeRef.current !== pluginOptionsScopeKey) {
+      prevPluginOptionsScopeRef.current = pluginOptionsScopeKey
+      const orphan = draftOwnedAllocRef.current
+      draftOwnedAllocRef.current = null
+      if (orphan && !submittedRef.current && orphan.refcount === 0) {
+        void releaseWorktree(orphan.id, {
+          force: true,
+          deleteBranch: true,
+          confirmDestructive: true,
+        }).then(() => notifyAllocationsMutated()).catch(() => undefined)
+      }
+      setPluginOptions({})
+      setPreAllocatedWorktree(null)
+    }
+  }, [pluginOptionsScopeKey])
 
   useEffect(() => {
     onTargetProjectChange?.(matchedProject?.id ?? null)
@@ -432,16 +481,35 @@ export function DraftSession({
       }
     } catch { /* ignore */ }
     const refs = opts?.references?.length ? opts.references : undefined
+    const rawPluginOptions = liveOn && agent.deviceId
+      ? buildActiveDraftPluginOptionsPayload(uiContrib.draftSessionOptions, pluginOptions, {
+          hasProject: Boolean(matchedProject),
+          cwd,
+        })
+      : undefined
+    // If a worktree was already pre-allocated, strip ONLY the worktree plugin's allocation trigger
+    // so other plugins' draftSessionOptions still pass through to Core `session.beforeOpen`.
+    const activePluginOptions = (() => {
+      if (!rawPluginOptions) return undefined
+      if (!preAllocatedWorktree) return rawPluginOptions
+      const filtered: Record<string, Record<string, unknown>> = {}
+      for (const [pid, optsVal] of Object.entries(rawPluginOptions)) {
+        if (pid === GIT_WORKTREE_PLUGIN_ID) continue
+        filtered[pid] = optsVal
+      }
+      return Object.keys(filtered).length > 0 ? filtered : undefined
+    })()
     // No waiting here: the chat page opens the conversation immediately, so there is no intermediate "opening" screen.
     onStart(
       {
-        ...(cwd && !cwd.startsWith('~') ? { cwd } : {}),
+        ...(preAllocatedWorktree ? { cwd: preAllocatedWorktree.worktreePath, allocationId: preAllocatedWorktree.id } : (cwd && !cwd.startsWith('~') ? { cwd } : {})),
         ...(matchedProject ? { projectId: matchedProject.id } : {}),
         permissionMode: mode,
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
         ...(planMode ? { planMode: true } : {}),
         ...(modeId ? { modeId } : {}),
+        ...(activePluginOptions ? { pluginOptions: activePluginOptions } : {}),
       },
       body,
       attachments.length ? attachments : undefined,
@@ -451,6 +519,10 @@ export function DraftSession({
 
   const offlineReason = !online ? t('chat.netOffline', { name: agent.name }) : !deviceOnline ? t('live.chat.offline', { name: agent.name }) : undefined
   const loginNeeded = deviceOnline && (agent.needsLogin === true || agent.state === 'blocked')
+  const isTooOld = agent.compatStatus === 'too_old'
+  const isOutdated = agent.compatStatus === 'outdated'
+  const probeFailKey = isProbeFailureStatus(agent.probeStatus) ? probeStatusLabelKey(agent.probeStatus) : undefined
+  const showCompatBanner = deviceOnline && (isTooOld || (!loginNeeded && (isOutdated || Boolean(probeFailKey))))
   const [loginModalOpen, setLoginModalOpen] = useState(false)
   const [rechecking, setRechecking] = useState(false)
   const prevLoginNeededRef = useRef(loginNeeded)
@@ -474,11 +546,25 @@ export function DraftSession({
     if (!liveOn || !agent.deviceId || rechecking) return
     setRechecking(true)
     try {
-      const res = await recheckAgentAuth(agent.id, agent.deviceId)
-      if (res.agent?.state === 'ready') {
+      const res = await recheckAgentAuth(agent.id, agent.deviceId, { force: true })
+      const nextCompat = res.agent?.engine?.compatStatus
+      if (nextCompat === 'too_old') {
+        onAgentsChanged?.()
+        toast(t('live.cliCompat.recheckStillTooOld', { name: agent.name }), { tone: 'danger' })
+      } else if (res.agent?.state === 'ready') {
         onAgentsChanged?.()
         await Promise.all([catalog.refresh(), cmdState.refresh()]).catch(() => undefined)
-        toast(t('cx.login.ready', { name: agent.name }), { tone: 'ok' })
+        toast(
+          nextCompat === 'outdated'
+            ? t('live.cliCompat.recheckStillOutdated', { name: agent.name })
+            : (isTooOld || isOutdated
+              ? t('live.cliCompat.recheckSupported', { name: agent.name })
+              : t('cx.login.ready', { name: agent.name })),
+          { tone: nextCompat === 'outdated' ? undefined : 'ok' },
+        )
+      } else if (res.agent?.state === 'unavailable') {
+        onAgentsChanged?.()
+        toast(t('live.cliCompat.recheckUnavailable', { name: agent.name }), { tone: 'danger' })
       } else {
         toast(t('cx.login.stillNeeded', { name: agent.name }))
       }
@@ -487,7 +573,7 @@ export function DraftSession({
     } finally {
       setRechecking(false)
     }
-  }, [agent.deviceId, agent.id, agent.name, catalog, cmdState, liveOn, onAgentsChanged, rechecking, t, toast])
+  }, [agent.deviceId, agent.id, agent.name, catalog, cmdState, isOutdated, isTooOld, liveOn, onAgentsChanged, rechecking, t, toast])
 
   const copyLoginCommand = useCallback(() => {
     const text = loginSpec.command ?? agent.loginHint
@@ -496,6 +582,22 @@ export function DraftSession({
       toast(t('cx.login.copied'), { tone: 'ok' })
     }).catch(() => undefined)
   }, [agent.loginHint, loginSpec.command, t, toast])
+
+  const showGitComposerBar = Boolean(liveOn && agent.deviceId && gitWorktreeActive)
+  const draftWorkspaceDisplayName = matchedProject && (!cwd || sameWorkspacePath(cwd, matchedProject.rootPath))
+    ? matchedProject.name
+    : undefined
+  const draftWorkspaceControl = liveOn && agent.deviceId ? (
+    <WorkspaceControl
+      deviceId={agent.deviceId}
+      cwd={cwd}
+      displayName={draftWorkspaceDisplayName}
+      align={showGitComposerBar ? 'left' : 'right'}
+      disabled={false}
+      projects={deviceProjects}
+      onChange={setCwd}
+    />
+  ) : undefined
 
   const notes = [
     ...(offlineReason ? [offlineReason] : []),
@@ -591,12 +693,19 @@ export function DraftSession({
                         const candBrand = brandOfAgent(candidate)
                         const candPresence = presenceOf(candidate, group.device, online)
                         const candNeedsLogin = candPresence !== 'offline' && (candidate.needsLogin === true || candidate.state === 'blocked')
+                        const candTooOld = candidate.compatStatus === 'too_old'
+                        const candOutdated = candidate.compatStatus === 'outdated'
+                        const candProbeFailKey = isProbeFailureStatus(candidate.probeStatus) ? probeStatusLabelKey(candidate.probeStatus) : undefined
                         const candRawModel = candidate.model && !/^acp(?::|$)/i.test(candidate.model) ? candidate.model : undefined
                         const subText = candPresence === 'offline'
-                          ? t('status.device.offline')
+                          ? (candProbeFailKey ? t(candProbeFailKey) : t('status.device.offline'))
                           : candNeedsLogin
                             ? t('chat.draft.agentNeedsLogin')
-                            : candRawModel
+                            : candTooOld
+                              ? t('live.cliCompat.tooOld')
+                              : candOutdated
+                                ? t('live.cliCompat.outdated')
+                                : candRawModel
                         return (
                           <button
                             key={candidate.id}
@@ -615,9 +724,19 @@ export function DraftSession({
                               <span className="chat-draft-agent-row-name">
                                 <span>{candidate.name}</span>
                                 {isProjDefault && <span className="chat-draft-agent-badge">{t('chat.draft.projectDefaultBadge')}</span>}
+                                {candTooOld && (
+                                  <span title={formatCliCompatTooltip(candidate.compatStatus, candidate.compatWarning, candidate.upgradeHint)}>
+                                    <Pill tone="danger">{t('live.cliCompat.tooOld')}</Pill>
+                                  </span>
+                                )}
+                                {candOutdated && (
+                                  <span title={formatCliCompatTooltip(candidate.compatStatus, candidate.compatWarning, candidate.upgradeHint)}>
+                                    <Pill tone="warn">{t('live.cliCompat.outdated')}</Pill>
+                                  </span>
+                                )}
                                 <Dot state={candPresence} />
                               </span>
-                              {subText && <span className={cx('chat-draft-agent-row-sub', candNeedsLogin && 'is-warn')}>{subText}</span>}
+                              {subText && <span className={cx('chat-draft-agent-row-sub', (candNeedsLogin || candTooOld || candOutdated || Boolean(candProbeFailKey)) && 'is-warn')}>{subText}</span>}
                             </span>
                             {active && <Check size={14} className="chat-draft-agent-row-check" aria-hidden />}
                           </button>
@@ -667,6 +786,77 @@ export function DraftSession({
               )}
             </div>
           </div>
+        )}
+        {showCompatBanner && (
+          <div className="agent-login-banner" role="status" data-testid="draft-cli-compat-banner">
+            <div className="agent-login-banner-head">
+              <AlertTriangle size={15} aria-hidden />
+              <strong>
+                {isTooOld
+                  ? t('live.cliCompat.draftTooOldTitle', { name: agent.name })
+                  : isOutdated
+                    ? t('live.cliCompat.draftOutdatedTitle', { name: agent.name })
+                    : t(probeFailKey!)}
+              </strong>
+              {agent.cliVersion && <span className="settings-meta-chip">{agent.cliVersion}</span>}
+              {isTooOld && <Pill tone="danger">{t('live.cliCompat.tooOld')}</Pill>}
+              {isOutdated && <Pill tone="warn">{t('live.cliCompat.outdated')}</Pill>}
+              {probeFailKey && <Pill tone="warn">{t(probeFailKey)}</Pill>}
+            </div>
+            {(isTooOld || isOutdated) && (
+              <p className="agent-login-banner-desc">
+                <CliCompatNoticeText
+                  compatStatus={agent.compatStatus}
+                  compatWarning={agent.compatWarning}
+                  upgradeHint={agent.upgradeHint}
+                  minVersionText={agent.minimumVersion ? t('live.cliCompat.minVersion', { version: agent.minimumVersion }) : undefined}
+                />
+              </p>
+            )}
+            <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+              {agent.deviceId && (
+                <Button type="button" size="sm" variant="secondary" icon={RefreshCw} disabled={rechecking} onClick={() => void handleRecheck()}>
+                  {rechecking ? t('live.cliCompat.rechecking') : t('live.cliCompat.forceRecheck')}
+                </Button>
+              )}
+              {agent.cliDiagnostics && agent.cliDiagnostics.length > 0 && (
+                <CliDiagnosticsToggle
+                  diagnostics={agent.cliDiagnostics}
+                  label={t('live.cliCompat.diagnosticsCount', { n: agent.cliDiagnostics.length })}
+                />
+              )}
+            </div>
+          </div>
+        )}
+        {liveOn && agent.deviceId && (
+          <>
+            <DraftSessionOptionsSlot
+              hasProject={Boolean(matchedProject)}
+              cwd={cwd}
+              disabled={!deviceOnline}
+              excludePluginIds={[GIT_WORKTREE_PLUGIN_ID]}
+              value={pluginOptions}
+              onChange={setPluginOptions}
+            />
+            {showGitComposerBar && (
+              <GitWorktreeContextBar
+                mode="draft"
+                device={device}
+                deviceId={agent.deviceId}
+                deviceOnline={deviceOnline}
+                project={matchedProject}
+                projects={deviceProjects}
+                cwd={cwd}
+                agent={agent}
+                draftPluginOptions={pluginOptions}
+                onChangeDraftPluginOptions={setPluginOptions}
+                preAllocatedWorktree={preAllocatedWorktree}
+                onPreAllocatedWorktree={handleSetPreAllocatedWorktree}
+                onSelectProjectCwd={(nextPath) => setCwd(nextPath)}
+                workspaceControl={draftWorkspaceControl}
+              />
+            )}
+          </>
         )}
         <Composer
           name={agent.name}
@@ -731,7 +921,7 @@ export function DraftSession({
             permission: cli ? permissionLabel(permissionView({ engine, tier: mode, modeId, planMode }), t) : '',
             hint: t('cx.model.current'),
           }}
-          footerControls={liveOn && agent.deviceId ? <WorkspaceControl deviceId={agent.deviceId} cwd={cwd} disabled={false} projects={deviceProjects} onChange={setCwd} /> : undefined}
+          footerControls={showGitComposerBar ? undefined : draftWorkspaceControl}
           mentionAgents={mentionAgents}
           mentionSessions={mentionSessions}
           mentionProjects={projects}

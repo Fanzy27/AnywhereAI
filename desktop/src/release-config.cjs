@@ -24,9 +24,17 @@ const DEFAULT_UPDATE_MANIFEST_URL =
   process.env.AA_UPDATE_FEED_URL ||
   `${RELEASE_BASE_URL}/update-manifest.json`;
 
+const DEFAULT_BETA_UPDATE_MANIFEST_URL = (process.env.AA_UPDATE_BETA_FEED_URL || "").trim();
 const DEFAULT_GITHUB_RELEASES_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
+const DEFAULT_GITHUB_RELEASES_LIST_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=20`;
 const DEFAULT_RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;
+const DEFAULT_RELEASES_LIST_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases`;
 const DEFAULT_IOS_TESTFLIGHT_URL = (process.env.AA_IOS_TESTFLIGHT_URL || "").trim();
+
+function normalizeUpdateChannel(raw) {
+  const s = String(raw ?? "").trim().toLowerCase();
+  return s === "beta" || s === "prerelease" ? "beta" : "stable";
+}
 
 // Empty by default when passed to install-server.sh so the installer auto-selects linux-x64 vs linux-arm64
 // based on the target server's `uname -m`. Explicit AA_SERVER_BUNDLE_URL overrides auto-detection.
@@ -35,11 +43,13 @@ const DEFAULT_SERVER_BUNDLE_URL =
 
 const DEFAULT_MIRROR_PREFIX = (process.env.AA_MIRROR_PREFIX || "").trim();
 
-// Optional pinned Ed25519 release public key (SPKI PEM) for verifying `update-manifest.json`
-// and `web-bundle-manifest.json` across untrusted download mirrors.
+// Optional pinned Ed25519 public keys (SPKI PEM) for verifying `update-manifest.json`
+// (`AA_RELEASE_PUBLIC_KEY`) and `web-bundle-manifest.json` (`AA_WEB_BUNDLE_PUBLIC_KEY`) independently
+// across untrusted download mirrors. Keep these two keys strictly isolated (OPUS-M-P0-3 / P2-7).
 // Generate a keypair with `node ops/build-update-manifest.mjs --keygen` and configure
-// `AA_RELEASE_SIGN_KEY` in GitHub Actions Secrets, then embed the SPKI public key below.
+// `AA_RELEASE_SIGN_KEY` / `AA_WEB_BUNDLE_SIGN_KEY` in GitHub Actions Secrets.
 const PINNED_RELEASE_PUBLIC_KEY_PEM = (process.env.AA_RELEASE_PUBLIC_KEY || "").trim();
+const PINNED_WEB_BUNDLE_PUBLIC_KEY_PEM = (process.env.AA_WEB_BUNDLE_PUBLIC_KEY || "").trim();
 
 const DEFAULT_MIRROR_FALLBACKS = (
   process.env.AA_MIRROR_FALLBACKS ||
@@ -103,12 +113,17 @@ module.exports = {
   DEFAULT_SERVER_UPGRADER_URL,
   DEFAULT_SERVER_BUNDLE_URL,
   DEFAULT_UPDATE_MANIFEST_URL,
+  DEFAULT_BETA_UPDATE_MANIFEST_URL,
   DEFAULT_GITHUB_RELEASES_API_URL,
+  DEFAULT_GITHUB_RELEASES_LIST_API_URL,
   DEFAULT_RELEASES_PAGE_URL,
+  DEFAULT_RELEASES_LIST_PAGE_URL,
   DEFAULT_IOS_TESTFLIGHT_URL,
   DEFAULT_MIRROR_PREFIX,
   DEFAULT_MIRROR_FALLBACKS,
   PINNED_RELEASE_PUBLIC_KEY_PEM,
+  PINNED_WEB_BUNDLE_PUBLIC_KEY_PEM,
+  normalizeUpdateChannel,
   normalizeMirrorPrefix,
   buildMirrorCandidateUrls,
 };

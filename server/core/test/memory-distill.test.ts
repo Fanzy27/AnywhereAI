@@ -9,7 +9,7 @@ import {
 } from '@anywhereai/docs'
 import { makeEnv } from './helpers.ts'
 import { commit, syncMemoryAtlas, buildBotMemoryContext, getDoc } from '../src/docs/index.ts'
-import { buildVaultOverview } from '../src/extract/structure.ts'
+import { buildVaultOverview } from '../src/docs/structure.ts'
 import {
   NightlyMemoryDistiller,
   applyMemoryChangesToDoc,
@@ -17,7 +17,7 @@ import {
   looksLikeMemorySecret,
   pruneExpiredMemoryLines,
 } from '../src/digest/memory-distill.ts'
-import { localDayStart } from '../src/digest/daily.ts'
+import { localDayStart } from '../src/util/time.ts'
 
 test('slim Vault Atlas & vaultOverview omit inbox/tasks/* and project todo-detail docs while keeping structural subdocs', async () => {
   const env = await makeEnv()

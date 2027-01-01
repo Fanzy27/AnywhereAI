@@ -164,10 +164,16 @@ test('registerLocalTerminal detects local & SSH-relay direct devices via aa:term
     const output = sent.filter((s) => s.ch === 'aa:terminal:data' && s.payload.id === 'term_ssh_1').map((s) => s.payload.data).join('')
     assert.ok(output.includes('DIRECT_SSH_IPC_OK cwd=/srv/app'), `expected direct SSH IPC output, got: ${output}`)
 
-    const sshEnv = buildSshRelayTerminalEnv({ PATH: '/usr/bin', SECRET_TOKEN: 'no-leak', SSH_AUTH_SOCK: '/tmp/agent.sock' })
+    const sshEnv = buildSshRelayTerminalEnv({ PATH: '/usr/bin', SECRET_TOKEN: 'no-leak', SSH_AUTH_SOCK: '/tmp/agent.sock' }, 'darwin')
     assert.equal(sshEnv.TERM, 'xterm-256color')
     assert.equal(sshEnv.SSH_AUTH_SOCK, '/tmp/agent.sock')
     assert.equal(sshEnv.SECRET_TOKEN, undefined)
+
+    const winSshEnv = buildSshRelayTerminalEnv({ Path: 'C:\\Windows\\System32', SystemRoot: 'C:\\Windows', USERPROFILE: 'C:\\Users\\alice', SECRET_TOKEN: 'no-leak' }, 'win32')
+    assert.equal(winSshEnv.Path, 'C:\\Windows\\System32')
+    assert.equal(winSshEnv.SystemRoot, 'C:\\Windows')
+    assert.equal(winSshEnv.USERPROFILE, 'C:\\Users\\alice')
+    assert.equal(winSshEnv.SECRET_TOKEN, undefined)
   } finally {
     reg.disposeAll()
   }

@@ -11,6 +11,8 @@
  *  - Incoming server requests receive an `AbortSignal` cancelled when the agent sends `$/cancel_request` or closes.
  */
 import type { Readable, Writable } from 'node:stream'
+import { StringDecoder } from 'node:string_decoder'
+import { StreamingOversizedJsonRpcScanner, parseTopLevelJsonRpcPrefix } from './jsonrpc.ts'
 
 export const ACP_DEFAULT_MAX_LINE_BYTES = 16 * 1024 * 1024
 export const ACP_DEFAULT_MAX_QUEUED_WRITE_BYTES = 32 * 1024 * 1024
@@ -21,6 +23,17 @@ export class AcpConnectionClosedError extends Error {
   constructor(message = 'ACP connection closed') {
     super(message)
     this.name = 'AcpConnectionClosedError'
+  }
+}
+
+export class AcpRequestTimeoutError extends Error {
+  readonly method: string
+  readonly timeoutMs: number
+  constructor(method: string, timeoutMs: number) {
+    super(`ACP request "${method}" timed out after ${String(timeoutMs)} ms`)
+    this.name = 'AcpRequestTimeoutError'
+    this.method = method
+    this.timeoutMs = timeoutMs
   }
 }
 
@@ -68,108 +81,6 @@ interface PendingOutgoing {
   timer?: ReturnType<typeof setTimeout>
 }
 
-/**
- * Depth-1 top-level scanner over the prefix of an oversized JSON-RPC line.
- * Distinguishes top-level `id`, `method`, and `result`/`error` so nested keys inside
- * `params` (e.g. `{"method":"session/update","params":{"id":1,...}}`) or inside
- * `result`/`error` (e.g. `{"id":1,"result":{"method":"GET",...}}`) are never misclassified.
- */
-function parseTopLevelJsonRpcPrefix(prefix: string): {
-  id?: string | number
-  hasMethod: boolean
-  hasResultOrError: boolean
-} {
-  let id: string | number | undefined
-  let hasMethod = false
-  let hasResultOrError = false
-  const start = prefix.indexOf('{')
-  if (start === -1) return { hasMethod, hasResultOrError }
-
-  let i = start + 1
-  const len = prefix.length
-  const skipWs = (): void => { while (i < len && /\s/.test(prefix[i]!)) i++ }
-  const readString = (): string | undefined => {
-    if (prefix[i] !== '"') return undefined
-    i++
-    let out = ''
-    while (i < len) {
-      const ch = prefix[i++]!
-      if (ch === '\\') {
-        if (i >= len) return undefined
-        out += prefix[i++]!
-      } else if (ch === '"') {
-        return out
-      } else {
-        out += ch
-      }
-    }
-    return undefined
-  }
-  const skipValue = (): boolean => {
-    skipWs()
-    if (i >= len) return false
-    const ch = prefix[i]!
-    if (ch === '"') return readString() !== undefined
-    if (ch === '{' || ch === '[') {
-      let depth = 0
-      let inStr = false
-      while (i < len) {
-        const c = prefix[i++]!
-        if (inStr) {
-          if (c === '\\') { i++; continue }
-          if (c === '"') inStr = false
-        } else {
-          if (c === '"') inStr = true
-          else if (c === '{' || c === '[') depth++
-          else if (c === '}' || c === ']') {
-            depth--
-            if (depth === 0) return true
-          }
-        }
-      }
-      return false
-    }
-    while (i < len && !/[\s,}\]]/.test(prefix[i]!)) i++
-    return true
-  }
-
-  while (i < len) {
-    skipWs()
-    if (i >= len || prefix[i] === '}') break
-    if (prefix[i] === ',') { i++; continue }
-    const key = readString()
-    if (key === undefined) break
-    skipWs()
-    if (prefix[i] !== ':') break
-    i++
-    skipWs()
-    if (key === 'method') {
-      hasMethod = true
-      if (!skipValue()) break
-    } else if (key === 'result' || key === 'error') {
-      hasResultOrError = true
-      if (!skipValue()) break
-    } else if (key === 'id') {
-      if (prefix[i] === '"') {
-        const s = readString()
-        if (s !== undefined && s.length > 0 && s.length <= 128) id = s
-        else break
-      } else {
-        const numStart = i
-        while (i < len && !/[\s,}\]]/.test(prefix[i]!)) i++
-        const rawNum = prefix.slice(numStart, i)
-        if (/^\d+$/.test(rawNum)) {
-          const n = Number(rawNum)
-          if (Number.isSafeInteger(n)) id = n
-        }
-      }
-    } else {
-      if (!skipValue()) break
-    }
-  }
-  return { ...(id !== undefined ? { id } : {}), hasMethod, hasResultOrError }
-}
-
 export class AcpJsonRpcPeer {
   private readonly input: Readable
   private readonly output: Writable
@@ -193,6 +104,8 @@ export class AcpJsonRpcPeer {
   private lineBytes = 0
   private droppingOversized = false
   private oversizedPrefix = ''
+  private oversizedScanner: StreamingOversizedJsonRpcScanner | undefined
+  private oversizedDecoder: StringDecoder | undefined
 
   // Backpressure write queue
   private readonly writeQueue: string[] = []
@@ -243,7 +156,7 @@ export class AcpJsonRpcPeer {
           if (opts.sendCancelOnTimeout !== false && !this.closed) {
             this.notify('$/cancel_request', { requestId: id })
           }
-          reject(new Error(`ACP request "${method}" timed out after ${String(timeoutMs)} ms`))
+          reject(new AcpRequestTimeoutError(method, timeoutMs))
         }, timeoutMs)
         entry.timer.unref?.()
       }
@@ -368,6 +281,7 @@ export class AcpJsonRpcPeer {
       const segment = buf.subarray(offset, nl)
       offset = nl + 1
       if (this.droppingOversized) {
+        if (segment.byteLength > 0) this.feedOversizedChunk(segment)
         this.handleOversizedComplete()
         continue
       }
@@ -383,28 +297,43 @@ export class AcpJsonRpcPeer {
     }
   }
 
+  private feedOversizedChunk(frag: Buffer): void {
+    if (!this.oversizedScanner || !this.oversizedDecoder || frag.byteLength === 0) return
+    const decoded = this.oversizedDecoder.write(frag)
+    if (decoded) this.oversizedScanner.feed(decoded)
+  }
+
   private appendLineFragment(frag: Buffer): void {
     if (frag.byteLength === 0) return
     if (this.droppingOversized) {
-      if (this.oversizedPrefix.length < 512) {
-        this.oversizedPrefix += frag.subarray(0, 512).toString('utf8')
-      }
+      this.feedOversizedChunk(frag)
       return
     }
     if (this.lineBytes + frag.byteLength > this.maxLineBytes) {
       this.droppingOversized = true
       const headParts: Buffer[] = []
       let collected = 0
+      const scanner = new StreamingOversizedJsonRpcScanner()
+      const decoder = new StringDecoder('utf8')
       for (const chunk of this.lineChunks) {
-        if (collected >= 512) break
-        const slice = chunk.subarray(0, 512 - collected)
-        headParts.push(slice)
-        collected += slice.byteLength
+        const decoded = decoder.write(chunk)
+        if (decoded) scanner.feed(decoded)
+        if (collected < 512) {
+          const slice = chunk.subarray(0, 512 - collected)
+          headParts.push(slice)
+          collected += slice.byteLength
+        }
       }
+      const fragDecoded = decoder.write(frag)
+      if (fragDecoded) scanner.feed(fragDecoded)
       if (collected < 512) {
-        headParts.push(frag.subarray(0, 512 - collected))
+        const take = Math.min(frag.byteLength, 512 - collected)
+        headParts.push(frag.subarray(0, take))
+        collected += take
       }
       this.oversizedPrefix = Buffer.concat(headParts).toString('utf8')
+      this.oversizedScanner = scanner
+      this.oversizedDecoder = decoder
       this.lineChunks = []
       this.lineBytes = 0
       return
@@ -415,20 +344,30 @@ export class AcpJsonRpcPeer {
 
   private handleOversizedComplete(): void {
     const prefix = this.oversizedPrefix
+    const decoder = this.oversizedDecoder
+    const scanner = this.oversizedScanner
     this.droppingOversized = false
     this.oversizedPrefix = ''
+    this.oversizedScanner = undefined
+    this.oversizedDecoder = undefined
+    const tailFlush = decoder?.end()
+    if (tailFlush && scanner) scanner.feed(tailFlush)
     this.handlers.onOtherLine?.(prefix, true)
-    const parsed = parseTopLevelJsonRpcPrefix(prefix)
-    if (!parsed.hasMethod && typeof parsed.id === 'number') {
-      const pending = this.pending.get(parsed.id)
+    const parsed = scanner ? scanner.result() : parseTopLevelJsonRpcPrefix(prefix)
+    const hasMethod = parsed.hasMethod === true || parsed.method !== undefined
+    const numericId = typeof parsed.id === 'number'
+      ? parsed.id
+      : (typeof parsed.id === 'string' && /^\d+$/.test(parsed.id) ? Number(parsed.id) : undefined)
+    if (!hasMethod && parsed.hasResultOrError && numericId !== undefined) {
+      const pending = this.pending.get(numericId)
       if (pending) {
-        this.pending.delete(parsed.id)
+        this.pending.delete(numericId)
         if (pending.timer) clearTimeout(pending.timer)
         pending.reject(new Error(`ACP response exceeded max line size (${String(this.maxLineBytes)} bytes)`))
         return
       }
     }
-    if (parsed.hasMethod && !parsed.hasResultOrError && parsed.id !== undefined) {
+    if (hasMethod && !parsed.hasResultOrError && parsed.id !== undefined) {
       this.enqueueWrite({ jsonrpc: '2.0', id: parsed.id, error: { code: -32600, message: 'ACP request exceeded max line size' } })
     }
   }
@@ -530,7 +469,14 @@ export class AcpJsonRpcPeer {
   private readonly onInputEnd = (): void => {
     if (!this.terminalError) {
       if (this.droppingOversized) {
-        this.handleOversizedComplete()
+        // Do not recover id from an unterminated/truncated oversized frame at EOF;
+        // let `beginStreamClose` reject all pending requests uniformly.
+        const prefix = this.oversizedPrefix
+        this.droppingOversized = false
+        this.oversizedPrefix = ''
+        this.oversizedScanner = undefined
+        this.oversizedDecoder = undefined
+        this.handlers.onOtherLine?.(prefix, true)
       } else if (this.lineChunks.length > 0) {
         const raw = Buffer.concat(this.lineChunks).toString('utf8').replace(/\r$/, '').trim()
         this.lineChunks = []

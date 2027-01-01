@@ -6,8 +6,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Lang } from '../../data/types'
 import { appendEvent, foldEvents, sealInterrupted, type AgentEvent, type ApprovalDecision, type Transcript, type UserAttachment } from '../../lib/agentEvents'
-import type { MessageMentionRef } from '../../lib/api/protocol'
+import type { MessageMentionRef, MessageQuoteRef, MessageReviewComment } from '../../lib/api/protocol'
 import { normalizeMentionRefs } from './mentionRefs'
+import { normalizeQuoteRefs, normalizeReviewComments } from './reviewComments'
 import { startMockRun, type MockRun } from '../../lib/mockAgentRun'
 import type { Effort, PermissionMode } from '../../lib/agentAdapter'
 import { onIdle } from '../../lib/cache'
@@ -22,11 +23,19 @@ export interface QueuedMsg {
   textTruncated?: boolean
   at?: number
   attachments?: UserAttachment[]
+  reviewComments?: MessageReviewComment[]
+  quoteRefs?: MessageQuoteRef[]
   origin?: { kind: 'user' | 'notification' | 'automation'; source?: string }
   /** True when the user may cancel or force-send this queued input (defaults to true for both user and system items). */
   cancellable?: boolean
 }
-export interface Draft { text: string; attachments: UserAttachment[]; references?: MessageMentionRef[] }
+export interface Draft {
+  text: string
+  attachments: UserAttachment[]
+  references?: MessageMentionRef[]
+  reviewComments?: MessageReviewComment[]
+  quoteRefs?: MessageQuoteRef[]
+}
 interface Persisted { events: Record<string, AgentEvent[]>; queue: Record<string, QueuedMsg[]>; drafts: Record<string, Draft>; prefs: Record<string, SessionPrefs>; agentPrefs: Record<string, SessionPrefs>; unread: Record<string, true> }
 
 const KEY = 'anywhereai.chat.v2'
@@ -35,6 +44,8 @@ const empty = (): Persisted => ({ events: {}, queue: {}, drafts: {}, prefs: {}, 
 
 export function serializeDraftForStorage(d: Draft): Draft {
   const refs = normalizeMentionRefs(d.references)
+  const reviewComments = normalizeReviewComments(d.reviewComments)
+  const quoteRefs = normalizeQuoteRefs(d.quoteRefs)
   return {
     text: d.text,
     attachments: d.attachments.map((a) => {
@@ -44,25 +55,39 @@ export function serializeDraftForStorage(d: Draft): Draft {
       return rest
     }),
     ...(refs.length > 0 ? { references: refs } : {}),
+    ...(reviewComments.length > 0 ? { reviewComments } : {}),
+    ...(quoteRefs.length > 0 ? { quoteRefs } : {}),
   }
 }
 
 export function normalizeLoadedDraft(d: Draft): Draft {
   const refs = normalizeMentionRefs(d.references)
+  const reviewComments = normalizeReviewComments(d.reviewComments)
+  const quoteRefs = normalizeQuoteRefs(d.quoteRefs)
   return {
     text: typeof d.text === 'string' ? d.text : '',
     attachments: Array.isArray(d.attachments)
       ? d.attachments.map((a) => (a.status === 'uploading' && !a.ref ? { ...a, status: 'error' as const, progress: undefined } : a))
       : [],
     ...(refs.length > 0 ? { references: refs } : {}),
+    ...(reviewComments.length > 0 ? { reviewComments } : {}),
+    ...(quoteRefs.length > 0 ? { quoteRefs } : {}),
   }
+}
+
+function draftHasContent(d: Draft | undefined): boolean {
+  if (!d) return false
+  return d.text.trim().length > 0
+    || d.attachments.length > 0
+    || (d.reviewComments?.length ?? 0) > 0
+    || (d.quoteRefs?.length ?? 0) > 0
 }
 
 /** Atomically restore a failed/rejected send into `drafts[sid]` only when the latest draft is still empty. */
 export function restoreDraftInRecord(drafts: Record<string, Draft>, sid: string, fallback: Draft): Record<string, Draft> {
-  if (!fallback.text.trim() && fallback.attachments.length === 0) return drafts
+  if (!draftHasContent(fallback)) return drafts
   const cur = drafts[sid]
-  if (cur && (cur.text.trim().length > 0 || cur.attachments.length > 0)) return drafts
+  if (draftHasContent(cur)) return drafts
   return { ...drafts, [sid]: fallback }
 }
 
@@ -94,7 +119,7 @@ export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: st
     const cur = dataRef.current
     try {
       const events = Object.fromEntries(Object.entries(cur.events).map(([k, l]) => [k, l.slice(-MAX_EVENTS)]))
-      const drafts = Object.fromEntries(Object.entries(cur.drafts).filter(([, d]) => d.text || d.attachments.length || (d.references?.length ?? 0) > 0).map(([k, d]) => [k, serializeDraftForStorage(d)]))
+      const drafts = Object.fromEntries(Object.entries(cur.drafts).filter(([, d]) => d.text || d.attachments.length || (d.references?.length ?? 0) > 0 || (d.reviewComments?.length ?? 0) > 0 || (d.quoteRefs?.length ?? 0) > 0).map(([k, d]) => [k, serializeDraftForStorage(d)]))
       localStorage.setItem(KEY, JSON.stringify({ ...cur, events, drafts }))
     } catch { /* storage full/unavailable: keep working in memory */ }
   }, [])
@@ -128,13 +153,21 @@ export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: st
 
   const eventsOf = useCallback((sid: string) => [...opts.current.baseEvents(sid), ...(dataRef.current.events[sid] ?? [])], [])
 
-  const start = useCallback((sid: string, text: string, attachments?: UserAttachment[]) => {
+  const start = useCallback((sid: string, text: string, attachments?: UserAttachment[], extras?: { reviewComments?: MessageReviewComment[]; quoteRefs?: MessageQuoteRef[] }) => {
     const tg = opts.current.target(sid); if (!tg) return
     const prefs = dataRef.current.prefs[sid] ?? (tg.agentId ? dataRef.current.agentPrefs[tg.agentId] : undefined) ?? defaultPrefs(tg.writes)
     const turn = (turns.current.get(sid) ?? foldEvents(eventsOf(sid)).turn) + 1
     turns.current.set(sid, turn)
     const now = Date.now()
-    emit(sid, { t: 'user', id: `u_${now}`, text, attachments, at: now })
+    emit(sid, {
+      t: 'user',
+      id: `u_${now}`,
+      text,
+      attachments,
+      ...(extras?.reviewComments?.length ? { reviewComments: extras.reviewComments } : {}),
+      ...(extras?.quoteRefs?.length ? { quoteRefs: extras.quoteRefs } : {}),
+      at: now,
+    })
     opts.current.onTouch(sid)
     const run = startMockRun({
       lang: opts.current.lang, kind: tg.kind, agentName: tg.name, prompt: text, planMode: prefs.plan, turn, permission: prefs.permission, plainReply: tg.plainReply(text),
@@ -144,19 +177,31 @@ export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: st
         const next = dataRef.current.queue[sid]?.[0]
         if (next) {
           setData((d) => ({ ...d, queue: { ...d.queue, [sid]: (d.queue[sid] ?? []).slice(1) } }))
-          window.setTimeout(() => { if (!runs.current.has(sid)) start(sid, next.text, next.attachments) }, 450)
+          window.setTimeout(() => { if (!runs.current.has(sid)) start(sid, next.text, next.attachments, { reviewComments: next.reviewComments, quoteRefs: next.quoteRefs }) }, 450)
         }
       },
     })
     runs.current.set(sid, run); setLive((l) => (l.includes(sid) ? l : [...l, sid]))
   }, [emit, eventsOf])
 
-  const send = useCallback((sid: string, text: string, attachments?: UserAttachment[]): 'started' | 'queued' => {
+  const send = useCallback((sid: string, text: string, attachments?: UserAttachment[], extras?: { reviewComments?: MessageReviewComment[]; quoteRefs?: MessageQuoteRef[] }): 'started' | 'queued' => {
     if (runs.current.has(sid) || opts.current.busyElsewhere(sid)) {
-      setData((d) => ({ ...d, queue: { ...d.queue, [sid]: [...(d.queue[sid] ?? []), { id: `q_${Date.now()}`, text, attachments }] } }))
+      setData((d) => ({
+        ...d,
+        queue: {
+          ...d.queue,
+          [sid]: [...(d.queue[sid] ?? []), {
+            id: `q_${Date.now()}`,
+            text,
+            attachments,
+            ...(extras?.reviewComments?.length ? { reviewComments: extras.reviewComments } : {}),
+            ...(extras?.quoteRefs?.length ? { quoteRefs: extras.quoteRefs } : {}),
+          }],
+        },
+      }))
       return 'queued'
     }
-    start(sid, text, attachments); return 'started'
+    start(sid, text, attachments, extras); return 'started'
   }, [start])
 
   const stop = useCallback((sid: string) => { runs.current.get(sid)?.stop() }, [])
@@ -174,7 +219,10 @@ export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: st
     const q = trimmed ? { ...raw, text: trimmed, fullText: trimmed } : raw
     if (!r) {
       setQueue(sid, (l) => l.filter((x) => x.id !== qid))
-      start(sid, q.fullText ?? q.text, q.attachments)
+      start(sid, q.fullText ?? q.text, q.attachments, {
+        ...(q.reviewComments?.length ? { reviewComments: q.reviewComments } : {}),
+        ...(q.quoteRefs?.length ? { quoteRefs: q.quoteRefs } : {}),
+      })
       return true
     }
     if (r.steer(q.fullText ?? q.text)) {
@@ -189,7 +237,29 @@ export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: st
 
   const setDraft = useCallback((sid: string, dr: Draft) => setData((d) => {
     const prev = d.drafts[sid]
-    if (prev && prev.text === dr.text && prev.attachments === dr.attachments && prev.references === dr.references) return d
+    if (
+      prev
+      && prev.text === dr.text
+      && prev.attachments === dr.attachments
+      && prev.references === dr.references
+      && prev.reviewComments === dr.reviewComments
+      && prev.quoteRefs === dr.quoteRefs
+    ) return d
+    return { ...d, drafts: { ...d.drafts, [sid]: dr } }
+  }), [])
+  const updateDraft = useCallback((sid: string, updater: (cur: Draft) => Draft) => setData((d) => {
+    const prev = d.drafts[sid] ?? { text: '', attachments: [] }
+    const dr = updater(prev)
+    if (
+      prev === dr
+      || (
+        prev.text === dr.text
+        && prev.attachments === dr.attachments
+        && prev.references === dr.references
+        && prev.reviewComments === dr.reviewComments
+        && prev.quoteRefs === dr.quoteRefs
+      )
+    ) return d
     return { ...d, drafts: { ...d.drafts, [sid]: dr } }
   }), [])
   const restoreDraftIfEmpty = useCallback((sid: string, fallback: Draft) => setData((d) => {
@@ -222,5 +292,5 @@ export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: st
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data.events, o.lang])
 
-  return { data, live, transcripts, eventsOf, send, stop, hasRun, answerApproval, answerQuestion, declineQuestion, setQueue, steer, setDraft, restoreDraftIfEmpty, setPrefs, markRead, markResult, compact }
+  return { data, live, transcripts, eventsOf, send, stop, hasRun, answerApproval, answerQuestion, declineQuestion, setQueue, steer, setDraft, updateDraft, restoreDraftIfEmpty, setPrefs, markRead, markResult, compact }
 }

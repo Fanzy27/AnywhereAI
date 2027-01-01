@@ -4,10 +4,11 @@
  * these as soon as they arrive (the caller drops the pending state once the echoed user message is in the fold).
  */
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
-import { FileText } from 'lucide-react'
+import { FileText, MessageSquare } from 'lucide-react'
 import { StateDot, UserMessageBubble } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { UserAttachment } from '../../lib/agentEvents'
-import { fetchAttachmentBlobUrl, isImageAttachment } from '../../lib/api/attachments'
+import type { MessageQuoteRef, MessageReviewComment } from '../../lib/api/protocol'
+import { fetchAttachmentBlobUrl, isImageAttachment, peekAttachmentBlobUrl } from '../../lib/api/attachments'
 import { getHub } from '../../lib/api/hub'
 import { copyText } from '../../lib/clipboard'
 import { useT } from '../../lib/i18n'
@@ -16,8 +17,18 @@ import { cx } from '../../ui'
 import { Check, Copy } from '../../ui/icons'
 import { loadDraftBlob } from './draftBlobStore'
 import { PlainTextWithLinks } from './PlainTextWithLinks'
+import { AnnotationFileIcon } from './ReviewCommentsModal'
+import { useReviewAnnotationContext } from './reviewAnnotationContext'
+import { annotationFileName, formatAnnotationLocation, formatCommentCountLabel } from './reviewComments'
 
-export interface PendingSend { text: string; at: number; attachments?: UserAttachment[]; inputId?: string }
+export interface PendingSend {
+  text: string
+  at: number
+  attachments?: UserAttachment[]
+  reviewComments?: MessageReviewComment[]
+  quoteRefs?: MessageQuoteRef[]
+  inputId?: string
+}
 
 const calcElapsed = (startAt: number, endAt: number): number => Math.max(1, Math.round((endAt - startAt) / 1000))
 
@@ -89,19 +100,27 @@ export const PendingWorkHeader = memo(function PendingWorkHeader({
 
 function OptimisticAttachmentChip({ a }: { a: UserAttachment }) {
   const isImg = isImageAttachment(a)
-  const [blobUrl, setBlobUrl] = useState<string | null>(null)
+  const canFetchLive = Boolean(a.ref || (getHub() && a.id))
+  const [blobUrl, setBlobUrl] = useState<string | null>(() => (
+    isImg && !a.preview && canFetchLive ? peekAttachmentBlobUrl(a.id) : null
+  ))
   const [failed, setFailed] = useState(false)
 
   useEffect(() => {
-    setBlobUrl(null)
+    setBlobUrl(isImg && !a.preview && canFetchLive ? peekAttachmentBlobUrl(a.id) : null)
     setFailed(false)
-  }, [a.id, a.ref, a.preview])
+  }, [isImg, a.id, a.ref, a.preview, canFetchLive])
 
   useEffect(() => {
     if (!isImg || a.preview) return
     let dead = false
     let localCreated: string | null = null
-    if (a.ref || (getHub() && a.id)) {
+    if (canFetchLive) {
+      const cached = peekAttachmentBlobUrl(a.id)
+      if (cached) {
+        setBlobUrl((prev) => (prev === cached ? prev : cached))
+        return
+      }
       void fetchAttachmentBlobUrl(a.id, a.ref)
         .then((u) => { if (!dead) setBlobUrl(u) })
         .catch(() => { if (!dead) setFailed(true) })
@@ -116,12 +135,12 @@ function OptimisticAttachmentChip({ a }: { a: UserAttachment }) {
       dead = true
       if (localCreated && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(localCreated)
     }
-  }, [isImg, a.preview, a.ref, a.id])
+  }, [isImg, a.preview, a.ref, a.id, canFetchLive])
 
   const src = !failed ? (a.preview || blobUrl) : null
   return (
     <span className={cx('cx-att-chip', isImg && src && 'is-image')}>
-      {src ? <img src={src} alt={a.name} onError={() => setFailed(true)} /> : <FileText size={13} aria-hidden />}
+      {src ? <img src={src} alt={a.name} decoding="sync" onError={() => setFailed(true)} /> : <FileText size={13} aria-hidden />}
       <span className="clamp-1">{a.name}</span>
     </span>
   )
@@ -166,38 +185,112 @@ function OptimisticCopyButton({ text }: { text: string }) {
 }
 
 /** Optimistic user bubble matching `UserMsg`'s exact class/margin contract so replacing it on echo causes 0px shift. */
-export const OptimisticBubble = memo(function OptimisticBubble({ text, attachments }: { text: string; attachments?: UserAttachment[] }) {
+export const OptimisticBubble = memo(function OptimisticBubble({
+  text,
+  attachments,
+  reviewComments,
+  quoteRefs,
+  currentSessionId,
+  onOpenUrl,
+  onOpenSession,
+}: {
+  text: string
+  attachments?: UserAttachment[]
+  reviewComments?: MessageReviewComment[]
+  quoteRefs?: MessageQuoteRef[]
+  currentSessionId?: string
+  onOpenUrl?: (url: string) => void
+  onOpenSession?: (sessionId: string) => void
+}) {
+  const reviewCtx = useReviewAnnotationContext()
+  const hasComments = Boolean(reviewComments?.length)
+  const hasQuotes = Boolean(quoteRefs?.length)
+  const hasBelowComments = hasQuotes || Boolean(attachments?.length) || Boolean(text)
   return (
     <div className="chat-msg chat-msg-you" data-pending-send="">
       <UserMessageBubble className="cx-user-bubble">
+        {hasComments && reviewComments ? (
+          <button
+            type="button"
+            className={cx('aa-rc-bubble-trigger', !hasBelowComments && 'is-only')}
+            data-testid="user-bubble-comments-trigger"
+            onClick={() => reviewCtx?.openSentCommentsModal(reviewComments)}
+          >
+            <MessageSquare size={14} strokeWidth={1.9} aria-hidden />
+            <span>{formatCommentCountLabel(reviewComments.length)}</span>
+          </button>
+        ) : null}
+        {hasQuotes && quoteRefs ? (
+          <div className={cx('aa-rc-bubble-quotes', !attachments?.length && !text && 'is-only')}>
+            {quoteRefs.map((qt) => {
+              const name = annotationFileName(qt.path, qt.fileName)
+              const loc = formatAnnotationLocation(qt)
+              return (
+                <button
+                  key={qt.id}
+                  type="button"
+                  className="aa-rc-bubble-quote-btn"
+                  title={`${qt.path}${loc ? ` (${loc})` : ''}\n${qt.quote}`}
+                  onClick={() => reviewCtx?.jumpToAnnotation({
+                    path: qt.path,
+                    ...(qt.lineStart !== undefined ? { line: qt.lineStart } : {}),
+                    ...(qt.page !== undefined ? { page: qt.page } : {}),
+                    quote: qt.quote,
+                    ...(qt.deviceId ? { deviceId: qt.deviceId } : {}),
+                    anchorId: qt.id,
+                  })}
+                >
+                  <AnnotationFileIcon fileName={name} size={13} />
+                  <span className="aa-rc-quote-loc">{loc ? `${name}:${loc}` : name}</span>
+                  <span className="aa-rc-quote-excerpt">“{qt.quote}”</span>
+                </button>
+              )
+            })}
+          </div>
+        ) : null}
         {attachments?.length ? (
           <div className={cx('cx-att-row', !text && 'is-only')}>
             {attachments.map((a) => <OptimisticAttachmentChip key={a.id} a={a} />)}
           </div>
         ) : null}
-        {text ? <PlainTextWithLinks text={text} /> : null}
+        {text ? <PlainTextWithLinks text={text} currentSessionId={currentSessionId} onOpenUrl={onOpenUrl} onOpenSession={onOpenSession} /> : null}
       </UserMessageBubble>
       {text ? <OptimisticCopyButton text={text} /> : null}
     </div>
   )
 })
 
-export function OptimisticSend({ text, attachments, at, showHeader = true, showBubble = true }: PendingSend & { showHeader?: boolean; showBubble?: boolean }) {
+export function OptimisticSend({
+  text,
+  attachments,
+  reviewComments,
+  quoteRefs,
+  at,
+  showHeader = true,
+  showBubble = true,
+  currentSessionId,
+  onOpenUrl,
+  onOpenSession,
+}: PendingSend & {
+  showHeader?: boolean
+  showBubble?: boolean
+  currentSessionId?: string
+  onOpenUrl?: (url: string) => void
+  onOpenSession?: (sessionId: string) => void
+}) {
   if (!showBubble && !showHeader) return null
   return (
     <div className="cx-pending-send" data-pending-send="">
       {showBubble && (
-        <div className="chat-msg chat-msg-you">
-          <UserMessageBubble className="cx-user-bubble">
-            {attachments?.length ? (
-              <div className={cx('cx-att-row', !text && 'is-only')}>
-                {attachments.map((a) => <OptimisticAttachmentChip key={a.id} a={a} />)}
-              </div>
-            ) : null}
-            {text ? <PlainTextWithLinks text={text} /> : null}
-          </UserMessageBubble>
-          {text ? <OptimisticCopyButton text={text} /> : null}
-        </div>
+        <OptimisticBubble
+          text={text}
+          attachments={attachments}
+          reviewComments={reviewComments}
+          quoteRefs={quoteRefs}
+          currentSessionId={currentSessionId}
+          onOpenUrl={onOpenUrl}
+          onOpenSession={onOpenSession}
+        />
       )}
       {showHeader && <PendingWorkHeader at={at} />}
     </div>

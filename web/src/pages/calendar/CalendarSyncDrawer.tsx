@@ -86,6 +86,20 @@ export function CalendarSyncDrawer({
   const [rowErr, setRowErr] = useState<Record<string, string>>({})
   const [deleteTarget, setDeleteTarget] = useState<CalendarConnection | null>(null)
 
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [editName, setEditName] = useState('')
+  const [editUrl, setEditUrl] = useState('')
+  const [editCalendarId, setEditCalendarId] = useState('')
+  const [editDirection, setEditDirection] = useState<CalSyncDirection>('bidirectional')
+  const [editPushLocal, setEditPushLocal] = useState(false)
+  const [editInterval, setEditInterval] = useState(900)
+  const [editReuseSourceId, setEditReuseSourceId] = useState('')
+  const [editUser, setEditUser] = useState('')
+  const [editSecret, setEditSecret] = useState('')
+  const [editAppId, setEditAppId] = useState('')
+  const [editSaving, setEditSaving] = useState(false)
+  const [editErr, setEditErr] = useState<string | null>(null)
+
   useEffect(() => {
     if (!live || tab !== 'feishu') return
     let dead = false
@@ -172,20 +186,6 @@ export function CalendarSyncDrawer({
       setRowErr((m) => ({ ...m, [acc.id]: errText(t, code) }))
     }
   }
-
-  const [editingId, setEditingId] = useState<string | null>(null)
-  const [editName, setEditName] = useState('')
-  const [editUrl, setEditUrl] = useState('')
-  const [editCalendarId, setEditCalendarId] = useState('')
-  const [editDirection, setEditDirection] = useState<CalSyncDirection>('bidirectional')
-  const [editPushLocal, setEditPushLocal] = useState(false)
-  const [editInterval, setEditInterval] = useState(900)
-  const [editReuseSourceId, setEditReuseSourceId] = useState('')
-  const [editUser, setEditUser] = useState('')
-  const [editSecret, setEditSecret] = useState('')
-  const [editAppId, setEditAppId] = useState('')
-  const [editSaving, setEditSaving] = useState(false)
-  const [editErr, setEditErr] = useState<string | null>(null)
 
   const startEdit = (acc: CalendarConnection) => {
     setEditingId(acc.id)

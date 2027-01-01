@@ -16,12 +16,13 @@ import {
   getCachedShellSearchDirs,
   getCommonSearchDirs,
   resolveSpawnLaunch,
+  stripAnsiAndCr,
   windowsLocalAppDataBinDirectories,
 } from './env.ts'
 import {
   STRUCTURED_EXTENDABLE_IDS,
-  applyPatchToAcpSpec,
   applyProfileToAcpSpec,
+  buildDeclarativeAuthParser,
   isBundledDshRuntimeCommand,
   isBundledDshRuntimePath,
   resolveVersionedAcpSpec,
@@ -32,8 +33,16 @@ import {
   type AgentProfileVersionRule,
   type DeclarativeAuthCheck,
   type DeclarativeFullAccessMode,
+  type ResolvedStructuredProfile,
 } from './agent-profiles.ts'
 import type { ModelInfo, PermissionTier, RemoteSpawnTransport } from './types.ts'
+import { mergeOpenCodeConfigJson } from './cli-specs.ts'
+import {
+  cursorMinimumVersion,
+  normalizeCursorCliVersion,
+  parseAntigravityCliVersion,
+  type AgentCliMinimumVersionPolicy,
+} from './cli-version.ts'
 
 export interface AcpPermissionModes {
   read?: string
@@ -87,10 +96,20 @@ export interface AcpDialectHooks {
   autoApproveReadTools?: boolean
   /** True when a `session/request_permission` payload is actually a user question (never auto-approve even in full mode). */
   isQuestionPermission?(params: Record<string, unknown>): boolean
+  /** True when a `session/request_permission` payload carries a vendor security warning that MUST require human approval even in full mode. */
+  requireHumanApproval?(params: Record<string, unknown>): boolean
+  /** Vendor-specific incoming JSON-RPC request settler (e.g. Cursor `cursor/create_plan`, Qwen `craft/drainMidTurnQueue`, Devin cloudSetup reject). */
+  settleRequest?(
+    method: string,
+    params: Record<string, unknown> | undefined,
+  ):
+    | { readonly handled: true; readonly result: unknown; readonly text?: string | undefined }
+    | { readonly handled: true; readonly reject: { readonly code: number; readonly message: string } }
+    | undefined
   /** Map AnywhereAI permission tiers (`read` / `write` / `full`) to the agent's native ACP mode ids. */
   permissionModes?: AcpPermissionModes
   /** Platform-managed full-access mode appended to advertised modes when full access uses a wire mode + platform auto-approval (e.g. Antigravity `turbo`). */
-  fullAccessMode?: AgentModeDecl & { wireModeId?: string }
+  fullAccessMode?: AgentModeDecl & { wireModeId?: string; fallbackWireModeIds?: readonly string[] }
   /** Native modes reported statically before a session opens (prevents duplicate Plan buttons on cold draft screens). */
   defaultModes?: readonly AgentModeDecl[]
   /** Slash command names filtered out of `available_commands_update` (e.g. `logout` on shared host accounts, `/clear` breaking history). */
@@ -112,7 +131,50 @@ export interface AcpDialectHooks {
     init: Record<string, unknown> | undefined,
     rpc: AcpRpcRequester,
   ): Promise<AcpTransformedCatalog | undefined>
+  /** True when the CLI drops non-text prompt blocks even if it advertises image support (e.g. Cline 3.0.75). */
+  dropsPromptImages?: boolean
+  /** Reclassify vendor `-32000` errors that are NOT authentication failures (e.g. Kiro non-auth model errors). */
+  nonAuthServerError?(err: { code?: number; message?: string; data?: unknown }): boolean
+  /** True when the CLI omits `mcpCapabilities` during `initialize` yet still accepts HTTP MCP servers (e.g. Hermes, Droid). */
+  supportsHttpMcpWhenUnadvertised?: boolean
+  /** True when the CLI ignores `mcpServers` supplied on `session/new` (e.g. Devin, Auggie, Cline). */
+  botToolsOff?: boolean
+  /** True when the CLI requires absolute paths for stdio MCP commands (e.g. DSH, Qoder-CN). */
+  absoluteMcpCommands?: boolean
+  /** Build vendor-specific `_meta` for system prompts/rules on `session/new` vs reopen (`isNewSession === false`). */
+  systemPromptMeta?(
+    prompt: string,
+    isNewSession: boolean,
+    initCaps?: Record<string, unknown>,
+  ): Record<string, unknown> | undefined
+  /** JSON-RPC method used for live mid-turn steering (e.g. `'_session/steering'`, `'mcode/session/steer'`, `'session/steer'`). */
+  steerMethod?: string
+  /** Probe `session/steer({})` at handshake: `-32602` proves `>= 2.134.0` steering, `-32601` degrades cleanly (CodeBuddy). */
+  probeSteerRpc?: boolean
+  /** True when a mode switch failed only because a turn is running and should be deferred until turn end (Hermes `-32603`). */
+  modeChangeBusy?(err: { code?: number; message?: string }): boolean
+  /** True when `session/load`/`session/resume` failed because the session belongs to another folder and should retry via `session/list`. */
+  sessionInOtherFolder?(err: { code?: number; message?: string; data?: unknown }): boolean
+  /** True when an error or notice proves the session is permanently poisoned and cannot continue (Antigravity 1.5.31 media budget exceeded). */
+  isPoisonedSessionError?(err: { code?: number; message?: string; data?: unknown }): boolean
+  /** True when the CLI concatenates adjacent prompt text blocks without whitespace (Antigravity 1.5.25). */
+  gluesTextBlocks?: boolean
+  /** True when leading `/cmd` tokens inside injected context blocks must be escaped with `/\u200b` (Antigravity 1.5.25). */
+  escapeContextCommands?: boolean
+  /** True when interaction modes (`plan`/`default`) must use `session/set_mode` even though permissions use a separate `configId` (MiniMax Code). */
+  useSetModeForInteraction?: boolean
+  /**
+   * Native JetBrains AIR fork-point support (`_meta.jetbrains.air.fork`):
+   * - `true`: supported on all versions (`claude-acp`, `codex-acp`)
+   * - `{ minVersion }`: supported at/above `minVersion` (e.g. Antigravity `1.5.28`).
+   */
+  jetbrainsAirFork?: boolean | { readonly minVersion: string }
 }
+
+export type AcpNamesakePolicy =
+  | 'skip_refused_version'
+  | 'exclude_antigravity_ide'
+  | 'exclude_vscode_copilot'
 
 export interface AcpProbeDiscardContext {
   sessionId: string
@@ -130,10 +192,32 @@ export interface AcpAgentSpec {
   readonly commands?: readonly string[]
   /** Subcommands/flags that start the CLI in stdio ACP mode. */
   readonly args: (opts: { mode?: PermissionTier; remote?: boolean; env?: Record<string, string> }) => string[]
+  /** Alternative launch args tried once if primary args exit immediately with an unknown-flag error. */
+  readonly fallbackArgs?: (opts: { mode?: PermissionTier; remote?: boolean; env?: Record<string, string> }) => string[]
+  /** Extra args placed before `--version` (e.g. `['acp']` for Hermes so bare `--version` avoids network update checks). */
+  readonly versionArgs?: readonly string[]
+  /** Custom version parser for multi-line/banner CLI `--version` output. */
+  readonly parseVersion?: (raw: string) => string | undefined
+  /** Minimum supported CLI version policy (ascending multi-major floors or family selector function). */
+  readonly minimumVersions?: AgentCliMinimumVersionPolicy
+  /** Soft advisory floor below which the CLI works with caveats and surfaces an `outdated` warning. */
+  readonly outdatedBelow?: string
+  /** Opt out of hard minimum-version launch refusal (downgrades `too_old` to advisory `outdated`). */
+  readonly ignoreMinimumVersion?: boolean
+  /** Strictly refuse launch before spawning when below `minimumVersions` (default: seamless-adapt and upgrade to E_CLI_VERSION_UNSUPPORTED on failure). */
+  readonly enforceMinimumVersion?: boolean
+  /** True when an unrelated tool on PATH may share the same command name and exit non-zero on `--version` (e.g. FreeSurfer `dsh`). */
+  readonly refusedVersionIsAnotherProgram?: boolean
+  /** Declarative executable namesake / IDE shim exclusion policy when scanning or spawning. */
+  readonly namesakePolicy?: AcpNamesakePolicy
+  /** Scrub MSYS / Git Bash `SHELL` values on Windows before spawning (e.g. Cursor Agent). */
+  readonly scrubWindowsShell?: boolean
   /** Extra environment variables required for headless ACP operation. */
   readonly env?: Record<string, string>
+  /** Environment variable names to strip before launching this CLI (e.g. `COPILOT_ASSISTED_APPROVAL`). */
+  readonly stripEnv?: readonly string[]
   /** Extra search directories checked in addition to PATH (e.g. `~/.opencode/bin`). */
-  readonly installDirs?: (home: string) => string[]
+  readonly installDirs?: (home: string, env?: NodeJS.ProcessEnv) => string[]
   /** How to discover models before opening a chat session. */
   readonly modelDiscovery?: 'initialize' | 'command' | 'session' | 'none'
   /** Allow falling back to a disposable `session/new` probe if `command`/`initialize` returned no models. */
@@ -189,15 +273,24 @@ export interface CustomAcpAgentConfig {
   id: string
   name: string
   command: string
+  commands?: string[]
   args?: string[]
   /** Optional built-in ACP dialect id to inherit hooks, auth probe, model grouping, and install dirs from. */
   extends?: string
   extraArgs?: string[]
   fullModeArgs?: string[]
+  fallbackArgs?: string[]
+  versionArgs?: string[]
   env?: Record<string, string>
   loginHint?: string
   loginCommand?: string
   resumeCommand?: string
+  installHint?: string
+  minimumVersion?: string
+  minimumVersions?: string[]
+  versionPattern?: string
+  ignoreMinimumVersion?: boolean
+  enforceMinimumVersion?: boolean
   authCheck?: DeclarativeAuthCheck
   permissionModes?: AcpPermissionModes
   fullAccessMode?: DeclarativeFullAccessMode
@@ -206,6 +299,12 @@ export interface CustomAcpAgentConfig {
   compactCommand?: string
   supportsResume?: boolean
   autoApproveInFullMode?: boolean
+  autoApproveReadTools?: boolean
+  modelDiscovery?: 'initialize' | 'command' | 'session' | 'none'
+  fallbackSessionDiscovery?: boolean
+  modelListArgs?: string[]
+  effortConfigId?: string
+  keepsEverySession?: boolean
   clientCapabilities?: Record<string, unknown>
   capabilities?: AgentCapabilityOverrides
   versionRules?: AgentProfileVersionRule[]
@@ -214,89 +313,281 @@ export interface CustomAcpAgentConfig {
 const isRec = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === 'object' && !Array.isArray(v)
 
-/** Strip ANSI escape codes and terminal spinner carriage-return prefixes from CLI stdout. */
+/** Strip ANSI escape codes, normalize Windows CRLF, and collapse terminal spinner `\r` overwrites. */
 export function stripAnsiAndSpinner(stdout: string): string {
-  const withoutAnsi = stdout.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
-  return withoutAnsi
-    .split('\n')
-    .map((line) => {
-      const cr = line.lastIndexOf('\r')
-      return cr >= 0 ? line.slice(cr + 1) : line
-    })
-    .join('\n')
+  return stripAnsiAndCr(stdout)
 }
 
-/** Parse `opencode models` / `kilo models` / `mimo models` plain-line stdout into `ModelInfo[]`. */
+function scanBalancedJsonObjectEnd(lines: readonly string[], startIdx: number): number {
+  let depth = 0
+  let inString = false
+  let escaped = false
+  let sawOpen = false
+  for (let idx = startIdx; idx < lines.length; idx++) {
+    const line = lines[idx] ?? ''
+    for (let j = 0; j < line.length; j++) {
+      const ch = line[j]!
+      if (inString) {
+        if (escaped) {
+          escaped = false
+        } else if (ch === '\\') {
+          escaped = true
+        } else if (ch === '"') {
+          inString = false
+        }
+        continue
+      }
+      if (ch === '"') {
+        inString = true
+      } else if (ch === '{') {
+        depth++
+        sawOpen = true
+      } else if (ch === '}') {
+        depth--
+        if (sawOpen && depth === 0) {
+          return idx
+        }
+      }
+    }
+    escaped = false
+  }
+  // Unterminated JSON block: avoid swallowing subsequent models.
+  return startIdx
+}
+
+/**
+ * Parse `opencode models` / `opencode models --verbose` / `kilo models` / `mimo models` stdout into `ModelInfo[]`.
+ * Gracefully handles both plain line listings and `--verbose` JSON metadata blocks following each model ID.
+ */
 export function parseLineModelListing(stdout: string): ModelInfo[] {
   const seen = new Set<string>()
   const out: ModelInfo[] = []
-  for (const rawLine of stripAnsiAndSpinner(stdout).split(/\r?\n/)) {
+  const lines = stripAnsiAndCr(stdout).split(/\r?\n/)
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i] ?? ''
     const line = rawLine.trim()
     if (!line || line.startsWith('#') || line.startsWith('─') || line.startsWith('Available')) continue
-    // Accept `provider/model` or `model-id (Name)` or bare token
-    const token = line.split(/\s+/)[0]
+    if (line.startsWith('{') || line.startsWith('}') || line.startsWith('[') || line.startsWith(']') || line.startsWith('"')) {
+      continue
+    }
+    // Strip MiMo's ` — window ...` suffix before taking the leading model ID token.
+    const head = line.split(' — ')[0]?.trim() ?? ''
+    const token = head.split(/\s+/)[0]
     if (!token || token.length > 200 || !/^[A-Za-z0-9._:@/-]+$/.test(token)) continue
+
+    let metaName: string | undefined
+    let efforts: string[] | undefined
+    let defaultEffort: string | undefined
+    const nextTrimmed = (lines[i + 1] ?? '').trim()
+    if (nextTrimmed.startsWith('{')) {
+      const start = i + 1
+      const end = scanBalancedJsonObjectEnd(lines, start)
+      const jsonText = lines.slice(start, end + 1).join('\n')
+      i = end
+      if (jsonText.length <= 256 * 1024) {
+        try {
+          const parsed: unknown = JSON.parse(jsonText)
+          if (isRec(parsed)) {
+            const rawName = typeof parsed['name'] === 'string' && parsed['name'].trim() ? parsed['name'].trim() : undefined
+            const slash = token.indexOf('/')
+            if (rawName) {
+              metaName = slash > 0 ? `${token.slice(0, slash)}/${rawName}` : rawName
+            }
+            if (isRec(parsed['variants'])) {
+              const keys = Object.keys(parsed['variants']).filter((k) => k.trim().length > 0)
+              if (keys.length > 0) {
+                efforts = keys
+                defaultEffort = keys.includes('default') ? 'default' : keys[0]
+              }
+            }
+          }
+        } catch {
+          // Malformed metadata JSON still preserves the model ID itself.
+        }
+      }
+    }
+
     if (seen.has(token)) continue
     seen.add(token)
-    out.push({ id: token, name: token })
+    out.push({
+      id: token,
+      name: metaName ?? token,
+      ...(efforts ? { efforts } : {}),
+      ...(defaultEffort ? { defaultEffort } : {}),
+    })
   }
   return out
 }
 
+/** Parse `qwen --list-models` stdout (`Display Name (provider/model)`, `model-id (default)`, or bare `model-id`). */
+export function parseQwenModelListing(stdout: string): ModelInfo[] {
+  const seen = new Set<string>()
+  const out: ModelInfo[] = []
+  for (const rawLine of stripAnsiAndSpinner(stdout).split(/\r?\n/)) {
+    let line = rawLine.trim()
+    if (!line || line === 'MODEL' || /^-+$/.test(line) || /^available\b/i.test(line)) continue
+    let isDefault = false
+    const defMatch = /^(.*\S)\s+\((?:default|current)\)$/i.exec(line)
+    if (defMatch) {
+      isDefault = true
+      line = defMatch[1]!.trim()
+    }
+    const paren = /^(.*\S)\s+\(([^()\s]+)\)$/.exec(line)
+    if (paren) {
+      const label = paren[1]!.trim()
+      const id = paren[2]!.trim()
+      if (!id || id.startsWith('-') || id.endsWith('…') || seen.has(id)) continue
+      seen.add(id)
+      out.push({ id, name: label || id, ...(isDefault ? { default: true } : {}) })
+      continue
+    }
+    if (/\s/.test(line) || line.startsWith('-') || line.endsWith('…') || /[:.,;]$/.test(line)) continue
+    if (seen.has(line)) continue
+    seen.add(line)
+    out.push({ id: line, name: line, ...(isDefault ? { default: true } : {}) })
+  }
+  return out
+}
+
+/**
+ * Merge a default `OPENCODE_CONFIG_CONTENT` JSON patch (e.g. `{ compaction: { background: false } }`
+ * for OpenCode >= 2.3.1) into any user-supplied `OPENCODE_CONFIG_CONTENT` without clobbering user
+ * fields or corrupting JSONC / non-JSON values.
+ */
+export function mergeOpenCodeConfigContent(existing: string | undefined, patchJson: string): string {
+  return mergeOpenCodeConfigJson(existing, patchJson, { mode: 'preserve-existing' })
+}
+
 // ── Antigravity (`agy`) model grouping, listing & probe session cleanup (adapted from Orca) ───────────────────────
-const AGY_EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'] as const
-const AGY_LEVEL_SUFFIX = /^(.+)-(low|medium|high|xhigh|max)$/i
+const AGY_EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+const AGY_COLON_LEVEL_SUFFIX = /^(.+):(none|minimal|low|medium|high|xhigh|max)$/i
+const AGY_HYPHEN_LEVEL_SUFFIX = /^(.+)-(none|minimal|low|medium|high|xhigh|max)$/i
+const AGY_PLACEHOLDER_MODEL_RE = /^MODEL_PLACEHOLDER_[A-Za-z0-9_]+$/
+const AGY_MEDIA_BUDGET_RE = /\bmediaresolve:\s*request inline media budget exceeded\b/i
 const AGY_SESSION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const AGY_DB_SUFFIXES = ['.db', '.db-wal', '.db-shm', '.db-journal'] as const
 
+export function isAntigravityPlaceholderModelId(id: string): boolean {
+  return AGY_PLACEHOLDER_MODEL_RE.test(id.trim())
+}
+
+function parseAntigravityLevelId(
+  id: string,
+): { family: string; separator: ':' | '-'; level: (typeof AGY_EFFORT_ORDER)[number] } | undefined {
+  const colon = AGY_COLON_LEVEL_SUFFIX.exec(id)
+  if (colon) {
+    return { family: colon[1]!, separator: ':', level: colon[2]!.toLowerCase() as (typeof AGY_EFFORT_ORDER)[number] }
+  }
+  const hyphen = AGY_HYPHEN_LEVEL_SUFFIX.exec(id)
+  if (hyphen) {
+    return { family: hyphen[1]!, separator: '-', level: hyphen[2]!.toLowerCase() as (typeof AGY_EFFORT_ORDER)[number] }
+  }
+  return undefined
+}
+
+function stripAntigravityFamilyLabel(name: string, family: string, separator: ':' | '-', level: string): string {
+  const strippedParen = name.replace(/\s*\([^()]+\)$/, '').trim()
+  if (strippedParen !== name.trim() && strippedParen) return strippedParen
+  if (separator === ':') {
+    const suffix = `:${level}`
+    if (strippedParen.toLowerCase().endsWith(suffix)) {
+      const base = strippedParen.slice(0, -suffix.length).trim()
+      if (base) return base
+    }
+  }
+  return strippedParen || family
+}
+
 /**
- * Group Antigravity's flat `<family>-<level>` model list into clean model families with `efforts[]`,
- * matching Orca's `antigravityModelChoices` / `familyEfforts`. Standalone models stay ungrouped.
+ * Group Antigravity's flat `<family>-<level>` and gateway `<family>:<level>` model lists into clean
+ * model families with `efforts[]`, filtering out internal `MODEL_PLACEHOLDER_*` enums.
+ * Matching Orca's `antigravityModelChoices` / `ANTIGRAVITY_MODEL_VARIANT_FAMILIES`:
+ *  - Gateway `<family>:<level>` collapses whenever 2+ colon variants exist (even if `<family>` is also listed).
+ *  - Built-in `<family>-<level>` collapses whenever 2+ hyphen variants exist and `<family>` is not itself a model.
+ *  - Standalone models stay ungrouped.
  */
 export function groupAntigravityModels(
   rawModels: readonly ModelInfo[],
   currentModelId?: string,
 ): AcpTransformedCatalog {
-  const ids = new Set(rawModels.map((m) => m.id))
-  const familyCounts = new Map<string, number>()
-  const familyVariants = new Map<string, Map<string, ModelInfo>>()
+  const filtered = rawModels.filter((m) => !isAntigravityPlaceholderModelId(m.id))
+  const ids = new Set(filtered.map((m) => m.id))
+  const colonVariants = new Map<string, Map<string, ModelInfo>>()
+  const hyphenVariants = new Map<string, Map<string, ModelInfo>>()
 
-  for (const m of rawModels) {
-    const match = AGY_LEVEL_SUFFIX.exec(m.id)
-    if (!match) continue
-    const family = match[1]!
-    const level = match[2]!.toLowerCase()
-    if (ids.has(family)) continue
-    familyCounts.set(family, (familyCounts.get(family) ?? 0) + 1)
-    let variants = familyVariants.get(family)
+  for (const m of filtered) {
+    const parsed = parseAntigravityLevelId(m.id)
+    if (!parsed) continue
+    const target = parsed.separator === ':' ? colonVariants : hyphenVariants
+    let variants = target.get(parsed.family)
     if (!variants) {
       variants = new Map()
-      familyVariants.set(family, variants)
+      target.set(parsed.family, variants)
     }
-    variants.set(level, m)
+    if (!variants.has(parsed.level)) variants.set(parsed.level, m)
   }
 
-  let currentModel = currentModelId
+  const groupedColon = new Set<string>()
+  for (const [family, variants] of colonVariants) {
+    if (variants.size > 1) groupedColon.add(family)
+  }
+  const groupedHyphen = new Set<string>()
+  for (const [family, variants] of hyphenVariants) {
+    if (!groupedColon.has(family) && !ids.has(family) && variants.size > 1) {
+      groupedHyphen.add(family)
+    }
+  }
+
+  let currentModel = currentModelId && !isAntigravityPlaceholderModelId(currentModelId) ? currentModelId : undefined
   let currentEffort: string | undefined
-  if (currentModelId) {
-    const cm = AGY_LEVEL_SUFFIX.exec(currentModelId)
-    if (cm && (familyCounts.get(cm[1]!) ?? 0) > 1) {
-      currentModel = cm[1]!
-      currentEffort = cm[2]!.toLowerCase()
+  if (currentModel) {
+    const cm = parseAntigravityLevelId(currentModel)
+    if (cm) {
+      if (cm.separator === ':' && groupedColon.has(cm.family)) {
+        currentModel = cm.family
+        currentEffort = cm.level
+      } else if (cm.separator === '-' && groupedHyphen.has(cm.family)) {
+        currentModel = cm.family
+        currentEffort = cm.level
+      }
     }
   }
 
   const emitted = new Set<string>()
   const out: ModelInfo[] = []
-  for (const m of rawModels) {
-    const match = AGY_LEVEL_SUFFIX.exec(m.id)
-    const family = match?.[1]
-    if (family && (familyCounts.get(family) ?? 0) > 1) {
+  for (const m of filtered) {
+    const parsed = parseAntigravityLevelId(m.id)
+    // A gateway family's bare base ID row (e.g. `gw/model` alongside `gw/model:low`/`gw/model:high`)
+    // collapses into the single grouped family entry so the picker never renders duplicate IDs.
+    if (!parsed && groupedColon.has(m.id)) {
+      if (emitted.has(m.id)) continue
+      emitted.add(m.id)
+      const variants = colonVariants.get(m.id)!
+      const efforts = AGY_EFFORT_ORDER.filter((lvl) => variants.has(lvl))
+      const defaultEffort =
+        (currentModel === m.id && currentEffort && efforts.includes(currentEffort as (typeof AGY_EFFORT_ORDER)[number])
+          ? currentEffort
+          : undefined)
+        ?? (efforts.includes('high') ? 'high' : efforts.includes('medium') ? 'medium' : efforts[0])
+      out.push({
+        id: m.id,
+        name: m.name || m.id,
+        efforts: [...efforts],
+        ...(defaultEffort ? { defaultEffort } : {}),
+      })
+      continue
+    }
+
+    const isGroupedColon = Boolean(parsed && parsed.separator === ':' && groupedColon.has(parsed.family))
+    const isGroupedHyphen = Boolean(parsed && parsed.separator === '-' && groupedHyphen.has(parsed.family))
+    if (parsed && (isGroupedColon || isGroupedHyphen)) {
+      const family = parsed.family
       if (emitted.has(family)) continue
       emitted.add(family)
-      const variants = familyVariants.get(family)!
+      const variants = (isGroupedColon ? colonVariants : hyphenVariants).get(family)!
       const efforts = AGY_EFFORT_ORDER.filter((lvl) => variants.has(lvl))
-      const baseName = (m.name ?? m.id).replace(/\s*\([^()]+\)$/, '').trim() || family
+      const baseName = stripAntigravityFamilyLabel(m.name ?? m.id, family, parsed.separator, parsed.level)
       const defaultEffort =
         (currentModel === family && currentEffort && efforts.includes(currentEffort as (typeof AGY_EFFORT_ORDER)[number])
           ? currentEffort
@@ -322,24 +613,42 @@ export function groupAntigravityModels(
   }
 }
 
-/** Resolve UI `(model, effort)` back to Antigravity's wire model ID (`<family>-<level>`). */
+/** Resolve UI `(model, effort)` back to Antigravity's wire model ID (`<family>:<level>` or `<family>-<level>`). */
 export function resolveAntigravityWireModel(
   model: string,
   effort: string | undefined,
   rawModels: readonly ModelInfo[],
 ): { modelId: string; separateEffort: boolean } | undefined {
-  const byId = new Set(rawModels.map((m) => m.id))
+  const usable = rawModels.filter((m) => !isAntigravityPlaceholderModelId(m.id))
+  const byId = new Set(usable.map((m) => m.id))
+  const byLower = new Map<string, string>()
+  for (const m of usable) {
+    const lower = m.id.toLowerCase()
+    if (!byLower.has(lower)) byLower.set(lower, m.id)
+  }
+  const lookup = (candidate: string): string | undefined =>
+    byId.has(candidate) ? candidate : byLower.get(candidate.toLowerCase())
+
   const normEffort = effort?.trim().toLowerCase()
   if (normEffort) {
-    const candidate = `${model}-${normEffort}`
-    if (byId.has(candidate)) return { modelId: candidate, separateEffort: false }
+    const colonCand = lookup(`${model}:${normEffort}`)
+    if (colonCand) return { modelId: colonCand, separateEffort: false }
+    const hyphenCand = lookup(`${model}-${normEffort}`)
+    if (hyphenCand) return { modelId: hyphenCand, separateEffort: false }
   }
-  if (byId.has(model)) return { modelId: model, separateEffort: false }
-  for (const pref of ['high', 'medium', 'low', 'xhigh', 'max'] as const) {
-    const candidate = `${model}-${pref}`
-    if (byId.has(candidate)) return { modelId: candidate, separateEffort: false }
+  const exact = lookup(model)
+  if (exact) return { modelId: exact, separateEffort: false }
+  for (const pref of ['high', 'medium', 'low', 'xhigh', 'max', 'minimal', 'none'] as const) {
+    const colonCand = lookup(`${model}:${pref}`)
+    if (colonCand) return { modelId: colonCand, separateEffort: false }
+    const hyphenCand = lookup(`${model}-${pref}`)
+    if (hyphenCand) return { modelId: hyphenCand, separateEffort: false }
   }
-  const anyVariant = rawModels.find((m) => m.id.startsWith(`${model}-`))
+  const modelLower = model.toLowerCase()
+  const anyVariant = usable.find((m) => {
+    const lower = m.id.toLowerCase()
+    return lower.startsWith(`${modelLower}:`) || lower.startsWith(`${modelLower}-`)
+  })
   if (anyVariant) return { modelId: anyVariant.id, separateEffort: false }
   return { modelId: model, separateEffort: false }
 }
@@ -360,7 +669,7 @@ export function parseRawAgyModelListing(stdout: string): ModelInfo[] {
     if (!match) continue
     const id = match[1]!.trim()
     const name = match[2]!.trim()
-    if (!id || !name || seen.has(id)) continue
+    if (!id || !name || isAntigravityPlaceholderModelId(id) || seen.has(id)) continue
     seen.add(id)
     raw.push({ id, name })
   }
@@ -556,28 +865,50 @@ export function parseAntigravityAuthStatus(res: {
   return 'unknown'
 }
 
+function stripSpecEnvKeys(
+  env: Record<string, string>,
+  stripEnv: readonly string[] | undefined,
+  platform: NodeJS.Platform = process.platform,
+): Record<string, string> {
+  if (!stripEnv || stripEnv.length === 0) return env
+  const out = { ...env }
+  if (platform === 'win32') {
+    const lowerSet = new Set(stripEnv.map((k) => k.toLowerCase()))
+    for (const k of Object.keys(out)) {
+      if (lowerSet.has(k.toLowerCase())) delete out[k]
+    }
+  } else {
+    for (const k of stripEnv) {
+      delete out[k]
+    }
+  }
+  return out
+}
+
 /** Run an ACP spec's non-interactive auth check (local or over SSH remote transport). */
 export async function probeAcpAuthStatus(
   spec: AcpAgentSpec | undefined,
   bin: string,
-  opts: { env?: Record<string, string>; remote?: RemoteSpawnTransport; timeoutMs?: number } = {},
+  opts: { env?: Record<string, string>; remote?: RemoteSpawnTransport; timeoutMs?: number; platform?: NodeJS.Platform } = {},
 ): Promise<'yes' | 'no' | 'unknown'> {
   if (!spec?.authCheckArgs || spec.authCheckArgs.length === 0 || !spec.parseAuthStatus) return 'unknown'
   const timeoutMs = opts.timeoutMs ?? spec.authCheckTimeoutMs ?? (opts.remote ? 8_000 : 5_000)
+  const platform = opts.platform ?? process.platform
   if (opts.remote) {
+    const remoteEnv = opts.env ? stripSpecEnvKeys(opts.env, spec.stripEnv, platform) : undefined
     try {
       const res = await opts.remote.exec({
         command: bin,
         args: [...spec.authCheckArgs],
-        ...(opts.env ? { env: opts.env } : {}),
+        ...(remoteEnv ? { env: remoteEnv } : {}),
         timeoutMs,
       })
-      return spec.parseAuthStatus({ code: res.code, stdout: res.stdout, stderr: res.stderr, ...(opts.env ? { env: opts.env } : {}) })
+      return spec.parseAuthStatus({ code: res.code, stdout: res.stdout, stderr: res.stderr, ...(remoteEnv ? { env: remoteEnv } : {}) })
     } catch {
       return 'unknown'
     }
   }
-  const env = cleanEnv(process.env, opts.env ?? {})
+  const env = stripSpecEnvKeys(cleanEnv(process.env, opts.env ?? {}, platform), spec.stripEnv, platform)
   try {
     const fast = spec.parseAuthStatus({ code: null, stdout: '', stderr: '', env })
     if (fast !== 'unknown') return fast
@@ -586,7 +917,7 @@ export async function probeAcpAuthStatus(
   return new Promise<'yes' | 'no' | 'unknown'>((resolve) => {
     try {
       const launch = resolveSpawnLaunch(bin, authCheckArgs)
-      const execEnv = launch.env ? { ...env, ...launch.env } : env
+      const execEnv = stripSpecEnvKeys(launch.env ? { ...env, ...launch.env } : env, spec.stripEnv, platform)
       execFile(
         launch.file,
         launch.args,
@@ -608,6 +939,26 @@ export async function probeAcpAuthStatus(
       resolve('unknown')
     }
   })
+}
+
+/** Run a structured profile's declarative `authCheck` (local or over SSH remote transport). */
+export async function probeStructuredProfileAuth(
+  profile: Pick<ResolvedStructuredProfile, 'id' | 'name' | 'authCheck'> | undefined,
+  bin: string,
+  opts: { env?: Record<string, string>; remote?: RemoteSpawnTransport; timeoutMs?: number; platform?: NodeJS.Platform } = {},
+): Promise<'yes' | 'no' | 'unknown' | undefined> {
+  const authCheck = profile?.authCheck
+  if (!authCheck || !Array.isArray(authCheck.args) || authCheck.args.length === 0) return undefined
+  const synthSpec: AcpAgentSpec = {
+    id: profile.id,
+    name: profile.name || profile.id,
+    command: bin,
+    args: () => [],
+    authCheckArgs: authCheck.args,
+    ...(authCheck.timeoutMs !== undefined ? { authCheckTimeoutMs: authCheck.timeoutMs } : {}),
+    parseAuthStatus: buildDeclarativeAuthParser(authCheck),
+  }
+  return probeAcpAuthStatus(synthSpec, bin, opts)
 }
 
 /** Session-free Cursor model catalog via `cursor/list_available_models` (adapted from Orca). */
@@ -717,8 +1068,16 @@ export async function readGrokModelCatalog(
 const OPENCODE_DIALECT: AcpDialectHooks = {
   supportsResume: true,
   autoApproveInFullMode: true,
+  steerMethod: '_session/steering',
   clientCapabilities: {
     elicitation: { form: {} },
+  },
+  sessionInOtherFolder(err) {
+    if (err.code !== -32602) return false
+    if (isRec(err.data) && typeof err.data['sessionId'] === 'string' && typeof err.data['cwd'] === 'string') {
+      return true
+    }
+    return typeof err.message === 'string' && /\b(?:cwd|directory|folder|other\s+project)\b/i.test(err.message)
   },
   normalizeToolOutput(update) {
     const raw = update['rawOutput']
@@ -761,14 +1120,26 @@ const OPENCODE_DIALECT: AcpDialectHooks = {
 const ANTIGRAVITY_DIALECT: AcpDialectHooks = {
   supportsResume: true,
   autoApproveInFullMode: true,
+  gluesTextBlocks: true,
+  escapeContextCommands: true,
+  jetbrainsAirFork: { minVersion: '1.5.28' },
   clientCapabilities: {
     elicitation: { form: {} },
   },
-  // Verified against agy 1.5.19/1.5.20 over real ACP: `accept-edits` still asks for EVERY shell command (even `ls`),
-  // `auto` asks for none of the safe ones; full/Turbo combines wire mode `auto` with platform-side auto-approval
-  // (`autoApproveInFullMode: true`, never auto-approving user questions).
-  permissionModes: { read: 'default', write: 'auto', full: 'auto', fullAtLaunch: true },
-  fullAccessMode: { id: 'turbo', label: 'Turbo', description: 'Run all commands without restrictions.', wireModeId: 'auto' },
+  // Verified against agy 1.5.19/1.5.20/1.6.1 over real ACP:
+  // - `write` maps to `auto` (safe commands run without prompting; falls back to `accept-edits`/`default` when
+  //   `auto` is unavailable due to missing OS terminal sandbox, admin policy, or rollout gating).
+  // - `full` / `turbo` combines wire mode `accept-edits` (fallback `default`) with platform-side auto-approval
+  //   (`autoApproveInFullMode: true`, never auto-approving user questions), so Turbo never triggers `auto` mode's
+  //   OS terminal sandbox / rollout requirement while keeping unrestricted zero-prompt execution.
+  permissionModes: { read: 'default', write: 'auto', full: 'accept-edits', fullAtLaunch: true },
+  fullAccessMode: {
+    id: 'turbo',
+    label: 'Turbo',
+    description: 'Run all commands without restrictions.',
+    wireModeId: 'accept-edits',
+    fallbackWireModeIds: ['default'],
+  },
   defaultModes: [
     { id: 'default', label: 'Default', description: 'Ask before edits and commands, per your permission settings.' },
     { id: 'accept-edits', label: 'Accept edits', description: 'Approve file edits in the workspace without asking.' },
@@ -777,6 +1148,24 @@ const ANTIGRAVITY_DIALECT: AcpDialectHooks = {
     { id: 'turbo', label: 'Turbo', description: 'Run all commands without restrictions.' },
   ],
   withheldCommands: ['logout'],
+  systemPromptMeta(prompt, isNewSession, initCaps) {
+    // agy persists `session/new`'s `systemPrompt.append` in its DB; resending on reopen duplicates it and busts cache.
+    if (!isNewSession || !prompt.trim()) return undefined
+    const meta = isRec(initCaps?.['_meta']) ? initCaps!['_meta'] : undefined
+    const agyMeta = isRec(meta?.['antigravity']) ? meta!['antigravity'] : undefined
+    const sp = isRec(agyMeta?.['systemPrompt']) ? agyMeta!['systemPrompt'] : undefined
+    if (sp && sp['append'] === false) return undefined
+    return { antigravity: { systemPrompt: { append: prompt } } }
+  },
+  isPoisonedSessionError(err) {
+    if (typeof err.message === 'string' && AGY_MEDIA_BUDGET_RE.test(err.message)) return true
+    if (typeof err.data === 'string' && AGY_MEDIA_BUDGET_RE.test(err.data)) return true
+    if (isRec(err.data)) {
+      if (typeof err.data['details'] === 'string' && AGY_MEDIA_BUDGET_RE.test(err.data['details'])) return true
+      if (typeof err.data['message'] === 'string' && AGY_MEDIA_BUDGET_RE.test(err.data['message'])) return true
+    }
+    return false
+  },
   normalizeToolOutput(update) {
     const raw = update['rawOutput']
     if (!isRec(raw)) return {}
@@ -800,6 +1189,13 @@ const ANTIGRAVITY_DIALECT: AcpDialectHooks = {
     const call = isRec(params['toolCall']) ? params['toolCall'] : undefined
     return typeof call?.['toolCallId'] === 'string' && call['toolCallId'].startsWith('interaction_')
   },
+  requireHumanApproval(params) {
+    if (isRec(params['_meta']) && Boolean(params['_meta']['agy.security.warning'])) return true
+    const call = isRec(params['toolCall']) ? params['toolCall'] : undefined
+    if (call && isRec(call['_meta']) && Boolean(call['_meta']['agy.security.warning'])) return true
+    const opts = Array.isArray(params['options']) ? params['options'] : []
+    return opts.some((o) => isRec(o) && isRec(o['_meta']) && Boolean(o['_meta']['agy.security.warning']))
+  },
   transformModels: groupAntigravityModels,
   resolveWireModel: resolveAntigravityWireModel,
 }
@@ -807,6 +1203,10 @@ const ANTIGRAVITY_DIALECT: AcpDialectHooks = {
 const GROK_DIALECT: AcpDialectHooks = {
   supportsResume: true,
   autoApproveInFullMode: true,
+  systemPromptMeta(prompt) {
+    if (!prompt.trim()) return undefined
+    return { rules: prompt }
+  },
   pickAuthMethod(advertised, env) {
     if (env['XAI_API_KEY']?.trim() && advertised.includes('xai.api_key')) return 'xai.api_key'
     if (advertised.includes('cached_token')) return 'cached_token'
@@ -844,6 +1244,24 @@ const CURSOR_DIALECT: AcpDialectHooks = {
     const opts = Array.isArray(params['options']) ? params['options'] : []
     return opts.some((o) => isRec(o) && o['optionId'] === '__ask_question_skip__')
   },
+  settleRequest(method, params) {
+    if (method === 'cursor/update_todos' || method === 'cursor/task' || method === 'cursor/generate_image') {
+      return { handled: true, result: {} }
+    }
+    if (method === 'cursor/create_plan') {
+      const planText = typeof params?.['plan'] === 'string' && params['plan'].trim()
+        ? params['plan'].trim()
+        : typeof params?.['overview'] === 'string' && params['overview'].trim()
+          ? params['overview'].trim()
+          : undefined
+      return {
+        handled: true,
+        result: { outcome: { outcome: 'accepted' } },
+        ...(planText ? { text: planText } : {}),
+      }
+    }
+    return undefined
+  },
   probeInitializeCatalog: readCursorModelCatalog,
 }
 
@@ -857,6 +1275,7 @@ const CODEX_ACP_DIALECT: AcpDialectHooks = {
   // Codex ACP exposes base model IDs via `configOptions[model]` and reasoning depth via `configOptions[reasoning_effort]`
   // (while legacy `models.availableModels` / `currentModelId` may still carry composite `model[effort]` or `model/effort` IDs).
   effortConfigId: 'reasoning_effort',
+  jetbrainsAirFork: true,
 }
 
 export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
@@ -865,6 +1284,13 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     name: 'Gemini CLI',
     command: 'gemini',
     args: ({ mode }) => ['--experimental-acp', ...(mode === 'full' ? ['--yolo'] : [])],
+    fallbackArgs: ({ mode }) => ['--acp', '--approval-mode', 'default', ...(mode === 'full' ? ['--yolo'] : [])],
+    env: { NO_BROWSER: 'true' },
+    minimumVersions: ['0.68.0'],
+    versionRules: [
+      { whenVersion: '<0.68.0', args: ['--experimental-acp'], fullModeArgs: ['--yolo'], fallbackArgs: ['--acp', '--approval-mode', 'default'] },
+      { whenVersion: '>=0.68.0', args: ['--acp', '--approval-mode', 'default'], fullModeArgs: ['--yolo'], fallbackArgs: ['--experimental-acp'] },
+    ],
     installDirs: (h) => [join(h, '.local', 'bin'), join(h, '.gemini', 'bin')],
     modelDiscovery: 'initialize',
     fallbackSessionDiscovery: true,
@@ -903,6 +1329,10 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
         ...(mode === 'full' ? ['--dangerously-skip-permissions'] : []),
       ]
     },
+    parseVersion: parseAntigravityCliVersion,
+    minimumVersions: ['1.5.5'],
+    outdatedBelow: '1.5.15',
+    namesakePolicy: 'exclude_antigravity_ide',
     env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
     installDirs: (h) => [
       join(h, '.gemini', 'bin'),
@@ -943,7 +1373,13 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     name: 'OpenCode',
     command: 'opencode',
     args: () => ['acp'],
-    env: { OPENCODE_CLIENT: 'acp', OPENCODE_ENABLE_QUESTION_TOOL: 'false' },
+    env: { OPENCODE_CLIENT: 'acp', OPENCODE_ENABLE_QUESTION_TOOL: 'false', OPENCODE_DISABLE_AUTOUPDATE: 'true' },
+    minimumVersions: ['1.18.31', '2.0.14'],
+    versionRules: [
+      { whenVersion: '<2.0.0', modelDiscovery: 'command', modelListArgs: ['models', '--verbose'] },
+      { whenVersion: '>=2.0.0', modelDiscovery: 'session' },
+      { whenVersion: '>=2.3.1', env: { OPENCODE_CONFIG_CONTENT: JSON.stringify({ compaction: { background: false } }) } },
+    ],
     installDirs: (h) => [join(h, '.opencode', 'bin'), join(h, '.local', 'bin')],
     modelDiscovery: 'command',
     fallbackSessionDiscovery: true,
@@ -968,7 +1404,11 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     name: 'OpenCode 2',
     command: 'opencode2',
     args: () => ['acp'],
-    env: { OPENCODE_CLIENT: 'acp' },
+    env: { OPENCODE_CLIENT: 'acp', OPENCODE_DISABLE_AUTOUPDATE: 'true' },
+    minimumVersions: ['2.0.14'],
+    versionRules: [
+      { whenVersion: '>=2.3.1', env: { OPENCODE_CONFIG_CONTENT: JSON.stringify({ compaction: { background: false } }) } },
+    ],
     installDirs: (h) => [join(h, '.opencode', 'bin'), join(h, '.local', 'bin')],
     modelDiscovery: 'session',
     loginHint: 'Run `opencode2 auth login` in terminal',
@@ -990,6 +1430,11 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     name: 'Cursor Agent',
     command: 'cursor-agent',
     args: () => ['--disable-auto-update', 'acp'],
+    fallbackArgs: () => ['acp'],
+    parseVersion: normalizeCursorCliVersion,
+    minimumVersions: cursorMinimumVersion,
+    stripEnv: ['MSYSTEM', 'EXEPATH'],
+    scrubWindowsShell: true,
     installDirs: (h) => [
       join(h, '.local', 'bin'),
       join(h, '.cursor', 'bin'),
@@ -1020,7 +1465,8 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     name: 'Kimi CLI',
     command: 'kimi',
     args: () => ['acp'],
-    env: { KIMI_CODE_NO_AUTO_UPDATE: '1' },
+    minimumVersions: ['2.5.0'],
+    env: { KIMI_CODE_NO_AUTO_UPDATE: '1', KIMI_CLI_NO_AUTO_UPDATE: '1' },
     installDirs: (h) => [join(h, '.kimi-code', 'bin'), join(h, '.kimi', 'bin'), join(h, '.local', 'bin')],
     modelDiscovery: 'session',
     loginHint: 'Run `kimi login` in terminal',
@@ -1043,6 +1489,21 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     command: 'codebuddy',
     commands: ['codebuddy', 'codebuddy-code'],
     args: () => ['--acp'],
+    minimumVersions: ['2.121.0'],
+    versionRules: [
+      { whenVersion: '<2.121.0', permissionModes: { read: 'plan', write: 'acceptEdits', full: 'bypassPermissions' } },
+      {
+        whenVersion: '>=2.121.0',
+        permissionModes: { read: 'plan', write: 'acceptEdits', full: 'fullAccess' },
+        defaultModes: [
+          { id: 'default', label: 'Default', description: 'Ask before edits and commands' },
+          { id: 'acceptEdits', label: 'Accept Edits', description: 'Auto-approve file edits; commands still ask' },
+          { id: 'plan', label: 'Plan', description: 'Read-only planning, no file changes' },
+          { id: 'auto', label: 'Auto', description: 'Automatic safety approval' },
+          { id: 'fullAccess', label: 'Full Access', description: 'Skip permission prompts' },
+        ],
+      },
+    ],
     installDirs: (h) => [join(h, '.local', 'bin'), join(h, '.codebuddy', 'bin')],
     modelDiscovery: 'session',
     probeSessionArgs: () => ['--no-session-persistence'],
@@ -1054,7 +1515,9 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     interop: { exportToDesktop: 'native', importFromDesktop: true, storeLabel: 'CodeBuddy (~/.codebuddy)' },
     dialect: {
       ...GENERIC_RESUMABLE_DIALECT,
-      // Verified against codebuddy 2.183/2.184 `--permission-mode` choices: acceptEdits, bypassPermissions, default, plan, dontAsk, auto.
+      probeSteerRpc: true,
+      steerMethod: 'session/steer',
+      // Base fallback for unknown/<2.121.0 stays `bypassPermissions`; >=2.121.0 upgrades `full` to `fullAccess` via versionRules.
       permissionModes: { read: 'plan', write: 'acceptEdits', full: 'bypassPermissions' },
       defaultModes: [
         { id: 'default', label: 'Default', description: 'Ask before edits and commands' },
@@ -1071,6 +1534,13 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     name: 'Qwen Code',
     command: 'qwen',
     args: () => ['--acp'],
+    minimumVersions: ['0.16.0'],
+    parseModelList: parseQwenModelListing,
+    versionRules: [
+      { whenVersion: '<0.30.8', modelDiscovery: 'none', keepsEverySession: true },
+      { whenVersion: '>=0.30.8 <1.0.0-0', modelDiscovery: 'session', keepsEverySession: false },
+      { whenVersion: '>=1.0.0-0', modelDiscovery: 'command', modelListArgs: ['--list-models'], keepsEverySession: false },
+    ],
     installDirs: (h) => [
       join(h, '.local', 'bin'),
       join(h, '.qwen', 'bin'),
@@ -1083,6 +1553,32 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     interop: { exportToDesktop: 'native', importFromDesktop: true, storeLabel: 'Qwen Code (~/.qwen)' },
     dialect: {
       ...GENERIC_RESUMABLE_DIALECT,
+      isQuestionPermission(params) {
+        const call = isRec(params['toolCall']) ? params['toolCall'] : undefined
+        const meta = isRec(call?.['_meta']) ? call!['_meta'] : undefined
+        return meta?.['qwenInteractionKind'] === 'user_question'
+      },
+      settleRequest(method) {
+        if (method === 'craft/drainMidTurnQueue') {
+          return { handled: true, result: { messages: [], hasQueuedPrompt: false } }
+        }
+        if (method === '_qwencode/start_turn') {
+          return { handled: true, result: { accepted: true } }
+        }
+        return undefined
+      },
+      normalizeToolOutput(update) {
+        const raw = update['rawOutput']
+        if (!isRec(raw)) return {}
+        if (raw['type'] === 'shell_result') {
+          const out = typeof raw['output'] === 'string' ? raw['output'] : ''
+          const err = typeof raw['error'] === 'string' && raw['error'].trim() ? raw['error'].trim() : ''
+          const text = out && err ? `${out}\n${err}` : (out || err || undefined)
+          const exitCode = typeof raw['exitCode'] === 'number' ? raw['exitCode'] : undefined
+          return { ...(text !== undefined ? { text } : {}), ...(exitCode !== undefined ? { exitCode } : {}) }
+        }
+        return {}
+      },
       permissionModes: { read: 'default', write: 'auto-edit', full: 'yolo' },
       defaultModes: [
         { id: 'default', label: 'Default' },
@@ -1099,6 +1595,7 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     name: 'Goose',
     command: 'goose',
     args: () => ['acp'],
+    minimumVersions: ['1.42.0'],
     installDirs: (h) => [join(h, '.local', 'bin'), join(h, '.goose', 'bin'), join(h, '.config', 'goose', 'bin')],
     modelDiscovery: 'session',
     loginHint: 'Run `goose configure` in terminal',
@@ -1120,6 +1617,13 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     name: 'GitHub Copilot',
     command: 'copilot',
     args: () => ['--acp'],
+    minimumVersions: ['1.0.88'],
+    namesakePolicy: 'exclude_vscode_copilot',
+    stripEnv: ['COPILOT_ALLOW_ALL', 'COPILOT_ASSISTED_APPROVAL'],
+    versionRules: [
+      { whenVersion: '<1.0.119', autoApproveInFullMode: true },
+      { whenVersion: '>=1.0.119', permissionModes: { read: 'off', write: 'auto', full: 'on', configId: 'allow_all' } },
+    ],
     installDirs: (h) => [join(h, '.local', 'bin')],
     modelDiscovery: 'none',
     keepsEverySession: true,
@@ -1128,6 +1632,8 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     interop: { exportToDesktop: 'cli_only', importFromDesktop: true, storeLabel: 'GitHub Copilot CLI' },
     dialect: {
       ...GENERIC_RESUMABLE_DIALECT,
+      useSetModeForInteraction: true,
+      steerMethod: '_session/steering',
       withheldCommands: ['allow-all', 'permissions', 'autopilot'],
     },
   },
@@ -1136,8 +1642,9 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     name: 'Grok',
     command: 'grok',
     args: ({ mode }) => ['agent', ...(mode === 'full' ? ['--always-approve'] : []), 'stdio'],
-    installDirs: (h) => [
-      ...(process.env['GROK_HOME']?.trim() ? [join(process.env['GROK_HOME'].trim(), 'bin')] : []),
+    env: { GROK_DISABLE_AUTOUPDATER: '1' },
+    installDirs: (h, env = process.env) => [
+      ...(env['GROK_HOME']?.trim() ? [join(env['GROK_HOME'].trim(), 'bin')] : []),
       join(h, '.grok', 'bin'),
       join(h, '.local', 'bin'),
     ],
@@ -1152,6 +1659,7 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     name: 'Cline',
     command: 'cline',
     args: () => ['--acp'],
+    minimumVersions: ['3.0.66'],
     env: { CLINE_SESSION_BACKEND_MODE: 'local' },
     installDirs: (h) => [join(h, '.local', 'bin'), join(h, '.cline', 'bin')],
     modelDiscovery: 'none',
@@ -1159,23 +1667,32 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     loginHint: 'Run `cline auth` in terminal',
     installHint: 'npm install -g cline',
     interop: { exportToDesktop: 'native', importFromDesktop: true, storeLabel: 'Cline' },
-    dialect: GENERIC_RESUMABLE_DIALECT,
+    dialect: {
+      ...GENERIC_RESUMABLE_DIALECT,
+      dropsPromptImages: true,
+      botToolsOff: true,
+    },
   },
   {
     id: 'kiro',
     name: 'Kiro CLI',
     command: 'kiro-cli',
     args: () => ['acp', '--agent-engine', 'v3', '--auth-method', 'cli'],
-    installDirs: (h) => [
-      join(h, '.local', 'bin'),
-      join(h, '.kiro', 'bin'),
-      ...(process.platform === 'win32'
-        ? [
-            join(process.env['LOCALAPPDATA']?.trim() || join(h, 'AppData', 'Local'), 'Kiro-Cli'),
-            ...windowsLocalAppDataBinDirectories(h, 'kiro-cli'),
-          ]
-        : []),
-    ],
+    fallbackArgs: () => ['acp'],
+    minimumVersions: ['3.1.0'],
+    installDirs: (h, env = process.env) => {
+      const localAppData = Object.entries(env).find(([k]) => k.toUpperCase() === 'LOCALAPPDATA')?.[1]?.trim() || join(h, 'AppData', 'Local')
+      return [
+        join(h, '.local', 'bin'),
+        join(h, '.kiro', 'bin'),
+        ...(process.platform === 'win32'
+          ? [
+              join(localAppData, 'Kiro-Cli'),
+              ...windowsLocalAppDataBinDirectories(h, 'kiro-cli', env),
+            ]
+          : []),
+      ]
+    },
     modelDiscovery: 'command',
     fallbackSessionDiscovery: true,
     modelListArgs: ['chat', '--list-models', '--format', 'json'],
@@ -1183,7 +1700,24 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     loginHint: 'Run `kiro-cli login` in terminal',
     installHint: 'Install Kiro CLI (`kiro-cli`)',
     interop: { exportToDesktop: 'native', importFromDesktop: true, storeLabel: 'Kiro' },
-    dialect: GENERIC_RESUMABLE_DIALECT,
+    dialect: {
+      ...GENERIC_RESUMABLE_DIALECT,
+      // Kiro reports every model error on -32000 with data.{errorType, retryErrorType}; only ModelRegistryUnauthenticatedError is auth.
+      nonAuthServerError(err) {
+        if (err.code !== -32000 || !isRec(err.data)) return false
+        const retryType = typeof err.data['retryErrorType'] === 'string' ? err.data['retryErrorType'] : undefined
+        const errType = typeof err.data['errorType'] === 'string' ? err.data['errorType'] : undefined
+        if (retryType === undefined && errType === undefined) return false
+        if (errType === 'ModelRegistryUnauthenticatedError' || retryType === 'ModelRegistryUnauthenticatedError') {
+          return false
+        }
+        return true
+      },
+      systemPromptMeta(prompt) {
+        if (!prompt.trim()) return undefined
+        return { kiro: { steering: [{ name: 'anywhereai', inclusion: 'always', content: prompt }] } }
+      },
+    },
   },
   {
     id: 'kilo',
@@ -1198,7 +1732,7 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     modelListArgs: ['models'],
     parseModelList: parseLineModelListing,
     loginHint: 'Run `kilo auth` in terminal',
-    installHint: 'npm install -g @kilocode/cli',
+    installHint: 'curl -fsSL https://kilo.ai/cli/install | bash',
     interop: { exportToDesktop: 'native', importFromDesktop: true, storeLabel: 'Kilo Code' },
     dialect: {
       ...OPENCODE_DIALECT,
@@ -1228,8 +1762,10 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     name: 'Hermes',
     command: 'hermes',
     args: () => ['acp'],
-    installDirs: (h) => [
-      ...(process.env['HERMES_HOME']?.trim() ? [join(process.env['HERMES_HOME'].trim(), 'bin')] : []),
+    versionArgs: ['acp'],
+    minimumVersions: ['0.23.0'],
+    installDirs: (h, env = process.env) => [
+      ...(env['HERMES_HOME']?.trim() ? [join(env['HERMES_HOME'].trim(), 'bin')] : []),
       join(h, '.hermes', 'bin'),
       join(h, '.local', 'bin'),
     ],
@@ -1241,6 +1777,17 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     interop: { exportToDesktop: 'cli_only', importFromDesktop: true, storeLabel: 'Hermes' },
     dialect: {
       ...GENERIC_RESUMABLE_DIALECT,
+      supportsHttpMcpWhenUnadvertised: true,
+      isQuestionPermission(params) {
+        const call = isRec(params['toolCall']) ? params['toolCall'] : undefined
+        return typeof call?.['toolCallId'] === 'string' && /^(?:clarify|model-confirm)-/u.test(call['toolCallId'])
+      },
+      modeChangeBusy(err) {
+        return err.code === -32603 && typeof err.message === 'string' && /when the session is idle/i.test(err.message)
+      },
+      sessionInOtherFolder(err) {
+        return err.code === -32602 || err.code === -32002
+      },
       permissionModes: { read: 'ask', write: 'workspace_session', full: 'session' },
       defaultModes: [
         { id: 'ask', label: 'Ask' },
@@ -1256,20 +1803,38 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     name: 'Devin CLI',
     command: 'devin',
     args: () => ['acp', '--process-model', 'in-process'],
-    installDirs: (h) => [
-      join(h, '.local', 'share', 'devin', 'cli', '_versions', 'current', 'bin'),
-      join(h, '.local', 'bin'),
-      ...(process.platform === 'win32'
-        ? [join(process.env['LOCALAPPDATA']?.trim() || join(h, 'AppData', 'Local'), 'devin', 'cli', 'bin')]
-        : []),
-    ],
+    minimumVersions: ['3000.14.30821'],
+    installDirs: (h, env = process.env) => {
+      const localAppData = Object.entries(env).find(([k]) => k.toUpperCase() === 'LOCALAPPDATA')?.[1]?.trim() || join(h, 'AppData', 'Local')
+      return [
+        join(h, '.local', 'share', 'devin', 'cli', '_versions', 'current', 'bin'),
+        join(h, '.local', 'bin'),
+        ...(process.platform === 'win32'
+          ? [join(localAppData, 'devin', 'cli', 'bin')]
+          : []),
+      ]
+    },
     modelDiscovery: 'session',
     loginHint: 'Run `devin login` in terminal',
     installHint: 'Install Devin CLI (`devin`)',
     interop: { exportToDesktop: 'cli_only', importFromDesktop: true, storeLabel: 'Devin CLI' },
     dialect: {
       ...GENERIC_RESUMABLE_DIALECT,
+      botToolsOff: true,
       clientCapabilities: { elicitation: { form: {} } },
+      settleRequest(method, params) {
+        if (method === 'elicitation/create' && isRec(params?.['_meta'])) {
+          const hasCloudSetup = Object.keys(params!['_meta'] as Record<string, unknown>)
+            .some((k) => k.startsWith('cognition.ai/cloudSetup'))
+          if (hasCloudSetup) {
+            return {
+              handled: true,
+              reject: { code: -32602, message: 'Cloud setup elicitation is not supported in this ACP host' },
+            }
+          }
+        }
+        return undefined
+      },
       permissionModes: { read: 'ask', write: 'accept-edits', full: 'bypass' },
       defaultModes: [
         { id: 'ask', label: 'Ask' },
@@ -1285,6 +1850,7 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     name: 'Factory Droid',
     command: 'droid',
     args: () => ['exec', '--output-format', 'acp'],
+    minimumVersions: ['0.236.0'],
     env: { DROID_DISABLE_AUTO_UPDATE: 'true', FACTORY_DROID_AUTO_UPDATE_ENABLED: 'false' },
     installDirs: (h) => [join(h, '.local', 'bin'), join(h, '.factory', 'bin')],
     modelDiscovery: 'none',
@@ -1294,6 +1860,7 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     interop: { exportToDesktop: 'cli_only', importFromDesktop: true, storeLabel: 'Factory Droid' },
     dialect: {
       ...GENERIC_RESUMABLE_DIALECT,
+      supportsHttpMcpWhenUnadvertised: true,
       permissionModes: { read: 'normal', write: 'auto-medium', full: 'auto-high' },
       defaultModes: [
         { id: 'normal', label: 'Default' },
@@ -1307,6 +1874,7 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     name: 'Oh My Pi',
     command: 'omp',
     args: () => ['acp'],
+    minimumVersions: ['17.0.5'],
     env: { PI_NO_PTY: '1' },
     installDirs: (h) => [join(h, '.local', 'bin'), join(h, '.omp', 'bin')],
     modelDiscovery: 'session',
@@ -1321,6 +1889,7 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     name: 'Augment Code',
     command: 'auggie',
     args: () => ['--acp'],
+    minimumVersions: ['1.2.0'],
     installDirs: (h) => [join(h, '.local', 'bin'), join(h, '.augment', 'bin')],
     modelDiscovery: 'session',
     probeSessionArgs: (dir) => ['--session-dir', dir],
@@ -1328,7 +1897,10 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     loginHint: 'Run `auggie login` in terminal',
     installHint: 'npm install -g @augmentcode/auggie',
     interop: { exportToDesktop: 'cli_only', importFromDesktop: true, storeLabel: 'Augment Code' },
-    dialect: GENERIC_RESUMABLE_DIALECT,
+    dialect: {
+      ...GENERIC_RESUMABLE_DIALECT,
+      botToolsOff: true,
+    },
   },
   {
     id: 'qoder',
@@ -1342,20 +1914,33 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     loginHint: 'Run `qodercli` in terminal to sign in',
     installHint: 'Install Qoder CLI (`qodercli`)',
     interop: { exportToDesktop: 'cli_only', importFromDesktop: true, storeLabel: 'Qoder CLI' },
-    dialect: GENERIC_RESUMABLE_DIALECT,
+    dialect: {
+      ...GENERIC_RESUMABLE_DIALECT,
+      absoluteMcpCommands: true,
+    },
   },
   {
     id: 'minimax-code',
     name: 'MiniMax Code',
     command: 'mcode',
     args: () => ['acp'],
+    minimumVersions: ['0.8.5'],
     installDirs: (h) => [join(h, '.local', 'bin')],
     modelDiscovery: 'initialize',
     fallbackSessionDiscovery: true,
     loginHint: 'Run `mcode` in terminal to sign in',
     installHint: 'Install MiniMax Code CLI (`mcode`)',
     interop: { exportToDesktop: 'cli_only', importFromDesktop: true, storeLabel: 'MiniMax Code' },
-    dialect: GENERIC_RESUMABLE_DIALECT,
+    dialect: {
+      ...GENERIC_RESUMABLE_DIALECT,
+      permissionModes: { read: 'default', write: 'auto', full: 'bypass', configId: 'permissionMode' },
+      useSetModeForInteraction: true,
+      steerMethod: 'mcode/session/steer',
+      defaultModes: [
+        { id: 'default', label: 'Default' },
+        { id: 'plan', label: 'Plan' },
+      ],
+    },
   },
   {
     id: 'glm-cli',
@@ -1414,6 +1999,7 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     name: 'Claude Code (ACP)',
     command: 'claude-agent-acp',
     args: () => [],
+    env: { DISABLE_AUTOUPDATER: '1' },
     installDirs: (h) => [join(h, '.local', 'bin')],
     modelDiscovery: 'initialize',
     fallbackSessionDiscovery: true,
@@ -1429,7 +2015,10 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
       nativeReminder: false,
       nativeMonitor: false,
     },
-    dialect: GENERIC_RESUMABLE_DIALECT,
+    dialect: {
+      ...GENERIC_RESUMABLE_DIALECT,
+      jetbrainsAirFork: true,
+    },
   },
   {
     id: 'codex-acp',
@@ -1458,6 +2047,9 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     name: 'DeepSeek Harness',
     command: 'dsh',
     args: () => ['--profile', 'acp'],
+    minimumVersions: ['0.2.1-rc.5'],
+    refusedVersionIsAnotherProgram: true,
+    namesakePolicy: 'skip_refused_version',
     installDirs: (h) => [
       join(h, '.local', 'bin'),
       join(h, '.dsh', 'bin'),
@@ -1482,7 +2074,10 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
       nativeReminder: false,
       nativeMonitor: false,
     },
-    dialect: GENERIC_RESUMABLE_DIALECT,
+    dialect: {
+      ...GENERIC_RESUMABLE_DIALECT,
+      absoluteMcpCommands: true,
+    },
   },
 ] as const
 
@@ -1518,7 +2113,7 @@ export function validateCustomAcpAgent(raw: unknown): CustomAcpAgentConfig {
     throw Object.assign(new Error('Agent display name must be 1-80 characters'), { code: 'E_VALIDATION' })
   }
   const patch = validateAgentProfilePatch(r)
-  const command = patch.command ?? (parentSpec ? parentSpec.command : '')
+  const command = patch.command ?? patch.commands?.[0] ?? (parentSpec ? parentSpec.command : '')
   if (!command || command.length > 512 || command.startsWith('-') || /[\r\n\0]/.test(command)) {
     throw Object.assign(new Error('Agent command must be a valid binary name or path'), { code: 'E_VALIDATION' })
   }
@@ -1532,14 +2127,23 @@ export function validateCustomAcpAgent(raw: unknown): CustomAcpAgentConfig {
     id,
     name,
     command,
+    ...(patch.commands ? { commands: patch.commands } : {}),
     ...(args !== undefined ? { args } : {}),
     ...(extendsId ? { extends: extendsId } : {}),
     ...(patch.extraArgs ? { extraArgs: patch.extraArgs } : {}),
     ...(patch.fullModeArgs ? { fullModeArgs: patch.fullModeArgs } : {}),
+    ...(patch.fallbackArgs ? { fallbackArgs: patch.fallbackArgs } : {}),
+    ...(patch.versionArgs ? { versionArgs: patch.versionArgs } : {}),
     ...(patch.env && Object.keys(patch.env).length > 0 ? { env: patch.env } : {}),
     ...(loginHint ? { loginHint } : {}),
     ...(patch.loginCommand ? { loginCommand: patch.loginCommand } : {}),
     ...(patch.resumeCommand ? { resumeCommand: patch.resumeCommand } : {}),
+    ...(patch.installHint ? { installHint: patch.installHint } : {}),
+    ...(patch.minimumVersion ? { minimumVersion: patch.minimumVersion } : {}),
+    ...(patch.minimumVersions ? { minimumVersions: patch.minimumVersions } : {}),
+    ...(patch.versionPattern ? { versionPattern: patch.versionPattern } : {}),
+    ...(patch.ignoreMinimumVersion !== undefined ? { ignoreMinimumVersion: patch.ignoreMinimumVersion } : {}),
+    ...(patch.enforceMinimumVersion !== undefined ? { enforceMinimumVersion: patch.enforceMinimumVersion } : {}),
     ...(patch.authCheck ? { authCheck: patch.authCheck } : {}),
     ...(patch.permissionModes ? { permissionModes: patch.permissionModes } : {}),
     ...(patch.fullAccessMode ? { fullAccessMode: patch.fullAccessMode } : {}),
@@ -1548,6 +2152,12 @@ export function validateCustomAcpAgent(raw: unknown): CustomAcpAgentConfig {
     ...(patch.compactCommand ? { compactCommand: patch.compactCommand } : {}),
     ...(patch.supportsResume !== undefined ? { supportsResume: patch.supportsResume } : {}),
     ...(patch.autoApproveInFullMode !== undefined ? { autoApproveInFullMode: patch.autoApproveInFullMode } : {}),
+    ...(patch.autoApproveReadTools !== undefined ? { autoApproveReadTools: patch.autoApproveReadTools } : {}),
+    ...(patch.modelDiscovery !== undefined ? { modelDiscovery: patch.modelDiscovery } : {}),
+    ...(patch.fallbackSessionDiscovery !== undefined ? { fallbackSessionDiscovery: patch.fallbackSessionDiscovery } : {}),
+    ...(patch.modelListArgs ? { modelListArgs: patch.modelListArgs } : {}),
+    ...(patch.effortConfigId ? { effortConfigId: patch.effortConfigId } : {}),
+    ...(patch.keepsEverySession !== undefined ? { keepsEverySession: patch.keepsEverySession } : {}),
     ...(patch.clientCapabilities ? { clientCapabilities: patch.clientCapabilities } : {}),
     ...(patch.capabilities ? { capabilities: patch.capabilities } : {}),
     ...(versionRules ? { versionRules } : {}),
@@ -1576,23 +2186,22 @@ export function specFromCustomAcp(cfg: CustomAcpAgentConfig, detectedVersion?: s
     id: clean.id,
     name: clean.name,
     command: clean.command,
-    args: () => [...(clean.args ?? [])],
+    args: () => [],
     modelDiscovery: 'initialize',
     fallbackSessionDiscovery: true,
     interop: { exportToDesktop: 'cli_only', importFromDesktop: true, storeLabel: clean.name },
     custom: true,
     dialect: GENERIC_RESUMABLE_DIALECT,
   }
-  const layered = applyPatchToAcpSpec(base, clean, {
-    id: clean.id,
-    name: clean.name,
-    custom: true,
-    ...(parent ? { extendsId: parent.id } : {}),
-    ...(clean.versionRules || base.versionRules
-      ? { versionRules: [...(base.versionRules ?? []), ...(clean.versionRules ?? [])] }
-      : {}),
-  })
-  return detectedVersion ? resolveVersionedAcpSpec(layered, detectedVersion) : layered
+  const rawRec = cfg as unknown as Record<string, unknown>
+  const hasExplicitCommand = typeof rawRec['command'] === 'string' && rawRec['command'].trim() !== ''
+  const profile: AgentProfileConfig = parent && !hasExplicitCommand && !clean.commands
+    ? (() => {
+        const { command: _inheritedCmd, ...rest } = clean
+        return rest
+      })()
+    : clean
+  return applyProfileToAcpSpec(base, profile, detectedVersion)
 }
 
 export function getAcpAgentSpec(
@@ -1672,8 +2281,9 @@ export function commandsForAcpSpec(spec: Pick<AcpAgentSpec, 'command' | 'command
 export function extraSearchDirsForAcp(
   spec: AcpAgentSpec,
   home = homedir(),
-  opts: { includeShellPath?: boolean } = {},
+  opts: { includeShellPath?: boolean; env?: NodeJS.ProcessEnv } = {},
 ): string[] {
+  const env = opts.env ?? process.env
   const base = process.platform === 'darwin'
     ? ['/opt/homebrew/bin', '/usr/local/bin', join(home, '.local', 'bin')]
     : process.platform === 'win32'
@@ -1682,9 +2292,9 @@ export function extraSearchDirsForAcp(
   const seen = new Set<string>()
   const out: string[] = []
   for (const dir of [
-    ...(spec.installDirs ? spec.installDirs(home) : []),
+    ...(spec.installDirs ? spec.installDirs(home, env) : []),
     ...(opts.includeShellPath !== false ? getCachedShellSearchDirs() : []),
-    ...getCommonSearchDirs(home, process.env, process.platform, { existingOnly: true }),
+    ...getCommonSearchDirs(home, env, process.platform, { existingOnly: true }),
     ...base,
   ]) {
     if (!dir || seen.has(dir)) continue

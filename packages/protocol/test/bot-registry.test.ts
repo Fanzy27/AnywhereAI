@@ -522,6 +522,8 @@ describe('bot-registry protocol contracts', () => {
     assert.equal(classifyFailure('agent executor error: Error 400, Message: API key not valid., reason:API_KEY_INVALID'), 'auth')
     assert.equal(classifyFailure('UNAUTHENTICATED: token expired'), 'auth')
     assert.equal(classifyFailure('token revoked by user'), 'auth')
+    assert.equal(classifyFailure('HTTP 403 Forbidden: model access denied'), 'auth')
+    assert.equal(classifyFailure('Error (code 403): PERMISSION_DENIED'), 'auth')
   })
 
   test('Remote device CLI/ACP agent scan & set_enabled RPC contracts', () => {

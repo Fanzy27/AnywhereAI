@@ -2,6 +2,7 @@
 // (document commits, search, extraction, SSE fanout, frame codec) never blocks the main process (window drag, menus,
 // tray, pet, terminal IPC). Own work. The main process talks to it only through `process.parentPort` messages:
 //   → { id, type: 'start', root, base, adminToken, vault, port }   ← { id, ok: true, port, pgDataDir }
+//   → { id, type: 'setPublicUrl', url }                            ← { id, ok: true, publicUrl }
 //   → { id, type: 'stopCore' }                                     ← { id, ok: true }
 //   → { id, type: 'stopPg' }                                       ← { id, ok: true }
 // Errors come back as { id, ok: false, error: { message, code? } }. The process exits on its own once both are stopped
@@ -84,6 +85,12 @@ async function setLogLevel(msg) {
   return { level: next }
 }
 
+async function setPublicUrl(msg) {
+  const raw = msg.url === null || msg.url === undefined || msg.url === '' ? null : String(msg.url)
+  const publicUrl = core?.setPublicUrl ? core.setPublicUrl(raw) : null
+  return { publicUrl }
+}
+
 port.on('message', (e) => {
   const msg = e && e.data
   if (!msg || typeof msg !== 'object' || typeof msg.id !== 'number') return
@@ -92,7 +99,8 @@ port.on('message', (e) => {
     : msg.type === 'stopCore' ? stopCore
       : msg.type === 'stopPg' ? stopPg
         : msg.type === 'setLogLevel' ? () => setLogLevel(msg)
-          : async () => { throw new Error('unknown request ' + String(msg.type)) }
+          : msg.type === 'setPublicUrl' ? () => setPublicUrl(msg)
+            : async () => { throw new Error('unknown request ' + String(msg.type)) }
   Promise.resolve().then(run).then(
     (value) => {
       reply({ ok: true, ...(value && typeof value === 'object' ? value : {}) })

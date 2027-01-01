@@ -37,11 +37,12 @@ interface StoredInspectorMap {
 const VALID_TABS: readonly InspectorTab[] = ['files', 'changes', 'subagents', 'terminal', 'browser', 'acceptance', 'info']
 
 export function normalizeInspectorTab(value: unknown, allowed?: readonly InspectorTab[]): InspectorTab {
+  const isPluginTab = typeof value === 'string' && value.startsWith('plugin:') && value.length > 7
   const valid: InspectorTab =
-    typeof value === 'string' && (VALID_TABS as readonly string[]).includes(value)
+    typeof value === 'string' && ((VALID_TABS as readonly string[]).includes(value) || isPluginTab)
       ? (value as InspectorTab)
       : 'files'
-  if (allowed && allowed.length > 0 && !allowed.includes(valid)) return allowed[0]!
+  if (allowed && allowed.length > 0 && !isPluginTab && !allowed.includes(valid)) return allowed[0]!
   return valid
 }
 

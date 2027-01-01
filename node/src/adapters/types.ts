@@ -13,7 +13,7 @@
  *    `prompt` (start a turn), optional `steer` and `cancel`;
  *  - `answer` takes the protocol decision (and optionId / question answers) instead of a bare string.
  */
-import type { SessionEventDraft, ApprovalDecision, AgentCapabilities, InputOrigin, SubagentEntry, SlashCommandDecl, AgentModeDecl, WorkingMode } from '@anywhereai/protocol'
+import type { SessionEventDraft, ApprovalDecision, AgentCapabilities, CliCompatStatus, CliProbeStatus, CliDiagnostic, InputOrigin, SubagentEntry, SlashCommandDecl, AgentModeDecl, WorkingMode, AttachmentMediaError } from '@anywhereai/protocol'
 import type { SupervisedProcess } from '../runtime/supervisor.ts'
 import type { ResolvedBotRuntime } from '../bot-executor-isolation.ts'
 
@@ -22,6 +22,8 @@ export interface LiveCapabilitySnapshot {
   readonly liveVerified: boolean
   /** True when `inspectCapabilities()` already performed stateless live `tools/list` HTTP probes for this turn. */
   readonly liveMcpProbed?: boolean | undefined
+  /** True when the underlying local adapter session/process was already closed or disconnected (caller should reopen once before tripping circuit breaker). */
+  readonly sessionDead?: boolean | undefined
   readonly isolated: boolean
   readonly mountedTools: readonly string[]
   readonly mountedMemoryTools: readonly string[]
@@ -32,6 +34,8 @@ export interface LiveCapabilitySnapshot {
     readonly status: string
     readonly error?: string | undefined
     readonly toolCount?: number | undefined
+    /** True when the probe failure was a transient network/timeout/5xx error (not deterministic auth/capability loss). */
+    readonly transient?: boolean | undefined
   }[]
 }
 
@@ -43,6 +47,12 @@ export interface LocalAttachment {
   size?: number | undefined
   ref?: string | undefined
   localPath: string
+  /** Normalized PNG/JPEG sibling path on disk when an image was transcoded/re-encoded for executor compatibility. */
+  normalizedLocalPath?: string | undefined
+  /** Original declared/sniffed image MIME before automatic normalization (e.g. `image/webp` -> `image/png`). */
+  originalMediaType?: string | undefined
+  /** Structured preflight error when an image attachment is corrupted, mismatched, oversized, or unconvertible. */
+  imageError?: AttachmentMediaError | undefined
   base64Image?: string | undefined
 }
 
@@ -52,6 +62,27 @@ export interface RemoteExecResult {
   code: number | null
   stdout: string
   stderr: string
+}
+
+export interface RemoteExecutableResolveOptions {
+  /** Primary executable command name or path to resolve. */
+  command: string
+  /** Optional ordered fallback command aliases (checked in order after/with `command`). */
+  commands?: readonly string[] | undefined
+  /** Optional extra search directories on the remote host. */
+  extraDirs?: readonly string[] | undefined
+  /** Optional prefix args passed before `--version` / `-V` when probing for namesake disambiguation. */
+  versionArgs?: readonly string[] | undefined
+  /** When true, a binary that exits non-zero on `--version`/`-V` is treated as an unrelated namesake (e.g. FreeSurfer `dsh`) and skipped. */
+  refusedVersionIsAnotherProgram?: boolean | undefined
+  /** When true, skip IDE launcher shims (e.g. `Antigravity.app/Contents/MacOS/agy`). */
+  excludeAntigravityIde?: boolean | undefined
+  /** When true, skip VS Code Copilot extension shims. */
+  excludeVsCodeCopilot?: boolean | undefined
+  /** Optional env overrides applied when running namesake version probes. */
+  env?: Readonly<Record<string, string>> | undefined
+  /** Optional env variable names to unset when running namesake version probes. */
+  stripEnv?: readonly string[] | undefined
 }
 
 /**
@@ -85,6 +116,10 @@ export interface RemoteSpawnTransport {
   }): Promise<RemoteExecResult>
   /** Resolve an executable on the remote host's PATH + extraDirs. */
   which(command: string, extraDirs?: readonly string[]): Promise<string | undefined>
+  /** Resolve an executable walking all remote PATH matches while skipping IDE/VS Code shims and refused namesakes. */
+  resolveExecutable?(opts: RemoteExecutableResolveOptions): Promise<string | undefined>
+  /** Invalidate any cached remote executable lookups (e.g. after CLI upgrade or explicit recheck). */
+  invalidateWhichCache?(): void
 }
 
 export type ExternalRunState = 'idle' | 'running' | 'waiting_user'
@@ -106,11 +141,26 @@ export interface ImportedHistoryBatch {
   workingMode?: WorkingMode | undefined
 }
 
+export interface CliCompatibilityInfo {
+  readonly status: CliCompatStatus
+  readonly installedVersion?: string | undefined
+  readonly minimumVersion?: string | undefined
+  readonly warning?: string | undefined
+  readonly upgradeHint?: string | undefined
+  readonly probeStatus?: CliProbeStatus | undefined
+}
+
 export interface DetectResult {
   found: boolean
   path?: string
   version?: string
   signedIn: 'yes' | 'no' | 'unknown'
+  compatStatus?: CliCompatStatus | undefined
+  minimumVersion?: string | undefined
+  compatWarning?: string | undefined
+  upgradeHint?: string | undefined
+  probeStatus?: CliProbeStatus | undefined
+  diagnostics?: readonly CliDiagnostic[] | undefined
 }
 
 export interface ModelInfo {
@@ -175,6 +225,13 @@ export interface EngineSessionMeta {
   backgroundPlugin?: string | undefined
 }
 
+export interface PluginMcpMountConfig {
+  serverName: string
+  url: string
+  token: string
+  epochId?: string | undefined
+}
+
 export interface OpenOptions {
   /** Platform session id; every emitted draft carries it. */
   sessionId: string
@@ -194,11 +251,15 @@ export interface OpenOptions {
    * session with its own context instead of binding the agent's permanent conversation. `server-bot` agents only.
    */
   worker?: boolean | undefined
+  /** Optional incremental third-party plugin HTTP MCP gateway (`aa`) binding (0.2.0 Phase 1). */
+  pluginMcp?: PluginMcpMountConfig | undefined
   /** Initial plan mode / agent mode selection. */
   planMode?: boolean | undefined
   modeId?: string | undefined
   /** Isolated per-Bot runtime configuration (`claude` / `codex` Batch 3 Bot executors). */
   botRuntime?: ResolvedBotRuntime | undefined
+  /** Strictly scoped per-session attachment directory (`<attachmentsRoot>/<safeSessionId>`) for read-only attachment inspection. */
+  sessionAttachmentDir?: string | undefined
 }
 
 export interface CommandListResult {
@@ -237,6 +298,10 @@ export interface ConfigureSessionOptions {
 
 export interface ConfigureSessionResult {
   hotSwitched?: boolean | undefined
+  /** True when the change was accepted and deferred until the active turn finishes (do NOT close/reopen the session). */
+  deferred?: boolean | undefined
+  /** True when a requested modeId escalation was blocked by the active permission tier cap. */
+  blocked?: boolean | undefined
   model?: string | undefined
   effort?: string | undefined
   planMode?: boolean | undefined
@@ -348,6 +413,13 @@ export interface AgentAdapterMetadata {
   defaultModes?: readonly AgentModeDecl[] | undefined
 }
 
+export interface TerminalHandoffPreparation {
+  mode: 'fork' | 'resume'
+  command: string
+  forkRef?: string | undefined
+  label?: string | undefined
+}
+
 export interface AgentAdapter {
   /** `claude` | `codex` | `acp` | `oar:<runtime>`. */
   readonly kind: string
@@ -357,11 +429,19 @@ export interface AgentAdapter {
    * The real per-agent catalogue for `node.agent.catalog`. Optional: when absent the node falls back to
    * `listModels()` with `source:'static'`. Results are cached by the node for 60 s.
    */
-  catalog?(): Promise<CatalogInfo>
+  catalog?(opts?: { background?: boolean; bypassCache?: boolean }): Promise<CatalogInfo>
   /** Model the engine runs when a session passes none (reported in `node.hello` `AgentDecl.engine.model`). */
   defaultModel?(): string | undefined
   /** Capabilities declared in node.hello. */
   capabilities(): AgentCapabilities
+  /** Latest detected or handshake-observed CLI version string (sanitized <= 200 chars), when known. */
+  version?(): string | undefined
+  /** Latest evaluated CLI compatibility status (supported / outdated / too_old / unknown), when known. */
+  compatibility?(): CliCompatibilityInfo | undefined
+  /** Active non-secret CLI negotiation / runtime degradation diagnostics surfaced in `node.hello`. */
+  diagnostics?(): readonly CliDiagnostic[]
+  /** Re-check binary fingerprint/version and invalidate stale caches or drain outdated warm hosts on upgrade. */
+  refreshVersion?(): Promise<void>
   /** Subscribe to runtime capability/version updates (e.g. after ACP `initialize` advertises `fork`). */
   onCapabilitiesChanged?(cb: () => void): () => void
   /** Declarative adapter metadata propagated into `node.hello` / `core.node.update`. */
@@ -399,6 +479,15 @@ export interface AgentAdapter {
     engineRef: string,
     opts: { sessionId: string; cwd?: string; afterSourceSeq?: number; maxEvents?: number; maxBytes?: number },
   ): Promise<ImportedHistoryBatch | undefined>
+  /**
+   * Prepare a device-side terminal handoff command (e.g. Antigravity `session/fork` + atomic export into
+   * `~/.gemini/antigravity-cli` so `agy --conversation <forkRef>` opens cleanly even while a turn runs).
+   */
+  prepareTerminalHandoff?(opts: {
+    sessionId: string
+    engineRef: string
+    cwd?: string | undefined
+  }): Promise<TerminalHandoffPreparation>
   /** Release everything (processes, timers). */
   dispose(): Promise<void>
 }

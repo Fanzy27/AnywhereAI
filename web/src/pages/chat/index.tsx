@@ -15,8 +15,8 @@ import { PhoneFilesDrawer, type PhoneFilesDrawerTab } from './PhoneFilesDrawer'
 import { copyText } from '../../lib/clipboard'
 
 const SESSION_DRAG_MIME = 'application/x-anywhereai-session-id'
-import { ArrowLeft, Circle, CornerDownRight, Cpu, Download, FolderGit2, FolderPlus, Layers, LayoutGrid, Link2, List, ListFilter, Loader2, Menu, PanelLeftOpen, PanelRight, PinOff, Power, RefreshCw, RotateCcw, Send, Settings2, SlidersHorizontal, Square, Trash2, Undo2, UserRound, X } from 'lucide-react'
-import { AlertCircle, Archive, Bot, CalendarDays, Check, ChevronDown, ChevronRight, Copy, FileText, Folder, FolderOpen, GitFork, Inbox, Laptop, Lock, MessageCircle, MoreHorizontal, Pin, Plus, Radio, Server, Settings, Terminal } from '../../ui/icons'
+import { AlertTriangle, ArrowLeft, Circle, CornerDownRight, Cpu, Download, FolderGit2, FolderPlus, GitBranch, Layers, LayoutGrid, Link2, List, ListFilter, Loader2, Maximize2, Menu, Minimize2, PanelLeftOpen, PanelRight, PinOff, Power, Puzzle, RefreshCw, RotateCcw, Send, Settings2, SlidersHorizontal, Square, Trash2, Undo2, UserRound, X } from 'lucide-react'
+import { AlertCircle, Archive, Bot, CalendarDays, Check, ChevronDown, ChevronRight, Copy, FileText, Folder, FolderOpen, GitFork, Inbox, Laptop, Lock, MessageCircle, MoreHorizontal, Pin, Plus, Server, Settings, Terminal } from '../../ui/icons'
 import './chat.css'
 import type { PageProps } from '../../App'
 import type { Agent, ChatMsg, Device, DeviceState, ProjectView, Session } from '../../data/types'
@@ -27,6 +27,7 @@ import { useLang, useT } from '../../lib/i18n'
 import { relTime, fullDate } from '../../lib/format'
 import { parseHashRoute, previousRoute, useBreakpoint, type PageId } from '../../lib/router'
 import { registerBackHandler, setPhoneDirectChatRoot } from '../../lib/native'
+import { useTrueFullscreen } from '../../lib/fullscreen'
 import { PageActiveProvider, useActivePage } from '../../lib/active'
 import { WindowBarContent } from '../../shell/WindowBar'
 import { setSidebarCollapsed, useShellInboxBadge, useSidebarCollapsed } from '../../shell/sidebarState'
@@ -41,6 +42,7 @@ import { useChatRuns, defaultPrefs } from '../../features/chat/useChatRuns'
 import { Transcript } from '../../features/chat/Transcript'
 import { OrcaBackgroundTasksStrip, OrcaDockedTaskList } from '../../features/orca-chat'
 import { Composer } from '../../features/chat/Composer'
+import { extractSentHistoryFromNodes } from '../../features/chat/useComposerHistory'
 import { DraftSession, type DraftAgentSwitchCarry, type DraftStart } from '../../features/chat/DraftSession'
 import { matchesProjectDefaultAgent } from '../../features/chat/agentConfig'
 import type { PendingSend } from '../../features/chat/OptimisticSend'
@@ -48,7 +50,7 @@ import { WorkspaceControl } from '../../features/chat/WorkspaceControl'
 import { deepLinkProjectIdOf, draftAgentOf, draftParamOf, draftProjectOf, projectIdOfParam, projectParamOf, resolveImplicitDraftAgent } from '../../features/chat/workspaces'
 import { deriveDraftSessionTitle, isUntitled, sessionTitle } from '../../features/chat/sessionTitle'
 import { resolveSessionAgent } from '../../features/chat/sessionAgent'
-import { computeLivePreviews, isNonNormalPrivacy, stripPreviewText } from '../../features/chat/sessionPreview'
+import { cleanBotPreview, computeLivePreviews, isNonNormalPrivacy, stripPreviewText } from '../../features/chat/sessionPreview'
 import { computeLegacyInitialSeenAt, computeLiveUnreadMap, pendingServerReadWatermark, sessionUnreadAtMs } from '../../features/chat/sessionUnread'
 import { permissionEngineOf, permissionLabel, permissionView } from '../../features/chat/permissionLabel'
 import { BotCreate } from '../../features/chat/BotCreate'
@@ -58,6 +60,26 @@ import { AgentLoginModal } from '../../features/chat/AgentLoginModal'
 import { ChiefModelSetupCard } from '../../features/chat/ChiefModelSetupCard'
 import { bindChiefToLocalAgent, findReadyChiefLocalOptions, type ReadyChiefLocalOption } from '../settings/onboardingChief'
 import { ChiefStarterPrompts, findReadyLocalWorkAgent } from '../../features/chat/ChiefStarterPrompts'
+import { WorkspaceViewerPane } from '../../features/plugins/WorkspaceViewerPane'
+import {
+  GitWorktreeContextBar,
+  emitGitInspectorNav,
+  findSessionAllocation,
+  getLatestGitInspectorNav,
+  subscribeGitInspectorNav,
+  useGitWorktreeActive,
+  useWorkspaceAllocationsStore,
+} from '../../features/git-worktree'
+import { pluginNavParamOf, useHasActiveTodayWidgets, usePluginEnabled, usePluginNavItems, useUiContributions } from '../../kernel/uiRegistry'
+import { resolvePluginText } from '../../lib/api/plugins'
+import { resolvePluginIconComponent } from '../../features/plugins/PluginIcon'
+import { isSafeCustomLinkScheme } from '../../kernel/linkSchemes'
+import {
+  subscribeChatInsertRef,
+  subscribeChatSendPrompt,
+  syncWorkspaceViewerSessionContext,
+  useWorkspaceViewerState,
+} from '../../kernel/selectionRevealBus'
 import { ImportSessionModal, type ImportSessionLaunchOpts } from '../../features/chat/ImportSession'
 import { ProjectModal } from '../../features/chat/ProjectModal'
 import { DeleteProjectDialog } from '../../features/chat/DeleteProjectDialog'
@@ -108,12 +130,12 @@ import {
 } from '../../features/chat/SessionOwnershipControls'
 import { usePrefs, type SidebarStyle } from '../settings/prefs'
 import { QuickApiModal } from '../settings/QuickApiModal'
-import { chatListSessions, cleanBotDutyText, collectProjectBotIds, findLatestAgentSession, isBot, isBuiltinWorkerBot, isDeviceExecutionAgent, isProjectBotAgent, selectWarmSessionIds } from '../../features/chat/botUi'
+import { chatListSessions, cleanBotDutyText, collectProjectBotIds, findLatestAgentSession, isBot, isBuiltinWorkerBot, isDeviceExecutionAgent, isHiddenSidebarAgent, isProjectBotAgent, isWorkerDrawerAgent, selectWarmSessionIds } from '../../features/chat/botUi'
 import { invalidateAgentCatalog, modelOf, useAgentCatalog } from '../../lib/api/catalog'
 import { findMatchingSlashCommand, isCompactSlashCommand, pickNonEmptyList } from '../../features/chat/slashCommands'
 import { executeSessionCommand, useAgentCommands, useSessionCommands } from '../../lib/api/commands'
-import { projectsApi } from '../../lib/api/projects'
-import { mapSession, mcpWireAgentId, uiAgentId } from '../../lib/api/mappers'
+import { projectsApi, sameWorkspacePath } from '../../lib/api/projects'
+import { mapSession, mcpWireAgentId, resolveSessionDeviceId, uiAgentId } from '../../lib/api/mappers'
 import { isMcpEligibleBot } from '../../lib/api/mcp'
 import { isQueuedItemCancellable, isQueuedItemEditable, QueueDock, ReadOnlyDock, TodoStrip } from '../../features/chat/docks'
 import { PendingDecisions, type DecisionHandlers, type DecisionItem } from '../../features/chat/decisionCards'
@@ -124,15 +146,51 @@ import { extraChat, reply } from './data'
 // live mode (opt-in, Settings > Server): real hub data through a thin adapter; every branch below is inert while no hub is configured
 import { useDemoMode, useLiveMode, hubClient, useHub, hubKey, getHub, stableHubKey } from '../../lib/api'
 import { ServerRequiredState } from '../../features/live/ServerRequiredState'
-import { toWireAttachments } from '../../lib/api/attachments'
+import { isAttachmentBlobUrlCached, seedAttachmentBlobUrl, toWireAttachments } from '../../lib/api/attachments'
 import { isApiError } from '../../lib/api/client'
 import { clientStream } from '../../lib/api/clientStream'
 import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions, useLiveSession, openLiveSession, fetchLiveSessionMeta, patchAgentPreferences, patchCachedSessionMeta, markLiveSessionRead, recheckAgentAuth, removeCachedBotAgent, removeCachedProject, removeCachedSession, type LiveSendOptions } from '../../features/live/useLive'
+import type { MessageQuoteRef, MessageReviewComment } from '../../lib/api/protocol'
+import {
+  ReviewAnnotationContext,
+  type ActiveJumpFlash,
+  type AddQuoteRefInput,
+  type AddReviewCommentInput,
+  type ReviewAnnotationContextValue,
+} from '../../features/chat/reviewAnnotationContext'
+import { ReviewCommentsModal } from '../../features/chat/ReviewCommentsModal'
+import {
+  loadSessionPdfAnchors,
+  matchesAnnotationDevice,
+  pruneStalePdfAnchors,
+  saveSessionPdfAnchors,
+  upsertPdfAnchor,
+  type PdfAnnotationAnchor,
+} from '../../features/chat/pdfAnnotationAnchors'
+import {
+  annotationFileName,
+  appendUniqueQuoteRef,
+  applySentReviewOverlayToNodes,
+  formatAnnotationLocation,
+  loadSentReviewOverlay,
+  MAX_DRAFT_QUOTE_REFS,
+  MAX_DRAFT_REVIEW_COMMENTS,
+  nextQuoteRefId,
+  nextReviewCommentId,
+  normalizeQuoteRefs,
+  normalizeReviewComments,
+  resolveQueuedReviewPreview,
+  subscribeSentReviewOverlay,
+  type InspectorJumpTarget,
+} from '../../features/chat/reviewComments'
 import { apiErrorText, deferredConfigToastText, useDeferredSessionPatch } from '../../features/chat/sessionConfigure'
+import { DEMO_SESSION_REF_SCOPE, getResolvedSessionRef, markSessionRefDeleted, markSessionRefForbidden, syncSessionRefCatalog } from '../../features/chat/sessionRefStore'
+import { openWorkerDrawer } from '../../lib/api/reports'
 import { setupValue, type ScanAgent, type SshRelayStatus } from '../../lib/setup'
 import { useMonitor } from '../../lib/api/monitor'
 import { ConnBadge } from '../../features/live/ConnBadge'
 import { installLiveIngest } from '../../features/live/liveIngest'
+import { reconnectAll } from '../../features/live/reconnect'
 import { prefetchSession, prefetchSessions, prehydrateCachedSessions, ensureSnapshot, resolveEffectiveModeId, storeDropSession, storeGet, storePatchMeta, storeSetMeta } from '../../features/live/sessionStore'
 import { errText } from '../../features/live/errors'
 import { Inspector } from '../../features/inspector/Inspector'
@@ -292,10 +350,10 @@ function ChatPageInner({ param, query, go }: PageProps) {
   const projects = useMemo(() => allProjects.filter((p) => p.status !== 'archived'), [allProjects])
   const archivedProjects = useMemo(() => selectArchivedProjects(allProjects), [allProjects])
   const projectBotIds = useMemo(() => collectProjectBotIds(projects), [projects])
-  // Built-in background worker bots (`监控员` / `报告员`) never appear in the main chat sidebar.
+  // Background worker drawer bots (`监控员` / `报告员` / headless `plugin_worker`) never appear in the main chat sidebar.
   const monitorAgentId = useMonitor().data?.agentId ?? null
   const hiddenWorkerIds = useMemo<ReadonlySet<string>>(
-    () => (liveOn ? new Set(liveAgents.data.filter((a) => isBuiltinWorkerBot(a, monitorAgentId)).map((a) => a.id)) : EMPTY_STRINGS),
+    () => (liveOn ? new Set(liveAgents.data.filter((a) => isWorkerDrawerAgent(a, monitorAgentId)).map((a) => a.id)) : EMPTY_STRINGS),
     [liveOn, liveAgents.data, monitorAgentId],
   )
   // Keep server Bots registered in the Bot Registry, bound to a project, or owning an active (non-archived) session
@@ -399,6 +457,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
     effort?: string
     planMode?: boolean
     modeId?: string
+    pluginOptions?: Record<string, Record<string, unknown>>
   } | null>(null)
   /** A first message whose session opened but whose delivery failed: clear the optimistic send before returning it to the composer. */
   const [draftAbort, setDraftAbort] = useState<{ sid: string; at: number } | null>(null)
@@ -540,6 +599,9 @@ function ChatPageInner({ param, query, go }: PageProps) {
     })
   }, [hasStandbyChief, liveOn, liveAgents.data, activeDevices, liveDevices.raw, canOpenChiefQuickApi, scannedLocalAgents, localDesktopDeviceId])
 
+  const { refresh: refreshLiveAgents } = liveAgents
+  const { refresh: refreshLiveSessions } = liveSessions
+  const { refresh: refreshLiveDevices } = liveDevices
   const handleUseLocalChief = useCallback(async (opt: ReadyChiefLocalOption) => {
     if (activatingChiefKey || !liveOn) return
     setActivatingChiefKey(opt.key)
@@ -569,13 +631,13 @@ function ChatPageInner({ param, query, go }: PageProps) {
         })
       }
       toast(t('chat.chief.localActivatedToast', { name: opt.name }), { tone: 'ok' })
-      await Promise.all([liveAgents.refresh(), liveSessions.refresh(), liveDevices.refresh()])
+      await Promise.all([refreshLiveAgents(), refreshLiveSessions(), refreshLiveDevices()])
     } catch (e) {
       toast(apiErrorText(t, e), { tone: 'danger' })
     } finally {
       setActivatingChiefKey(null)
     }
-  }, [activatingChiefKey, liveOn, hub, scannedLocalAgents, localDesktopDeviceId, toast, t, liveAgents, liveSessions, liveDevices])
+  }, [activatingChiefKey, liveOn, hub, scannedLocalAgents, localDesktopDeviceId, toast, t, refreshLiveAgents, refreshLiveSessions, refreshLiveDevices])
   const [convStatus, setConvStatus] = useState<{ sid: string; state: 'running' | 'waiting_user' | 'idle'; workingMode?: WorkingMode } | null>(null)
   const [phoneFiles, setPhoneFiles] = useState<{ sid: string; count: number } | null>(null)
   const [phoneFilesOpenReq, setPhoneFilesOpenReq] = useState<{ sid: string; seq: number }>({ sid: '', seq: 0 })
@@ -657,14 +719,17 @@ function ChatPageInner({ param, query, go }: PageProps) {
   }, [baseSessions, createdPending])
   // Clear hydrated sessions when switching hubs
   const hubKeyId = liveOn && hub ? hubKey(hub) : 'demo'
-  useEffect(() => { setHydratedSessions({}) }, [hubKeyId])
+  useEffect(() => {
+    setHydratedSessions({})
+    setDraftRetry(null)
+  }, [hubKeyId])
   useEffect(() => {
     if (!draftPendingSend) return
     const id = window.setTimeout(() => setDraftPendingSend((cur) => (cur === draftPendingSend ? null : cur)), 5_000)
     return () => window.clearTimeout(id)
   }, [draftPendingSend])
   const ordered = useMemo(() => [...agents].sort((a, b) => (a.kind === 'super' ? -1 : b.kind === 'super' ? 1 : 0)), [agents])
-  const sidebarAgents = useMemo(() => ordered.filter((a) => !isProjectBotAgent(a, projectBotIds)), [ordered, projectBotIds])
+  const sidebarAgents = useMemo(() => ordered.filter((a) => !isHiddenSidebarAgent(a, monitorAgentId, projectBotIds)), [ordered, monitorAgentId, projectBotIds])
 
   const base = useCallback((s: Session): ChatMsg[] => {
     const all = [...chat, ...(!liveOn && s.id === 'se_chief' ? extraChat(lang) : [])].filter((m) => (m.sessionId ?? 'se_chief') === s.id)
@@ -1084,6 +1149,13 @@ function ChatPageInner({ param, query, go }: PageProps) {
     if (refreshedParamRef.current === param) return
     refreshedParamRef.current = param
     const targetId = param
+    // Instant 0ms hydration when navigating from Inbox / Notifications / another page to a session already resolved by `sessionRefStore`.
+    const cachedRef = hub ? getResolvedSessionRef(targetId, hubKey(hub)) : undefined
+    if (cachedRef?.status === 'found' && cachedRef.session && !cachedRef.worker) {
+      const preHydrated = cachedRef.session
+      setHydratedSessions((cur) => (cur[preHydrated.id] ? cur : { ...cur, [preHydrated.id]: preHydrated }))
+      return
+    }
     setHydratingParam(targetId)
     let cancelled = false
     void fetchLiveSessionMeta(targetId)
@@ -1093,12 +1165,22 @@ function ChatPageInner({ param, query, go }: PageProps) {
           setHydratedSessions((cur) => ({ ...cur, [fetched.id]: fetched }))
           return
         }
-        // Deleted or missing session on desktop: fall back cleanly to Chief instead of stranding on dead-end empty screen.
-        if (!phone && paramRef.current === targetId) go('chat', undefined, { replace: true })
+        // Deleted or missing session: inform user clearly and fall back cleanly instead of stranding on a blank screen.
+        if (liveOn && hub) markSessionRefDeleted(hubKey(hub), targetId)
+        toast(t('chat.sessionRef.notFound'))
+        if (paramRef.current === targetId) go('chat', undefined, { replace: true })
       })
       .catch((e) => {
         if (cancelled) return
-        if (!phone && isApiError(e) && (e.code === 'E_SESSION_NOT_FOUND' || e.code === 'E_NOT_FOUND' || e.status === 404)) {
+        if (isApiError(e) && (e.code === 'E_SESSION_NOT_FOUND' || e.code === 'E_NOT_FOUND' || e.status === 404)) {
+          if (liveOn && hub) markSessionRefDeleted(hubKey(hub), targetId)
+          toast(t('chat.sessionRef.notFound'))
+          if (paramRef.current === targetId) go('chat', undefined, { replace: true })
+          return
+        }
+        if (isApiError(e) && (e.code === 'E_FORBIDDEN' || e.code === 'E_UNAUTHORIZED' || e.status === 401 || e.status === 403)) {
+          if (liveOn && hub) markSessionRefForbidden(hubKey(hub), targetId)
+          toast(t('chat.sessionRef.forbidden'), { tone: 'danger' })
           if (paramRef.current === targetId) go('chat', undefined, { replace: true })
           return
         }
@@ -1108,7 +1190,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
         if (!cancelled) setHydratingParam((cur) => (cur === targetId ? null : cur))
       })
     return () => { cancelled = true }
-  }, [liveOn, activePage, param, bySession, liveSessions, phone, go])
+  }, [liveOn, hub, activePage, param, bySession, liveSessions, phone, go, toast, t])
   // If navigated to `se_chief`, `chief`, Chief's agentId, bare desktop `#/chat` with no Chief session in list, or bare `#/chat` in phone Scheme A ("direct") before Chief has a session, ensure-open Chief's single thread once.
   const autoOpenedChiefRef = useRef<string | null>(null)
   useEffect(() => {
@@ -1241,6 +1323,11 @@ function ChatPageInner({ param, query, go }: PageProps) {
     const sentAt = Date.now()
     const inputId = crypto.randomUUID()
     const wireAttachments = attachments?.length ? toWireAttachments(attachments) : []
+    if (attachments?.length) {
+      for (const att of attachments) {
+        if (att.id && att.ref && att.preview?.startsWith('blob:')) seedAttachmentBlobUrl(att.id, att.preview)
+      }
+    }
     const draftRouteParam = draftParamOf(a.id, start.projectId)
     // A retry after an ambiguous open failure reuses the id: the server treats an existing same-owner id as an
     // idempotent open, so a session that was actually created is not duplicated behind the user's back.
@@ -1281,6 +1368,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
           ...(start.effort ? { effort: start.effort } : {}),
           ...(start.planMode !== undefined ? { planMode: start.planMode } : {}),
           ...(start.modeId ? { modeId: start.modeId } : {}),
+          ...(start.pluginOptions ? { pluginOptions: start.pluginOptions } : {}),
         }) // give the message back instead of losing it
         go('chat', draftRouteParam, phone ? { replace: true } : undefined)
       }
@@ -1290,9 +1378,11 @@ function ChatPageInner({ param, query, go }: PageProps) {
       deviceId: a.deviceId, agentId: a.id, sessionId,
       ...(start.cwd ? { cwd: start.cwd } : {}),
       ...(start.projectId ? { projectId: start.projectId } : {}),
+      ...(start.allocationId ? { allocationId: start.allocationId } : {}),
       permissionMode: start.permissionMode,
       ...(start.model ? { model: start.model } : {}), ...(start.effort ? { effort: start.effort } : {}),
       ...(start.planMode !== undefined ? { planMode: start.planMode } : {}), ...(start.modeId ? { modeId: start.modeId } : {}),
+      ...(start.pluginOptions ? { pluginOptions: start.pluginOptions } : {}),
     }).then(() => {
       void liveSessions.refresh()
       if (hub) void ensureSnapshot(hubKey(hub), sessionId, { history: false }).catch(() => { /* the live stream fills it in */ })
@@ -1501,6 +1591,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
       if (curHub) {
         const hk = hubKey(curHub)
         removeCachedSession(hk, id, `live:${stableHubKey(curHub)}:sessions`)
+        markSessionRefDeleted(hk, id)
         storeDropSession(hk, id)
       }
       setCreatedPending((cur) => (cur?.id === id ? null : cur))
@@ -1544,9 +1635,9 @@ function ChatPageInner({ param, query, go }: PageProps) {
         }
         toast(t('chat.fork.done'))
         goChatSession(r.session.id)
-        void liveSessions.refresh().catch(() => undefined)
+        void refreshLiveSessions().catch(() => undefined)
       } else {
-        await liveSessions.refresh().catch(() => undefined)
+        await refreshLiveSessions().catch(() => undefined)
         toast(t('chat.fork.done'))
       }
     } catch (e) {
@@ -1561,7 +1652,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
     } finally {
       forkingRef.current = false
     }
-  }, [liveOn, liveSessions, toast, t, goChatSession])
+  }, [liveOn, refreshLiveSessions, toast, t, goChatSession])
   const archiveSelected = async () => {
     if (!selected || !selAgent || isBot(selAgent) || archiving.current) return
     const next = sessions.filter((s) => s.agentId === selAgent.id && s.id !== selected.id && s.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]
@@ -1856,18 +1947,55 @@ function ChatPageInner({ param, query, go }: PageProps) {
     setProjectModal({ open: true, mode: 'create', initialEnableBot: enableBot })
   }, [liveOn, toast, t])
 
+  useEffect(() => {
+    const scope = liveOn && hub ? hubKey(hub) : DEMO_SESSION_REF_SCOPE
+    syncSessionRefCatalog(scope, sessions, projects)
+  }, [liveOn, hub, sessions, projects])
+
   const handleOpenWorkSession = useCallback((sid: string) => {
+    const scope = liveOn && hub ? hubKey(hub) : DEMO_SESSION_REF_SCOPE
+    const refEntry = getResolvedSessionRef(sid, scope)
+    if (refEntry?.status === 'missing') {
+      toast(t('chat.sessionRef.notFound'))
+      return
+    }
+    if (refEntry?.status === 'forbidden') {
+      toast(t('chat.sessionRef.forbidden'), { tone: 'danger' })
+      return
+    }
+    if (refEntry?.status === 'unavailable' || refEntry?.kind === 'ask-fork') {
+      toast(t('chat.sessionRef.unavailable'))
+      return
+    }
+    if (refEntry?.status === 'found' && refEntry.worker === true) {
+      openWorkerDrawer(sid, { title: refEntry.title || undefined })
+      return
+    }
     setShowNavigation(false)
     setUnattachedAgent(null)
+    const inList = sessions.find((s) => s.id === sid)
+    const target = inList ?? refEntry?.session
+    // Pre-hydrate archived / >100-deep sessions already resolved by `sessionRefStore` for an instant 0ms jump.
+    if (!inList && refEntry?.session) {
+      const hydrated = refEntry.session
+      setHydratedSessions((cur) => (cur[hydrated.id] ? cur : { ...cur, [hydrated.id]: hydrated }))
+    }
     if (!phone) {
-      setLeftTab('projects')
-      const target = sessions.find((s) => s.id === sid)
-      if (target?.projectId) {
-        setRevealProject((cur) => ({ id: target.projectId!, seq: (cur?.seq ?? 0) + 1 }))
+      const targetProjId = target?.projectId ?? refEntry?.projectId ?? undefined
+      const isTargetBot = Boolean(
+        target?.botId
+        || refEntry?.botId
+        || (target && ordered.some((a) => a.id === target.agentId && isBot(a))),
+      )
+      if (targetProjId) {
+        setLeftTab('projects')
+        setRevealProject((cur) => ({ id: targetProjId, seq: (cur?.seq ?? 0) + 1 }))
+      } else if (!isTargetBot) {
+        setLeftTab('projects')
       }
     }
     go('chat', sid)
-  }, [phone, setLeftTab, sessions, go])
+  }, [liveOn, hub, phone, setLeftTab, sessions, ordered, go, toast, t])
 
   const handleOpenProjectSessions = useCallback((project: ProjectView) => {
     setShowNavigation(false)
@@ -2097,6 +2225,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
         const persistKey = `live:${stableHubKey(curHub)}:sessions`
         for (const sid of dropIds) {
           removeCachedSession(hk, sid, persistKey)
+          markSessionRefDeleted(hk, sid)
           storeDropSession(hk, sid)
         }
       }
@@ -2173,7 +2302,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
     }
   }, [liveOn, updateDemoAgent, liveAgents, liveSessions, toast, t])
 
-  const draftKey = draftAgent ? draftAgent.id + (draftLockedProject ? ':' + draftLockedProject.id : '') : ''
+  const draftKey = draftAgent ? `${hubKeyId}:${draftAgent.id}${draftLockedProject ? ':' + draftLockedProject.id : ''}` : ''
   const activeDraftProjectId = isDraft
     ? (draftTargetProject?.key === draftKey ? draftTargetProject.projectId : (draftLockedProject?.id ?? null))
     : null
@@ -2214,6 +2343,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
           initialEffort={retryForDraft?.effort}
           initialPlanMode={retryForDraft?.planMode}
           initialModeId={retryForDraft?.modeId}
+          initialPluginOptions={retryForDraft?.pluginOptions}
           onSelectAgent={handleSwitchDraftAgent}
           onTargetProjectChange={(pid) => {
             setDraftTargetProject((cur) => (cur?.key === draftKey && cur.projectId === pid ? cur : { key: draftKey, projectId: pid }))
@@ -2377,7 +2507,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
   const recheckWorkAgent = useCallback(async (agent: Agent) => {
     if (!liveOn) return
     try {
-      await recheckAgentAuth(agent.id, agent.deviceId)
+      await recheckAgentAuth(agent.id, agent.deviceId, { force: true })
       await Promise.all([liveAgents.refresh(), liveDevices.refresh()])
       toast(t('chat.ctx.workRecheckDone'), { tone: 'ok' })
     } catch (e) {
@@ -2388,6 +2518,19 @@ function ChatPageInner({ param, query, go }: PageProps) {
   const canUnarchiveSession = useCallback((s: Session) => {
     return s.state === 'archived' && !s.botId
   }, [])
+
+  const { markResult: markRunResult } = runs
+  const handleConvResult = useCallback((id: string, text: string, on: boolean) => {
+    if (!selected) return
+    markRunResult(selected.id, id, on)
+    storeMarkResult(selected.id, { id, text }, on)
+  }, [selected, markRunResult, storeMarkResult])
+
+  const handleConvForkMessage = useCallback((at?: number, seq?: number) => {
+    if (!selected || !selAgent) return
+    if (selAgentRegistered) void forkSession(selected, selAgent, at, seq)
+    else toast(t('chat.fork.unsupported'), { tone: 'danger' })
+  }, [selected, selAgent, selAgentRegistered, forkSession, toast, t])
 
   const convEl = selected && selAgent ? (
         <PaneErrorBoundary
@@ -2443,12 +2586,9 @@ function ChatPageInner({ param, query, go }: PageProps) {
           go={go}
           onTitle={(title) => setCreated((c) => c.map((s) => (s.id === selected.id && isUntitled(s.title) ? { ...s, title } : s)))}
           onStopExternal={() => { stopSession(selected.id); setCreated((current) => current.map((s) => s.id === selected.id ? { ...s, state: 'idle' } : s)) }}
-          onResult={(id, text, on) => { runs.markResult(selected.id, id, on); storeMarkResult(selected.id, { id, text }, on) }}
+          onResult={handleConvResult}
           onResizeInspector={panes.startInspectorDrag}
-          onForkMessage={(at, seq) => {
-            if (selAgentRegistered) void forkSession(selected, selAgent, at, seq)
-            else toast(t('chat.fork.unsupported'), { tone: 'danger' })
-          }}
+          onForkMessage={handleConvForkMessage}
           onStatusChange={phone ? (state, workingMode) => setConvStatus((cur) => (cur?.sid === selected.id && cur.state === state && cur.workingMode === workingMode ? cur : { sid: selected.id, state, ...(workingMode ? { workingMode } : {}) })) : undefined}
           onPhoneFilesChange={phone ? handlePhoneFilesChange : undefined}
           phoneOpenFilesSeq={phone && phoneFilesOpenReq.sid === selected.id ? phoneFilesOpenReq.seq : 0}
@@ -2578,6 +2718,10 @@ function ChatPageInner({ param, query, go }: PageProps) {
       initialTab={devicesModal.tab}
       onClose={() => setDevicesModal((cur) => ({ ...cur, open: false }))}
       onLaunchAgent={handleLaunchModalAgent}
+      onOpenPersonalServer={() => {
+        setDevicesModal((cur) => ({ ...cur, open: false }))
+        go('settings', 'server')
+      }}
       onAgentsChanged={() => {
         if (liveOn) void Promise.all([liveAgents.refresh(), liveDevices.refresh(), liveSessions.refresh()])
       }}
@@ -2722,8 +2866,9 @@ function ChatPageInner({ param, query, go }: PageProps) {
     const orphanParam = Boolean(param && !pushedProject && !pushed)
     const retryConnection = () => {
       if (liveOn) {
-        clientStream().kick()
-        void Promise.all([liveSessions.refresh(), liveAgents.refresh(), liveDevices.refresh(), liveProjects.refresh()])
+        void reconnectAll({ reason: 'manual' }).finally(() => {
+          void Promise.all([liveSessions.refresh(), liveAgents.refresh(), liveDevices.refresh(), liveProjects.refresh()])
+        })
       }
     }
     const retryOrphanParam = () => {
@@ -3688,7 +3833,7 @@ export const SessionList = memo(function SessionList({
   dockMode?: boolean
   dockMorphing?: boolean
   onExpandDock?: () => void
-  onNavigatePage?: (page: PageId) => void
+  onNavigatePage?: (page: PageId, param?: string) => void
   inboxBadgeCount?: number
   serverDockMode?: ServerDockModeInfo
   serverDock?: ReactNode
@@ -3882,7 +4027,9 @@ export const SessionList = memo(function SessionList({
     const sub = el.dataset.dockTipSub || undefined
     const rect = el.getBoundingClientRect()
     const navRight = navRef.current?.getBoundingClientRect().right ?? rect.right
-    setDockTip({ title, sub, left: Math.round(navRight + 10), top: Math.round(rect.top + rect.height / 2) })
+    const left = Math.round(navRight + 10)
+    const top = Math.round(rect.top + rect.height / 2)
+    setDockTip((prev) => (prev && prev.title === title && prev.sub === sub && prev.left === left && prev.top === top ? prev : { title, sub, left, top }))
   }, [dockMode, dockPopover])
 
   const triggerExpandedServerDock = useCallback(() => {
@@ -4017,6 +4164,17 @@ export const SessionList = memo(function SessionList({
     return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape) }
   }, [viewMenu])
 
+  const inboxEnabled = usePluginEnabled('anywhere.inbox')
+  const docsEnabled = usePluginEnabled('anywhere.docs')
+  const hasToday = useHasActiveTodayWidgets()
+  const pluginRailNavItems = usePluginNavItems()
+  const gitWorktreeActive = useGitWorktreeActive('normal')
+  const {
+    allocations: sidebarAllocations,
+    metricsByAllocId: sidebarMetricsByAlloc,
+    conflictsByProject: sidebarConflictsByProject,
+  } = useWorkspaceAllocationsStore()
+
   if (loading) return <nav className="chat-list" aria-label={t('chat.list.label')}><div className="stack gap-3" style={{ padding: 'var(--s4)' }}>{[0, 1, 2, 3, 4].map((i) => <Skeleton key={i} w={85 - i * 9 + '%'} />)}</div></nav>
 
   const byRecent = (items: Session[]) => [...items].sort((a, b) => b.lastAt.localeCompare(a.lastAt))
@@ -4140,6 +4298,13 @@ export const SessionList = memo(function SessionList({
     const isCliSession = agent?.kind === 'cli' || agent?.kind === 'external'
     const permView = isCliSession ? permissionView({ engine: permissionEngineOf(agent), tier: session.permissionMode, modeId: session.modeId, planMode: session.planMode }) : undefined
     const permText = permView ? permissionLabel(permView, t) : undefined
+    const sessionAlloc = gitWorktreeActive && grouped && session.privacy !== 'sensitive'
+      ? findSessionAllocation(sidebarAllocations, session)
+      : null
+    const sessionAllocMetrics = sessionAlloc ? sidebarMetricsByAlloc.get(sessionAlloc.id) : undefined
+    const sessionAllocConflicts = sessionAlloc && sessionAlloc.projectId
+      ? (sidebarConflictsByProject.get(sessionAlloc.projectId) ?? []).filter((c) => c.worktreeIds.includes(sessionAlloc.id))
+      : []
     const sessionCtxKey = `session:${session.id}`
     const sessionMenuOpen = ctxMenu?.targetKey === sessionCtxKey
     const buildSessionMenu = (): ContextMenuEntry[] => {
@@ -4299,7 +4464,99 @@ export const SessionList = memo(function SessionList({
                     : <span className="chat-state-idle" aria-hidden />}
           </span>
           {session.pendingCount ? <span className="chat-pending" role="status" aria-label={t('chat.pending', { n: session.pendingCount })} title={t('chat.pending', { n: session.pendingCount })}>{session.pendingCount}</span> : null}
-          <span className="chat-session-copy"><span className={cx('chat-session-title', isUntitled(session.title) && 'is-untitled', statusKind === 'unread' && 'is-unread')}><span className="chat-session-title-inner">{sessionTitle(session.title, t)}</span></span></span>
+          <span className="chat-session-copy">
+            <span className={cx('chat-session-title', isUntitled(session.title) && 'is-untitled', statusKind === 'unread' && 'is-unread')}>
+              <span className="chat-session-title-inner">{sessionTitle(session.title, t)}</span>
+            </span>
+            {sessionAlloc && (
+              <span className="gw-rail-sub" data-testid={`session-wt-microtag-${session.id}`}>
+                <span
+                  className={cx('gw-rail-tag', sessionAlloc.meta?.['merged'] === true && 'is-merged')}
+                  role="button"
+                  tabIndex={0}
+                  title={sessionAlloc.branchName}
+                  onClick={(ev) => {
+                    ev.preventDefault()
+                    ev.stopPropagation()
+                    emitGitInspectorNav({
+                      sessionId: session.id,
+                      projectId: sessionAlloc.projectId ?? undefined,
+                      subTab: 'diff',
+                      allocationId: sessionAlloc.id,
+                    })
+                    onPick(session.id)
+                  }}
+                  onKeyDown={(ev) => {
+                    if (ev.key !== 'Enter' && ev.key !== ' ') return
+                    ev.preventDefault()
+                    ev.stopPropagation()
+                    emitGitInspectorNav({
+                      sessionId: session.id,
+                      projectId: sessionAlloc.projectId ?? undefined,
+                      subTab: 'diff',
+                      allocationId: sessionAlloc.id,
+                    })
+                    onPick(session.id)
+                  }}
+                  onKeyUp={(ev) => {
+                    if (ev.key === ' ') {
+                      ev.preventDefault()
+                      ev.stopPropagation()
+                    }
+                  }}
+                >
+                  <GitFork size={10} aria-hidden />
+                  <span className="gw-rail-tag-txt">{sessionAlloc.branchName}</span>
+                </span>
+                {sessionAllocMetrics && (sessionAllocMetrics.added > 0 || sessionAllocMetrics.removed > 0) && (
+                  <span className="gw-rail-stat">
+                    <span className="gw-c-add">+{sessionAllocMetrics.added}</span>
+                    <span className="gw-c-del">-{sessionAllocMetrics.removed}</span>
+                  </span>
+                )}
+                {sessionAllocConflicts.length > 0 && (
+                  <span
+                    className="gw-rail-conflict"
+                    role="button"
+                    tabIndex={0}
+                    aria-label={t('gitWt.ctx.conflictShort', { count: sessionAllocConflicts.length })}
+                    title={t('gitWt.ctx.conflictShort', { count: sessionAllocConflicts.length })}
+                    onClick={(ev) => {
+                      ev.preventDefault()
+                      ev.stopPropagation()
+                      emitGitInspectorNav({
+                        sessionId: session.id,
+                        projectId: sessionAlloc.projectId ?? undefined,
+                        subTab: 'worktrees',
+                        allocationId: sessionAlloc.id,
+                      })
+                      onPick(session.id)
+                    }}
+                    onKeyDown={(ev) => {
+                      if (ev.key !== 'Enter' && ev.key !== ' ') return
+                      ev.preventDefault()
+                      ev.stopPropagation()
+                      emitGitInspectorNav({
+                        sessionId: session.id,
+                        projectId: sessionAlloc.projectId ?? undefined,
+                        subTab: 'worktrees',
+                        allocationId: sessionAlloc.id,
+                      })
+                      onPick(session.id)
+                    }}
+                    onKeyUp={(ev) => {
+                      if (ev.key === ' ') {
+                        ev.preventDefault()
+                        ev.stopPropagation()
+                      }
+                    }}
+                  >
+                    <AlertTriangle size={10.5} aria-hidden />
+                  </span>
+                )}
+              </span>
+            )}
+          </span>
           {forkOpts?.hasForks && (
             <span
               className="chat-session-fork-toggle"
@@ -4335,7 +4592,7 @@ export const SessionList = memo(function SessionList({
 
   const allCount = groups.reduce((n, group) => n + group.items.length, 0)
   const superAgent = agents.find((agent) => agent.kind === 'super')
-  const customBots = agents.filter((agent) => isBot(agent) && agent.kind !== 'super' && !isProjectBotAgent(agent, projectBotIds))
+  const customBots = agents.filter((agent) => isBot(agent) && agent.kind !== 'super' && !isHiddenSidebarAgent(agent, null, projectBotIds))
   const projectKeepers = collectProjectKeepers({ projects, agents: allAgents, sessions })
   const keeperByProjectId = new Map(projectKeepers.map((entry) => [entry.project.id, entry]))
   const keeperSlice = sliceProjectKeepers(projectKeepers, {
@@ -4352,14 +4609,6 @@ export const SessionList = memo(function SessionList({
   const workAgentsModel = computeFoldedWorkAgentsModel(devices, agents, { projectBotIds })
 
   const projectGroupById = new Map(projectGroups.map((g) => [g.project.id, g]))
-  const cleanBotPreview = (raw?: string | null): string => {
-    if (!raw) return ''
-    return raw
-      .replace(/```[\s\S]*?```/g, ' ')
-      .replace(/[#>*`_]+/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-  }
   const shortProjectRoot = (rootPath?: string | null): string => {
     const raw = (rootPath ?? '').trim()
     if (!raw) return ''
@@ -4514,7 +4763,7 @@ export const SessionList = memo(function SessionList({
               {isUnread && displayState === 'idle' && !awaitingModel && pendingCount === 0 ? (
                 <span className="chat-state-unread" role="img" aria-label={t('cx.unread')} />
               ) : (
-                <span className={cx('chat-bot-dot', dotTone)} title={stateLabel} aria-hidden />
+                <span className={cx('chat-bot-dot', dotTone)} aria-hidden />
               )}
             </span>
             {subtitle && <span className="chat-bot-card-sub">{subtitle}</span>}
@@ -4702,7 +4951,7 @@ export const SessionList = memo(function SessionList({
               {isUnread && displayState === 'idle' && pendingCount === 0 ? (
                 <span className="chat-state-unread" role="img" aria-label={t('cx.unread')} />
               ) : (
-                <span className={cx('chat-bot-dot', dotTone)} title={stateLabel} aria-hidden />
+                <span className={cx('chat-bot-dot', dotTone)} aria-hidden />
               )}
             </span>
             {showReply ? (
@@ -4778,13 +5027,22 @@ export const SessionList = memo(function SessionList({
     return false
   })()
 
-  const dockNavItems: { id: PageId; icon: typeof MessageCircle; label: string; badge?: number }[] = [
-    { id: 'chat', icon: MessageCircle, label: t('nav.chat') },
-    { id: 'inbox', icon: Inbox, label: t('nav.inbox'), badge: inboxBadgeCount > 0 ? inboxBadgeCount : undefined },
-    { id: 'today', icon: CalendarDays, label: t('nav.today') },
-    { id: 'docs', icon: FileText, label: t('nav.docs') },
-    { id: 'sources', icon: Radio, label: t('nav.sources') },
-    { id: 'settings', icon: Settings, label: t('nav.settings') },
+  const dockNavItems: { key: string; id: PageId; param?: string; icon: typeof MessageCircle; label: string; badge?: number }[] = [
+    { key: 'chat', id: 'chat', icon: MessageCircle, label: t('nav.chat') },
+    ...(inboxEnabled ? [{ key: 'inbox', id: 'inbox' as PageId, icon: Inbox, label: t('nav.inbox'), badge: inboxBadgeCount > 0 ? inboxBadgeCount : undefined }] : []),
+    ...(hasToday ? [{ key: 'today', id: 'today' as PageId, icon: CalendarDays, label: t('nav.today') }] : []),
+    ...(docsEnabled ? [{ key: 'docs', id: 'docs' as PageId, icon: FileText, label: t('nav.docs') }] : []),
+    ...pluginRailNavItems
+      .filter((nav) => nav.placement === 'primary' || nav.placement === 'secondary')
+      .map((nav) => ({
+        key: `p:${nav.pluginId}:${nav.id}`,
+        id: 'p' as PageId,
+        param: pluginNavParamOf(nav),
+        icon: resolvePluginIconComponent(nav.icon) as typeof MessageCircle,
+        label: resolvePluginText(nav.label, lang) || nav.id,
+      })),
+    { key: 'plugins', id: 'plugins', icon: Puzzle, label: t('nav.plugins') },
+    { key: 'settings', id: 'settings', icon: Settings, label: t('nav.settings') },
   ]
   const dockServerIsRemote = serverDockMode?.kind === 'remote'
   const dockServerTipTitle = dockServerIsRemote ? t('chat.dock.serverRemote') : t('chat.dock.serverLocal')
@@ -5603,7 +5861,7 @@ export const SessionList = memo(function SessionList({
                                   onClick={openKeeper}
                                 >
                                   <span className={cx('chat-proj-keeper-tile', isKeeperSelected && 'is-sel')} aria-hidden>
-                                    <BotAvatar agent={keeperAvatarAgent} size={18} mono={false} />
+                                    <BotAvatar agent={keeperAvatarAgent} size={18} showDot={false} />
                                     <span className={cx('chat-proj-keeper-dot', keeperDotTone)} />
                                   </span>
                                   <span className="chat-proj-keeper-body">
@@ -5616,7 +5874,7 @@ export const SessionList = memo(function SessionList({
                                       ) : keeperUnread ? (
                                         <span className="chat-proj-keeper-pill is-unread">{t('projects.sidebar.unreadTag')}</span>
                                       ) : (
-                                        <span className="chat-proj-keeper-pill is-pinned" title={t('projects.sidebar.pinnedTag')}>
+                                        <span className="chat-proj-keeper-pill is-pinned">
                                           <Pin size={12} strokeWidth={1.8} aria-hidden />
                                           <span>{t('projects.sidebar.pinnedTag')}</span>
                                         </span>
@@ -6054,13 +6312,17 @@ export const SessionList = memo(function SessionList({
                     const isCurrent = item.id === 'chat'
                     return (
                       <button
-                        key={item.id}
+                        key={item.key}
                         type="button"
                         className={cx('chat-dock-nav-btn', isCurrent && 'is-active')}
-                        data-dock-nav={item.id}
+                        data-dock-nav={item.key}
                         onClick={() => {
                           setDockPopover(null)
-                          if (!isCurrent) onNavigatePage?.(item.id)
+                          if (item.id === 'settings') {
+                            window.dispatchEvent(new CustomEvent('anywhereai:toggle-quick-settings'))
+                            return
+                          }
+                          if (!isCurrent) onNavigatePage?.(item.id, item.param)
                         }}
                       >
                         <Icon size={14} strokeWidth={1.8} aria-hidden />
@@ -6614,6 +6876,22 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   const [leaseBusy, setLeaseBusy] = useState(false)
   const [localLeaseUntil, setLocalLeaseUntil] = useState<number | null>(null)
   const [leaseWaitingTasks, setLeaseWaitingTasks] = useState<WaitingLeaseTaskDto[]>([])
+  const [allocPreparing, setAllocPreparing] = useState<{ branchName?: string } | null>(null)
+  useEffect(() => {
+    if (!liveOn) { setAllocPreparing(null); return }
+    const unsub = clientStream().subscribeWorkspaceAllocations((ev) => {
+      if (ev.sessionId !== sid) return
+      if (ev.status === 'preparing') {
+        setAllocPreparing({ ...(ev.branchName ? { branchName: ev.branchName } : {}) })
+      } else {
+        setAllocPreparing(null)
+      }
+    })
+    return () => { unsub() }
+  }, [liveOn, sid])
+  useEffect(() => {
+    if (!pendingOpen) setAllocPreparing(null)
+  }, [pendingOpen, sid])
   const [snoozedWaitingIds, setSnoozedWaitingIds] = useState<Set<string>>(() => new Set())
   const [leaseServerMode, setLeaseServerMode] = useState<'observer' | 'active' | 'none'>('none')
   const [leaseServerStoppedAt, setLeaseServerStoppedAt] = useState<number | null>(null)
@@ -6690,6 +6968,8 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   const [sendMark, setSendMark] = useState<{
     text: string
     attachments?: UserAttachment[]
+    reviewComments?: MessageReviewComment[]
+    quoteRefs?: MessageQuoteRef[]
     at: number
     inputId?: string
     turnBase: number
@@ -6717,13 +6997,20 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   // Right-hand inspector (contract §2): unified Orca 5-tab sidebar for all sessions (including Project Bots).
   // For a Project Bot whose runtime lives on a different host than the project's bound device, resolve files
   // against the project's bound device/rootPath while still keying open files and subagents by this session (`sid`).
+  const sessionResolvedDeviceId = useMemo(
+    () => resolveSessionDeviceId(agent.deviceId, session.agentId, devices),
+    [agent.deviceId, session.agentId, devices],
+  )
+  const effectiveInspectorDeviceId = botProject
+    ? (botProject.deviceId || sessionResolvedDeviceId)
+    : sessionResolvedDeviceId
   const projectDevice = botProject ? devices.find((d) => d.id === botProject.deviceId) : undefined
-  const sessionDevice = agent.deviceId ? devices.find((d) => d.id === agent.deviceId) : undefined
+  const sessionDevice = sessionResolvedDeviceId ? devices.find((d) => d.id === sessionResolvedDeviceId) : undefined
   const inspectorFileOnline = botProject
     ? online && (projectDevice ? projectDevice.state !== 'offline' : botProject.deviceOnline !== false)
     : (deviceOnline || (sessionDevice !== undefined && online && sessionDevice.state !== 'offline'))
   const projectFileSessionId = useMemo(() => {
-    if (!botProject || !botProject.deviceId || botProject.deviceId === agent.deviceId) return sid
+    if (!botProject || !botProject.deviceId || botProject.deviceId === sessionResolvedDeviceId) return sid
     const agentById = new Map(allAgents.map((a) => [a.id, a]))
     const child = sessions.find((s) =>
       s.id !== sid
@@ -6732,25 +7019,46 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       && (agentById.get(s.agentId)?.deviceId === botProject.deviceId || s.agentId.startsWith(`${botProject.deviceId}:`)),
     )
     return child?.id ?? sid
-  }, [botProject, agent.deviceId, allAgents, sessions, sid])
-  const inspectorCwd = botProject?.rootPath || (ls.meta ?? ls.pendingMeta)?.cwd || session.cwd
+  }, [botProject, sessionResolvedDeviceId, allAgents, sessions, sid])
+  const botHostCwd = (ls.meta ?? ls.pendingMeta)?.cwd || session.cwd
+  const inspectorCwd = botProject?.rootPath || botHostCwd
   const inspector = useInspector({
     sessionId: sid,
     fileSessionId: projectFileSessionId,
+    fileDeviceId: effectiveInspectorDeviceId,
+    ...(botProject && sessionResolvedDeviceId && botProject.deviceId && botProject.deviceId !== sessionResolvedDeviceId
+      ? {
+          botHostDeviceId: sessionResolvedDeviceId,
+          ...(botHostCwd ? { botHostCwd } : {}),
+          ...(botProject.rootPath ? { projectRootPath: botProject.rootPath } : {}),
+        }
+      : {}),
     fileDeviceOnline: inspectorFileOnline,
     events: events ?? [],
     enabled: !phone,
     deviceOnline,
     cwd: inspectorCwd,
   })
+  const [sentReviewOverlayRev, setSentReviewOverlayRev] = useState(0)
+  useEffect(() => subscribeSentReviewOverlay(() => setSentReviewOverlayRev((v) => v + 1)), [])
+  const sentReviewOverlay = useMemo(
+    () => (liveOn ? loadSentReviewOverlay(stableHubKey(hub), sid) : new Map()),
+    [liveOn, hub, sid, sentReviewOverlayRev],
+  )
   // Legacy Chief-started sessions did not store delivery provenance: label their first user message as the Chief's kickoff.
-  const viewNodes = useMemo(() => markChiefKickoff(tr.nodes, session.startedBy), [tr.nodes, session.startedBy])
+  // Also merge any locally preserved reviewComments/quoteRefs for echoes from older Hubs (e.g. 0.2.0-dev.3).
+  const viewNodes = useMemo(
+    () => applySentReviewOverlayToNodes(markChiefKickoff(tr.nodes, session.startedBy), sentReviewOverlay),
+    [tr.nodes, session.startedBy, sentReviewOverlay],
+  )
   // Detect the echoed user message synchronously during render (never a post-paint effect) so the optimistic bubble
   // hands over to the real `<UserMsg>` in the exact same commit — zero 1-frame double bubble flash.
   const echoed = useMemo(() => {
     if (!sendMark) return false
     const needle = sendMark.text.trim()
     const hasAtt = (sendMark.attachments?.length ?? 0) > 0
+    const hasComments = (sendMark.reviewComments?.length ?? 0) > 0
+    const hasQuotes = (sendMark.quoteRefs?.length ?? 0) > 0
     let startIdx = 0
     if (sendMark.anchorNodeId !== null) {
       const idx = viewNodes.findIndex((n) => n.id === sendMark.anchorNodeId)
@@ -6760,7 +7068,10 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       const n = viewNodes[i]!
       if (n.k !== 'user' || n.from !== 'you') continue
       if (sendMark.inputId && n.id === sendMark.inputId) return true
-      const textMatch = n.text.trim() === needle && (!hasAtt || (n.attachments?.length ?? 0) > 0)
+      const textMatch = n.text.trim() === needle
+        && (!hasAtt || (n.attachments?.length ?? 0) > 0)
+        && (!hasComments || (n.reviewComments?.length ?? 0) > 0)
+        && (!hasQuotes || (n.quoteRefs?.length ?? 0) > 0)
       if (!textMatch) continue
       if (startIdx > 0 || sendMark.anchorNodeId === null || n.at >= sendMark.at - 60_000) return true
     }
@@ -6776,7 +7087,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     revokedMarkAtRef.current = sendMark.at
     if (typeof URL.revokeObjectURL !== 'function') return
     for (const a of sendMark.attachments) {
-      if (a.preview?.startsWith('blob:')) URL.revokeObjectURL(a.preview)
+      if (a.preview?.startsWith('blob:') && !isAttachmentBlobUrlCached(a.preview)) URL.revokeObjectURL(a.preview)
     }
   }, [liveOn, echoed, sendMark])
   useEffect(() => () => {
@@ -6785,7 +7096,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     revokedMarkAtRef.current = cur.at
     if (typeof URL.revokeObjectURL !== 'function') return
     for (const a of cur.attachments) {
-      if (a.preview?.startsWith('blob:')) URL.revokeObjectURL(a.preview)
+      if (a.preview?.startsWith('blob:') && !isAttachmentBlobUrlCached(a.preview)) URL.revokeObjectURL(a.preview)
     }
   }, [liveOn])
   // Resolve the turn number created by this send: prefer `turnBase`, falling back to any new turn or reused
@@ -6867,7 +7178,15 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   // Memoized so every streaming delta does not create a fresh object identity.
   const pendingForTranscript = useMemo(
     () => (sendMark && (showPendingHeader || showPendingBubble)
-      ? { text: sendMark.text, ...(sendMark.attachments?.length ? { attachments: sendMark.attachments } : {}), at: sendMark.at, showHeader: showPendingHeader, showBubble: showPendingBubble }
+      ? {
+          text: sendMark.text,
+          ...(sendMark.attachments?.length ? { attachments: sendMark.attachments } : {}),
+          ...(sendMark.reviewComments?.length ? { reviewComments: sendMark.reviewComments } : {}),
+          ...(sendMark.quoteRefs?.length ? { quoteRefs: sendMark.quoteRefs } : {}),
+          at: sendMark.at,
+          showHeader: showPendingHeader,
+          showBubble: showPendingBubble,
+        }
       : undefined),
     [sendMark, showPendingHeader, showPendingBubble],
   )
@@ -6910,14 +7229,21 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     ? (ls.queue?.items ?? []).map((item) => {
         const origin = item.origin
         const cancellable = item.cancellable !== undefined ? item.cancellable : true
-        const previewText = item.preview?.trim() || '…'
+        const overlayHit = sentReviewOverlay.get(item.inputId)
+        const reviewComments = item.reviewComments?.length ? item.reviewComments : overlayHit?.reviewComments
+        const quoteRefs = item.quoteRefs?.length ? item.quoteRefs : overlayHit?.quoteRefs
+        const resolvedPreview = resolveQueuedReviewPreview(item.preview, { reviewComments, quoteRefs })
+        const previewText = resolvedPreview.text
         const textTruncated = item.textTruncated === true
+          || resolvedPreview.annotationOnly
           || (item.text === undefined && (item.preview?.length ?? 0) >= 200)
         return {
           id: item.inputId,
           text: previewText,
           ...(item.text ? { fullText: item.text } : {}),
           ...(textTruncated ? { textTruncated: true } : {}),
+          ...(reviewComments?.length ? { reviewComments } : {}),
+          ...(quoteRefs?.length ? { quoteRefs } : {}),
           at: item.enqueuedAt ?? Date.now(),
           ...(origin ? { origin } : {}),
           cancellable,
@@ -7049,7 +7375,13 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   const roReason = !isBotAgent && cli && offline ? t('cx.ro.offline', { name: agent.name }) : ''
   const showOfflineDock = Boolean(!isArchived && !awaitingChiefModel && roReason && !running)
   const showChiefModelDock = Boolean(!isArchived && awaitingChiefModel && viewNodes.length > 0 && !running)
+  const allocPreparingNote = allocPreparing
+    ? (allocPreparing.branchName
+      ? t('live.workspace.preparingBranch', { branch: allocPreparing.branchName })
+      : t('live.workspace.preparing'))
+    : ''
   const notes = [
+    allocPreparingNote,
     isArchived ? t('chat.archived.banner') : awaitingChiefModel ? t('chat.chief.needModelDock') : !online ? t('chat.netOffline', { name: agent.name }) : (offline && !showOfflineDock) ? t(liveOn ? 'live.chat.offline' : 'chat.offlineQueue', { name: agent.name }) : extBusy ? t('chat.runningQueue') : awaitingStart ? t('chat.waitingStart', { name: agent.name }) : '',
   ].filter(Boolean)
   const sendDisabled = isArchived || !online || showOfflineDock || awaitingChiefModel
@@ -7127,13 +7459,15 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   }, [liveOn, liveBotRegistryId, refreshBotRegistryDetail])
 
   const isBotConversation = isBotAgent || isProjectBotAgent(agent, projectBotIds)
+  const pendingAcceptancesRef = useRef<readonly { id: string }[]>([])
+  const { openAcceptance: openInspectorAcceptance } = inspector
   const openAcceptanceInPlace = useCallback((acceptanceId?: string) => {
     if (phone) {
-      setMobileAccId(acceptanceId ?? pendingAcceptances[0]?.id ?? '')
+      setMobileAccId(acceptanceId ?? pendingAcceptancesRef.current[0]?.id ?? '')
       return
     }
-    inspector.openAcceptance(acceptanceId)
-  }, [phone, inspector])
+    openInspectorAcceptance(acceptanceId)
+  }, [phone, openInspectorAcceptance])
   openAcceptanceInPlaceRef.current = openAcceptanceInPlace
 
   // Live human-lease polling on Bot-started execution sessions (READ-ONLY: opening in Observer mode NEVER acquires a lease!)
@@ -7141,7 +7475,15 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     const isUserLedSession = session.startedBy === 'you' || (session.startedBy === 'device' && !session.taskId)
     if (!liveOn || isBotConversation || isUserLedSession || session.state === 'archived') return
     let cancelled = false
-    const loadLease = () => {
+    let inFlight = false
+    const stream = clientStream()
+    const loadLease = (background = false) => {
+      if (cancelled || inFlight) return
+      if (background) {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+        if (stream.state === 'offline' || stream.isRestDegraded) return
+      }
+      inFlight = true
       void getSessionHumanLease(sid)
         .then((res) => {
           if (cancelled) return
@@ -7151,12 +7493,19 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
           setLeaseServerStoppedAt(res.lastHumanStoppedAt)
         })
         .catch(() => { /* older hub gracefully degrades */ })
+        .finally(() => { inFlight = false })
     }
-    loadLease()
-    const timer = window.setInterval(loadLease, 15_000)
+    loadLease(false)
+    const timer = window.setInterval(() => loadLease(true), 15_000)
+    let prevState = stream.state
+    const offState = stream.onState((st) => {
+      if (st === 'live' && prevState !== 'live' && stream.shouldReconcileRest()) loadLease(true)
+      prevState = st
+    })
     return () => {
       cancelled = true
       window.clearInterval(timer)
+      offState()
     }
   }, [liveOn, isBotConversation, session.startedBy, session.taskId, session.state, sid])
 
@@ -7390,15 +7739,24 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         })
         .catch((e) => {
           setReworkQuote(targetQuote)
-          runs.restoreDraftIfEmpty(sid, { text: trimmedNote, attachments })
+          const savedComments = normalizeReviewComments(opts?.reviewComments ?? draftRef.current.reviewComments)
+          const savedQuotes = normalizeQuoteRefs(opts?.quoteRefs ?? draftRef.current.quoteRefs)
+          runs.restoreDraftIfEmpty(sid, {
+            text: trimmedNote,
+            attachments,
+            ...(savedComments.length ? { reviewComments: savedComments } : {}),
+            ...(savedQuotes.length ? { quoteRefs: savedQuotes } : {}),
+          })
           toast(t('inbox.extract.acceptance.error', { error: isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, errorCodeOf(e)) }), { tone: 'danger' })
         })
       return
     }
     const quote = replyTo ? `> ${replyTo.text.trim().split('\n').map((line) => line).join('\n> ')}\n\n` : ''
     const wireAttachments = liveOn ? toWireAttachments(attachments) : []
+    const reviewComments = normalizeReviewComments(opts?.reviewComments)
+    const quoteRefs = normalizeQuoteRefs(opts?.quoteRefs)
     const body = liveOn ? (quote + text).trim() : quote + (text || attachments.map((a) => a.name).join(', '))
-    if (liveOn && !body && wireAttachments.length === 0) return
+    if (liveOn && !body && wireAttachments.length === 0 && reviewComments.length === 0 && quoteRefs.length === 0) return
     if (replyTo) setReplyTo(null)
 
     // Acquire/renew human lease on real human send in Bot-started execution sessions + clear local human-stop flag + track turns
@@ -7428,6 +7786,11 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     if (liveOn) {
       const sentAt = Date.now()
       const inputId = crypto.randomUUID()
+      if (attachments.length) {
+        for (const att of attachments) {
+          if (att.id && att.ref && att.preview?.startsWith('blob:')) seedAttachmentBlobUrl(att.id, att.preview)
+        }
+      }
       const effectiveWhen = when ?? (foregroundBusy ? 'after_turn' : 'now')
       const markOptimistic = !foregroundBusy && !showPendingHeader && effectiveWhen !== 'after_turn'
       if (markOptimistic) {
@@ -7445,6 +7808,8 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         setSendMark({
           text: body,
           ...(attachments.length ? { attachments } : {}),
+          ...(reviewComments.length ? { reviewComments } : {}),
+          ...(quoteRefs.length ? { quoteRefs } : {}),
           at: sentAt,
           inputId,
           turnBase: lastTurnNumber + 1,
@@ -7454,11 +7819,28 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         })
       }
       const restoreDraftOnFail = () => {
-        runs.restoreDraftIfEmpty(sid, { text: body || text, attachments, ...(opts?.references?.length ? { references: opts.references } : {}) })
+        runs.restoreDraftIfEmpty(sid, {
+          text: body || text,
+          attachments,
+          ...(opts?.references?.length ? { references: opts.references } : {}),
+          ...(reviewComments.length ? { reviewComments } : {}),
+          ...(quoteRefs.length ? { quoteRefs } : {}),
+        })
       }
       const sendOpts: LiveSendOptions | undefined = keepHumanLeaseOnSend
-        ? { ...(opts ?? {}), keepHumanLease: true }
-        : opts
+        ? {
+            ...(opts ?? {}),
+            ...(reviewComments.length ? { reviewComments } : {}),
+            ...(quoteRefs.length ? { quoteRefs } : {}),
+            keepHumanLease: true,
+          }
+        : (opts || reviewComments.length || quoteRefs.length
+            ? {
+                ...(opts ?? {}),
+                ...(reviewComments.length ? { reviewComments } : {}),
+                ...(quoteRefs.length ? { quoteRefs } : {}),
+              }
+            : undefined)
       const sendReq = ls.send(body, effectiveWhen, wireAttachments.length ? wireAttachments : undefined, inputId, sendOpts)
       sendReq.then((r) => {
         if (r.stopAndSent) {
@@ -7489,7 +7871,13 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       return
     }
     if ((opts?.stopAndSend || when === 'interrupt') && running) runs.stop(sid)
-    if (runs.send(sid, body, attachments.length ? attachments : undefined) === 'queued') toast(t('chat.queued.toast'))
+    const demoExtras = reviewComments.length || quoteRefs.length
+      ? {
+          ...(reviewComments.length ? { reviewComments } : {}),
+          ...(quoteRefs.length ? { quoteRefs } : {}),
+        }
+      : undefined
+    if (runs.send(sid, body, attachments.length ? attachments : undefined, demoExtras) === 'queued') toast(t('chat.queued.toast'))
   }
   const executeCommand = async (command: string, args: string, attachments: UserAttachment[], rawText?: string) => {
     const lower = command.replace(/^\/+/, '').trim().toLowerCase()
@@ -7514,7 +7902,19 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         ...(wireAttachments.length ? { attachments: wireAttachments } : {}),
       })
       if (res.handled === false) {
-        send(rawText ?? (args ? `/${command} ${args}` : `/${command}`), attachments)
+        const curComments = normalizeReviewComments(draftRef.current.reviewComments)
+        const curQuotes = normalizeQuoteRefs(draftRef.current.quoteRefs)
+        send(
+          rawText ?? (args ? `/${command} ${args}` : `/${command}`),
+          attachments,
+          undefined,
+          curComments.length || curQuotes.length
+            ? {
+                ...(curComments.length ? { reviewComments: curComments } : {}),
+                ...(curQuotes.length ? { quoteRefs: curQuotes } : {}),
+              }
+            : undefined,
+        )
         return
       }
       if (hk && (res.planMode !== undefined || res.modeId !== undefined)) {
@@ -7642,6 +8042,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       : []),
     [liveOn, extractionInbox.data.acceptances, sid, activeProjectId, isAnywhereSession],
   )
+  pendingAcceptancesRef.current = pendingAcceptances
   const demoPendingAcceptancesCount = useMemo(() => {
     if (liveOn || !demoOn) return 0
     const handled = new Set(demoHandledIds)
@@ -7686,12 +8087,27 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       onPrefillPrompt={handleChiefStarterPrompt}
       onCreateProject={() => onCreateProject?.()}
       onOpenDevicesModal={(tab) => onOpenDevicesModal?.(tab)}
+      onNavigate={(route) => {
+        if (typeof window !== 'undefined' && /^#\/(?!\/)[^\s\x00-\x1f\x7f\\]{0,480}$/.test(route)) {
+          window.location.hash = route
+        }
+      }}
     />
   ) : null
 
   const handleComposerDraft = useCallback((d: typeof draft) => {
     runs.setDraft(sid, d)
     if (!isBotConversation && d.text.trim().length > 0) {
+      acquireOrRenewHumanLease('typing')
+    }
+  }, [runs, sid, isBotConversation, acquireOrRenewHumanLease])
+  const handleComposerTextFlush = useCallback((nextText: string, nextRefs?: MessageMentionRef[]) => {
+    runs.updateDraft(sid, (cur) => ({
+      ...cur,
+      text: nextText,
+      ...(nextRefs?.length ? { references: nextRefs } : { references: undefined }),
+    }))
+    if (!isBotConversation && nextText.trim().length > 0) {
       acquireOrRenewHumanLease('typing')
     }
   }, [runs, sid, isBotConversation, acquireOrRenewHumanLease])
@@ -7738,56 +8154,14 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       : sessions),
     [botProject, sessions],
   )
-  const composer = (
-      <Composer name={isBotAgent ? agent.name : sessionTitle(session.title, t)} agentLabel={agent.name} cli={cli} engineId={engine.id} sessionId={sid} liveUpload={liveOn} draft={draft} onDraft={handleComposerDraft} prefs={prefs}
-        mentionAgents={allAgents}
-        mentionSessions={mentionSessionsForComposer}
-        mentionProjects={projects}
-        // Live sessions use each agent's native permission/mode catalog (Claude, Codex, DSH/Super Agent, ACP) instead of a hardcoded 3-tier selector.
-        // `permission` only renders when the agent advertised no native modes; it then shows tier + the native mode in use.
-        runtime={liveOn ? { model: awaitingChiefModel ? t('chat.chief.modelNotSet') : (liveModelValue ?? agent.model), permission: cli ? permissionLabel(permissionView({ engine: permissionEngineOf(agent), tier: effectiveMeta?.permissionMode ?? session.permissionMode, modeId: liveModeId, planMode: livePlanMode }), t) : '', hint: t('cx.model.current') } : undefined}
-        catalog={liveOn && catalog.data ? { ...catalog.data, model: liveModelValue ?? catalog.data.model, effort: liveEffortValue ?? catalog.data.effort, loading: catalog.loading } : undefined}
-        catalogNote={catalogNote} onConfigure={configureSession}
-        onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p, agent.id)} busy={foregroundBusy} monitoring={isMonitoring || liveBackgroundTasks.length > 0} canSteer={foregroundBusy && cli && (!liveOn || supportsLiveSteer)} canCompact={liveOn ? canLiveCompact : true} disabled={reworkQuote ? (liveOn && !online) : sendDisabled} disabledReason={reworkQuote ? (liveOn && !online ? t('chat.netOffline', { name: agent.name }) : undefined) : sendDisabledReason} notes={notes}
-        onSend={send} onStop={stop} onCommand={(c) => { if (c === 'compact') { if (!liveOn) runs.compact(sid); else if (canLiveCompact) void executeCommand('compact', '', []) } else if (c === 'stop') stop(); else if (c === 'new') onNew() }} usage={usage}
-        commands={liveOn ? liveCommands : undefined}
-        modes={liveOn ? liveModes : undefined}
-        planMode={liveOn ? livePlanMode : undefined}
-        modeId={liveOn ? liveModeId : undefined}
-        permissionTier={liveOn ? (effectiveMeta?.permissionMode ?? session.permissionMode) : undefined}
-        permissionEngine={liveOn ? permissionEngineOf(agent) : undefined}
-        supportsPlan={supportsPlan}
-        includeDocsSkills={!liveOn || isBotAgent}
-        onTogglePlan={togglePlan}
-        onExecuteCommand={executeCommand}
-        allowNew={!isBotAgent}
-        hidePhoneOptions={phone && isBotAgent}
-        openOptionsSeq={phoneOpenOptionsSeq}
-        botMinimal={isDesktopBotMinimal}
-        botPlusMenu={botPlusMenu}
-        footerControls={liveOn && !isBotAgent ? <WorkspaceControl deviceId={agent.deviceId ?? undefined} cwd={effectiveMeta?.cwd ?? session.cwd}
-          disabled={workspaceDisabled} disabledReason={workspaceReason}
-          lockedProject={ownerProject ? { name: ownerProject.name, rootPath: ownerProject.rootPath, deviceId: ownerProject.deviceId } : undefined}
-          // Switch the working directory *in place* (PATCH cwd); a new session is never created from here.
-          onChange={(cwd) => onCwd(cwd)} /> : undefined}
-        attachDisabled={awaitingChiefModel ? t('chat.chief.needModelComposer') : !online ? t('chat.netOffline', { name: agent.name }) : (liveOn && offline ? t('live.chat.offline', { name: agent.name }) : undefined)}
-        quote={reworkQuote
-          ? {
-              kind: 'acceptance_rework',
-              id: `acc-rework:${reworkQuote.acceptanceId}`,
-              text: reworkQuote.title,
-              label: t('wb.chatAcc.reworkQuoteLabel', { title: reworkQuote.title }),
-              onClear: () => setReworkQuote(null),
-            }
-          : replyTo
-            ? { text: replyTo.text, id: replyTo.id, onClear: () => setReplyTo(null) }
-            : undefined} />
-  )
   const handleLoadOlder = useCallback(() => { void ls.loadOlder() }, [ls.loadOlder])
   const effectiveCwd = botProject?.rootPath || effectiveMeta?.cwd || session.cwd
   const hasFileSidebar = inspector.wide && !phone
   const hasWorkbenchSidebar = hasFileSidebar || (Boolean(inspector.drawerMode) && !phone)
   const hasBrowserSidebar = inspector.wide && !phone && browserAvailable()
+  const [modalFileFullscreen, setModalFileFullscreen] = useState(false)
+  const modalFileFullscreenRef = useRef(modalFileFullscreen)
+  modalFileFullscreenRef.current = modalFileFullscreen
   const [modalFileOpen, setModalFileOpenState] = useState<boolean>(() =>
     !hasWorkbenchSidebar && readSessionInspectorUi(inspector.cacheKey).mobileFileOpen === true,
   )
@@ -7797,7 +8171,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   }, [inspector.cacheKey])
   useEffect(() => {
     if (hasWorkbenchSidebar) {
-      setModalFileOpenState(false)
+      if (!modalFileFullscreenRef.current) setModalFileOpenState(false)
       return
     }
     setModalFileOpenState(readSessionInspectorUi(inspector.cacheKey).mobileFileOpen === true)
@@ -7857,9 +8231,18 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     check()
     return subscribeOpenSessionDiff(check)
   }, [sid, handleOpenChatDiff])
-  const modalActiveFile = !hasWorkbenchSidebar && modalFileOpen && inspector.activePath
+  const modalActiveFile = modalFileOpen && inspector.activePath
     ? inspector.files.find((f) => openFileKey(f) === inspector.activePath)
     : undefined
+  useEffect(() => {
+    if (!modalActiveFile) setModalFileFullscreen(false)
+  }, [modalActiveFile])
+  const chatModalFs = useTrueFullscreen({
+    active: modalFileFullscreen && modalActiveFile !== undefined,
+    onChange: setModalFileFullscreen,
+    enabled: activePage,
+    ownDialogSelector: '[role="dialog"]:has([data-testid="chat-mobile-file-preview"])',
+  })
   // Batch 4 G2.3: Global shortcuts in Conversation even while Inspector is closed:
   // Cmd/Ctrl+Shift+B toggles right workbench (docked or <1100px drawer), Ctrl+` opens Terminal directly.
   useEffect(() => {
@@ -8027,9 +8410,596 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       setNarrowBotInfoOpen((open) => !open)
     }
   }
-  const effectiveConn = !online && liveConn === 'live' ? 'offline' : liveConn
-  return (
+  const uiContrib = useUiContributions()
+  const viewerState = useWorkspaceViewerState()
+  const sessionPrivacy = session.privacy ?? 'normal'
+  const gitWorktreeActive = useGitWorktreeActive(sessionPrivacy)
+  const {
+    allocations: projectAllocations,
+    metricsByAllocId: projectMetricsByAlloc,
+    conflictsByProject: projectConflictsMap,
+  } = useWorkspaceAllocationsStore({
+    projectId: ownerProject?.id ?? null,
+    sessionPrivacy,
+  })
+  const activeSessionAlloc = useMemo(
+    () => (gitWorktreeActive ? findSessionAllocation(projectAllocations, session) : null),
+    [gitWorktreeActive, projectAllocations, session],
+  )
+  const activeSessionAllocMetrics = activeSessionAlloc ? projectMetricsByAlloc.get(activeSessionAlloc.id) : undefined
+  const activeProjectConflicts = useMemo(
+    () => (ownerProject?.id ? (projectConflictsMap.get(ownerProject.id) ?? []) : []),
+    [ownerProject?.id, projectConflictsMap],
+  )
+  const gitExecutionAgents = useMemo(
+    () => allAgents.filter((a) => !isBot(a) && !isBuiltinWorkerBot(a) && !isProjectBotAgent(a, projectBotIds) && Boolean(a.deviceId)),
+    [allAgents, projectBotIds],
+  )
+  const openGitInspectorView = useCallback((subTab: 'diff' | 'graph' | 'worktrees' = 'diff', opts?: { allocationId?: string; openModal?: 'create' | null }) => {
+    emitGitInspectorNav({
+      sessionId: sid,
+      projectId: ownerProject?.id,
+      subTab,
+      ...(opts?.allocationId ? { allocationId: opts.allocationId } : activeSessionAlloc ? { allocationId: activeSessionAlloc.id } : {}),
+      ...(opts?.openModal !== undefined ? { openModal: opts.openModal } : {}),
+    })
+    if (phone) {
+      setPhoneFilesTab('changes')
+      setPhoneFilesOpen(true)
+    } else {
+      inspector.openDiff()
+    }
+  }, [sid, ownerProject?.id, activeSessionAlloc, phone, inspector])
+  const handleSendGitReviewFeedback = useCallback((text: string) => {
+    const clean = text.trim()
+    if (!clean) return
+    const cur = draftRef.current
+    const nextText = cur.text ? `${cur.text.trimEnd()}\n\n${clean}` : clean
+    handleComposerDraft({ ...cur, text: nextText })
+    window.setTimeout(() => {
+      const el = document.querySelector<HTMLTextAreaElement>('.chat-conv textarea.chat-input')
+      el?.focus()
+    }, 30)
+  }, [handleComposerDraft])
+  const inspectorRef = useRef(inspector)
+  inspectorRef.current = inspector
+  const lastConsumedGitNavIdRef = useRef(0)
+  // Open Inspector/PhoneDrawer automatically when a sidebar micro-tag or header triggers a Git nav intent for this session.
+  useEffect(() => {
+    if (!gitWorktreeActive) return
+    const triggerFromIntent = (intent: ReturnType<typeof getLatestGitInspectorNav>) => {
+      if (!intent || intent.sessionId !== sid) return
+      if (intent.id <= lastConsumedGitNavIdRef.current) return
+      lastConsumedGitNavIdRef.current = intent.id
+      if (phone) {
+        setPhoneFilesTab('changes')
+        setPhoneFilesOpen(true)
+      } else {
+        inspectorRef.current.openDiff()
+      }
+    }
+    const recent = getLatestGitInspectorNav()
+    if (recent && recent.sessionId === sid && Date.now() - recent.at < 2_500) {
+      triggerFromIntent(recent)
+    }
+    return subscribeGitInspectorNav((intent) => triggerFromIntent(intent))
+  }, [gitWorktreeActive, sid, phone])
+  const gitWorktreeCtx = useMemo(() => ({
+    project: ownerProject ?? botProject,
+    availableAgents: gitExecutionAgents,
+    sessions,
+    onOpenSession: (targetSid: string) => {
+      if (onOpenWorkSession) onOpenWorkSession(targetSid)
+      else go('chat', targetSid)
+    },
+    onSendChatFeedback: handleSendGitReviewFeedback,
+  }), [ownerProject, botProject, gitExecutionAgents, sessions, onOpenWorkSession, go, handleSendGitReviewFeedback])
+  const gitHeaderControls = (!phone && gitWorktreeActive && liveOn && ownerProject && !botProject && (activeSessionAlloc || activeProjectConflicts.length > 0)) ? (
     <>
+      {activeSessionAlloc && (
+        <button
+          type="button"
+          className={cx('gw-ctx-pill', activeSessionAlloc.meta?.['merged'] === true && 'is-merged', activeSessionAlloc.status === 'preparing' && 'is-preparing')}
+          data-testid="ctx-worktree-pill"
+          title={activeSessionAlloc.worktreePath}
+          onClick={() => openGitInspectorView('diff', { allocationId: activeSessionAlloc.id })}
+        >
+          <span className={cx('gw-dot', activeSessionAlloc.meta?.['merged'] === true ? 'is-merged' : `is-${activeSessionAlloc.status}`)} />
+          <GitBranch size={11.5} aria-hidden />
+          <span className="gw-ctx-branch">{activeSessionAlloc.branchName}</span>
+          {activeSessionAllocMetrics && (activeSessionAllocMetrics.added > 0 || activeSessionAllocMetrics.removed > 0) && (
+            <span className="gw-rail-stat">
+              <span className="gw-c-add">+{activeSessionAllocMetrics.added}</span>
+              <span className="gw-c-del">-{activeSessionAllocMetrics.removed}</span>
+            </span>
+          )}
+        </button>
+      )}
+      {activeProjectConflicts.length > 0 && (
+        <button
+          type="button"
+          className="gw-ctx-conflict"
+          data-testid="ctx-worktree-conflict-pill"
+          onClick={() => openGitInspectorView('worktrees')}
+        >
+          <AlertTriangle size={11.5} aria-hidden />
+          <span>{t('gitWt.ctx.conflictShort', { count: activeProjectConflicts.length })}</span>
+        </button>
+      )}
+    </>
+  ) : undefined
+  const gitComposerDeviceId = agent.deviceId ?? ownerProject?.deviceId
+  const gitComposerRepoPath = activeSessionAlloc?.repoRoot ?? ownerProject?.rootPath ?? effectiveCwd
+  const showGitComposerBar = Boolean(!isBotAgent && !isArchived && gitWorktreeActive && liveOn && ownerProject && gitComposerDeviceId && gitComposerRepoPath)
+  const sessionWorkspaceDisplayName = ownerProject && (
+    Boolean(activeSessionAlloc)
+    || !effectiveCwd
+    || sameWorkspacePath(effectiveCwd, ownerProject.rootPath)
+  ) ? ownerProject.name : undefined
+  const sessionWorkspaceControl = liveOn && !isBotAgent ? (
+    <WorkspaceControl
+      deviceId={sessionResolvedDeviceId}
+      cwd={effectiveMeta?.cwd ?? session.cwd}
+      displayName={sessionWorkspaceDisplayName}
+      align={showGitComposerBar ? 'left' : 'right'}
+      disabled={workspaceDisabled}
+      disabledReason={workspaceReason}
+      lockedProject={ownerProject ? { name: ownerProject.name, rootPath: ownerProject.rootPath, deviceId: ownerProject.deviceId } : undefined}
+      // Switch the working directory *in place* (PATCH cwd); a new session is never created from here.
+      onChange={(cwd) => onCwd(cwd)}
+    />
+  ) : undefined
+  const gitComposerBar = showGitComposerBar ? (
+    <GitWorktreeContextBar
+      mode="session"
+      device={devices.find((d) => d.id === gitComposerDeviceId)}
+      deviceId={gitComposerDeviceId}
+      deviceOnline={deviceOnline}
+      project={ownerProject}
+      cwd={effectiveCwd}
+      agent={agent}
+      sessionId={sid}
+      sessionPrivacy={sessionPrivacy}
+      workspaceControl={sessionWorkspaceControl}
+      activeAllocation={activeSessionAlloc}
+      onOpenSession={(targetSid) => {
+        if (onOpenWorkSession) onOpenWorkSession(targetSid)
+        else go('chat', targetSid)
+      }}
+      onOpenGitInspector={(allocId) => openGitInspectorView('diff', allocId ? { allocationId: allocId } : undefined)}
+    />
+  ) : null
+  const prevSentHistoryRef = useRef<readonly string[]>([])
+  const sentHistory = useMemo(() => {
+    const next = extractSentHistoryFromNodes(viewNodes, {
+      pendingText: sendMark && !echoed ? sendMark.text : null,
+      queued: queue,
+    })
+    const prev = prevSentHistoryRef.current
+    if (prev.length === next.length && prev.every((v, i) => v === next[i])) {
+      return prev
+    }
+    prevSentHistoryRef.current = next
+    return next
+  }, [viewNodes, sendMark, echoed, queue])
+  const composer = (
+      <Composer name={isBotAgent ? agent.name : sessionTitle(session.title, t)} agentLabel={agent.name} cli={cli} engineId={engine.id} sessionId={sid} liveUpload={liveOn} draft={draft} onDraft={handleComposerDraft} onDraftTextFlush={handleComposerTextFlush} prefs={prefs}
+        sentHistory={sentHistory}
+        mentionAgents={allAgents}
+        mentionSessions={mentionSessionsForComposer}
+        mentionProjects={projects}
+        // Live sessions use each agent's native permission/mode catalog (Claude, Codex, DSH/Super Agent, ACP) instead of a hardcoded 3-tier selector.
+        // `permission` only renders when the agent advertised no native modes; it then shows tier + the native mode in use.
+        runtime={liveOn ? { model: awaitingChiefModel ? t('chat.chief.modelNotSet') : (liveModelValue ?? agent.model), permission: cli ? permissionLabel(permissionView({ engine: permissionEngineOf(agent), tier: effectiveMeta?.permissionMode ?? session.permissionMode, modeId: liveModeId, planMode: livePlanMode }), t) : '', hint: t('cx.model.current') } : undefined}
+        catalog={liveOn && catalog.data ? { ...catalog.data, model: liveModelValue ?? catalog.data.model, effort: liveEffortValue ?? catalog.data.effort, loading: catalog.loading } : undefined}
+        catalogNote={catalogNote} onConfigure={configureSession}
+        onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p, agent.id)} busy={foregroundBusy} monitoring={isMonitoring || liveBackgroundTasks.length > 0} canSteer={foregroundBusy && cli && (!liveOn || supportsLiveSteer)} canCompact={liveOn ? canLiveCompact : true} disabled={reworkQuote ? (liveOn && !online) : sendDisabled} disabledReason={reworkQuote ? (liveOn && !online ? t('chat.netOffline', { name: agent.name }) : undefined) : sendDisabledReason} notes={notes}
+        onSend={send} onStop={stop} onCommand={(c) => { if (c === 'compact') { if (!liveOn) runs.compact(sid); else if (canLiveCompact) void executeCommand('compact', '', []) } else if (c === 'stop') stop(); else if (c === 'new') onNew() }} usage={usage}
+        commands={liveOn ? liveCommands : undefined}
+        modes={liveOn ? liveModes : undefined}
+        planMode={liveOn ? livePlanMode : undefined}
+        modeId={liveOn ? liveModeId : undefined}
+        permissionTier={liveOn ? (effectiveMeta?.permissionMode ?? session.permissionMode) : undefined}
+        permissionEngine={liveOn ? permissionEngineOf(agent) : undefined}
+        supportsPlan={supportsPlan}
+        includeDocsSkills={!liveOn || isBotAgent}
+        onTogglePlan={togglePlan}
+        onExecuteCommand={executeCommand}
+        allowNew={!isBotAgent}
+        hidePhoneOptions={phone && isBotAgent}
+        openOptionsSeq={phoneOpenOptionsSeq}
+        botMinimal={isDesktopBotMinimal}
+        botPlusMenu={botPlusMenu}
+        footerControls={showGitComposerBar ? undefined : sessionWorkspaceControl}
+        attachDisabled={awaitingChiefModel ? t('chat.chief.needModelComposer') : !online ? t('chat.netOffline', { name: agent.name }) : (liveOn && offline ? t('live.chat.offline', { name: agent.name }) : undefined)}
+        quote={reworkQuote
+          ? {
+              kind: 'acceptance_rework',
+              id: `acc-rework:${reworkQuote.acceptanceId}`,
+              text: reworkQuote.title,
+              label: t('wb.chatAcc.reworkQuoteLabel', { title: reworkQuote.title }),
+              onClear: () => setReworkQuote(null),
+            }
+          : replyTo
+            ? { text: replyTo.text, id: replyTo.id, onClear: () => setReplyTo(null) }
+            : undefined} />
+  )
+  const activeWorkspaceViewer = useMemo(() => {
+    if (!viewerState.open) return null
+    if (viewerState.pluginId && viewerState.viewerId) {
+      return uiContrib.workspaceViewers.find(
+        (v) => v.pluginId === viewerState.pluginId && v.id === viewerState.viewerId,
+      ) ?? null
+    }
+    if (viewerState.scheme) {
+      return uiContrib.workspaceViewers.find((v) => v.resourceSchemes.includes(viewerState.scheme!)) ?? null
+    }
+    return uiContrib.workspaceViewers[0] ?? null
+  }, [viewerState.open, viewerState.pluginId, viewerState.viewerId, viewerState.scheme, uiContrib.workspaceViewers])
+  const draftRef = useRef(draft)
+  draftRef.current = draft
+  useEffect(() => {
+    syncWorkspaceViewerSessionContext(sid, sessionPrivacy)
+  }, [sid, sessionPrivacy])
+  useEffect(() => {
+    return subscribeChatInsertRef((ref) => {
+      if (ref.sessionId && ref.sessionId !== sid) return
+      if (sessionPrivacy === 'sensitive' && ref.pluginId !== 'kernel' && ref.trustTier !== 'official') return
+      const safeLabel = ref.label.replace(/[\x00-\x1f\x7f[\]()]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200)
+      if (!safeLabel) return
+      const locSuffix = ref.locator?.page
+        ? `#p=${ref.locator.page}`
+        : ref.locator?.lineStart
+          ? `#L${ref.locator.lineStart}${ref.locator.lineEnd ? `-L${ref.locator.lineEnd}` : ''}`
+          : ''
+      const safeScheme = ref.scheme && isSafeCustomLinkScheme(ref.scheme) ? ref.scheme : null
+      const uriLine = safeScheme ? `[${safeLabel}](${safeScheme}://${encodeURIComponent(ref.resourceId)}${locSuffix})` : `[${safeLabel}]`
+      const quoteBlock = ref.quote ? `> ${ref.quote.replace(/\r?\n/g, '\n> ')}\n` : ''
+      const snippet = `${quoteBlock}${uriLine}\n\n`
+      const cur = draftRef.current
+      const nextText = cur.text ? `${cur.text.trimEnd()}\n\n${snippet}` : snippet
+      handleComposerDraft({ ...cur, text: nextText })
+      window.setTimeout(() => {
+        const el = document.querySelector<HTMLTextAreaElement>('.chat-conv textarea.chat-input')
+        el?.focus()
+      }, 20)
+    })
+  }, [sid, sessionPrivacy, handleComposerDraft])
+  useEffect(() => {
+    return subscribeChatSendPrompt((req) => {
+      if (req.sessionId && req.sessionId !== sid) return
+      if (sessionPrivacy === 'sensitive' && req.pluginId !== 'kernel' && req.trustTier !== 'official') return
+      const text = req.text.trim()
+      if (!text) return
+      const cur = draftRef.current
+      const nextText = cur.text ? `${cur.text.trimEnd()}\n\n${text}` : text
+      handleComposerDraft({ ...cur, text: nextText })
+      window.setTimeout(() => {
+        const el = document.querySelector<HTMLTextAreaElement>('.chat-conv textarea.chat-input')
+        el?.focus()
+      }, 20)
+    })
+  }, [sid, sessionPrivacy, handleComposerDraft])
+  const effectiveConn = !online && liveConn === 'live' ? 'offline' : liveConn
+  const [reviewModalComments, setReviewModalComments] = useState<readonly MessageReviewComment[] | null>(null)
+  const [popoverOpenTick, setPopoverOpenTick] = useState(0)
+  const [jumpFlash, setJumpFlash] = useState<ActiveJumpFlash | null>(null)
+  const jumpFlashSeqRef = useRef(0)
+  const [pdfAnchors, setPdfAnchors] = useState<Readonly<Record<string, PdfAnnotationAnchor>>>(() => loadSessionPdfAnchors(sid))
+  const [pdfFingerprints, setPdfFingerprints] = useState<Readonly<Record<string, string>>>({})
+  const pdfFingerprintsRef = useRef<Record<string, string>>({})
+  useEffect(() => {
+    setReviewModalComments(null)
+    setJumpFlash(null)
+    setPdfAnchors(loadSessionPdfAnchors(sid))
+    pdfFingerprintsRef.current = {}
+    setPdfFingerprints({})
+  }, [sid])
+  const commitPdfAnchors = useCallback((updater: (prev: Readonly<Record<string, PdfAnnotationAnchor>>) => Readonly<Record<string, PdfAnnotationAnchor>>) => {
+    setPdfAnchors((prev) => {
+      const next = updater(prev)
+      if (next !== prev) saveSessionPdfAnchors(sid, next)
+      return next
+    })
+  }, [sid])
+  const reportPdfDocumentLoaded = useCallback((path: string, deviceId: string | undefined, fingerprint: string) => {
+    if (!path || !fingerprint) return
+    const key = `${deviceId ?? ''}\0${path}`
+    const prevFp = pdfFingerprintsRef.current[key]
+    const fingerprintChanged = prevFp !== undefined && prevFp !== fingerprint
+    if (prevFp !== fingerprint) {
+      pdfFingerprintsRef.current[key] = fingerprint
+      setPdfFingerprints((prev) => (prev[key] === fingerprint ? prev : { ...prev, [key]: fingerprint }))
+    }
+    commitPdfAnchors((prev) => pruneStalePdfAnchors(prev, path, deviceId, fingerprint))
+    if (fingerprintChanged) {
+      setJumpFlash((cur) => (cur && cur.path === path && matchesAnnotationDevice(cur.deviceId, deviceId) ? null : cur))
+    }
+  }, [commitPdfAnchors])
+  const { updateDraft: updateSessionDraft } = runs
+  const addReviewComment = useCallback((input: AddReviewCommentInput) => {
+    if (isArchived) return
+    const comment = input.comment.trim()
+    if (!comment || !input.path.trim()) return
+    const prev = normalizeReviewComments(draftRef.current.reviewComments)
+    if (prev.length >= MAX_DRAFT_REVIEW_COMMENTS) {
+      toast(t('wb.rc.commentLimitToast', { max: MAX_DRAFT_REVIEW_COMMENTS }), { tone: 'danger' })
+      return
+    }
+    const nextItem: MessageReviewComment = {
+      id: nextReviewCommentId(),
+      path: input.path.trim().slice(0, 1_000),
+      fileName: annotationFileName(input.path, input.fileName),
+      ...(input.lineStart !== undefined ? { lineStart: input.lineStart } : {}),
+      ...(input.lineEnd !== undefined && input.lineEnd !== input.lineStart ? { lineEnd: input.lineEnd } : {}),
+      ...(input.page !== undefined ? { page: input.page } : {}),
+      quote: input.quote.trim().slice(0, 2_000),
+      comment: comment.slice(0, 2_500),
+      ...(input.deviceId ? { deviceId: input.deviceId } : {}),
+    }
+    const nextMirror = normalizeReviewComments([...prev, nextItem])
+    draftRef.current = { ...draftRef.current, reviewComments: nextMirror }
+    updateSessionDraft(sid, (cur) => {
+      const existing = normalizeReviewComments(cur.reviewComments)
+      if (existing.length >= MAX_DRAFT_REVIEW_COMMENTS) return cur
+      return { ...cur, reviewComments: normalizeReviewComments([...existing, nextItem]) }
+    })
+    if (input.pdfAnchor?.fileFingerprint && input.pdfAnchor.rects.length > 0) {
+      commitPdfAnchors((cur) => upsertPdfAnchor(cur, {
+        id: nextItem.id,
+        kind: 'comment',
+        path: nextItem.path,
+        ...(nextItem.deviceId ? { deviceId: nextItem.deviceId } : {}),
+        fileFingerprint: input.pdfAnchor!.fileFingerprint,
+        page: nextItem.page ?? input.pdfAnchor!.rects[0]!.page,
+        rects: input.pdfAnchor!.rects,
+      }))
+    }
+    toast(t('wb.rc.addedToast', { n: nextMirror.length }))
+  }, [isArchived, updateSessionDraft, sid, commitPdfAnchors, toast, t])
+  const updateReviewComment = useCallback((id: string, nextComment: string) => {
+    const trimmed = nextComment.trim().slice(0, 2_500)
+    if (!trimmed) return
+    const nextMirror = normalizeReviewComments(draftRef.current.reviewComments).map((c) => (c.id === id ? { ...c, comment: trimmed } : c))
+    draftRef.current = { ...draftRef.current, reviewComments: nextMirror.length ? nextMirror : undefined }
+    updateSessionDraft(sid, (cur) => {
+      const next = normalizeReviewComments(cur.reviewComments).map((c) => (c.id === id ? { ...c, comment: trimmed } : c))
+      return { ...cur, reviewComments: next.length ? next : undefined }
+    })
+  }, [updateSessionDraft, sid])
+  const removeReviewComment = useCallback((id: string) => {
+    const nextMirror = normalizeReviewComments(draftRef.current.reviewComments).filter((c) => c.id !== id)
+    draftRef.current = { ...draftRef.current, reviewComments: nextMirror.length ? nextMirror : undefined }
+    updateSessionDraft(sid, (cur) => {
+      const next = normalizeReviewComments(cur.reviewComments).filter((c) => c.id !== id)
+      return { ...cur, reviewComments: next.length ? next : undefined }
+    })
+    commitPdfAnchors((cur) => {
+      if (!Object.prototype.hasOwnProperty.call(cur, id)) return cur
+      const next = { ...cur }
+      delete next[id]
+      return next
+    })
+  }, [updateSessionDraft, sid, commitPdfAnchors])
+  const addQuoteRef = useCallback((input: AddQuoteRefInput) => {
+    if (isArchived) return
+    const quote = input.quote.trim()
+    if (!quote || !input.path.trim()) return
+    const item: MessageQuoteRef = {
+      id: nextQuoteRefId(),
+      path: input.path.trim().slice(0, 1_000),
+      fileName: annotationFileName(input.path, input.fileName),
+      ...(input.lineStart !== undefined ? { lineStart: input.lineStart } : {}),
+      ...(input.lineEnd !== undefined && input.lineEnd !== input.lineStart ? { lineEnd: input.lineEnd } : {}),
+      ...(input.page !== undefined ? { page: input.page } : {}),
+      quote: quote.slice(0, 2_000),
+      ...(input.deviceId ? { deviceId: input.deviceId } : {}),
+    }
+    const isSameQuote = (q: MessageQuoteRef) =>
+      q.path === item.path
+      && q.deviceId === item.deviceId
+      && q.lineStart === item.lineStart
+      && q.lineEnd === item.lineEnd
+      && q.page === item.page
+      && q.quote === item.quote
+    const prev = normalizeQuoteRefs(draftRef.current.quoteRefs)
+    const dup = prev.find(isSameQuote)
+    if (!dup && prev.length >= MAX_DRAFT_QUOTE_REFS) {
+      toast(t('wb.rc.quoteLimitToast', { max: MAX_DRAFT_QUOTE_REFS }), { tone: 'danger' })
+      return
+    }
+    const nextMirror = appendUniqueQuoteRef(prev, item)
+    draftRef.current = { ...draftRef.current, quoteRefs: nextMirror }
+    updateSessionDraft(sid, (cur) => {
+      const existing = normalizeQuoteRefs(cur.quoteRefs)
+      const isDup = existing.some(isSameQuote)
+      if (!isDup && existing.length >= MAX_DRAFT_QUOTE_REFS) return cur
+      return { ...cur, quoteRefs: appendUniqueQuoteRef(existing, item) }
+    })
+    if (input.pdfAnchor?.fileFingerprint && input.pdfAnchor.rects.length > 0) {
+      const anchorId = dup?.id ?? item.id
+      commitPdfAnchors((cur) => upsertPdfAnchor(cur, {
+        id: anchorId,
+        kind: 'quote',
+        path: item.path,
+        ...(item.deviceId ? { deviceId: item.deviceId } : {}),
+        fileFingerprint: input.pdfAnchor!.fileFingerprint,
+        page: item.page ?? input.pdfAnchor!.rects[0]!.page,
+        rects: input.pdfAnchor!.rects,
+      }))
+    }
+    const loc = formatAnnotationLocation(item)
+    const label = loc ? `${item.fileName ?? annotationFileName(item.path)}:${loc}` : (item.fileName ?? annotationFileName(item.path))
+    toast(t('wb.rc.quotedToast', { label }))
+    window.setTimeout(() => {
+      const el = document.querySelector<HTMLTextAreaElement>('.chat-conv textarea.chat-input')
+      el?.focus()
+    }, 20)
+  }, [isArchived, updateSessionDraft, sid, commitPdfAnchors, toast, t])
+  const removeQuoteRef = useCallback((id: string) => {
+    const nextMirror = normalizeQuoteRefs(draftRef.current.quoteRefs).filter((q) => q.id !== id)
+    draftRef.current = { ...draftRef.current, quoteRefs: nextMirror.length ? nextMirror : undefined }
+    updateSessionDraft(sid, (cur) => {
+      const next = normalizeQuoteRefs(cur.quoteRefs).filter((q) => q.id !== id)
+      return { ...cur, quoteRefs: next.length ? next : undefined }
+    })
+    commitPdfAnchors((cur) => {
+      if (!Object.prototype.hasOwnProperty.call(cur, id)) return cur
+      const next = { ...cur }
+      delete next[id]
+      return next
+    })
+  }, [updateSessionDraft, sid, commitPdfAnchors])
+  const jumpToAnnotation = useCallback((target: InspectorJumpTarget) => {
+    const existing = inspector.files.find(
+      (f) => f.path === target.path && matchesAnnotationDevice(f.deviceId, target.deviceId),
+    )
+    const reused = existing
+      ? inspector.focusOpenFile(openFileKey(existing), target.line !== undefined ? { line: target.line } : undefined)
+      : false
+    if (reused) {
+      if (phone) {
+        setPhoneFilesTab('files')
+        setPhoneFilesOpen(true)
+      } else if (!hasWorkbenchSidebar) {
+        setModalFileOpen(true)
+      }
+    } else {
+      handleOpenChatFile({
+        path: target.path,
+        ...(target.line !== undefined ? { line: target.line } : {}),
+        ...(existing
+          ? (existing.deviceId ? { deviceId: existing.deviceId } : {})
+          : (target.deviceId ? { deviceId: target.deviceId } : {})),
+      })
+    }
+    jumpFlashSeqRef.current += 1
+    setJumpFlash({
+      seq: jumpFlashSeqRef.current,
+      path: target.path,
+      ...(target.line !== undefined ? { line: target.line } : {}),
+      ...(target.page !== undefined ? { page: target.page } : {}),
+      ...(target.quote ? { quote: target.quote } : {}),
+      ...(target.deviceId ? { deviceId: target.deviceId } : {}),
+      ...(target.anchorId ? { anchorId: target.anchorId } : {}),
+    })
+  }, [inspector.files, inspector.focusOpenFile, phone, hasWorkbenchSidebar, setModalFileOpen, handleOpenChatFile])
+  const requestOpenStagedPopover = useCallback(() => {
+    setPopoverOpenTick((n) => n + 1)
+  }, [])
+  const openSentCommentsModal = useCallback((comments: readonly MessageReviewComment[]) => {
+    if (comments.length > 0) setReviewModalComments(comments)
+  }, [])
+  const stagedReviewComments = useMemo(() => normalizeReviewComments(draft.reviewComments), [draft.reviewComments])
+  const stagedQuoteRefs = useMemo(() => normalizeQuoteRefs(draft.quoteRefs), [draft.quoteRefs])
+  const sentReviewBatches = useMemo(() => {
+    const out: Array<{ turnId: string; comments: readonly MessageReviewComment[] }> = []
+    for (const n of viewNodes) {
+      if (n.k === 'user' && n.reviewComments?.length) {
+        out.push({ turnId: n.id, comments: n.reviewComments })
+      }
+    }
+    if (showPendingBubble && sendMark?.reviewComments?.length) {
+      out.push({ turnId: `pending:${sendMark.at}`, comments: sendMark.reviewComments })
+    }
+    return out
+  }, [viewNodes, showPendingBubble, sendMark])
+  const sentQuoteRefs = useMemo(() => {
+    const out: MessageQuoteRef[] = []
+    for (const n of viewNodes) {
+      if (n.k === 'user' && n.quoteRefs?.length) {
+        out.push(...n.quoteRefs)
+      }
+    }
+    if (showPendingBubble && sendMark?.quoteRefs?.length) {
+      out.push(...sendMark.quoteRefs)
+    }
+    return out
+  }, [viewNodes, showPendingBubble, sendMark])
+  const reviewAnnotationCtx = useMemo<ReviewAnnotationContextValue>(() => ({
+    sessionId: sid,
+    readOnly: isArchived,
+    stagedComments: stagedReviewComments,
+    quoteRefs: stagedQuoteRefs,
+    sentBatches: sentReviewBatches,
+    sentQuoteRefs,
+    pdfAnchors,
+    pdfFingerprints,
+    popoverOpenTick,
+    jumpFlash,
+    addReviewComment,
+    updateReviewComment,
+    removeReviewComment,
+    addQuoteRef,
+    removeQuoteRef,
+    reportPdfDocumentLoaded,
+    jumpToAnnotation,
+    requestOpenStagedPopover,
+    openSentCommentsModal,
+  }), [
+    sid,
+    isArchived,
+    stagedReviewComments,
+    stagedQuoteRefs,
+    sentReviewBatches,
+    sentQuoteRefs,
+    pdfAnchors,
+    pdfFingerprints,
+    popoverOpenTick,
+    jumpFlash,
+    addReviewComment,
+    updateReviewComment,
+    removeReviewComment,
+    addQuoteRef,
+    removeQuoteRef,
+    reportPdfDocumentLoaded,
+    jumpToAnnotation,
+    requestOpenStagedPopover,
+    openSentCommentsModal,
+  ])
+  const isTranscriptLoading = liveOn ? ls.loading : loading
+  const transcriptLoadingEl = useMemo(() => (isTranscriptLoading ? (
+    <div className="chat-msgs cx-load-skel" role="status" aria-label={t('common.loading')} data-testid="chat-loading-skeleton">
+      <div className="cx-skel-row is-you"><Skeleton w="54%" h={34} /></div>
+      <div className="cx-skel-row is-agent">
+        <Skeleton w="78%" h={15} />
+        <Skeleton w="92%" h={15} />
+        <Skeleton w="62%" h={15} />
+      </div>
+      <div className="cx-skel-row is-you"><Skeleton w="40%" h={30} /></div>
+      <div className="cx-skel-row is-agent">
+        <Skeleton w="84%" h={15} />
+        <Skeleton w="50%" h={15} />
+      </div>
+    </div>
+  ) : null), [isTranscriptLoading, t])
+  const transcriptEmptyEl = useMemo(() => (awaitingChiefModel ? (
+    <ChiefModelSetupCard
+      canOpenQuickModal={canOpenChiefQuickApi}
+      onConfigure={handleChiefModelSetup}
+      onOpenSettings={() => go('settings', 'agents')}
+      readyLocalAgents={readyChiefLocalAgents}
+      activatingAgentKey={activatingChiefKey}
+      onUseLocalAgent={onUseLocalChief}
+    />
+  ) : (
+    <EmptyState icon={CornerDownRight} title={t('chat.empty.title2')} body={t('chat.empty.body2', { name: agent.name })} />
+  )), [awaitingChiefModel, canOpenChiefQuickApi, handleChiefModelSetup, go, readyChiefLocalAgents, activatingChiefKey, onUseLocalChief, t, agent.name])
+  const botBreakerOpen = Boolean(liveOn && isBotAgent && isBotCircuitOpen(liveBotReg))
+  const botBreakerDockEl = botBreakerOpen && liveBotReg ? (
+    <BotCircuitBreakerBanner
+      key={liveBotReg.id}
+      bot={liveBotReg}
+      placement="dock"
+      onFallbackDone={(updated) => {
+        setLiveBotReg((cur) => (cur && cur.id !== updated.id ? cur : updated))
+        onSessionsChanged()
+      }}
+      onOpenExecutors={() => setBotExecModalOpen(true)}
+    />
+  ) : null
+  return (
+    <ReviewAnnotationContext.Provider value={reviewAnnotationCtx}>
     {showDesktopBotPill && (
       <WindowBarContent slot="title">
         <button
@@ -8047,6 +9017,14 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
               : <BotAvatar agent={agent} size={15} />}
           </span>
           <span className="chat-float-pill-name">{agent.name}</span>
+          {botBreakerOpen && (
+            <span
+              className="chat-float-pill-dot is-warn"
+              data-testid="chat-float-pill-breaker-dot"
+              title={t('settings.botExec.badge.breakerOpen')}
+              aria-label={t('settings.botExec.badge.breakerOpen')}
+            />
+          )}
           {pendingAcceptancesCount > 0 && (
             <span
               className="chat-float-pill-count"
@@ -8076,6 +9054,20 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         />
       )}
     </WindowBarContent>
+    {activeWorkspaceViewer && viewerState.side === 'left' && !inspector.expanded && (
+      <div
+        className="chat-companion-slot is-left"
+        style={{ flex: `0 0 ${Math.round(viewerState.splitRatio * 100)}%`, minWidth: 280, height: '100%' }}
+      >
+        <WorkspaceViewerPane
+          viewer={activeWorkspaceViewer}
+          state={viewerState}
+          sessionId={sid}
+          sessionPrivacy={sessionPrivacy}
+          onNavigate={(hashRoute) => { if (typeof window !== 'undefined') window.location.hash = hashRoute }}
+        />
+      </div>
+    )}
     <section
       className={cx('chat-conv', inspector.expanded && 'is-hidden-by-inspector')}
       hidden={inspector.expanded}
@@ -8114,6 +9106,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
           onBackToProjectBot={onBackToProjectBot}
           todos={todos}
           onOpenTodo={() => go('today', 'board')}
+          gitControls={gitHeaderControls}
           ownershipControl={(
             <SessionLeaseStatusPills
               compact
@@ -8159,20 +9152,11 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       {(phone || !ownerProject) && (
         <TodoStrip todos={todos} sessionId={sid} onOpenTodo={() => go('today', 'board')} go={go} />
       )}
-      {liveOn && isBotAgent && isBotCircuitOpen(liveBotReg) && (
-        <BotCircuitBreakerBanner
-          bot={liveBotReg}
-          onFallbackDone={(updated) => {
-            setLiveBotReg(updated)
-            onSessionsChanged()
-          }}
-          onOpenExecutors={() => setBotExecModalOpen(true)}
-        />
-      )}
       <PageActiveProvider value={activePage && !inspector.expanded}>
       <Transcript nodes={viewNodes} turns={displayTurns} sessions={sessions} running={running} pendingSend={pendingForTranscript} pendingTurn={matchedTurn} chiefSession={isBotAgent} canResult={todos.length > 0} onResult={onResult} onForkMessage={onForkMessage} onReplyMessage={setReplyTo} go={go}
         sessionId={sid}
         deviceId={botProject ? (botProject.deviceId || agent.deviceId || undefined) : (agent.deviceId ?? undefined)}
+        sessionPrivacy={sessionPrivacy}
         scrollMemoryKey={makeChatScrollMemoryKey(liveOn && hub ? stableHubKey(hub) : 'demo', sid)}
         scrollTarget={scrollTarget}
         onConsumeScrollTarget={onConsumeScrollTarget}
@@ -8186,33 +9170,8 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         onOpenWorkSession={onOpenWorkSession}
         onOpenAcceptance={openAcceptanceInPlace}
         hasMoreHistory={liveOn ? ls.hasMoreHistory : false} loadingHistory={liveOn ? ls.loadingOlder : false} onLoadOlder={liveOn ? handleLoadOlder : undefined}
-        loading={(liveOn ? ls.loading : loading) ? (
-          <div className="chat-msgs cx-load-skel" role="status" aria-label={t('common.loading')} data-testid="chat-loading-skeleton">
-            <div className="cx-skel-row is-you"><Skeleton w="54%" h={34} /></div>
-            <div className="cx-skel-row is-agent">
-              <Skeleton w="78%" h={15} />
-              <Skeleton w="92%" h={15} />
-              <Skeleton w="62%" h={15} />
-            </div>
-            <div className="cx-skel-row is-you"><Skeleton w="40%" h={30} /></div>
-            <div className="cx-skel-row is-agent">
-              <Skeleton w="84%" h={15} />
-              <Skeleton w="50%" h={15} />
-            </div>
-          </div>
-        ) : null}
-        empty={awaitingChiefModel ? (
-          <ChiefModelSetupCard
-            canOpenQuickModal={canOpenChiefQuickApi}
-            onConfigure={handleChiefModelSetup}
-            onOpenSettings={() => go('settings', 'agents')}
-            readyLocalAgents={readyChiefLocalAgents}
-            activatingAgentKey={activatingChiefKey}
-            onUseLocalAgent={onUseLocalChief}
-          />
-        ) : (
-          <EmptyState icon={CornerDownRight} title={t('chat.empty.title2')} body={t('chat.empty.body2', { name: agent.name })} />
-        )} />
+        loading={transcriptLoadingEl}
+        empty={transcriptEmptyEl} />
       </PageActiveProvider>
       {pending.length > 0 ? (
         <div className="chat-bottom-dock">
@@ -8226,6 +9185,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
             onEdit={editQueuedItem}
             onRemove={removeQueuedItem}
             onSteer={steerQueuedItem} />
+          {!folded && botBreakerDockEl}
           {/* DSH parity: the decision panel takes the composer seat (same place, same width) instead of a timeline card. */}
           <PendingDecisions items={pending} handlers={decisionHandlers} collapsed={folded} sheet={phone}
             onToggle={(next) => setFoldedDecision(phone ? (!next && decisionHead ? 'open:' + decisionHead : null) : next && decisionHead ? decisionHead : null)} />
@@ -8233,6 +9193,8 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
             <>
               {implicitHandbackEl}
               {starterPromptsEl}
+              {gitComposerBar}
+              {botBreakerDockEl}
               {composer}
             </>
           ) : null}
@@ -8262,7 +9224,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
             onEdit={editQueuedItem}
             onRemove={removeQueuedItem}
             onSteer={steerQueuedItem} />
-          {!isArchived && <>{implicitHandbackEl}{starterPromptsEl}{composer}</>}
+          {!isArchived && <>{implicitHandbackEl}{starterPromptsEl}{gitComposerBar}{botBreakerDockEl}{composer}</>}
         </div>
       )}
       <HumanStopToast
@@ -8342,20 +9304,48 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
           initialTab={phoneFilesTab}
           store={inspector}
           sessionId={sid}
-          deviceId={botProject ? (botProject.deviceId || agent.deviceId || undefined) : (agent.deviceId ?? undefined)}
+          deviceId={effectiveInspectorDeviceId}
+          projectId={ownerProject?.id ?? botProject?.id}
+          project={ownerProject ?? botProject}
           cwd={effectiveCwd}
+          sessionPrivacy={sessionPrivacy}
+          availableAgents={gitExecutionAgents}
+          sessions={sessions}
+          onOpenSession={(targetSid) => {
+            if (onOpenWorkSession) onOpenWorkSession(targetSid)
+            else go('chat', targetSid)
+          }}
+          onSendChatFeedback={handleSendGitReviewFeedback}
           onClose={() => setPhoneFilesOpen(false)}
         />
       ) : (
         <Overlay
           open={modalActiveFile !== undefined}
-          onClose={() => setModalFileOpen(false)}
+          onClose={() => { setModalFileOpen(false); setModalFileFullscreen(false) }}
           title={modalActiveFile ? (modalActiveFile.title?.trim() || baseName(modalActiveFile.path)) : ''}
+          draggable={!modalFileFullscreen}
+          headerActions={modalActiveFile ? (
+            <IconButton
+              icon={modalFileFullscreen ? Minimize2 : Maximize2}
+              size={16}
+              label={t(modalFileFullscreen ? 'wb.panel.exitFullscreen' : 'wb.panel.fullscreen')}
+              aria-pressed={modalFileFullscreen}
+              data-testid="chat-modal-preview-fullscreen"
+              onClick={chatModalFs.toggle}
+            />
+          ) : undefined}
+          className={cx('orca-preview-overlay', modalFileFullscreen && 'is-fullscreen')}
           wide
         >
           {modalActiveFile && (
-            <div className="orca-modal-preview" data-testid="chat-mobile-file-preview">
-              <OrcaFilePreviewPane store={inspector} file={modalActiveFile} hideBack />
+            <div className="orca-modal-preview" data-testid="chat-mobile-file-preview" data-fullscreen={modalFileFullscreen ? 'true' : 'false'}>
+              <OrcaFilePreviewPane
+                store={inspector}
+                file={modalActiveFile}
+                sessionDeviceId={effectiveInspectorDeviceId}
+                sessionId={sid}
+                hideBack
+              />
             </div>
           )}
         </Overlay>
@@ -8371,7 +9361,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
             <SubagentsTab
               store={inspector}
               sessionId={sid}
-              deviceId={botProject ? (botProject.deviceId || agent.deviceId || undefined) : (agent.deviceId ?? undefined)}
+              deviceId={effectiveInspectorDeviceId}
               cwd={effectiveCwd}
               events={events ?? []}
               go={go}
@@ -8382,8 +9372,22 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         )}
       </Overlay>
     </section>
+    {activeWorkspaceViewer && viewerState.side === 'right' && !inspector.expanded && (
+      <div
+        className="chat-companion-slot is-right"
+        style={{ flex: `0 0 ${Math.round(viewerState.splitRatio * 100)}%`, minWidth: 280, height: '100%' }}
+      >
+        <WorkspaceViewerPane
+          viewer={activeWorkspaceViewer}
+          state={viewerState}
+          sessionId={sid}
+          sessionPrivacy={sessionPrivacy}
+          onNavigate={(hashRoute) => { if (typeof window !== 'undefined') window.location.hash = hashRoute }}
+        />
+      </div>
+    )}
     {inspector.wide && inspector.visible && !inspector.expanded && onResizeInspector && <div className="chat-resizer" role="separator" aria-orientation="vertical" aria-label={t('chat.resize.inspector')} onPointerDown={onResizeInspector} />}
-    {inspector.drawerMode && inspector.visible && !phone && (
+    {inspector.drawerMode && inspector.visible && !inspector.expanded && !phone && (
       <div className="orca-drawer-scrim" data-testid="inspector-drawer-scrim" onClick={inspector.closePanel} />
     )}
     {(inspector.wide || inspector.drawerMode) && !phone && (
@@ -8392,19 +9396,29 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         drawerMode={Boolean(inspector.drawerMode)}
         sessionId={sid}
         terminalSessionId={botProject ? projectFileSessionId : sid}
-        sessionEngineRef={botProject ? undefined : (effectiveMeta?.engineRef ?? session.engineRef)}
+        sessionEngineRef={(botProject || agent.botId) ? undefined : (effectiveMeta?.engineRef ?? session.engineRef)}
         agentId={session.agentId}
         agentName={agent.name}
         agentResumeCommand={agent.resumeCommand}
-        deviceId={botProject ? (botProject.deviceId || agent.deviceId || undefined) : (agent.deviceId ?? undefined)}
+        agentDialect={agent.dialect}
+        deviceId={effectiveInspectorDeviceId}
         cwd={effectiveCwd}
         events={events ?? []}
         acceptanceCtx={acceptanceCtx}
         botInfoCtx={showDesktopBotPill ? botInfoCtx : undefined}
+        gitWorktreeCtx={gitWorktreeCtx}
         pendingAcceptancesCount={pendingAcceptancesCount}
+        sessionPrivacy={sessionPrivacy}
+        botTemplate={liveBotReg?.templateId ?? agent.templateId}
         go={go}
       />
     )}
-    </>
+    <ReviewCommentsModal
+      open={Boolean(reviewModalComments?.length)}
+      comments={reviewModalComments ?? []}
+      onClose={() => setReviewModalComments(null)}
+      onJump={jumpToAnnotation}
+    />
+    </ReviewAnnotationContext.Provider>
   )
 }

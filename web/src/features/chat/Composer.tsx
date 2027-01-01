@@ -1,5 +1,5 @@
 /** Composer: draft that survives reload, attachments (picker / paste / drop), slash commands, per-session model/effort/permission, queue-while-busy. */
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
   Activity,
@@ -39,13 +39,14 @@ import {
   extractFilesFromDataTransfer,
   fetchAttachmentBlobUrl,
   inferAttachmentMediaType,
+  isAttachmentBlobUrlCached,
   isImageAttachment,
   isImageFile,
   normalizeAttachmentName,
   uploadAttachment,
 } from '../../lib/api/attachments'
-import { isApiError } from '../../lib/api/client'
-import type { AgentModeDecl, MessageMentionRef, SlashCommandDecl } from '../../lib/api/protocol'
+import { ApiError, isApiError } from '../../lib/api/client'
+import type { AgentModeDecl, MessageMentionRef, MessageQuoteRef, MessageReviewComment, SlashCommandDecl } from '../../lib/api/protocol'
 import type { Agent, ProjectView, Session } from '../../data/types'
 import { ATTACHMENT_LIMITS } from '../../../../packages/protocol/src/limits.ts'
 import { errText, formatBytes } from '../live/errors'
@@ -76,8 +77,12 @@ import { ModeIcon, ModePicker } from './ModePicker'
 import { ComposerPlusMenu, type BotPlusMenuConfig } from './ComposerPlusMenu'
 import { modeToneOf, resolveComposerModeState, resolveModeDesc, resolveModeLabel, type ModeTone } from './modeControl'
 import { shouldEnterInsertNewline, shouldSubmitOnEnterKey } from './composerKeys'
-import { usePrefs } from '../../pages/settings/prefs'
+import { useComposerHistory } from './useComposerHistory'
+import { usePrefs } from '../../kernel/prefs'
 import { VoiceBar } from './VoiceBar'
+import { ComposerQuoteRefsTray, ComposerReviewCommentsBar } from './ComposerReviewBar'
+import { useReviewAnnotationContext } from './reviewAnnotationContext'
+import { normalizeQuoteRefs, normalizeReviewComments } from './reviewComments'
 import {
   insertVoiceTranscript,
   prepareVoiceModel,
@@ -94,6 +99,7 @@ import './chat-ext.css'
 
 const MAX_FILE = 256 * 1024
 const MAX_LIVE_IMAGE = ATTACHMENT_LIMITS.maxImageBytes
+const MAX_PRECOMPRESS_IMAGE = 50 * 1024 * 1024
 const MAX_LIVE_FILE = ATTACHMENT_LIMITS.maxBytes
 const MAX_ATTACHMENTS = ATTACHMENT_LIMITS.maxCount
 const PASTE_AS_ATTACHMENT = 2000
@@ -242,11 +248,184 @@ export function reconcileComposerDraft(input: {
   return { nextText: propText, nextPrevPropText: propText, nextPendingFlushed: [], externalSync: true }
 }
 
-export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUpload, draft, onDraft, prefs, onPrefs, busy, monitoring = false, canSteer = false, canCompact, disabled, disabledReason, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, permissionTier, permissionEngine, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand, hidePhoneOptions = false, openOptionsSeq = 0, botMinimal = false, botMinimalHint, botPlusMenu, mentionAgents, mentionSessions, mentionProjects }: {
+/**
+ * Auto-size a composer `<textarea>` without collapsing its ancestor dock height during shrink measurement.
+ * Setting `el.style.height = 'auto'` directly on a multi-line textarea before reading `el.scrollHeight`
+ * forces a synchronous reflow that momentarily expands `.chat-scroll` (`flex: 1`) and causes the browser
+ * to clamp `.chat-scroll.scrollTop` downward on every Backspace / Chinese IME commit. Temporarily locking
+ * `lockEl.style.minHeight` around the `'auto'` measurement keeps `.chat-bottom-dock` and `.chat-scroll`
+ * completely invariant until the final height is written.
+ */
+export interface TextareaFitState {
+  lastHeight: string
+  prevTextLen: number
+  prevValue?: string
+  prevWidth?: number
+  prevMaxHeight?: number
+}
+
+export interface ComposerPopupLayout {
+  placement: 'above' | 'below'
+  maxHeight: number
+}
+
+/**
+ * Compute bounded vertical placement and `max-height` for the floating `/` & `@` composer popups so they
+ * never clip above the top edge of short desktop windows, centered draft pages, or mobile soft-keyboard
+ * visual viewports (`--ph-vvh` / `visualViewport`), and never cover top navigation/context bars.
+ */
+export function computeComposerPopupLayout(input: {
+  composerTop: number
+  composerBottom: number
+  ceilingTop: number
+  floorBottom: number
+  desiredMaxHeight: number
+  gap?: number
+  minHeight?: number
+}): ComposerPopupLayout {
+  const gap = input.gap ?? 4
+  const minHeight = input.minHeight ?? 72
+  const availableAbove = Math.floor(input.composerTop - gap - input.ceilingTop)
+  const availableBelow = Math.floor(input.floorBottom - input.composerBottom - gap)
+  // Prefer opening above the composer (standard chat UX). Only flip below when space above is
+  // severely cramped (< 140px) AND space below offers meaningfully more room (e.g. centered draft page
+  // with tall banners above the composer).
+  if (availableAbove < 140 && availableBelow > availableAbove + 40) {
+    const boundedBelow = Math.max(0, availableBelow)
+    return {
+      placement: 'below',
+      maxHeight: Math.max(Math.min(minHeight, Math.max(48, boundedBelow)), Math.min(input.desiredMaxHeight, boundedBelow)),
+    }
+  }
+  const boundedAbove = Math.max(0, availableAbove)
+  return {
+    placement: 'above',
+    maxHeight: Math.max(Math.min(minHeight, Math.max(48, boundedAbove)), Math.min(input.desiredMaxHeight, boundedAbove)),
+  }
+}
+
+/** Scroll the active popup option into view within its own listbox without ever scrolling ancestor containers. */
+function scrollOptionIntoView(list: HTMLElement | null, item: HTMLElement | null): void {
+  if (!list || !item) return
+  const listRect = list.getBoundingClientRect()
+  const itemRect = item.getBoundingClientRect()
+  if (listRect.height <= 0 || itemRect.height <= 0) return
+  const pad = 6
+  if (itemRect.top < listRect.top + pad) {
+    list.scrollTop -= (listRect.top + pad - itemRect.top)
+  } else if (itemRect.bottom > listRect.bottom - pad) {
+    list.scrollTop += (itemRect.bottom - (listRect.bottom - pad))
+  }
+}
+
+export function fitTextareaWithoutLayoutCollapse(
+  el: Pick<HTMLTextAreaElement, 'value' | 'style' | 'scrollHeight' | 'clientHeight' | 'scrollTop'> & { clientWidth?: number },
+  lockEl: { style: Pick<CSSStyleDeclaration, 'minHeight'>; getBoundingClientRect: () => { height: number } } | null,
+  state: TextareaFitState,
+  maxHeight: number,
+): void {
+  const width = typeof el.clientWidth === 'number' ? el.clientWidth : undefined
+  // Skip measurement when hidden/unlaid-out (e.g. keep-alive tab) so we never wipe inline height with scrollHeight=0.
+  if (width === 0 && el.clientHeight === 0) return
+
+  // Re-sync if React remounted a fresh <textarea> (e.g. across desktop <-> phone layout switch).
+  if (state.lastHeight !== '' && el.style.height === '') {
+    state.lastHeight = ''
+  }
+
+  if (!el.value) {
+    if (state.lastHeight !== '' || el.style.height !== '') {
+      el.style.height = ''
+      state.lastHeight = ''
+    }
+    state.prevTextLen = 0
+    state.prevValue = ''
+    state.prevWidth = width
+    state.prevMaxHeight = maxHeight
+    return
+  }
+
+  const val = el.value
+  const len = val.length
+  const prevVal = state.prevValue
+  const widthChanged = width !== undefined && state.prevWidth !== undefined && Math.abs(width - state.prevWidth) > 0.5
+  const maxHeightChanged = state.prevMaxHeight !== undefined && state.prevMaxHeight !== maxHeight
+  // Pure append at the end of the draft at unchanged width/maxHeight cannot decrease wrapped line count;
+  // any replacement (paste over selection, IME commit, undo/cut, mid-text edit, or width/maxHeight change)
+  // enters the locked shrink-check path so multi-line -> fewer-line replacements never stay stuck tall.
+  const isPureAppend = prevVal !== undefined
+    ? (len > prevVal.length && val.startsWith(prevVal))
+    : (len > state.prevTextLen)
+  const mayShrink = !isPureAppend || widthChanged || maxHeightChanged
+  state.prevTextLen = len
+  state.prevValue = val
+  state.prevWidth = width
+  state.prevMaxHeight = maxHeight
+
+  // Fast path: single-line textarea with no inline override that still fits CSS min-height.
+  if (state.lastHeight === '') {
+    if (el.scrollHeight <= el.clientHeight + 1) return
+    const nextH = `${Math.min(el.scrollHeight, maxHeight)}px`
+    el.style.height = nextH
+    state.lastHeight = nextH
+    return
+  }
+
+  // Pure append while already multi-line at same width & maxHeight: only grow if content overflowed.
+  if (!mayShrink) {
+    if (el.scrollHeight > el.clientHeight + 1) {
+      const nextH = `${Math.min(el.scrollHeight, maxHeight)}px`
+      if (nextH !== state.lastHeight) {
+        el.style.height = nextH
+        state.lastHeight = nextH
+      }
+    }
+    return
+  }
+
+  // Fast path for tall scrollable drafts that still overflow `maxHeight` at unchanged width & cap:
+  // height MUST remain `maxHeight` without forcing a temporary `'auto'` reflow.
+  if (!widthChanged && !maxHeightChanged && state.lastHeight === `${maxHeight}px` && el.scrollHeight > maxHeight + 1) {
+    return
+  }
+
+  // Shrink-check path (Backspace / Delete / IME commit / paste-over-selection / undo / width resize):
+  // lock the composer container height so the temporary `'auto'` reflow never changes `.chat-scroll.clientHeight`.
+  const savedScrollTop = el.scrollTop
+  const prevLockMinH = lockEl ? lockEl.style.minHeight : ''
+  let locked = false
+  if (lockEl) {
+    const rectH = lockEl.getBoundingClientRect().height
+    if (rectH > 0) {
+      lockEl.style.minHeight = `${rectH}px`
+      locked = true
+    }
+  }
+  try {
+    el.style.height = 'auto'
+    if (el.scrollHeight <= el.clientHeight + 1) {
+      el.style.height = ''
+      state.lastHeight = ''
+    } else {
+      const nextH = `${Math.min(el.scrollHeight, maxHeight)}px`
+      el.style.height = nextH
+      state.lastHeight = nextH
+    }
+    if (savedScrollTop > 0) el.scrollTop = savedScrollTop
+  } finally {
+    if (locked && lockEl) {
+      lockEl.style.minHeight = prevLockMinH
+    }
+  }
+}
+
+export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUpload, draft, onDraft, onDraftTextFlush, prefs, onPrefs, busy, monitoring = false, canSteer = false, canCompact, disabled, disabledReason, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, permissionTier, permissionEngine, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand, hidePhoneOptions = false, openOptionsSeq = 0, botMinimal = false, botMinimalHint, botPlusMenu, mentionAgents, mentionSessions, mentionProjects, sentHistory }: {
   name: string; agentLabel?: string; cli: boolean; engineId?: string; sessionId?: string; liveUpload?: boolean; draft: Draft; onDraft: (d: Draft) => void
+  /** Optional atomic text-only flush callback so debounced typing never clobbers concurrently added reviewComments/quoteRefs. */
+  onDraftTextFlush?: (text: string, references?: MessageMentionRef[]) => void
   prefs: SessionPrefs; onPrefs: (p: Partial<SessionPrefs>) => void
   busy: boolean; monitoring?: boolean; canSteer?: boolean; canCompact?: boolean; disabled: boolean; disabledReason?: string; notes: string[]
-  onSend: (text: string, attachments: UserAttachment[], when?: 'now' | 'after_turn' | 'interrupt', opts?: { mode?: 'interrupt' | 'queue'; stopAndSend?: boolean; references?: MessageMentionRef[] }) => void
+  onSend: (text: string, attachments: UserAttachment[], when?: 'now' | 'after_turn' | 'interrupt', opts?: { mode?: 'interrupt' | 'queue'; stopAndSend?: boolean; references?: MessageMentionRef[]; reviewComments?: MessageReviewComment[]; quoteRefs?: MessageQuoteRef[] }) => void
   onStop: () => void; onCommand: (c: SlashCmd['id']) => void
   usage?: { used: number; window: number; real?: boolean }
   /** When set, the attachment button, drag-drop, paste-of-files, and long text paste (>2000 chars → card) are disabled with this string as the tooltip/reason. */
@@ -291,9 +470,12 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   mentionAgents?: readonly Agent[]
   mentionSessions?: readonly Session[]
   mentionProjects?: readonly ProjectView[]
+  /** Chronological (oldest -> newest) user-sent message texts for ArrowUp / ArrowDown history browsing. */
+  sentHistory?: readonly string[]
 }) {
   const t = useT()
   const { toast, agents: storeAgents, sessions: storeSessions, lang } = useStore()
+  const reviewCtx = useReviewAnnotationContext()
   const agents = mentionAgents ?? storeAgents
   const sessions = mentionSessions ?? storeSessions
   const { voiceInput } = usePrefs()
@@ -359,6 +541,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   onDraftRef.current = onDraft
   const sessionIdRef = useRef(sessionId)
   sessionIdRef.current = sessionId
+  const savedHistoryDraftRefsRef = useRef<MessageMentionRef[]>(EMPTY_MENTION_REFS)
   const sessionDraftsRef = useRef(new Map<string, { draft: Draft; onDraft: (d: Draft) => void }>())
 
   const cancelPendingDraftFlush = () => {
@@ -398,12 +581,14 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     if (mentionCaret !== undefined) setMentionCaret(undefined)
     if (expandMentionAgents) setExpandMentionAgents(false)
     if (dismissedMentionKey !== null) setDismissedMentionKey(null)
+    savedHistoryDraftRefsRef.current = EMPTY_MENTION_REFS
   } else {
     prevPropTextRef.current = reconciled.nextPrevPropText
     pendingFlushedTextsRef.current = reconciled.nextPendingFlushed
     if (reconciled.externalSync) {
       cancelPendingDraftFlush()
       dirtyTextRef.current = false
+      savedHistoryDraftRefsRef.current = EMPTY_MENTION_REFS
       if (localText !== reconciled.nextText) setLocalText(reconciled.nextText)
       if (mentionCaret !== undefined) setMentionCaret(undefined)
     }
@@ -424,8 +609,22 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   const text = reconciled.nextText
   const references = reconcileMentionReferences(text, activeRefs)
   const sessionRefs = useMemo(() => references.filter((r) => r.kind === 'session'), [references])
-  const draftRef = useRef<Draft>({ text, attachments, ...(references.length ? { references } : {}) })
-  draftRef.current = { text, attachments, ...(references.length ? { references } : {}) }
+  const reviewComments = useMemo(() => normalizeReviewComments(draft.reviewComments), [draft.reviewComments])
+  const quoteRefs = useMemo(() => normalizeQuoteRefs(draft.quoteRefs), [draft.quoteRefs])
+  const draftRef = useRef<Draft>({
+    text,
+    attachments,
+    ...(references.length ? { references } : {}),
+    ...(reviewComments.length ? { reviewComments } : {}),
+    ...(quoteRefs.length ? { quoteRefs } : {}),
+  })
+  draftRef.current = {
+    text,
+    attachments,
+    ...(references.length ? { references } : {}),
+    ...(reviewComments.length ? { reviewComments } : {}),
+    ...(quoteRefs.length ? { quoteRefs } : {}),
+  }
   sessionDraftsRef.current.set(sessionKey, { draft: draftRef.current, onDraft })
   const rawBlobs = useRef(new Map<string, { blob: Blob; kind: 'image' | 'file' | 'paste'; name: string; mediaType?: string; isFile?: File }>())
   const ownedBlobUrls = useRef(new Set<string>())
@@ -446,6 +645,8 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     list.push(mentionRefsFingerprint(refs))
     if (list.length > 8) list.splice(0, list.length - 8)
   }
+  const onDraftTextFlushRef = useRef(onDraftTextFlush)
+  onDraftTextFlushRef.current = onDraftTextFlush
   const flushDraftNow = () => {
     cancelPendingDraftFlush()
     if (!dirtyTextRef.current) return
@@ -454,16 +655,24 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     recordPendingFlush(snap.text, false)
     recordPendingRefFlush(snap.references)
     sessionDraftsRef.current.set(sessionKey, { draft: snap, onDraft: onDraftRef.current })
-    onDraftRef.current(snap)
+    if (onDraftTextFlushRef.current) {
+      onDraftTextFlushRef.current(snap.text, snap.references)
+    } else {
+      onDraftRef.current(snap)
+    }
   }
   const commitDraft = (nextDraft: Draft) => {
     cancelPendingDraftFlush()
     dirtyTextRef.current = false
     const nextRefs = reconcileMentionReferences(nextDraft.text, nextDraft.references)
+    const nextReviewComments = normalizeReviewComments(nextDraft.reviewComments)
+    const nextQuoteRefs = normalizeQuoteRefs(nextDraft.quoteRefs)
     const cleanDraft: Draft = {
       text: nextDraft.text,
       attachments: nextDraft.attachments,
       ...(nextRefs.length ? { references: nextRefs } : {}),
+      ...(nextReviewComments.length ? { reviewComments: nextReviewComments } : {}),
+      ...(nextQuoteRefs.length ? { quoteRefs: nextQuoteRefs } : {}),
     }
     draftRef.current = cleanDraft
     recordPendingFlush(cleanDraft.text, true)
@@ -490,6 +699,38 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     draftFlushTimerRef.current = setTimeout(flushDraftNow, 300)
   }
   const set = (p: Partial<Draft>) => commitDraft({ ...draftRef.current, ...p })
+  const history = useComposerHistory({
+    sessionKey,
+    externalHistory: sentHistory,
+    value: text,
+    textareaRef: ta,
+    imeGuard: imeRef.current,
+    onApplyText: (nextText, meta) => {
+      if (meta.enteringHistory) {
+        savedHistoryDraftRefsRef.current = draftRef.current.references ?? EMPTY_MENTION_REFS
+      }
+      if (meta.exitingToDraft) {
+        const restoredRefs = savedHistoryDraftRefsRef.current
+        savedHistoryDraftRefsRef.current = EMPTY_MENTION_REFS
+        if (restoredRefs.length > 0) {
+          setMentionCaret(meta.caret)
+          commitDraft({ ...draftRef.current, text: nextText, references: restoredRefs })
+          return
+        }
+      }
+      setTextLocal(nextText, meta.caret)
+    },
+  })
+  const markUserEdited = () => {
+    savedHistoryDraftRefsRef.current = EMPTY_MENTION_REFS
+    history.onUserEdit()
+  }
+  useEffect(() => {
+    if (reconciled.externalSync && !sessionChanged) {
+      history.resetBrowse()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reconciled.externalSync, sessionChanged, draft.text])
   useEffect(() => {
     const onPageHide = () => flushDraftNow()
     window.addEventListener('pagehide', onPageHide)
@@ -504,36 +745,43 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   const attachUnavailable = disabled || !!attachDisabled
   const attachReason = attachDisabled || (disabled ? t('cx.att.unavailableOffline') : undefined)
 
-  const lastHeightRef = useRef<string>('')
-  const prevTextLenRef = useRef(text.length)
+  const fitStateRef = useRef<TextareaFitState>({ lastHeight: '', prevTextLen: text.length, prevValue: text })
   const fit = () => {
     const el = ta.current
     if (!el) return
-    if (!el.value) {
-      if (lastHeightRef.current !== '') {
-        el.style.height = ''
-        lastHeightRef.current = ''
-      }
-      prevTextLenRef.current = 0
-      return
-    }
-    const shrank = el.value.length < prevTextLenRef.current
-    prevTextLenRef.current = el.value.length
-    if (shrank) el.style.height = 'auto'
-    const nextH = `${Math.min(el.scrollHeight, 152)}px`
-    if (nextH !== lastHeightRef.current || shrank) {
-      el.style.height = nextH
-      lastHeightRef.current = nextH
-    }
+    const lockEl = composerRef.current ?? el.parentElement
+    fitTextareaWithoutLayoutCollapse(el, lockEl, fitStateRef.current, phone ? 132 : 152)
   }
-  useEffect(fit, [text])
+  const fitRef = useRef(fit)
+  fitRef.current = fit
+  useLayoutEffect(fit, [text])
+  useLayoutEffect(() => { fit() }, [phone, sessionKey]) // eslint-disable-line react-hooks/exhaustive-deps
+  // Re-fit textarea when its horizontal width changes (window resize, Inspector/sidebar drag, browser zoom,
+  // orientation change, or hidden -> visible tab return) without looping on vertical height changes.
+  useEffect(() => {
+    const el = ta.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    let lastW = el.clientWidth
+    const ro = new ResizeObserver(() => {
+      const cur = ta.current
+      if (!cur) return
+      const w = cur.clientWidth
+      if (w <= 0) { lastW = 0; return }
+      if (Math.abs(w - lastW) > 0.5) {
+        lastW = w
+        fitRef.current()
+      }
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [phone])
   // Selecting “reply” puts the caret straight back in the composer; Backspace can then drop the quote immediately.
   useEffect(() => { if (quote) ta.current?.focus() }, [quote?.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const allowCompact = canCompact ?? !runtime
   const isAcceptanceRework = quote?.kind === 'acceptance_rework'
   const slash = useMemo<Entry[]>(() => {
-    if (isAcceptanceRework) return []
+    if (isAcceptanceRework || history.isFreshNav) return []
     const descs = buildSlashEntries({
       text,
       runtime: Boolean(runtime),
@@ -603,11 +851,11 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
         }
       },
     }))
-  }, [isAcceptanceRework, text, runtime, cli, commands, includeDocsSkills, lang, allowCompact, allowNew, showPlanControl, engine, planActive, prefs.plan, prefs.permission]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [isAcceptanceRework, history.isFreshNav, text, runtime, cli, commands, includeDocsSkills, lang, allowCompact, allowNew, showPlanControl, engine, planActive, prefs.plan, prefs.permission]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // @ menu: grouped agents & ALL non-archived sessions (filtered before slicing, independent quotas, structured sessionId refs).
   const untitledSessionLabel = t('chat.new.untitled')
-  const rawMention = useMemo(() => buildMentionMenu({
+  const rawMention = useMemo(() => (history.isFreshNav ? null : buildMentionMenu({
     text,
     caret: mentionCaret,
     agents,
@@ -616,7 +864,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     untitledLabel: untitledSessionLabel,
     currentSessionId: sessionId,
     expandAgents: expandMentionAgents,
-  }), [text, mentionCaret, agents, sessions, mentionProjects, untitledSessionLabel, sessionId, expandMentionAgents])
+  })), [history.isFreshNav, text, mentionCaret, agents, sessions, mentionProjects, untitledSessionLabel, sessionId, expandMentionAgents])
   const mentionKey = rawMention ? `${rawMention.start}:${rawMention.query}` : null
   const mention = rawMention && mentionKey !== dismissedMentionKey ? rawMention : null
   const activeMentionIdx = mention ? Math.min(mentionIdx, Math.max(0, mention.items.length - 1)) : 0
@@ -632,11 +880,13 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     }
   }, [rawMention, mentionKey, expandMentionAgents, dismissedMentionKey])
   useEffect(() => {
-    const el = mentionListRef.current?.querySelector<HTMLElement>('li[aria-selected="true"]')
-    el?.scrollIntoView?.({ block: 'nearest' })
+    const list = mentionListRef.current
+    const el = list?.querySelector<HTMLElement>('li[aria-selected="true"]') ?? null
+    scrollOptionIntoView(list, el)
   }, [activeMentionIdx, mention?.items.length])
   const pickMention = (candidate: MentionCandidate) => {
     if (!mention) return
+    markUserEdited()
     const res = applyMentionPick(draftRef.current.text, mention, candidate, draftRef.current.references)
     setDismissedMentionKey(null)
     setExpandMentionAgents(false)
@@ -650,6 +900,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     })
   }
   const removeMentionRef = (target: MessageMentionRef) => {
+    markUserEdited()
     const res = removeMentionReference(draftRef.current.text, draftRef.current.references, target)
     setMentionCaret(undefined)
     commitDraft({ ...draftRef.current, text: res.text, references: res.references })
@@ -701,6 +952,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   const applyVoiceText = (transcript: string, span: VoiceInsertionSpan, forceInsert = false) => {
     const res = insertVoiceTranscript(draftRef.current.text, span, transcript, forceInsert)
     if (res.ok) {
+      markUserEdited()
       set({ text: res.text })
       resetVoiceUi()
       requestAnimationFrame(() => {
@@ -962,16 +1214,85 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       }
       sessionDraftsRef.current.delete(activeKey)
       if (typeof URL.revokeObjectURL === 'function') {
-        for (const u of ownedBlobUrls.current) URL.revokeObjectURL(u)
+        for (const u of ownedBlobUrls.current) {
+          if (!isAttachmentBlobUrlCached(u)) URL.revokeObjectURL(u)
+        }
       }
       ownedBlobUrls.current.clear()
     }
   }, [sessionId]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => setSlashIdx(0), [text])
   useEffect(() => {
-    const el = slashListRef.current?.querySelector<HTMLElement>('li[aria-selected="true"]')
-    el?.scrollIntoView?.({ block: 'nearest' })
+    const list = slashListRef.current
+    const el = list?.querySelector<HTMLElement>('li[aria-selected="true"]') ?? null
+    scrollOptionIntoView(list, el)
   }, [slashIdx, slash.length])
+
+  // Dynamically bound floating `/` & `@` popup max-height (and rare downward flip on cramped draft pages)
+  // against the real enclosing chat container, top header bar, and mobile visualViewport / soft keyboard.
+  const popupKind: 'slash' | 'mention' | null = slash.length > 0 ? 'slash' : mention ? 'mention' : null
+  const [popupLayout, setPopupLayout] = useState<ComposerPopupLayout | null>(null)
+  useLayoutEffect(() => {
+    if (!popupKind) {
+      setPopupLayout((cur) => (cur === null ? cur : null))
+      return
+    }
+    const measure = () => {
+      const el = composerRef.current
+      if (!el || typeof window === 'undefined') return
+      const rect = el.getBoundingClientRect()
+      if (rect.width <= 0 && rect.height <= 0) return
+      const pane = el.closest('.chat-conv, .chat-draft') as HTMLElement | null
+      const shell = el.closest('.ph-push, .ph-direct-shell') as HTMLElement | null
+      const paneRect = pane?.getBoundingClientRect() ?? null
+      const shellRect = shell?.getBoundingClientRect() ?? null
+      const paneHeader = pane?.querySelector(':scope > .chat-ctx-bar') as HTMLElement | null
+      const shellHeader = shell?.querySelector(':scope > .ph-conv-bar, :scope > .ph-direct-head') as HTMLElement | null
+      const headerBottom = Math.max(
+        paneHeader ? paneHeader.getBoundingClientRect().bottom : 0,
+        shellHeader ? shellHeader.getBoundingClientRect().bottom : 0,
+      )
+      const vv = window.visualViewport
+      const vvTop = vv ? vv.offsetTop : 0
+      const vvBottom = vv ? (vv.offsetTop + vv.height) : window.innerHeight
+      const ceilingTop = Math.max(
+        vvTop,
+        paneRect ? paneRect.top : 0,
+        shellRect ? shellRect.top : 0,
+        headerBottom,
+      ) + 8
+      const floorBottom = Math.min(
+        vvBottom,
+        paneRect ? paneRect.bottom : vvBottom,
+        shellRect ? shellRect.bottom : vvBottom,
+      ) - 8
+      const desiredMaxHeight = popupKind === 'mention' ? (phone ? 300 : 336) : (phone ? 260 : 296)
+      const next = computeComposerPopupLayout({
+        composerTop: rect.top,
+        composerBottom: rect.bottom,
+        ceilingTop,
+        floorBottom,
+        desiredMaxHeight,
+      })
+      setPopupLayout((cur) => (cur && cur.placement === next.placement && cur.maxHeight === next.maxHeight ? cur : next))
+    }
+    measure()
+    const el = composerRef.current
+    const container = el?.closest('.chat-conv, .chat-draft, .ph-push, .ph-direct-shell') as HTMLElement | null
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null
+    if (ro && el) ro.observe(el)
+    if (ro && container && container !== el) ro.observe(container)
+    window.addEventListener('resize', measure)
+    const vv = window.visualViewport
+    vv?.addEventListener('resize', measure)
+    vv?.addEventListener('scroll', measure)
+    return () => {
+      ro?.disconnect()
+      window.removeEventListener('resize', measure)
+      vv?.removeEventListener('resize', measure)
+      vv?.removeEventListener('scroll', measure)
+    }
+  }, [popupKind, phone, text, attachments.length, reviewComments.length, quoteRefs.length, notes.length, voicePhase])
 
   const patchAttachment = (targetId: string, patch: Partial<UserAttachment>) => {
     const cur = draftRef.current
@@ -1008,11 +1329,19 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       let mediaType = entry.mediaType
       let uploadName = entry.name
       if (entry.kind === 'image' && entry.isFile) {
-        const compressed = await compressImageIfNeeded(entry.isFile)
+        const compressed = await compressImageIfNeeded(entry.isFile, { rasterizeSvg: true })
         if (ac.signal.aborted || sessionIdRef.current !== runSessionId) return
         blob = compressed.blob
         mediaType = compressed.mediaType
         uploadName = compressed.name
+        if (blob.size > MAX_LIVE_IMAGE) {
+          throw new ApiError('E_PAYLOAD_TOO_LARGE', 'image exceeds limit', 413, {
+            maxBytes: MAX_LIVE_IMAGE,
+            sizeBytes: blob.size,
+            fileName: uploadName,
+            reason: 'exceeds_max_bytes',
+          })
+        }
         rawBlobs.current.set(localId, { blob, kind: entry.kind, name: uploadName, mediaType })
       }
       const uploaded = await uploadAttachment(blob, {
@@ -1063,7 +1392,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       for (const f of list) {
         const mediaType = inferAttachmentMediaType(f)
         const isImg = isImageFile(f)
-        const limit = isImg ? MAX_LIVE_IMAGE : MAX_LIVE_FILE
+        const limit = isImg ? MAX_PRECOMPRESS_IMAGE : MAX_LIVE_FILE
         const kind = isImg ? 'image' : 'file'
         const name = normalizeAttachmentName(f.name, mediaType, kind)
         if (f.size > limit) { toast(t('cx.att.tooBig', { name, max: formatBytes(limit) }), { tone: 'danger' }); continue }
@@ -1152,7 +1481,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     void deleteDraftBlob(att.id)
     if (att.preview && att.preview.startsWith('blob:') && typeof URL.revokeObjectURL === 'function') {
       ownedBlobUrls.current.delete(att.preview)
-      URL.revokeObjectURL(att.preview)
+      if (!isAttachmentBlobUrlCached(att.preview)) URL.revokeObjectURL(att.preview)
     }
     const cur = draftRef.current
     commitDraft({ ...cur, attachments: cur.attachments.filter((x) => x.id !== att.id) })
@@ -1225,6 +1554,25 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     }
   }, [phone, sessionKey]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  const handleUpdateReviewComment = (id: string, nextComment: string) => {
+    if (reviewCtx) { reviewCtx.updateReviewComment(id, nextComment); return }
+    const cur = draftRef.current
+    const next = normalizeReviewComments(cur.reviewComments).map((c) => (c.id === id ? { ...c, comment: nextComment } : c))
+    commitDraft({ ...cur, reviewComments: next.length ? next : undefined })
+  }
+  const handleDeleteReviewComment = (id: string) => {
+    if (reviewCtx) { reviewCtx.removeReviewComment(id); return }
+    const cur = draftRef.current
+    const next = normalizeReviewComments(cur.reviewComments).filter((c) => c.id !== id)
+    commitDraft({ ...cur, reviewComments: next.length ? next : undefined })
+  }
+  const handleRemoveQuoteRef = (id: string) => {
+    if (reviewCtx) { reviewCtx.removeQuoteRef(id); return }
+    const cur = draftRef.current
+    const next = normalizeQuoteRefs(cur.quoteRefs).filter((q) => q.id !== id)
+    commitDraft({ ...cur, quoteRefs: next.length ? next : undefined })
+  }
+
   const run = (e: Entry) => { e.run() }
   const isLiteralCompact = (s: string) => /^\/compact$/i.test(s.trim())
   const hasUploading = attachments.some((a) => a.status === 'uploading')
@@ -1275,7 +1623,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
         }
         // Unrecognized multi-line prompts (e.g. a pasted single-segment path `/tmp\n...`) or unrecognized
         // `/word` messages carrying attachments are sent as normal user messages instead of slash commands.
-        const treatAsPlainMessage = !matched && !isBuiltinCmd && (/[\r\n]/.test(v) || attachments.length > 0)
+        const treatAsPlainMessage = !matched && !isBuiltinCmd && (/[\r\n]/.test(v) || attachments.length > 0 || reviewComments.length > 0 || quoteRefs.length > 0)
         if (!isSkillCmd && !treatAsPlainMessage) {
           if (onExecuteCommand) {
             const canAttach = matched?.acceptsAttachments === true && attachments.length > 0
@@ -1283,7 +1631,12 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
             const passed = canAttach ? attachments : []
             if (canAttach) {
               releaseSentAttachments(passed)
-              commitDraft({ text: '', attachments: [] })
+              commitDraft({
+                text: '',
+                attachments: [],
+                ...(reviewComments.length ? { reviewComments } : {}),
+                ...(quoteRefs.length ? { quoteRefs } : {}),
+              })
             } else {
               set({ text: '' })
             }
@@ -1298,7 +1651,9 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
         }
       }
     }
-    if (!v && !attachments.length) return
+    const sentReviewComments = normalizeReviewComments(draftRef.current.reviewComments)
+    const sentQuoteRefs = normalizeQuoteRefs(draftRef.current.quoteRefs)
+    if (!v && !attachments.length && !sentReviewComments.length && !sentQuoteRefs.length) return
     if (disabled) {
       toast(disabledReason || notes[0] || t('live.conn.offline.hint'))
       return
@@ -1309,21 +1664,29 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     }
     releaseSentAttachments(attachments)
     const sentRefs = reconcileMentionReferences(v, draftRef.current.references)
+    savedHistoryDraftRefsRef.current = EMPTY_MENTION_REFS
+    if (v) history.recordSent(v)
+    else history.resetBrowse()
+    const extraOpts = {
+      ...(sentRefs.length ? { references: sentRefs } : {}),
+      ...(sentReviewComments.length ? { reviewComments: sentReviewComments } : {}),
+      ...(sentQuoteRefs.length ? { quoteRefs: sentQuoteRefs } : {}),
+    }
     if (busy) {
       if (when === 'interrupt' && canSteer) {
-        onSend(v, attachments, 'interrupt', { mode: 'interrupt', ...(sentRefs.length ? { references: sentRefs } : {}) })
+        onSend(v, attachments, 'interrupt', { mode: 'interrupt', ...extraOpts })
       } else {
-        onSend(v, attachments, 'after_turn', { mode: 'queue', ...(sentRefs.length ? { references: sentRefs } : {}) })
+        onSend(v, attachments, 'after_turn', { mode: 'queue', ...extraOpts })
       }
     } else {
-      onSend(v, attachments, when, sentRefs.length ? { references: sentRefs } : undefined)
+      onSend(v, attachments, when, Object.keys(extraOpts).length ? extraOpts : undefined)
     }
     setMentionCaret(undefined)
     setExpandMentionAgents(false)
     setDismissedMentionKey(null)
     commitDraft({ text: '', attachments: [] })
   }
-  const canSend = !disabled && !hasUploading && !hasUploadError && !hasUnreadyAttachment && (isAcceptanceRework ? !!text.trim() : (!!text.trim() || attachments.length > 0))
+  const canSend = !disabled && !hasUploading && !hasUploadError && !hasUnreadyAttachment && (isAcceptanceRework ? !!text.trim() : (!!text.trim() || attachments.length > 0 || reviewComments.length > 0 || quoteRefs.length > 0))
 
   /* Live model / reasoning-effort seats. The catalogue is the only source of options (contract §5.1): when the device reports
      none, the seat degrades to a read-only label instead of inventing models; `runtime` only reports the current value. */
@@ -1489,10 +1852,12 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     />
   )
 
+  const popupStyle = popupLayout ? { maxHeight: `${popupLayout.maxHeight}px` } : undefined
+  const popupBelow = popupLayout?.placement === 'below'
   const lists = (<>
       {notes.map((n) => <div key={n} className="chat-note" role="status">{n}</div>)}
       {slash.length > 0 && (
-        <ul ref={slashListRef} className="cx-slash" role="listbox" aria-label={t('cx.cmd.label')}>
+        <ul ref={slashListRef} className={cx('cx-slash', popupBelow && 'is-below')} style={popupStyle} role="listbox" aria-label={t('cx.cmd.label')}>
           {slash.map((c, i) => {
             const Icon = slashEntryIcon(c)
             const desc = c.label ?? t(c.labelKey)
@@ -1523,7 +1888,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
         </ul>
       )}
       {mention && !slash.length && (
-        <ul ref={mentionListRef} className="cx-slash cx-mention-list" role="listbox" aria-label={t('cx.mention.label')}>
+        <ul ref={mentionListRef} className={cx('cx-slash cx-mention-list', popupBelow && 'is-below')} style={popupStyle} role="listbox" aria-label={t('cx.mention.label')}>
           {(() => {
             let flatIdx = 0
             return mention.groups.map((group) => (
@@ -1643,7 +2008,11 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
 
   const input = (
 <textarea ref={ta} className="chat-input" rows={1} value={text} enterKeyHint={newlineOnEnter ? 'enter' : 'send'} aria-label={t('chat.input.label', { name })} placeholder={isAcceptanceRework && quote ? t('wb.chatAcc.reworkQuotePlaceholder', { title: quote.text.replace(/\s+/g, ' ').trim().slice(0, 60) }) : t('chat.workspace.placeholder')}
-          onChange={(e) => setTextLocal(e.target.value, typeof e.target.selectionStart === 'number' ? e.target.selectionStart : undefined)}
+          onChange={(e) => {
+            markUserEdited()
+            setTextLocal(e.target.value, typeof e.target.selectionStart === 'number' ? e.target.selectionStart : undefined)
+          }}
+          onMouseDown={() => history.onPointerInteract()}
           onSelect={(e) => {
             const pos = e.currentTarget.selectionStart
             if (typeof pos === 'number' && pos !== mentionCaret) setMentionCaret(pos)
@@ -1661,6 +2030,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
             imeRef.current.onCompositionEnd()
             const pos = typeof e.currentTarget.selectionStart === 'number' ? e.currentTarget.selectionStart : undefined
             if (e.currentTarget.value !== draftRef.current.text) {
+              markUserEdited()
               setTextLocal(e.currentTarget.value, pos)
             } else if (pos !== undefined && pos !== mentionCaret) {
               setMentionCaret(pos)
@@ -1711,6 +2081,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
               ) { e.preventDefault(); pickMention(mention.items[activeMentionIdx] ?? mention.items[0]!); return }
               if (e.key === 'Escape') { e.preventDefault(); if (mentionKey) setDismissedMentionKey(mentionKey); return }
             }
+            if (history.onKeyDown(e, { popupOpen: slash.length > 0 || Boolean(mention) })) return
             if (e.key === 'Backspace' && quote && text === '' && e.currentTarget.selectionStart === 0 && e.currentTarget.selectionEnd === 0) { e.preventDefault(); quote.onClear(); return }
             if (e.key === 'Escape' && slash.length) { set({ text: '' }); return }
             // CHAT-08: When running and agent supports steer, Alt+Enter (or Cmd/Ctrl+Enter in single-Enter mode) steers immediately.
@@ -1860,6 +2231,18 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
             }}
           />
           {planActive && hidePhoneOptions && <span className="cx-plan-pill" data-plan-mode="true">{t('cx.pref.plan')}</span>}
+          <ComposerReviewCommentsBar
+            comments={reviewComments}
+            openTick={reviewCtx?.popoverOpenTick ?? 0}
+            onUpdate={handleUpdateReviewComment}
+            onDelete={handleDeleteReviewComment}
+            onJump={reviewCtx?.jumpToAnnotation}
+          />
+          <ComposerQuoteRefsTray
+            quotes={quoteRefs}
+            onRemove={handleRemoveQuoteRef}
+            onJump={reviewCtx?.jumpToAnnotation}
+          />
           {quoteAndFiles}
           {input}
           {voiceBar}
@@ -2041,6 +2424,18 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     >
       {lists}
       <div className={cx('chat-box', text && 'has-text', drag && 'cx-drop', voicePhase !== 'idle' && 'has-voice', botMinimal && 'is-bot-minimal')}>
+        <ComposerReviewCommentsBar
+          comments={reviewComments}
+          openTick={reviewCtx?.popoverOpenTick ?? 0}
+          onUpdate={handleUpdateReviewComment}
+          onDelete={handleDeleteReviewComment}
+          onJump={reviewCtx?.jumpToAnnotation}
+        />
+        <ComposerQuoteRefsTray
+          quotes={quoteRefs}
+          onRemove={handleRemoveQuoteRef}
+          onJump={reviewCtx?.jumpToAnnotation}
+        />
         {quoteAndFiles}
         {input}
         {voiceBar}

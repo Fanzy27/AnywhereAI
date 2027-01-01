@@ -2,9 +2,9 @@
   "name": "anywhereai-platform",
   "private": true,
   "license": "Apache-2.0",
-  "version": "0.1.10",
+  "version": "0.2.0-dev.6",
   "anywhereai": {
-    "webCompatMinNativeVersion": "0.1.2"
+    "webCompatMinNativeVersion": "0.2.0"
   },
   "description": "AnywhereAI platform workspace root (shared packages, core server, device node). web/ and desktop/ keep their own package.json and lockfile and are not workspaces.",
   "type": "module",
@@ -17,8 +17,10 @@
     "node"
   ],
   "scripts": {
-    "build": "npm run build --workspaces --if-present",
+    "build": "npm run build -w @anywhereai/protocol -w @anywhereai/docs && npm run build -w @anywhereai/plugin-sdk && npm run build -w @anywhereai/plugin-test-kit -w @anywhereai/create-plugin && npm run build -w @anywhereai/plugin-cli -w @anywhereai/plugin-template -w @anywhereai/core -w @anywhereai/node",
     "test": "npm run test --workspaces --if-present",
-    "typecheck": "npm run typecheck --workspaces --if-present"
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "check:plugin-boundaries": "node scripts/check-plugin-boundaries.mjs",
+    "check:manifests": "node scripts/check-workspace-manifests.mjs"
   }
 }

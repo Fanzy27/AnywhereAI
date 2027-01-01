@@ -1,10 +1,24 @@
 export * from './types.ts'
 export * from './emitter.ts'
 export * from './env.ts'
+export * from './cli-specs.ts'
+export * from './cli-version.ts'
 export * from './jsonrpc.ts'
 export { createClaudeAdapter } from './claude.ts'
+export { applyClaudeAutoUpdaterSuppression } from './claude-shared.ts'
+export {
+  CLAUDE_CLI_FEATURE_FLOORS,
+  ClaudeCliCapabilities,
+  extractUnknownCliFlag,
+  classifyClaudePermissionRefusal,
+  hasEnterpriseManagedMcpFile,
+  stripRejectedClaudeApiKey,
+  sanitizeClaudeConfigDir,
+  selectMainThreadContextWindow,
+} from './claude-capabilities.ts'
+export type { ClaudeCliFeature, ClaudeFeatureSupport, ClaudePermissionRefusalKind, ClaudeExitObservation } from './claude-capabilities.ts'
 export { ClaudeSdkSession, NEVER_AUTO_APPROVE_TOOLS, cloneClaudeTranscriptAsync, rewriteClaudeTranscriptForFork } from './claude-sdk.ts'
-export { createCodexAdapter } from './codex.ts'
+export { createCodexAdapter, CODEX_MINIMUM_VERSION, isCodexMethodUnavailable, isCodexInvalidParams } from './codex.ts'
 export { CodexSharedServerPool } from './codex-pool.ts'
 export { createAcpAdapter, createDialectAcpAdapter, createCustomAcpAdapter, resolveAcpForkTurnIndex } from './acp.ts'
 export type { AcpAdapterOptions, AcpAgentSpec, AcpDialectHooks, CustomAcpAgentConfig, AcpCompletedTurn } from './acp.ts'
@@ -44,7 +58,11 @@ export {
   parseCursorModelListing,
   parseKiroModelListing,
   parseLineModelListing,
+  parseQwenModelListing,
+  mergeOpenCodeConfigContent,
+  isAntigravityPlaceholderModelId,
   probeAcpAuthStatus,
+  probeStructuredProfileAuth,
   readCursorModelCatalog,
   readGrokModelCatalog,
   resolveAntigravityWireModel,
@@ -56,6 +74,8 @@ export {
   STRUCTURED_EXTENDABLE_IDS,
   parseCliVersion,
   compareCliVersions,
+  compileVersionPattern,
+  resolveStructuredMinimumPolicy,
   isValidVersionRange,
   matchesVersionRange,
   validateAgentProfilePatch,

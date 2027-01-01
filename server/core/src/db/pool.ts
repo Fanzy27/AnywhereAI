@@ -11,6 +11,7 @@ import type { Log } from '../util/logger.ts'
 
 export type Queryable = Pick<pg.Pool, 'query'>
 export type Tx = pg.PoolClient
+export type SqlRunner = Pick<Db, 'query'>
 
 const types = {
   getTypeParser: ((oid: number, format?: 'text' | 'binary') => (oid === 20 ? (v: string) => Number(v) : pg.types.getTypeParser(oid, format as 'text'))) as typeof pg.types.getTypeParser,
@@ -24,11 +25,14 @@ export class Db {
     this.url = url
     this.log = log
     const envMax = Number.parseInt(process.env.AA_DB_POOL_MAX || '', 10)
-    const poolMax = max ?? (Number.isFinite(envMax) && envMax >= 2 && envMax <= 64 ? envMax : 8)
+    const poolMax = max ?? (Number.isFinite(envMax) && envMax >= 2 && envMax <= 64 ? envMax : 12)
     this.pool = new pg.Pool({
       connectionString: url,
       max: poolMax,
       idleTimeoutMillis: 15_000,
+      connectionTimeoutMillis: 15_000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 15_000,
       maxUses: 5_000,
       types: types as unknown as pg.CustomTypesConfig,
     })

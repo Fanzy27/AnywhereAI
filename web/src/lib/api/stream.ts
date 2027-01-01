@@ -189,6 +189,8 @@ export interface FetchSseOptions {
   onActivity?: () => void
   /** Called once HTTP 200 headers arrive (exposes optional server replay cursor and active stream id for probing). */
   onOpen?: (info: { cursor?: string; streamId?: string }) => void
+  /** Called if the server also delivers `streamId` / `cursor` in SSE comment lines (fallback when reverse proxies strip custom response headers). */
+  onStreamMeta?: (info: { cursor?: string; streamId?: string }) => void
   /** Abort the initial HTTP handshake if response headers do not arrive within this many ms. */
   connectTimeoutMs?: number
 }
@@ -251,7 +253,7 @@ function makeSource(signal?: AbortSignal): SourceBase {
   }
 }
 
-async function pump(base: SourceBase, url: string, f: typeof fetch, headers: Record<string, string> | undefined, o: Pick<FetchSseOptions, 'onActivity' | 'onOpen' | 'connectTimeoutMs'> = {}): Promise<{ ok: boolean; status: number; cursor?: string; streamId?: string }> {
+async function pump(base: SourceBase, url: string, f: typeof fetch, headers: Record<string, string> | undefined, o: Pick<FetchSseOptions, 'onActivity' | 'onOpen' | 'onStreamMeta' | 'connectTimeoutMs'> = {}): Promise<{ ok: boolean; status: number; cursor?: string; streamId?: string }> {
   let res: Response
   let connectTimer: ReturnType<typeof setTimeout> | undefined
   if (o.connectTimeoutMs && o.connectTimeoutMs > 0) {
@@ -288,7 +290,13 @@ async function pump(base: SourceBase, url: string, f: typeof fetch, headers: Rec
       ;(t as unknown as { unref?: () => void }).unref?.()
       base.ctl.signal.addEventListener('abort', onDone, { once: true })
     })
-    if (base.ctl.signal.aborted) { base.release(); return }
+    if (base.ctl.signal.aborted) {
+      if (res.body && typeof res.body.cancel === 'function') {
+        try { void res.body.cancel().catch(() => {}) } catch { /* ignore */ }
+      }
+      base.release()
+      return
+    }
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
     try {
       base.source.onopen?.({})
@@ -304,7 +312,17 @@ async function pump(base: SourceBase, url: string, f: typeof fetch, headers: Rec
           const frame = buf.slice(0, i); buf = buf.slice(i + 2)
           let type = 'message', id = '', data = ''
           for (const line of frame.split('\n')) {
-            if (line.startsWith(':')) continue
+            if (line.startsWith(':')) {
+              const comment = line.slice(1).trim()
+              if (comment.startsWith('stream-id ')) {
+                const sid = comment.slice('stream-id '.length).trim()
+                if (sid) o.onStreamMeta?.({ streamId: sid })
+              } else if (comment.startsWith('cursor ')) {
+                const cur = comment.slice('cursor '.length).trim()
+                if (cur) o.onStreamMeta?.({ cursor: cur })
+              }
+              continue
+            }
             if (line.startsWith('event:')) type = line.slice(6).trim()
             else if (line.startsWith('id:')) id = line.slice(3).trim()
             else if (line.startsWith('data:')) data += (data ? '\n' : '') + line.slice(5).replace(/^ /, '')

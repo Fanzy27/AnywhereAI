@@ -9,7 +9,7 @@ import {
   createSsrfGuardedStreamFetch,
   isMetadataIp,
   isPublicIp,
-} from '../src/mcp/ssrf.ts'
+} from '../src/util/ssrf.ts'
 import {
   decryptOAuthTokens,
   decryptSecrets,
@@ -17,7 +17,7 @@ import {
   encryptSecrets,
 } from '../src/mcp/credentials.ts'
 import { McpOAuthService, renderMcpOAuthCallbackHtml } from '../src/mcp/oauth.ts'
-import { SecretVault } from '../src/sources/secrets.ts'
+import { SecretVault } from '../src/kernel/secrets.ts'
 import { makeEnv, stopShared, type Env } from './helpers.ts'
 
 async function startHttpServer(

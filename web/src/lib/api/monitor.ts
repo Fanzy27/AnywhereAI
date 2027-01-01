@@ -3,10 +3,12 @@
  * It is intentionally NOT part of the chat surface — the monitor has no conversation with the user;
  * the chat page filters its agent id out of the agent list.
  */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useSyncExternalStore } from 'react'
 import { ApiError, isApiError } from './client'
+import { clientStream } from './clientStream'
 import { hubClient } from './index'
 import { useHub } from './hub'
+import { usePluginEnabled } from '../../kernel/uiRegistry'
 
 export interface MonitorWindow {
   id: string
@@ -141,54 +143,118 @@ export function parseMonitor(raw: unknown): MonitorData {
   }
 }
 
-export async function getMonitor(): Promise<MonitorData> {
-  return parseMonitor(await hubClient.get<unknown>('/api/v1/monitor'))
+export async function getMonitor(reqOpts?: { retries?: number; priority?: 'high' | 'normal' | 'background' }): Promise<MonitorData> {
+  return parseMonitor(await hubClient.get<unknown>('/api/v1/monitor', reqOpts))
 }
 
 export interface LiveMonitor { data: MonitorData | null; loading: boolean; error: ApiError | null; refresh(): Promise<void> }
 
-/** Monitor status for the Sources screen (30 s poll while a hub is configured). */
+interface MonitorSnapshot { data: MonitorData | null; loading: boolean; error: ApiError | null; key: string }
+const EMPTY_MONITOR: MonitorSnapshot = { data: null, loading: false, error: null, key: '' }
+
+/** Shared singleton store so all mounted `useMonitor()` callers share ONE poll loop & in-flight request. */
+class SharedMonitorStore {
+  private snap: MonitorSnapshot = EMPTY_MONITOR
+  private readonly subs = new Set<() => void>()
+  private refs = 0
+  private key = ''
+  private teardown: (() => void) | null = null
+  private inflight: Promise<void> | null = null
+  private lastAt = 0
+
+  getSnapshot = (): MonitorSnapshot => this.snap
+  subscribe = (fn: () => void): (() => void) => { this.subs.add(fn); return () => { this.subs.delete(fn) } }
+  private set(next: MonitorSnapshot): void { this.snap = next; for (const fn of [...this.subs]) fn() }
+
+  acquire(key: string): () => void {
+    this.refs++
+    if (this.key !== key) { this.stop(); this.key = key; this.start() }
+    else if (this.teardown === null) this.start()
+    return () => { this.refs--; if (this.refs <= 0) { this.refs = 0; this.stop(); this.key = '' } }
+  }
+
+  private start(): void {
+    this.set({ data: null, loading: true, error: null, key: this.key })
+    void this.load({ silent: false })
+    const stream = clientStream()
+    const id = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      if (stream.state === 'offline' || stream.isRestDegraded) return
+      void this.load({ silent: true, background: true })
+    }, MONITOR_POLL_MS)
+    const onVisible = () => {
+      if (document.visibilityState !== 'hidden' && Date.now() - this.lastAt > MONITOR_POLL_MS) {
+        if (stream.state !== 'offline' && !stream.isRestDegraded) {
+          void this.load({ silent: true, background: true })
+        }
+      }
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    let prevState = stream.state
+    const offState = stream.onState((st) => {
+      if (st === 'live' && prevState !== 'live' && stream.shouldReconcileRest()) {
+        void this.load({ silent: true, background: true })
+      }
+      prevState = st
+    })
+    this.teardown = () => {
+      window.clearInterval(id)
+      document.removeEventListener('visibilitychange', onVisible)
+      offState()
+    }
+  }
+
+  private stop(): void {
+    this.teardown?.(); this.teardown = null
+    this.inflight = null
+    this.lastAt = 0
+    if (this.snap !== EMPTY_MONITOR) this.set(EMPTY_MONITOR)
+  }
+
+  load = async (opts: { silent?: boolean; background?: boolean } = {}): Promise<void> => {
+    if (this.key === '') return
+    if (this.inflight) return this.inflight
+    const key = this.key
+    if (!opts.silent && !this.snap.data && !this.snap.loading) {
+      this.set({ ...this.snap, loading: true })
+    }
+    const run = (async () => {
+      try {
+        const next = await getMonitor(opts.background ? { retries: 0, priority: 'background' } : undefined)
+        if (this.key !== key) return
+        this.lastAt = Date.now()
+        this.set({ data: next, loading: false, error: null, key })
+      } catch (e) {
+        if (this.key !== key) return
+        const err = isApiError(e) ? e : new ApiError('E_NETWORK', 'hub unreachable')
+        if (err.code === 'E_ABORTED') {
+          if (this.snap.loading) this.set({ ...this.snap, loading: false })
+        } else if (err.code === 'E_PLUGIN_DISABLED') {
+          this.set({ data: null, loading: false, error: null, key })
+        } else {
+          this.set({ ...this.snap, loading: false, error: err, key })
+        }
+      }
+    })()
+    this.inflight = run
+    try { await run } finally {
+      if (this.inflight === run) this.inflight = null
+    }
+  }
+}
+
+const monitorStore = new SharedMonitorStore()
+
+/** Monitor status for the Sources screen (30 s shared poll while a hub is configured). */
 export function useMonitor(): LiveMonitor {
   const hub = useHub()
-  const on = hub !== null
-  const [data, setData] = useState<MonitorData | null>(null)
-  const [loading, setLoading] = useState(on)
-  const [error, setError] = useState<ApiError | null>(null)
-  const alive = useRef(true)
-  const hubRef = useRef(hub); hubRef.current = hub
-  const lastAt = useRef(0)
-  const hasData = useRef(false)
-
-  const load = useCallback(async (opts: { silent?: boolean } = {}): Promise<void> => {
-    if (!hubRef.current) return
-    if (!opts.silent) setLoading(true)
-    try {
-      const next = await getMonitor()
-      if (!alive.current) return
-      setData(next); setError(null); lastAt.current = Date.now(); hasData.current = true
-    } catch (e) {
-      if (!alive.current) return
-      setError(isApiError(e) ? e : new ApiError('E_NETWORK', 'hub unreachable'))
-    } finally {
-      if (alive.current && !opts.silent) setLoading(false)
-    }
-  }, [])
-
-  useEffect(() => {
-    alive.current = true
-    if (!on) {
-      hasData.current = false
-      setData(null); setError(null); setLoading(false)
-      return () => { alive.current = false }
-    }
-    // Keep the card mounted across polls. A loading flag that clears the card makes it pop in and out.
-    if (!hasData.current) setLoading(true)
-    void load({ silent: hasData.current })
-    const id = window.setInterval(() => { void load({ silent: true }) }, MONITOR_POLL_MS)
-    const onVisible = () => { if (document.visibilityState !== 'hidden' && Date.now() - lastAt.current > MONITOR_POLL_MS) void load({ silent: true }) }
-    document.addEventListener('visibilitychange', onVisible)
-    return () => { alive.current = false; window.clearInterval(id); document.removeEventListener('visibilitychange', onVisible) }
-  }, [on, load, hub?.url, hub?.token])
-
-  return { data, loading, error, refresh: load }
+  const sourcesEnabled = usePluginEnabled('anywhere.sources')
+  const key = hub && sourcesEnabled ? `${hub.url}\u0000${hub.token}` : ''
+  useEffect(() => (key ? monitorStore.acquire(key) : undefined), [key])
+  const snap = useSyncExternalStore(monitorStore.subscribe, monitorStore.getSnapshot)
+  const refresh = useCallback(() => monitorStore.load({ silent: false }), [])
+  if (!key || snap.key !== key) {
+    return { data: null, loading: Boolean(key), error: null, refresh }
+  }
+  return { data: snap.data, loading: snap.loading, error: snap.error, refresh }
 }

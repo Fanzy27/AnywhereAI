@@ -93,6 +93,11 @@ export function attachmentsOf(content) {
   return out
 }
 const HOST_INJECTED_ATTACHMENT_RE = /^\[Attached (image|file): (.+?)(?: \(([^)]+)\))?(?: at (.+))?\]$/
+const HOST_INJECTED_ATTACHMENT_NOTE_RE =
+  /^\[Anywhere attachment note: The current model does not declare image input capability,[^\r\n]+\]$/
+function isHostInjectedAttachmentNoteLine(rawLine) {
+  return typeof rawLine === 'string' && HOST_INJECTED_ATTACHMENT_NOTE_RE.test(rawLine.trim())
+}
 function parseHostInjectedAttachmentLine(rawLine) {
   if (typeof rawLine !== 'string') return undefined
   const line = rawLine.trim()
@@ -126,16 +131,24 @@ function extractCleanedUserTextAndRefs(content, maxStripCount = 50) {
     const parsed = maxStripCount > 0 ? parseHostInjectedAttachmentLine(content) : undefined
     if (parsed) {
       recovered.push(parsed)
-      return { text: '', recovered }
+      return { text: '', recovered, strippedNote: false }
     }
-    return { text: content, recovered }
+    return { text: content, recovered, strippedNote: false }
   }
-  if (!Array.isArray(content)) return { text: '', recovered }
+  if (!Array.isArray(content)) return { text: '', recovered, strippedNote: false }
+  const hasNativeAttachment = content.some((b) => b && typeof b === 'object' && (b.type === 'image' || b.type === 'file'))
   const skip = new Set()
   let stripped = 0
+  let candidateNoteIdx = -1
   for (let i = content.length - 1; i >= 0 && stripped < maxStripCount; i--) {
     const b = content[i]
     if (!b || typeof b !== 'object' || b.type !== 'text') continue
+    // A host-injected modality fallback note is ONLY ever appended as the trailing text block AFTER all
+    // `[Attached ...]` references (`stripped === 0`); never strip matching user prose that precedes refs.
+    if (stripped === 0 && candidateNoteIdx === -1 && isHostInjectedAttachmentNoteLine(b.text)) {
+      candidateNoteIdx = i
+      continue
+    }
     const parsed = parseHostInjectedAttachmentLine(b.text)
     if (parsed) {
       skip.add(i)
@@ -145,12 +158,16 @@ function extractCleanedUserTextAndRefs(content, maxStripCount = 50) {
       break
     }
   }
+  const strippedNote = candidateNoteIdx !== -1 && (recovered.length > 0 || hasNativeAttachment)
+  if (strippedNote) {
+    skip.add(candidateNoteIdx)
+  }
   let out = ''
   for (let i = 0; i < content.length; i++) {
     const b = content[i]
     if (!skip.has(i) && b?.type === 'text') out += b.text ?? ''
   }
-  return { text: out, recovered }
+  return { text: out, recovered, strippedNote }
 }
 const commonPrefix=(a,b)=>{let i=0;while(i<a.length&&i<b.length&&a[i]===b[i])i++;return i}
 const finiteNonNeg=(v)=>{const n=Number(v);return Number.isFinite(n)&&n>=0?n:0}
@@ -323,7 +340,15 @@ export class DshProjector {
       const anywhereKind = typeof message.source?.anywhereKind === 'string' ? message.source.anywhereKind : undefined
       // Hidden Anywhere context/digest/kickoff/update/handoff injections (even when carried as `source.kind === 'bot'` for ds-bot part-switch safety)
       // must never appear as user prompts in the transcript.
-      if (anywhereKind === 'anywhere-daily-digest' || anywhereKind === 'anywhere-vault-feedback' || anywhereKind === 'anywhere-digest' || anywhereKind === 'anywhere-vault' || anywhereKind === 'anywhere-memory' || anywhereKind === 'anywhere-time' || anywhereKind === 'anywhere-bot-kickoff' || anywhereKind === 'anywhere-bot-update') return
+      if (anywhereKind === 'anywhere-daily-digest' || anywhereKind === 'anywhere-vault-feedback' || anywhereKind === 'anywhere-digest' || anywhereKind === 'anywhere-vault' || anywhereKind === 'anywhere-memory' || anywhereKind === 'anywhere-time' || anywhereKind === 'anywhere-bot-kickoff' || anywhereKind === 'anywhere-bot-update') {
+        // Hidden queued wakes (`anywhere-daily-digest`) still carry `anywhereInputId` and must emit
+        // `input_handled` so Core's Two-Phase Queue Ack confirms turn start without leaking a visible user message.
+        if (anywhereKind === 'anywhere-daily-digest' && typeof message.source?.anywhereInputId === 'string' && message.source.anywhereInputId.trim() !== '') {
+          const iid = message.source.anywhereInputId.trim().slice(0, 200)
+          this.emit({ kind: 'input_handled', requestId: iid, inputId: iid })
+        }
+        return
+      }
       if (source === 'bot' && (message.source?.role === 'kickoff' || message.source?.role === 'update' || message.source?.role === 'handoff' || message.source?.handoff === true)) return
       if (isSilentBotRelayMessage(message)) return
       // Board/time/guide injections are context, never another human prompt.
@@ -353,7 +378,7 @@ export class DshProjector {
             matched = true
             resolvedInput = expected.text === cleaned.text ? cleaned.text : expected.text
           }
-        } else if (expected === undefined && cleaned.recovered.length > 0) {
+        } else if (expected === undefined && (cleaned.recovered.length > 0 || cleaned.strippedNote)) {
           resolvedInput = cleaned.text
         }
         const recoveredAtts = cleaned.recovered.map((r, idx) => ({

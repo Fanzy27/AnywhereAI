@@ -59,4 +59,7 @@ export const FEATURES = {
   digestPull: 'digest.pull',
   idempotency: 'idempotency',
   queueSteerText: 'queue.steer_text',
+  pluginsV1: 'plugins.v1',
+  botTemplatesV1: 'bot.templates.v1',
+  deviceVerbsGitV1: 'device.verbs.git.v1',
 } as const

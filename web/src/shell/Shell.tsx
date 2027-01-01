@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
-import { ArrowLeft, ArrowRight, type LucideIcon } from 'lucide-react'
-import { CalendarDays, ChevronLeft, Ellipsis, FileText, Inbox, MessageCircle, Search, Settings, Radio } from '../ui/icons'
+import { ArrowLeft, ArrowRight, Blocks, type LucideIcon } from 'lucide-react'
+import { CalendarDays, ChevronLeft, Ellipsis, FileText, Inbox, MessageCircle, Search, Settings } from '../ui/icons'
 import { PAGES, useBreakpoint, useHistoryNav, type GoOptions, type PageId } from '../lib/router'
 import { prefetchPage } from '../lib/pagePreload'
 import { useStore } from '../lib/store'
@@ -10,12 +10,12 @@ import { useNotificationPush } from '../lib/notificationsPush'
 import { useReminderAlerts, useServerReminders } from '../lib/reminders'
 import { useWidgetSync } from '../lib/useWidgetSync'
 import { useDesktopPetSync } from '../lib/useDesktopPetSync'
-import { useT } from '../lib/i18n'
+import { useLang, useT } from '../lib/i18n'
 import { AutoGrowTextarea, Badge, BrandIcon, Button, Kbd, Overlay, Toasts, createImeGuard, cx, isImeEvent, type ImeGuard } from '../ui'
 import { isFullscreen, kind, nativePlatform, onFullscreenChange, onNativeCapture, onNativeKeyboard, onNativeNavigate, onNativeNotificationClick, scheduleReminders, setActiveQuietHours, setBadge, setStatusBarDark, triggerHaptic, type Reminder } from '../lib/native'
 import { formatShortcut, isApplePlatform } from '../lib/platform'
 import { ShellNotificationProvider } from './ShellNotificationContext'
-import { DEFAULT_QUIET_CATEGORIES, detectLocalTimezone, normalizeQuietHours, shouldSilenceInQuietHours, type ProactivitySettingsView, type QuietHoursConfig } from '../pages/settings/quietHours'
+import { DEFAULT_QUIET_CATEGORIES, detectLocalTimezone, normalizeQuietHours, shouldSilenceInQuietHours, type ProactivitySettingsView, type QuietHoursConfig } from '../kernel/quietHours'
 import { isWebPushSupported, syncExistingWebPushSubscription } from '../lib/webPush'
 import { NOW } from '../data/mock'
 import { CommandPalette } from '../features/command/CommandPalette'
@@ -28,8 +28,13 @@ import { TopBarUpdateBadge } from '../features/update/TopBarUpdateBadge'
 import { useReminderCenter, type ReminderCenterController } from '../features/notifications/useReminderCenter'
 import { useDesktopTraySync } from '../features/notifications/useDesktopTraySync'
 import { useWindowBarHost, WindowBarProvider } from './WindowBar'
-import { setShellInboxBadge, sidebarScopeForPage, toggleSidebarCollapsed, useSidebarCollapsed } from './sidebarState'
-import { usePrefs } from '../pages/settings/prefs'
+import { rememberNonSettingsRoute, setShellInboxBadge, sidebarScopeForPage, toggleSidebarCollapsed, useSidebarCollapsed } from './sidebarState'
+import { usePrefs } from '../kernel/prefs'
+import { pluginNavParamOf, useHasActiveTodayWidgets, usePluginEnabled, usePluginNavItems } from '../kernel/uiRegistry'
+import { PluginIcon } from '../features/plugins/PluginIcon'
+import { resolvePluginText } from '../lib/api/plugins'
+import { NeedsYouDrawer } from '../features/kernel/NeedsYouDrawer'
+import { QuickSettingsPopover } from '../features/settings/QuickSettingsPopover'
 import { computeNativeKeyboardViewport, phoneBackOf, phoneHasLargeTitle, phoneImmersive, phoneOwnBar, phoneTabLabelKey, phoneTabOf, phoneTabsFor, usePhoneDirectPushed } from './phone'
 
 export type NavGroup = 'core' | 'library' | 'system'
@@ -122,16 +127,16 @@ export const NAV: { id: PageId; icon: LucideIcon; primary: boolean; group: NavGr
   { id: 'inbox', icon: Inbox, primary: true, group: 'core', shortcut: '2' },
   { id: 'today', icon: CalendarDays, primary: true, group: 'core', shortcut: '3' },
   { id: 'docs', icon: FileText, primary: true, group: 'core', shortcut: '4' },
-  { id: 'sources', icon: Radio, primary: false, group: 'system' },
+  { id: 'plugins', icon: Blocks, primary: false, group: 'system' },
   { id: 'settings', icon: Settings, primary: false, group: 'system' },
 ]
 
-export function Shell({ page, param, go, onSelectPage, children, detail }: {
-  page: PageId; param?: string; go: (p: PageId, param?: string, opts?: GoOptions) => void; onSelectPage?: (p: PageId) => void
+export function Shell({ page, param, query, go, onSelectPage, children, detail }: {
+  page: PageId; param?: string; query?: string; go: (p: PageId, param?: string, opts?: GoOptions) => void; onSelectPage?: (p: PageId) => void
   children: ReactNode; detail?: ReactNode
 }) {
   const navGo = onSelectPage ?? go
-  const bp = useBreakpoint(); const t = useT()
+  const bp = useBreakpoint(); const t = useT(); const lang = useLang()
   const windowBar = useWindowBarHost()
   const { inbox, commandOpen, captureOpen, setCommandOpen, setCaptureOpen, toasts, dismissToast } = useStore()
   const guideOpen = useGuideState().phase !== 'closed'
@@ -141,9 +146,37 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
   // Live mode: the pending list is hub state (agent questions/approvals) and the shell notifies + badges it, on every page.
   const live = useLiveMode()
   const demo = useDemoMode()
+  const inboxEnabled = usePluginEnabled('anywhere.inbox')
+  const dailyEnabled = usePluginEnabled('anywhere.daily')
+  const docsEnabled = usePluginEnabled('anywhere.docs')
+  const hasToday = useHasActiveTodayWidgets()
+  const primaryPluginNavItems = usePluginNavItems('primary')
+  const secondaryPluginNavItems = usePluginNavItems('secondary')
+  const railPluginNavItems = useMemo(
+    () => [...primaryPluginNavItems, ...secondaryPluginNavItems],
+    [primaryPluginNavItems, secondaryPluginNavItems],
+  )
+  const [quickSettingsOpen, setQuickSettingsOpen] = useState(false)
+  useEffect(() => {
+    setQuickSettingsOpen(false)
+  }, [page, param, bp])
+  useEffect(() => {
+    const onToggle = () => setQuickSettingsOpen((v) => !v)
+    window.addEventListener('anywhereai:toggle-quick-settings', onToggle)
+    return () => window.removeEventListener('anywhereai:toggle-quick-settings', onToggle)
+  }, [])
+  const visibleCoreNav = useMemo(
+    () => NAV.filter((n) => (
+      n.group === 'core'
+      && (n.id !== 'inbox' || inboxEnabled)
+      && (n.id !== 'today' || hasToday)
+      && (n.id !== 'docs' || docsEnabled)
+    )),
+    [inboxEnabled, hasToday, docsEnabled],
+  )
   const livePending = usePendingNotifications({ manageBadge: false })
-  const serverReminders = useServerReminders()
-  useReminderAlerts()
+  const serverReminders = useServerReminders(dailyEnabled)
+  useReminderAlerts(dailyEnabled)
   useWidgetSync()
   useDesktopPetSync()
   const pending = live ? livePending : demo ? inbox.length : 0
@@ -172,9 +205,10 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
   const { suppressInAppArrival } = useDesktopTraySync(reminderCenter, go)
 
   // Native shells: app-icon badge mirrors unread notifications only (clears once viewed; pending inbox actions stay on Inbox nav badge).
+  const captureEnabled = dailyEnabled || docsEnabled
   const appBadge = reminderCenter.unreadCount
   useEffect(() => { setBadge(appBadge) }, [appBadge])
-  useEffect(() => onNativeCapture(() => setCaptureOpen(true)), [setCaptureOpen])
+  useEffect(() => onNativeCapture(() => { if (captureEnabled) setCaptureOpen(true) }), [captureEnabled, setCaptureOpen])
   useEffect(() => onNativeNavigate((h) => { window.location.hash = h }), [])
   useEffect(() => onNativeNotificationClick((h) => { window.location.hash = h }), [])
   // Browser/PWA Web Push: route notificationclick `aa:navigate` messages from sw.js (strict safe-hash guard) and resync on subscription changes.
@@ -246,8 +280,8 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
       const dark = root.dataset.theme === 'dark' || (root.dataset.theme !== 'light' && Boolean(darkMq?.matches))
       const cs = window.getComputedStyle(root)
       const color = dark && phoneMq?.matches
-        ? (cs.getPropertyValue('--surface').trim() || '#070708')
-        : (cs.getPropertyValue('--bg').trim() || (dark ? '#111115' : '#ededed'))
+        ? (cs.getPropertyValue('--surface').trim() || '#151518')
+        : (cs.getPropertyValue('--bg').trim() || (dark ? '#0e0e10' : '#fafafa'))
       const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')
       if (meta && meta.content !== color) meta.content = color
       setStatusBarDark(dark, color)
@@ -302,6 +336,7 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
       const tag = targetEl?.tagName
       const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(targetEl?.isContentEditable)
       if (primaryMod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'j') {
+        if (!captureEnabled) return
         e.preventDefault()
         setCommandOpen(false)
         setShortcutsOpen(false)
@@ -310,12 +345,12 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
         // SHELL-04: Any open overlay, menu, sheet, or mobile pushed layer owns the keyboard — don't switch pages underneath it.
         if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], .ctx-menu, .sheet, .mob-inbox-sheet, .ph-push')) return
         if (e.key === '?') { e.preventDefault(); setShortcutsOpen((v) => !v); return }
-        const idx = Number(e.key); if (idx >= 1 && idx <= 4) navGo(PAGES[idx - 1])
-        if (e.key === 'c') { e.preventDefault(); setCaptureOpen(true) }
+        const idx = Number(e.key); if (idx >= 1 && idx <= visibleCoreNav.length) navGo(visibleCoreNav[idx - 1]!.id)
+        if (e.key === 'c' && captureEnabled) { e.preventDefault(); setCaptureOpen(true) }
       }
     }
     window.addEventListener('keydown', k); return () => window.removeEventListener('keydown', k)
-  }, [navGo, setCaptureOpen, setCommandOpen])
+  }, [navGo, setCaptureOpen, setCommandOpen, visibleCoreNav, captureEnabled])
 
   // Badge as primitives (not an element): the memoized nav items then skip re-rendering on every route change.
   const badgeOf = (id: PageId): { n?: number; tone?: 'alert' | 'plain'; dot?: boolean } => {
@@ -331,13 +366,18 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
 
   // All pages share the chrome; only the active page can fill its fixed control slots.
   const shortcutHint = formatShortcut('Mod+K')
+  const settingsImmersive = bp !== 'phone' && page === 'settings'
+  useEffect(() => {
+    if (page !== 'settings') rememberNonSettingsRoute(page, param, query)
+  }, [page, param, query])
   const sidebarScope = sidebarScopeForPage(page, bp === 'desktop')
   const sidebarCollapsed = useSidebarCollapsed(sidebarScope)
   useEffect(() => {
+    if (settingsImmersive) return
     const onToggle = () => toggleSidebarCollapsed(sidebarScope)
     window.addEventListener('anywhereai:toggle-sidebar', onToggle)
     return () => window.removeEventListener('anywhereai:toggle-sidebar', onToggle)
-  }, [sidebarScope])
+  }, [sidebarScope, settingsImmersive])
   const railCollapsed = sidebarScope === 'rail' && sidebarCollapsed
   const fullscreen = useFullscreen()
   const strip = (
@@ -376,8 +416,9 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
       if (!isStripEmptyDoubleClickTarget(e.target)) return
       if (window.aaNative?.platform === 'linux') window.aaNative.toggleMaximize?.()
     }
-    const tab = phoneTabOf(page, mobileLayoutStyle)
-    const primaryTabs = phoneTabsFor(mobileLayoutStyle)
+    const tabVisibility = { hasToday, inboxEnabled }
+    const tab = phoneTabOf(page, mobileLayoutStyle, tabVisibility)
+    const primaryTabs = phoneTabsFor(mobileLayoutStyle, tabVisibility)
     const handlePhoneTabTap = (targetId: PageId, isActiveTab: boolean) => {
       triggerHaptic('light')
       if (isActiveTab) {
@@ -440,21 +481,81 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
 
   return (
     <ShellNotificationProvider value={notifCtxValue}>
-    <WindowBarProvider value={windowBar.value}><div className={cx('app app-compact', bp === 'desktop' && 'app-desktop', page === 'chat' && 'app-chat', railCollapsed && 'is-rail-collapsed')} data-page={page}>
+    <WindowBarProvider value={windowBar.value}><div className={cx('app app-compact', bp === 'desktop' && 'app-desktop', page === 'chat' && 'app-chat', railCollapsed && 'is-rail-collapsed', settingsImmersive && 'is-settings-immersive')} data-page={page} data-immersive-settings={settingsImmersive ? 'on' : undefined}>
       {strip}
       <aside className="sidebar" aria-label={t('shell.nav')}>
         <div className="brand" title="AnywhereAI" aria-hidden><span className="brand-mark"><BrandIcon brand="anywhere" variant="mono" size={18} /></span></div>
         <nav className="side-nav" data-nav-group="core">
-          {NAV.filter((n) => n.group === 'core').map((n) => {
+          {visibleCoreNav.map((n) => {
             const b = badgeOf(n.id)
             const active = page === n.id || (n.id === 'today' && page === 'calendar')
             return <SideItem key={n.id} n={n} active={active} go={navGo} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} />
           })}
         </nav>
+        {railPluginNavItems.length > 0 && (
+          <>
+            <div className="side-sep" role="separator" aria-hidden="true" />
+            <nav className="side-nav" data-nav-group="plugins" aria-label={t('nav.plugins')}>
+              {railPluginNavItems.map((nav) => {
+                const navParam = pluginNavParamOf(nav)
+                const active = page === 'p' && (param === navParam || Boolean(param?.startsWith(`${navParam}/`)))
+                const label = resolvePluginText(nav.label, lang) || nav.id
+                return (
+                  <button
+                    key={`${nav.pluginId}:${nav.id}`}
+                    type="button"
+                    className={cx('side-item', active && 'active')}
+                    data-testid={`rail-plugin-nav-${nav.pluginId}`}
+                    data-plugin-nav={`${nav.pluginId}:${nav.id}`}
+                    aria-current={active ? 'page' : undefined}
+                    aria-label={label}
+                    title={label}
+                    onClick={() => go('p', navParam)}
+                    onPointerEnter={() => prefetchPage('p')}
+                    onFocus={() => prefetchPage('p')}
+                  >
+                    <PluginIcon name={nav.icon} size={18} strokeWidth={1.75} />
+                    <span className="side-label">{label}</span>
+                  </button>
+                )
+              })}
+            </nav>
+          </>
+        )}
         <div className="grow" />
         <nav className="side-nav" data-nav-group="bottom" aria-label={t('nav.more')}>
+          <button
+            type="button"
+            className={cx('side-item is-plugins-entry', page === 'plugins' && 'active')}
+            data-tour-nav="plugins"
+            data-testid="rail-plugins-btn"
+            aria-current={page === 'plugins' ? 'page' : undefined}
+            aria-label={t('nav.plugins')}
+            title={t('nav.plugins')}
+            onClick={() => navGo('plugins')}
+            onPointerEnter={() => prefetchPage('plugins')}
+            onFocus={() => prefetchPage('plugins')}
+          >
+            <Blocks size={20} strokeWidth={1.75} aria-hidden />
+            <span className="side-label">{t('nav.plugins')}</span>
+          </button>
           <div className="side-sep" role="separator" aria-hidden="true" />
-          {NAV.filter((n) => n.group === 'system').map((n) => { const b = badgeOf(n.id); return <SideItem key={n.id} n={n} active={page === n.id} go={navGo} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
+          <button
+            type="button"
+            className={cx('side-item is-system', (page === 'settings' || quickSettingsOpen) && 'active')}
+            data-tour-nav="settings"
+            data-testid="rail-settings-btn"
+            aria-haspopup="dialog"
+            aria-expanded={quickSettingsOpen}
+            aria-label={t('nav.settings')}
+            title={t('quickSettings.title')}
+            onClick={() => setQuickSettingsOpen((v) => !v)}
+            onPointerEnter={() => prefetchPage('settings')}
+            onFocus={() => prefetchPage('settings')}
+          >
+            <Settings size={20} strokeWidth={1.8} aria-hidden />
+            <span className="side-label">{t('nav.settings')}</span>
+          </button>
         </nav>
       </aside>
       <div className="content">
@@ -464,6 +565,11 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
           {detail}
         </div>
       </div>
+      <QuickSettingsPopover
+        open={quickSettingsOpen}
+        onClose={() => setQuickSettingsOpen(false)}
+        go={go}
+      />
       <Overlays page={page} go={go} shortcutsOpen={shortcutsOpen} onCloseShortcuts={() => setShortcutsOpen(false)} />
       <Toasts items={toasts} onDismiss={dismissToast} />
     </div></WindowBarProvider>
@@ -544,17 +650,19 @@ function TopStrip({
       <div className="strip-left">
         {!phone && (
           <div className="strip-nav-cluster" role="group" aria-label={t('shell.nav')}>
-            <button
-              type="button"
-              className="strip-action strip-nav-btn"
-              data-testid="strip-sidebar-toggle"
-              aria-pressed={sidebarOpen}
-              onClick={onToggleSidebar}
-              aria-label={t('shell.toggleSidebar')}
-              title={t('shell.toggleSidebar')}
-            >
-              <SidebarToggleIcon open={sidebarOpen} size={16} />
-            </button>
+            {page !== 'settings' && (
+              <button
+                type="button"
+                className="strip-action strip-nav-btn"
+                data-testid="strip-sidebar-toggle"
+                aria-pressed={sidebarOpen}
+                onClick={onToggleSidebar}
+                aria-label={t('shell.toggleSidebar')}
+                title={t('shell.toggleSidebar')}
+              >
+                <SidebarToggleIcon open={sidebarOpen} size={16} />
+              </button>
+            )}
             <button
               type="button"
               className="strip-action strip-nav-btn"
@@ -598,6 +706,9 @@ function TopStrip({
       <div className="strip-actions" role="group" aria-label={t('shell.pageActions')}>
         <div className="strip-slot strip-tools" ref={refs.tools} />
         <div className="strip-slot strip-primary" ref={refs.primary} />
+        {!phone && (
+          <NeedsYouDrawer go={go} />
+        )}
         {!phone && (
           <TopBarUpdateBadge
             panelWidth={panelWidth}
@@ -754,6 +865,7 @@ function PhoneTopBar({ page, param, fullscreen = false, go, onOpenCommand, refs,
         >
           <Search size={16} strokeWidth={1.9} aria-hidden />
         </button>
+        <NeedsYouDrawer go={go} compact />
         <TopBarUpdateBadge
           panelWidth={0}
           phone

@@ -404,6 +404,177 @@ test('botUi helpers deduplicate Project Bots, filter device execution agents, an
   assert.deepEqual(threeArg.map((s) => s.id), ['s_cli'])
 })
 
+test('Wave 1B botUi authoritative botTier + uiVisibility classification preserves legacy fallbacks', async () => {
+  const botUi = await loadTs<typeof import('../src/features/chat/botUi.ts')>('../src/features/chat/botUi.ts')
+  const projectBotIds = new Set(['ag_pk_1', 'dev_srv:ag_pk_1'])
+
+  // 1. per_project plugin_worker bound to projectId is NEVER misclassified as a Project Keeper
+  const perProjectWorker = {
+    id: 'dev_srv:bot_lit_worker',
+    deviceId: 'dev_srv',
+    kind: 'server-bot' as const,
+    name: 'Literature Indexer',
+    role: 'project-bot',
+    projectId: 'prj_1',
+    botTier: 'plugin_worker' as const,
+    uiVisibility: 'worker_drawer' as const,
+    templateId: 'community.literature:indexer',
+  }
+  assert.equal(botUi.isProjectBotAgent(perProjectWorker, projectBotIds), false)
+  assert.equal(botUi.isPluginWorkerAgent(perProjectWorker), true)
+  assert.equal(botUi.isWorkerDrawerAgent(perProjectWorker), true)
+  assert.equal(botUi.isHiddenSidebarAgent(perProjectWorker, null, projectBotIds), true)
+  assert.equal(botUi.isDeviceExecutionAgent(perProjectWorker, 'dev_srv', projectBotIds), false)
+
+  // 2. Non-headless plugin_worker with explicit uiVisibility='sidebar' stays visible in sidebar!
+  const sidebarPluginBot = {
+    id: 'dev_srv:bot_lit_companion',
+    deviceId: 'dev_srv',
+    kind: 'server-bot' as const,
+    name: 'Literature Companion',
+    role: 'assistant',
+    botTier: 'plugin_worker' as const,
+    uiVisibility: 'sidebar' as const,
+    templateId: 'community.literature:companion',
+  }
+  assert.equal(botUi.isProjectBotAgent(sidebarPluginBot, projectBotIds), false)
+  assert.equal(botUi.isWorkerDrawerAgent(sidebarPluginBot), false)
+  assert.equal(botUi.isHiddenSidebarAgent(sidebarPluginBot, null, projectBotIds), false)
+
+  // 3. Authoritative botTier='custom_specialist' is NEVER misidentified as monitor/reporter/project_keeper even with matching name/role
+  const customNamedMonitor = {
+    id: 'dev_srv:bot_custom_mon',
+    deviceId: 'dev_srv',
+    kind: 'server-bot' as const,
+    name: '监控员',
+    role: '项目管家',
+    projectId: 'prj_1',
+    botTier: 'custom_specialist' as const,
+    uiVisibility: 'sidebar' as const,
+  }
+  assert.equal(botUi.isMonitorAgent(customNamedMonitor), false)
+  assert.equal(botUi.isReporterAgent(customNamedMonitor), false)
+  assert.equal(botUi.isBuiltinWorkerBot(customNamedMonitor), false)
+  assert.equal(botUi.isProjectBotAgent(customNamedMonitor, projectBotIds), false)
+  assert.equal(botUi.isHiddenSidebarAgent(customNamedMonitor, null, projectBotIds), false)
+
+  // 4. Built-in official templates identified cleanly via templateId regardless of display name
+  const renamedMonitor = {
+    id: 'dev_srv:bot_m_custom_id',
+    deviceId: 'dev_srv',
+    kind: 'server-bot' as const,
+    name: 'Inbox Scout',
+    role: 'worker',
+    botTier: 'plugin_worker' as const,
+    templateId: 'anywhere.sources:monitor',
+  }
+  const renamedReporter = {
+    id: 'dev_srv:bot_r_custom_id',
+    deviceId: 'dev_srv',
+    kind: 'server-bot' as const,
+    name: 'Digest Writer',
+    role: 'worker',
+    botTier: 'plugin_worker' as const,
+    templateId: 'anywhere.reports:reporter',
+  }
+  assert.equal(botUi.isMonitorAgent(renamedMonitor), true)
+  assert.equal(botUi.isReporterAgent(renamedReporter), true)
+  assert.equal(botUi.isBuiltinWorkerBot(renamedMonitor), true)
+  assert.equal(botUi.isBuiltinWorkerBot(renamedReporter), true)
+  assert.equal(botUi.isWorkerDrawerAgent(renamedMonitor), true)
+  assert.equal(botUi.isHiddenSidebarAgent(renamedMonitor, null, projectBotIds), true)
+
+  // 5. Authoritative botTier='project_keeper' hides from sidebar (project_drawer) & matches Project Bot even without projectId
+  const keeperByTier = {
+    id: 'dev_srv:bot_keeper_new',
+    deviceId: 'dev_srv',
+    kind: 'server-bot' as const,
+    name: 'Alpha Keeper',
+    role: '',
+    botTier: 'project_keeper' as const,
+    uiVisibility: 'project_drawer' as const,
+  }
+  assert.equal(botUi.isProjectBotAgent(keeperByTier), true)
+  assert.equal(botUi.isWorkerDrawerAgent(keeperByTier), false)
+  assert.equal(botUi.isHiddenSidebarAgent(keeperByTier), true)
+
+  // 6. botTier='chief' resolves Chief permanent session via findLatestAgentSession & resolveSessionAgent
+  const chiefByTier = {
+    id: 'dev_srv:ag_super_renamed',
+    deviceId: 'dev_srv',
+    kind: 'server-bot' as const,
+    botTier: 'chief' as const,
+  }
+  const chiefSess = { id: 'se_chief_1', agentId: 'dev_srv:claude', botId: 'chief', state: 'idle' as const, lastAt: '2026-12-31T00:00:00.000Z' }
+  assert.equal(botUi.findLatestAgentSession(chiefByTier, [chiefSess])?.id, 'se_chief_1')
+  assert.equal(botUi.resolveSessionAgent(chiefSess, [chiefByTier])?.id, 'dev_srv:ag_super_renamed')
+
+  // 7. Defensive null/empty botTier fallback: raw nullable wire fields NEVER hide CLI agents or break legacy Monitor/Reporter detection
+  const cliWithNullTier = {
+    id: 'dev_mac:claude',
+    deviceId: 'dev_mac',
+    kind: 'cli' as const,
+    name: 'Claude Code',
+    role: 'coding',
+    botTier: null as unknown as undefined,
+    uiVisibility: null as unknown as undefined,
+  }
+  assert.equal(botUi.isDeviceExecutionAgent(cliWithNullTier, 'dev_mac', projectBotIds), true)
+  assert.equal(botUi.isBot(cliWithNullTier), false)
+  assert.equal(botUi.isHiddenSidebarAgent(cliWithNullTier, null, projectBotIds), false)
+
+  const legacyMonitorNullTier = {
+    id: 'dev_srv:ag_monitor',
+    deviceId: 'dev_srv',
+    kind: 'server-bot' as const,
+    name: '监控员',
+    role: '',
+    botTier: null as unknown as undefined,
+  }
+  assert.equal(botUi.isMonitorAgent(legacyMonitorNullTier), true)
+  assert.equal(botUi.isWorkerDrawerAgent(legacyMonitorNullTier), true)
+  assert.equal(botUi.isHiddenSidebarAgent(legacyMonitorNullTier), true)
+
+  // 8. Third-party plugin_worker named "监控员" / "简报Bot" is NEVER misidentified as official built-in Monitor/Reporter
+  const thirdPartyNamedMonitor = {
+    id: 'dev_srv:bot_3p_mon',
+    deviceId: 'dev_srv',
+    kind: 'server-bot' as const,
+    name: '监控员',
+    role: 'worker',
+    botTier: 'plugin_worker' as const,
+    uiVisibility: 'worker_drawer' as const,
+    templateId: 'community.watcher:alert_bot',
+  }
+  assert.equal(botUi.isMonitorAgent(thirdPartyNamedMonitor), false)
+  assert.equal(botUi.isReporterAgent(thirdPartyNamedMonitor), false)
+  assert.equal(botUi.isBuiltinWorkerBot(thirdPartyNamedMonitor), false)
+  assert.equal(botUi.isWorkerDrawerAgent(thirdPartyNamedMonitor), true)
+  assert.equal(botUi.isHiddenSidebarAgent(thirdPartyNamedMonitor), true)
+
+  // 9. Command palette excludes headless worker_drawer plugin workers while keeping sidebar plugin companions visible
+  const cmdMod = await loadTs<typeof import('../src/features/command/commandModel.ts')>('../src/features/command/commandModel.ts')
+  const cmdItems = cmdMod.buildCommandItems({
+    query: '',
+    scope: 'bot',
+    t: (k: string) => k,
+    agents: [
+      { ...perProjectWorker, state: 'idle', model: 'm', tokensToday: 0, docScope: { read: '*', write: '*' } },
+      { ...sidebarPluginBot, state: 'idle', model: 'm', tokensToday: 0, docScope: { read: '*', write: '*' } },
+    ] as never,
+    sessions: [],
+    docs: [],
+    todos: [],
+    events: [],
+    sources: [],
+    tasks: [],
+    projects: [],
+  })
+  const botCmdIds = cmdItems.items.filter((it) => it.group === 'bot').map((it) => it.id)
+  assert.ok(botCmdIds.includes('bot:dev_srv:bot_lit_companion'), `sidebar plugin companion must stay visible in Cmd+K: ${JSON.stringify(botCmdIds)}`)
+  assert.equal(botCmdIds.includes('bot:dev_srv:bot_lit_worker'), false, `headless worker_drawer plugin worker must stay hidden from Cmd+K: ${JSON.stringify(botCmdIds)}`)
+})
+
 test('path normalization, deepest-prefix matching, 3-state doc binding, and workspace locking', async () => {
   const proj = await loadTs<typeof import('../src/lib/api/projects.ts')>('../src/lib/api/projects.ts')
   const ws = await loadTs<typeof import('../src/features/chat/workspaces.ts')>('../src/features/chat/workspaces.ts')
@@ -1127,8 +1298,9 @@ test('WorkspaceControl renders only 1 row per equivalent Windows path and avoids
     assert.deepEqual(winDefaultMatch.changedTo, [], `clicking equivalent unlocked row must not trigger onChange for recentProjects=${JSON.stringify(recentProjects)}`)
     const actionsHtml = winDefaultMatch.html.slice(winDefaultMatch.html.indexOf('class="aa-project-actions"'))
     const actionButtons = actionsHtml.match(/<button\b[^>]*data-project-row[^>]*>/g) ?? []
-    assert.equal(actionButtons.length, 2)
+    assert.equal(actionButtons.length, 3)
     assert.match(actionButtons[1]!, /\bdisabled=""/, 'default action button must be disabled when defaults.defaultCwd equals cwd via Windows case/slash equivalence')
+    assert.match(actionButtons[2]!, /data-testid="workspace-reveal-btn"/, 'workspace picker should expose cross-platform OS reveal action for current cwd')
   }
 
   // Case 3C: Unlocked mode preserves non-absolute '~' fallback equality

@@ -6,6 +6,12 @@
  */
 
 import { splitTextUrls } from './urlLinks.ts'
+import { errText } from '../live/errors.ts'
+import {
+  isRawInvalidArgumentError,
+  parseNoticeMediaError,
+} from '../../../../packages/protocol/src/media.ts'
+import type { TFn } from '../../lib/i18n'
 
 const SAFE_DOC_PATH = /^[A-Za-z0-9_\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af][A-Za-z0-9_\-./ ()@+,&\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]{0,240}$/
 const SAFE_WORKER_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{3,120}$/
@@ -48,7 +54,7 @@ export function normalizeWorkerTarget(raw: string): string | undefined {
 
 export function normalizeSessionTarget(raw: string): string | undefined {
   const trimmed = raw.trim().replace(/\\+$/, '').trim()
-  const match = /^session[:：](.*)$/.exec(trimmed)
+  const match = /^session(?::\/\/|[:：])(.*)$/.exec(trimmed)
   if (!match) return undefined
   const id = match[1]!.trim()
   return isSafeWorkerSessionId(id) ? id : undefined
@@ -83,9 +89,40 @@ export function encodeSessionHref(sessionId: string): string {
   return 'aa-session:' + encodeURIComponent(sessionId)
 }
 
+/** Wrap plain text as a CommonMark-safe inline code span so backticks in labels cannot break out and inject Markdown/HTML. */
+function formatInlineCode(label: string): string {
+  const clean = label.replace(/[\r\n]+/g, ' ').trim() || 'doc'
+  let maxRun = 0
+  let cur = 0
+  for (let i = 0; i < clean.length; i++) {
+    if (clean[i] === '`') {
+      cur++
+      if (cur > maxRun) maxRun = cur
+    } else {
+      cur = 0
+    }
+  }
+  const fence = '`'.repeat(maxRun + 1)
+  const needsPad = clean.startsWith('`') || clean.endsWith('`') || (clean.startsWith(' ') && clean.endsWith(' '))
+  return needsPad ? `${fence} ${clean} ${fence}` : `${fence}${clean}${fence}`
+}
+
+/**
+ * Escape CommonMark / GFM / KaTeX metacharacters inside a Markdown link label `[label](dest)`.
+ * Intentionally leaves `(` and `)` unescaped so `MarkdownText`'s LaTeX `\(...\)` parser never turns parenthesized titles into math.
+ */
+function escapeWikiLinkLabel(label: string): string {
+  return label.replace(/([\\[\]*_~`$<>|&!])/g, '\\$1')
+}
+
 /** Replace `[[path|title]]`, `[[path]]`, `[[worker:<sessionId>|label]]`, and `[[session:<sessionId>|label]]` outside code fences/spans with Markdown links. */
-export function linkifyDocRefs(text: string): string {
+export function linkifyDocRefs(
+  text: string,
+  opts?: { docsEnabled?: boolean; resolveSessionLabel?: (sessionId: string) => string | undefined },
+): string {
   if (!text.includes('[[')) return text
+  const docsEnabled = opts?.docsEnabled !== false
+  const resolveSessionLabel = opts?.resolveSessionLabel
   // Split on fenced code blocks first (``` ... ```), preserving them verbatim.
   const fenceParts = text.split(/(```[\s\S]*?```)/g)
   return fenceParts
@@ -104,12 +141,22 @@ export function linkifyDocRefs(text: string): string {
             }
             const sessionId = normalizeSessionTarget(rawTarget)
             if (sessionId !== undefined) {
-              const label = (rawLabel?.trim() || '查看执行会话').replace(/[[\]]/g, '')
-              return `[${label}](${encodeSessionHash(sessionId)})`
+              const explicit = rawLabel?.trim()
+              if (explicit) {
+                return `[${explicit.replace(/[[\]]/g, '')}](${encodeSessionHash(sessionId)})`
+              }
+              const resolved = resolveSessionLabel?.(sessionId)?.trim()
+              if (resolved) {
+                return `[${escapeWikiLinkLabel(resolved)}](${encodeSessionHash(sessionId)})`
+              }
+              return `[查看执行会话](${encodeSessionHash(sessionId)})`
             }
             const path = normalizeDocTarget(rawTarget)
             if (path === undefined) return full
             const label = (rawLabel?.trim() || defaultDocLabel(path)).replace(/[[\]]/g, '')
+            if (!docsEnabled) {
+              return formatInlineCode(label)
+            }
             return `[${label}](${encodeDocHash(path)})`
           })
         })
@@ -123,7 +170,7 @@ export type PlainTextToken =
   | { kind: 'url'; href: string; label: string }
   | { kind: 'doc'; path: string; href: string; label: string }
   | { kind: 'worker'; sessionId: string; href: string; label: string }
-  | { kind: 'session'; sessionId: string; href: string; label: string }
+  | { kind: 'session'; sessionId: string; href: string; label: string; explicitLabel?: boolean }
 
 function pushTextWithUrls(out: PlainTextToken[], text: string): void {
   if (!text) return
@@ -193,8 +240,15 @@ export function splitPlainTextTokens(text: string): PlainTextToken[] {
         const sessionId = normalizeSessionTarget(rawTarget)
         if (sessionId !== undefined) {
           if (start > last) pushTextWithUrls(out, seg.slice(last, start))
-          const label = (rawLabel?.trim() || '查看执行会话').replace(/[[\]]/g, '')
-          out.push({ kind: 'session', sessionId, href: encodeSessionHref(sessionId), label })
+          const explicit = rawLabel?.trim()
+          const label = (explicit || '查看执行会话').replace(/[[\]]/g, '')
+          out.push({
+            kind: 'session',
+            sessionId,
+            href: encodeSessionHref(sessionId),
+            label,
+            ...(explicit ? { explicitLabel: true } : {}),
+          })
           last = start + full.length
           continue
         }
@@ -231,9 +285,11 @@ export function stripWikilinksForPreview(text: string): string {
  * to explicit `aa-doc:` / `aa-worker:` / `aa-session:` URIs so `MarkdownText`'s `new URL()` sanitizer preserves them as
  * clickable same-window `<a>` elements instead of stripping hash-relative links to plain text.
  */
-export function encodeInternalMarkdownLinks(text: string): string {
+export function encodeInternalMarkdownLinks(text: string, opts?: { docsEnabled?: boolean }): string {
+  const docsEnabled = opts?.docsEnabled !== false
   if (
     !text.includes('#/docs/')
+    && !text.includes('](aa-doc:')
     && !text.includes('#/worker-session/')
     && !text.includes('#/session/')
     && !text.includes('](worker:')
@@ -250,16 +306,23 @@ export function encodeInternalMarkdownLinks(text: string): string {
             i % 2 === 1
             || (
               !seg.includes('#/docs/')
+              && !seg.includes('](aa-doc:')
               && !seg.includes('#/worker-session/')
               && !seg.includes('#/session/')
               && !seg.includes('](worker:')
               && !seg.includes('](session:')
             )
           ) return seg
-          return seg.replace(
+          const afterDocDegrade = !docsEnabled
+            ? seg.replace(
+                /\[([^\]]+)\]\((?:#\/docs\/|aa-doc:)[^)\s]+(?:\s+(?:"[^"]*"|'[^']*'))?\)/g,
+                (_full, label: string) => formatInlineCode(label),
+              )
+            : seg
+          return afterDocDegrade.replace(
             /\]\((#\/(?:docs|worker-session|session)\/[^)\s]+|(?:worker|session):[^)\s]+)((?:\s+(?:"[^"]*"|'[^']*'))?)\)/g,
             (full, dest: string, titlePart: string) => {
-              if (dest.startsWith('#/docs/')) return `](aa-doc:${dest.slice('#/docs/'.length)}${titlePart})`
+              if (dest.startsWith('#/docs/')) return docsEnabled ? `](aa-doc:${dest.slice('#/docs/'.length)}${titlePart})` : full
               if (dest.startsWith('#/worker-session/')) return `](aa-worker:${dest.slice('#/worker-session/'.length)}${titlePart})`
               if (dest.startsWith('#/session/')) return `](aa-session:${dest.slice('#/session/'.length)}${titlePart})`
               const wid = normalizeWorkerTarget(dest)
@@ -293,12 +356,16 @@ export function workerSessionFromHref(href: string | null): string | undefined {
   }
 }
 
-/** Extract a child execution session id from an internal `#/session/<id>` or `aa-session:<id>` href, or undefined for other links. */
+/** Extract a child execution session id from an internal `#/session/<id>`, `aa-session:<id>`, `session://<id>`, or `session:<id>` href, or undefined for other links. */
 export function sessionIdFromHref(href: string | null): string | undefined {
   if (!href) return undefined
   let raw: string | undefined
   if (href.startsWith('aa-session:')) {
     raw = href.slice('aa-session:'.length).replace(/^\/+/, '')
+  } else if (href.startsWith('session://')) {
+    raw = href.slice('session://'.length).replace(/^\/+/, '')
+  } else if (href.startsWith('session:') || href.startsWith('session：')) {
+    raw = href.slice('session:'.length).replace(/^\/+/, '')
   } else {
     const idx = href.indexOf('#/session/')
     if (idx >= 0) raw = href.slice(idx + '#/session/'.length)
@@ -367,7 +434,88 @@ export function friendlyNoticeKey(code?: string, text?: string): string | undefi
   if (code === 'E_RUNTIME_EXITED') return 'cx.notice.runtimeExited'
   if (code === 'E_SESSION_RECONCILED') return 'cx.notice.reconciled'
   if (code === 'E_DEVICE_OFFLINE') return 'cx.notice.deviceOffline'
+  if (code === 'E_ACP_RESUME_FALLBACK' || code === 'E_CODEX_RESUME_FALLBACK') return 'cx.notice.acpResumeFallback'
+  if (code === 'E_MEDIA_FALLBACK_TEXT') return 'cx.notice.mediaFallbackText'
+  if (code === 'E_CLI_VERSION_UNSUPPORTED') return 'live.notice.cliVersionUnsupported'
+  if (code === 'E_CLI_FLAG_UNSUPPORTED') return 'live.notice.cliFlagUnsupported'
+  if (code === 'E_CLI_PROTOCOL_INCOMPATIBLE') return 'live.notice.cliProtocolIncompatible'
+  if (code === 'E_CLAUDE_SDK_FALLBACK') return 'live.notice.claudeSdkFallback'
+  if (code === 'E_CLAUDE_ROOT_BYPASS_DEGRADED') return 'live.notice.claudeRootBypassDegraded'
+  if (code === 'E_CLAUDE_MODE_REJECTED') return 'live.notice.claudeModeRejected'
+  if (code === 'E_CLAUDE_CONTROL_REJECTED') return 'live.notice.claudeControlRejected'
+  if (code === 'E_ACP_FULL_MODE_UNSUPPORTED') return 'live.notice.acpFullModeUnsupported'
+  if (code === 'E_ACP_MODE_UNSUPPORTED') return 'live.notice.acpModeUnsupported'
+  if (code === 'W_CODEX_THREAD_MCP_FALLBACK') return 'live.notice.codexThreadMcpFallback'
+  if (code === 'W_CLI_DEGRADED') return 'live.notice.cliDegraded'
   if (typeof text === 'string' && text.startsWith('Vault 同步失败')) return 'cx.notice.vaultSync'
+  if (typeof text === 'string' && /^(?:Could not resume ACP session|ACP agent does not advertise session resume\/load|Could not resume thread)\b/.test(text)) {
+    return 'cx.notice.acpResumeFallback'
+  }
+  return undefined
+}
+
+const CLI_HARD_ERROR_NOTICE_CODES = new Set([
+  'E_CLI_VERSION_UNSUPPORTED',
+  'E_CLI_FLAG_UNSUPPORTED',
+  'E_CLI_PROTOCOL_INCOMPATIBLE',
+])
+
+/**
+ * Format structured media-rejection errors, CLI compatibility notices, and raw upstream HTTP 400 / INVALID_ARGUMENT
+ * notices into clear, localized user-facing guidance (never leaking raw protocol errors).
+ */
+export function formatFriendlyNotice(
+  t: TFn,
+  code?: string,
+  text?: string,
+  details?: Record<string, unknown> | null,
+): { text: string; isFriendly: boolean } | undefined {
+  if (code && CLI_HARD_ERROR_NOTICE_CODES.has(code)) {
+    const detailObj = details !== null && typeof details === 'object' && !Array.isArray(details)
+      ? (details as Record<string, unknown>)
+      : undefined
+    const hasDetails = detailObj !== undefined && Object.keys(detailObj).length > 0
+    return {
+      text: hasDetails ? errText(t, code, detailObj, text) : t(friendlyNoticeKey(code, text)!),
+      isFriendly: false,
+    }
+  }
+  const key = friendlyNoticeKey(code, text)
+  if (key) return { text: t(key), isFriendly: true }
+
+  const media = parseNoticeMediaError(code, text)
+  if (media) {
+    const file = media.fileName || t('live.err.attachment.unnamed')
+    const fmt = media.detectedMediaType && media.declaredMediaType && media.detectedMediaType !== media.declaredMediaType
+      ? `${media.declaredMediaType} → ${media.detectedMediaType}`
+      : (media.detectedMediaType || media.declaredMediaType || 'unknown')
+    const executor = media.executor || t('cx.notice.mediaExecutorFallback')
+    switch (media.reason) {
+      case 'mime_mismatch':
+        return { text: t('cx.notice.mediaMismatch', { name: file, format: fmt }), isFriendly: false }
+      case 'corrupt_image':
+        return { text: t('cx.notice.mediaCorrupt', { name: file, format: fmt }), isFriendly: false }
+      case 'blocked_svg':
+        return { text: t('live.err.attachment.svgUnsafe', { name: file }), isFriendly: false }
+      case 'transcode_unavailable':
+        return { text: t('cx.notice.mediaTranscodeUnavailable', { name: file, format: fmt }), isFriendly: false }
+      case 'image_too_large':
+        return { text: t('cx.notice.mediaTooLarge', { name: file, format: fmt }), isFriendly: false }
+      case 'expansion_limit':
+        return { text: t('cx.notice.mediaExpansionLimit', { name: file, format: fmt }), isFriendly: false }
+      case 'executor_no_image_support':
+        return { text: t('cx.notice.mediaExecutorNoImage', { name: file, executor }), isFriendly: false }
+      case 'unsupported_format':
+      case 'upstream_rejected':
+      default:
+        return { text: t('cx.notice.mediaUnsupported', { name: file, format: fmt, executor }), isFriendly: false }
+    }
+  }
+
+  if (isRawInvalidArgumentError(text)) {
+    return { text: t('cx.notice.invalidRequest'), isFriendly: false }
+  }
+
   return undefined
 }
 

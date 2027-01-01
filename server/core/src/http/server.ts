@@ -17,9 +17,9 @@ import fastifyWebsocket from '@fastify/websocket'
 import { z } from 'zod'
 import { terminalRoutes } from './terminals.ts'
 import {
-  ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, ATTACHMENT_LIMITS, ATTACHMENT_RETENTION_LIMITS, MESSAGE_MENTION_LIMIT, MessageMentionRefSchema, DeliverWhenSchema, DeliveryModeSchema, AskModeSchema, deliveryCapabilitiesOf, PairParamsSchema, TokenScopeSchema, DEFAULT_TOKEN_SCOPE, LongText, InputAttachmentSchema, InputOriginSchema, BotCreateParamsSchema, TaskStateSchema, SessionPrivacySchema,
+  ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, ATTACHMENT_LIMITS, ATTACHMENT_RETENTION_LIMITS, MESSAGE_MENTION_LIMIT, MessageMentionRefSchema, MESSAGE_REVIEW_COMMENT_LIMIT, MessageReviewCommentSchema, MESSAGE_QUOTE_REF_LIMIT, MessageQuoteRefSchema, DeliverWhenSchema, DeliveryModeSchema, AskModeSchema, deliveryCapabilitiesOf, PairParamsSchema, TokenScopeSchema, DEFAULT_TOKEN_SCOPE, LongText, InputAttachmentSchema, InputOriginSchema, BotCreateParamsSchema, TaskStateSchema, SessionPrivacySchema,
   AgentScanParamsSchema, AgentSetEnabledParamsSchema,
-  FILE_CHUNK_DEFAULT_BYTES, FILE_CHUNK_MAX_BYTES, FILE_RAW_MAX_BYTES, FILE_DOWNLOAD_MAX_BYTES, fileMimeTypeForPath,
+  FILE_CHUNK_DEFAULT_BYTES, FILE_CHUNK_MAX_BYTES, FILE_RAW_MAX_BYTES, FILE_DOWNLOAD_MAX_BYTES, fileMimeTypeForPath, normalizePairingPublicUrl,
   type AgentCapabilities, type ErrorObject, type JsonValue, type ResultOf, type StreamMsg,
 } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
@@ -46,7 +46,12 @@ import {
 import { registerChiefRoutes } from '../chief/routes.ts'
 import { registerSourceRoutes } from '../sources/routes.ts'
 import { registerExtractRoutes } from '../extract/routes.ts'
-import { inboxBus } from '../extract/inbox-bus.ts'
+import { inboxBus } from '../kernel/event-bus.ts'
+import { buildPermissionsMatrix } from '../kernel/permissions.ts'
+import { registerPluginKernelRoutes } from '../kernel/plugins/routes.ts'
+import { registerWorkspaceRoutes } from '../kernel/workspace-routes.ts'
+import { buildKernelHitlPending, raiseKernelAskUser } from '../kernel/hitl.ts'
+import { listSessionConfirmations } from '../chief/confirmations.ts'
 import { cancelTicketSafe, decideAcceptance, previewCancelTicket, sweepStaleAcceptances } from '../proposals/service.ts'
 import { getCollabFlags, getCollabMetricsSummary } from '../chief/collab-flags.ts'
 import type { ExtractionWorker } from '../extract/worker.ts'
@@ -54,6 +59,8 @@ import type { TaskService } from '../chief/tasks.ts'
 import { registerPushRoutes } from '../push/routes.ts'
 import { registerAttachmentRoutes } from '../attachments/routes.ts'
 import { registerCalendarSyncRoutes } from '../calendar-sync/routes.ts'
+import { registerDailyRoutes } from '../daily/routes.ts'
+import { DailyService } from '../daily/service.ts'
 import { registerMcpRoutes } from '../mcp/routes.ts'
 import { registerProjectRoutes } from '../projects/routes.ts'
 import { ProjectsService } from '../projects/service.ts'
@@ -92,10 +99,12 @@ const MessageBody = z.object({
   inputId: z.uuid().optional(),
   attachments: z.array(InputAttachmentSchema).max(ATTACHMENT_LIMITS.maxCount).optional(),
   references: z.array(MessageMentionRefSchema).max(MESSAGE_MENTION_LIMIT).optional(),
+  reviewComments: z.array(MessageReviewCommentSchema).max(MESSAGE_REVIEW_COMMENT_LIMIT).optional(),
+  quoteRefs: z.array(MessageQuoteRefSchema).max(MESSAGE_QUOTE_REF_LIMIT).optional(),
   origin: InputOriginSchema.optional(),
   keepHumanLease: z.boolean().optional(),
-}).refine((v) => v.text.trim().length > 0 || (v.attachments?.length ?? 0) > 0, {
-  message: 'text or attachments must be non-empty',
+}).refine((v) => v.text.trim().length > 0 || (v.attachments?.length ?? 0) > 0 || (v.reviewComments?.length ?? 0) > 0 || (v.quoteRefs?.length ?? 0) > 0, {
+  message: 'text, attachments, reviewComments, or quoteRefs must be non-empty',
 })
 const HumanLeaseActionBody = z.object({
   action: z.enum(['observe', 'acquire', 'heartbeat', 'degrade', 'release', 'handback']),
@@ -151,6 +160,8 @@ const OpenBody = z.object({
   model: z.string().max(200).optional(), effort: z.string().max(100).optional(),
   planMode: z.boolean().optional(), modeId: z.string().min(1).max(120).optional(),
   privacy: SessionPrivacySchema.optional(),
+  allocationId: Id.optional(),
+  pluginOptions: z.record(z.string().min(3).max(85), z.record(z.string().max(64), z.unknown())).optional(),
 }).refine((v) => Boolean(v.deviceId || v.projectId), {
   message: 'deviceId or projectId is required',
 }).refine((v) => Boolean(v.agentId || v.projectId), {
@@ -211,9 +222,12 @@ const ClientEventsQuery = z.object({ after: z.union([Cursor, z.coerce.number().i
 export interface ServerDeps { hub: Hub; log: Log; cfg: Config; tokenize?: Tokenizer | undefined; /** clock for the document write limiter (tests) */ docNow?: (() => number) | undefined; /** clock for proactive / acceptance timers (tests) */ chiefNow?: (() => number) | undefined; /** digest + Chief surface; routes are not mounted when absent */ chief?: ChiefService | undefined;
   /** monitor worker (information-source extraction); the analysis endpoints answer E_ANALYSIS_UNAVAILABLE when absent */
   monitor?: ExtractionWorker | undefined; /** platform task store (proposals); derived from `chief` when absent */ tasks?: TaskService | undefined;
-  embedder?: EmbeddingClient | undefined; projects?: ProjectsService | undefined; speech?: HubSpeechService | undefined }
+  embedder?: EmbeddingClient | undefined; projects?: ProjectsService | undefined; speech?: HubSpeechService | undefined;
+  /** Optional runtime override for pairing serverUrl (used by Desktop Personal Server hot-toggle without restarting Core/PG). */
+  getRuntimePublicUrl?: (() => string | undefined) | undefined;
+  completeAssistantPrompt?: ((input: { systemPrompt: string; userPrompt: string; maxTokens?: number }) => Promise<{ configured: boolean; text?: string | undefined; model?: string | undefined }>) | undefined }
 
-export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, chief, monitor, tasks, embedder, projects, speech }: ServerDeps): Promise<FastifyInstance> {
+export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, chief, monitor, tasks, embedder, projects, speech, getRuntimePublicUrl, completeAssistantPrompt }: ServerDeps): Promise<FastifyInstance> {
   const nowFn = chiefNow ?? Date.now
   const app: FastifyInstance = Fastify({ loggerInstance: log as unknown as FastifyBaseLogger, ...(process.env.AA_HTTP_REQUEST_LOG !== '1' ? { logController: new LogController({ disableRequestLogging: true }) } : {}), trustProxy: cfg.AA_TRUST_PROXY, bodyLimit: 2_097_152, keepAliveTimeout: 65_000, requestTimeout: 0, forceCloseConnections: true, requestIdHeader: false, genReqId: () => newId('req').slice(0, 20) })
   await app.register(fastifyWebsocket, { options: { maxPayload: cfg.AA_MAX_FRAME_BYTES * 2 } })
@@ -383,6 +397,9 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
       arch: process.arch,
       migrationCount,
       latestMigration,
+      capabilities: {
+        reviewAnnotations: true,
+      },
       ...(selfUpgrade ? { selfUpgrade } : {}),
     }
   })
@@ -448,12 +465,21 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
     rest.hit(req.ip)
     const p = await clientAuth(req)
     await maybeRecordClientVersion(p, req)
-    const refresh = (req.query as Record<string, string | undefined> | undefined)?.['refresh'] === '1'
+    const query = req.query as Record<string, string | undefined> | undefined
+    const refresh = query?.['refresh'] === '1'
+    const rawChannel = typeof query?.['channel'] === 'string' ? query['channel'].trim().toLowerCase() : ''
+    if (rawChannel && rawChannel !== 'stable' && rawChannel !== 'beta' && rawChannel !== 'prerelease') {
+      throw new ProtocolError('E_VALIDATION', 'Invalid update channel (expected stable or beta)')
+    }
     try {
-      const { manifest, cached, fetchedAt, trust } = await updateManifestProxy.getManifest({ refresh })
+      const { manifest, cached, fetchedAt, trust, channel } = await updateManifestProxy.getManifest({
+        refresh,
+        ...(rawChannel ? { channel: rawChannel } : {}),
+      })
       reply.header('x-aa-manifest-cached', cached ? '1' : '0')
       reply.header('x-aa-manifest-fetched-at', String(fetchedAt))
       reply.header('x-aa-manifest-trust', trust)
+      reply.header('x-aa-manifest-channel', channel)
       return manifest
     } catch (err) {
       throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', err instanceof Error ? err.message : 'Unable to fetch update manifest')
@@ -470,13 +496,80 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
     }
   })
 
+  // ── Kernel Agent × Device permission matrix (decoupled from information-source routes) ──────────────────
+  app.get('/api/v1/permissions/matrix', async (req) => {
+    await clientAuth(req)
+    return buildPermissionsMatrix(hub.db, hub, cfg)
+  })
+
+  // ── Microkernel Plugin Registry, Third-Party MCP Gateway (`aa`), Tool Epochs, Prompt Compiler & Widgets ──
+  const promptCompileAuth = async (req: FastifyRequest): Promise<Principal> => {
+    rest.hit(req.ip)
+    const p = await hub.auth.authenticate(bearerOf(req), req.ip, { allowAgent: true })
+    if (p.kind === 'token' && p.role !== 'client') {
+      throw new ProtocolError('E_FORBIDDEN', 'a client, agent, or admin token is required')
+    }
+    principalOf.set(req, p)
+    return p
+  }
+  registerPluginKernelRoutes(app, {
+    plugins: hub.plugins,
+    epochs: hub.toolEpochs,
+    gateway: hub.pluginGateway,
+    sidecars: hub.sidecars,
+    storage: hub.pluginStorage,
+    migration: hub.pluginMigration,
+    registry: hub.pluginRegistry,
+    devPluginDirs: cfg.AA_PLUGIN_DEV_DIRS,
+    clientAuth,
+    chiefOrClientAuth: promptCompileAuth,
+    rateLimitHit: (key) => rest.hit(key),
+    audit: (p, action, targetKind, targetId, details) => hub.auth.audit(p, action, targetKind, targetId, details),
+    resolveSessionInfo: async (sessionId) => {
+      const row = await hub.store.getRow(sessionId)
+      if (!row) return null
+      let botKind: string | null = null
+      let botTemplateId: string | null = null
+      if (row.bot_id) {
+        const bRow = (await hub.db.query<{ kind: string; template_id: string | null }>(
+          `SELECT kind, template_id FROM bots WHERE id = $1 LIMIT 1`,
+          [row.bot_id],
+        ).catch(() => ({ rows: [] }))).rows[0]
+        botKind = bRow?.kind ?? null
+        botTemplateId = bRow?.template_id ?? null
+      }
+      return {
+        id: row.id,
+        privacy: row.privacy,
+        projectId: row.project_id ?? null,
+        botId: row.bot_id ?? null,
+        botKind,
+        botTemplateId,
+      }
+    },
+    onSessionEpochReloaded: async (sessionId) => {
+      hub.clearSessionInjectionState(sessionId)
+    },
+    ...(completeAssistantPrompt
+      ? { completeAssistantPrompt }
+      : chief
+        ? { completeAssistantPrompt: (input) => chief.digest.completeAssistantPrompt(input) }
+        : {}),
+  })
+
+  registerWorkspaceRoutes(app, {
+    workspaces: hub.workspaces,
+    clientAuth,
+    audit: (p, action, targetKind, targetId, details) => hub.auth.audit(p, action, targetKind, targetId, details),
+  })
+
   // ── CORS (personal edition: the desktop/mobile app's WebView origin differs from the hub URL; the API is
   //    token-authenticated and never uses cookies, so a permissive origin is safe and required for a browser client) ──
   app.addHook('onRequest', async (req, reply) => {
     reply.header('access-control-allow-origin', '*')
-    reply.header('access-control-allow-methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS')
-    reply.header('access-control-allow-headers', 'authorization,content-type,accept,last-event-id,range,if-none-match,x-attachment-name,x-attachment-kind,x-session-id,x-asset-path,x-doc-path,x-asset-name,x-watcher-token,x-aa-app-version')
-    reply.header('access-control-expose-headers', 'content-disposition,content-length,content-range,etag,x-content-sha256,x-file-size,x-file-mtime,x-file-path,x-aa-manifest-cached,x-aa-manifest-fetched-at,x-aa-manifest-trust')
+    reply.header('access-control-allow-methods', 'GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS')
+    reply.header('access-control-allow-headers', 'authorization,content-type,accept,last-event-id,range,if-none-match,x-attachment-name,x-attachment-kind,x-session-id,x-aa-session-id,x-asset-path,x-doc-path,x-asset-name,x-watcher-token,x-aa-app-version')
+    reply.header('access-control-expose-headers', 'accept-ranges,content-disposition,content-length,content-range,etag,x-content-sha256,x-file-size,x-file-mtime,x-file-path,x-aa-manifest-cached,x-aa-manifest-fetched-at,x-aa-manifest-trust,x-aa-manifest-channel')
     reply.header('access-control-max-age', '600')
   })
   // Explicit OPTIONS routes: Fastify runs request hooks only after a route matches, so the wildcard hook above
@@ -514,19 +607,26 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
   })
 
   const isNonLoopbackOrigin = (raw: string | undefined): string | undefined => {
+    const strict = normalizePairingPublicUrl(raw)
+    if (strict) return strict
     const s = (raw ?? '').trim()
-    if (!s) return undefined
+    if (!s || s.includes('\\')) return undefined
     try {
       const u = new URL(s)
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return undefined
-      const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '')
-      if (!host || host === 'localhost' || host === '::1' || host === '0.0.0.0' || host.startsWith('127.')) return undefined
-      return (u.origin + u.pathname).replace(/\/+$/, '')
+      if (u.username || u.password || u.search || u.hash) return undefined
+      // Reuse strict origin validation so mapped/expanded IPv6, ::, 0.0.0.0/8, 169.254/16, localhost., and non-canonical IPv4 are always blocked.
+      const safeOrigin = normalizePairingPublicUrl(u.origin)
+      if (!safeOrigin) return undefined
+      const cleanPath = u.pathname.replace(/\/+$/, '')
+      return cleanPath ? `${safeOrigin}${cleanPath}` : safeOrigin
     } catch {
       return undefined
     }
   }
   const resolvePairingServerUrl = (req: FastifyRequest): string | undefined => {
+    const runtimeOverride = isNonLoopbackOrigin(getRuntimePublicUrl?.())
+    if (runtimeOverride) return runtimeOverride
     const configured = isNonLoopbackOrigin(cfg.AA_PUBLIC_URL) ?? isNonLoopbackOrigin(cfg.AA_ADVERTISE_URL)
     if (configured) return configured
     const rawProto = cfg.AA_TRUST_PROXY ? String(req.headers['x-forwarded-proto'] ?? '').split(',')[0]?.trim() : ''
@@ -701,6 +801,14 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
       throw new ProtocolError('E_VALIDATION', 'specify at least one of ids, add, or remove')
     }
     return hub.setDeviceEnabledAgents(id, b)
+  })
+  app.post('/api/v1/devices/:id/agents/recheck', async (req) => {
+    await clientAuth(req)
+    const { id } = parse(IdParam, req.params)
+    const q = (req.query as Record<string, string | undefined> | undefined) ?? {}
+    const b = parse(z.object({ force: z.boolean().optional() }), req.body ?? {})
+    const force = b.force !== undefined ? b.force : (q['force'] === '1' || q['force'] === 'true')
+    return hub.recheckDeviceAgents(id, force ? { force: true } : undefined)
   })
   app.get('/api/v1/devices/:id/external-sessions', async (req) => {
     await clientAuth(req)
@@ -901,7 +1009,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
       ...(kinds ? { kinds } : {}),
       ...(briefs ? { briefs } : {}),
     })
-    if (b.acceptanceReplyTimeoutHours !== undefined) {
+    if (b.acceptanceReplyTimeoutHours !== undefined && hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')) {
       await sweepStaleAcceptances(
         {
           db: hub.db,
@@ -947,9 +1055,18 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
     return { ok: true, count }
   })
 
-  // ── reminders (2026-11-23): server-owned time-based alerts ───────────────────────────────────────────────
+  // ── reminders (2026-11-23): server-owned time-based alerts (owned by `anywhere.daily`) ──────────────────
+  const assertDailyEnabled = (): void => {
+    if (!hub.plugins.isActiveOrUnbootstrapped('anywhere.daily')) {
+      throw new ProtocolError('E_PLUGIN_DISABLED', 'Plugin "anywhere.daily" is disabled or uninstalled', {
+        pluginId: 'anywhere.daily',
+        feature_disabled: true,
+      })
+    }
+  }
   app.get('/api/v1/reminders', async (req) => {
     await clientAuth(req)
+    assertDailyEnabled()
     if (!hub.reminders) return { reminders: [] }
     const q = (req.query ?? {}) as Record<string, string | undefined>
     const limit = Math.min(Math.max(Number(q['limit'] ?? 50) || 50, 1), 200)
@@ -959,6 +1076,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
   })
   app.post('/api/v1/reminders/:id/cancel', async (req) => {
     const p = await clientAuth(req, 'write')
+    assertDailyEnabled()
     if (!hub.reminders) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'reminders are not configured')
     const { id } = parse(z.object({ id: Id }), req.params)
     const reminder = await hub.reminders.cancel(id)
@@ -968,6 +1086,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
   })
   app.post('/api/v1/reminders/:id/ack', async (req) => {
     const p = await clientAuth(req, 'write')
+    assertDailyEnabled()
     if (!hub.reminders) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'reminders are not configured')
     const { id } = parse(z.object({ id: Id }), req.params)
     const reminder = await hub.reminders.ack(id)
@@ -1053,12 +1172,31 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
           ? (reg.role !== null && reg.role !== undefined ? reg.role : (orgRoleById.get(aid) ?? declaredRole))
           : (kind === 'server-bot' && aid ? (orgRoleById.get(aid) ?? declaredRole) : declaredRole)
         const baseEngine = a['engine'] && typeof a['engine'] === 'object' ? (a['engine'] as Record<string, unknown>) : undefined
+        const effDeclEngine = effDecl?.['engine'] && typeof effDecl['engine'] === 'object'
+          ? (effDecl['engine'] as Record<string, unknown>)
+          : undefined
+        const inheritedCliCompat: Record<string, unknown> = {}
+        if (effDeclEngine) {
+          for (const k of ['version', 'compatStatus', 'minimumVersion', 'compatWarning', 'upgradeHint', 'probeStatus', 'diagnostics'] as const) {
+            if (effDeclEngine[k] !== undefined) inheritedCliCompat[k] = effDeclEngine[k]
+          }
+        }
+        const isNonDshOverlay = Boolean(reg && (isExternal || reg.executorKind !== 'dsh-builtin'))
+        const nonDshModel = reg && isNonDshOverlay
+          ? (reg.model || (!isExternal && typeof effDeclEngine?.['model'] === 'string' && effDeclEngine['model'] ? effDeclEngine['model'] : undefined))
+          : undefined
         const mergedEngine = reg
-          ? {
-              ...(baseEngine ?? {}),
-              ...(reg.executorEngine ? { runtime: reg.executorEngine } : (isExternal ? { runtime: 'external' } : {})),
-              ...(reg.model ? { model: reg.model } : {}),
-            }
+          ? (isNonDshOverlay
+              ? {
+                  ...inheritedCliCompat,
+                  runtime: reg.executorEngine ?? (isExternal ? 'external' : 'dsh'),
+                  ...(nonDshModel ? { model: nonDshModel } : {}),
+                }
+              : {
+                  ...(baseEngine ?? {}),
+                  ...(reg.executorEngine ? { runtime: reg.executorEngine } : {}),
+                  ...(reg.model ? { model: reg.model } : {}),
+                })
           : baseEngine
         out.push({
           ...a,
@@ -1079,6 +1217,10 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
             ...(reg.permissionModeId ? { permissionModeId: reg.permissionModeId } : {}),
             ...(reg.executionStance ? { executionStance: reg.executionStance } : {}),
             ...(reg.projectId ? { projectId: reg.projectId } : {}),
+            ...(reg.templateId ? { templateId: reg.templateId } : {}),
+            ...(reg.botTier ? { botTier: reg.botTier } : {}),
+            ...(reg.uiVisibility ? { uiVisibility: reg.uiVisibility } : {}),
+            ...(reg.sessionMode ? { sessionMode: reg.sessionMode } : {}),
             ...(reg.runtimeHealth ? { runtimeHealth: reg.runtimeHealth } : {}),
             ...(reg.circuitBreaker ? { circuitBreaker: reg.circuitBreaker } : {}),
             ...(reg.followChiefConfig !== undefined ? { followChiefConfig: reg.followChiefConfig } : {}),
@@ -1109,8 +1251,9 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
     // including built-in system worker bots (`monitor` / `reporter`) once a host device (e.g. Chief's or a custom CLI/ACP host) is bound.
     for (const reg of regBots) {
       const isSystemWorker = reg.kind === 'monitor' || reg.kind === 'reporter'
+      const isPluginWorker = reg.botTier === 'plugin_worker' || Boolean(reg.templateId)
       if (seenBotIds.has(reg.id) || reg.kind === 'external') continue
-      if (!reg.primarySessionId && !(isSystemWorker && Boolean(reg.hostDeviceId))) continue
+      if (!reg.primarySessionId && !((isSystemWorker || isPluginWorker) && Boolean(reg.hostDeviceId))) continue
       const isExternal = reg.executorKind === 'external-mcp'
       const effDeviceId = isExternal ? '' : (reg.hostDeviceId ?? '')
       const effDeviceRow = effDeviceId ? devRowById.get(effDeviceId) : undefined
@@ -1136,12 +1279,28 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
           : !effOnline
             ? 'offline'
             : (effDeclState === 'needs_login' && reg.executorAuth?.configured === true ? 'ready' : (effDeclState ?? 'ready'))
+      const isNonDshBot = !isExternal && reg.executorKind !== 'dsh-builtin'
       const pref = effDeviceId
-        ? (prefByKey.get(`${effDeviceId}\u0000${reg.id}`) ?? prefByKey.get(`${effDeviceId}\u0000${reg.hostAgentId ?? reg.id}`))
+        ? (isNonDshBot
+            ? (prefByKey.get(`${effDeviceId}\u0000${reg.hostAgentId ?? reg.id}`) ?? prefByKey.get(`${effDeviceId}\u0000${reg.id}`))
+            : (prefByKey.get(`${effDeviceId}\u0000${reg.id}`) ?? prefByKey.get(`${effDeviceId}\u0000${reg.hostAgentId ?? reg.id}`)))
         : undefined
       const mergedModel = reg.model ?? pref?.model
       const mergedEffort = reg.effort ?? pref?.effort
       const hasPref = Boolean(mergedModel || mergedEffort)
+      const effDeclEngine = effDecl?.['engine'] && typeof effDecl['engine'] === 'object'
+        ? (effDecl['engine'] as Record<string, unknown>)
+        : undefined
+      const engineModel = mergedModel
+        ?? (isNonDshBot && typeof effDeclEngine?.['model'] === 'string' && effDeclEngine['model']
+          ? effDeclEngine['model']
+          : undefined)
+      const inheritedCliCompat: Record<string, unknown> = {}
+      if (effDeclEngine) {
+        for (const k of ['version', 'compatStatus', 'minimumVersion', 'compatWarning', 'upgradeHint', 'probeStatus', 'diagnostics'] as const) {
+          if (effDeclEngine[k] !== undefined) inheritedCliCompat[k] = effDeclEngine[k]
+        }
+      }
       out.push({
         id: reg.id,
         botId: reg.id,
@@ -1162,12 +1321,20 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
         ...(reg.executionStance ? { executionStance: reg.executionStance } : {}),
         defaultPermission: reg.permissionMode ?? 'full',
         ...(reg.projectId ? { projectId: reg.projectId } : {}),
+        ...(reg.templateId ? { templateId: reg.templateId } : {}),
+        ...(reg.botTier ? { botTier: reg.botTier } : {}),
+        ...(reg.uiVisibility ? { uiVisibility: reg.uiVisibility } : {}),
+        ...(reg.sessionMode ? { sessionMode: reg.sessionMode } : {}),
         ...(reg.runtimeHealth ? { runtimeHealth: reg.runtimeHealth } : {}),
         ...(reg.circuitBreaker ? { circuitBreaker: reg.circuitBreaker } : {}),
         ...(reg.followChiefConfig !== undefined ? { followChiefConfig: reg.followChiefConfig } : {}),
         ...(reg.inheritedFromChief !== undefined ? { inheritedFromChief: reg.inheritedFromChief } : {}),
         state: effState,
-        engine: { runtime: reg.executorEngine ?? (isExternal ? 'external' : 'dsh'), ...(mergedModel ? { model: mergedModel } : {}) },
+        engine: {
+          ...inheritedCliCompat,
+          runtime: reg.executorEngine ?? (isExternal ? 'external' : 'dsh'),
+          ...(engineModel ? { model: engineModel } : {}),
+        },
         capabilities: effCaps,
         delivery: deliveryCapabilitiesOf(effCaps),
         ...(hasPref ? {
@@ -1211,12 +1378,16 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const q = parse(CatalogQuery, req.query)
     return { catalog: await hub.agentCatalog(id, q.deviceId) }
   })
-  /** Re-probe CLI sign-in / readiness on the agent's device and publish updated state immediately. */
+  /** Re-probe CLI sign-in / readiness / version compatibility on the agent's device and publish updated state immediately. */
   app.post('/api/v1/agents/:id/recheck', async (req) => {
     await clientAuth(req)
     const { id } = parse(IdParam, req.params)
+    const rawQ = (req.query as Record<string, string | undefined> | undefined) ?? {}
     const q = parse(CatalogQuery, req.query)
-    return hub.recheckAgent(id, q.deviceId)
+    const b = parse(z.object({ force: z.boolean().optional(), deviceId: Id.optional() }), req.body ?? {})
+    const deviceId = b.deviceId ?? q.deviceId
+    const force = b.force !== undefined ? b.force : (rawQ['force'] === '1' || rawQ['force'] === 'true')
+    return hub.recheckAgent(id, deviceId, force ? { force: true } : undefined)
   })
   /** Adaptive `/` commands and modes exposed by one agent (cached 60 s per device + agent + cwd). */
   app.get('/api/v1/agents/:id/commands', async (req) => {
@@ -1230,6 +1401,53 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     await clientAuth(req)
     const q = parse(InboxQuery, req.query)
     return { items: await hub.store.inbox(q.limit) }
+  })
+  /**
+   * Permanent Core Microkernel HITL aggregation ("Needs You (N)" drawer):
+   * aggregates durable `app_request`s, `session_action_confirmations`, and `human_lease_wait_queue`.
+   * NEVER gated by `anywhere.inbox` — always 100% available even when `anywhere.inbox` is disabled/uninstalled!
+   */
+  app.get('/api/v1/hitl/pending', async (req) => {
+    await clientAuth(req)
+    const q = parse(InboxQuery, req.query)
+    return buildKernelHitlPending({
+      db: hub.db,
+      store: hub.store,
+      listConfirmations: (limit) => listSessionConfirmations(hub.db, { status: 'pending', limit }),
+      limit: q.limit,
+    })
+  })
+  /**
+   * Permanent Core Microkernel `ask_user` HTTP endpoint: raises a durable `app_request` (`requestKind: 'question'`)
+   * on a session timeline, 100% independent of `anywhere.inbox`.
+   */
+  app.post('/api/v1/hitl/ask-user', async (req, reply) => {
+    const p = await clientAuth(req, 'write')
+    const b = parse(z.object({
+      sessionId: Id,
+      question: z.string().min(1).max(4_000),
+      title: z.string().max(120).optional(),
+      options: z.array(z.object({
+        id: z.string().max(64).optional(),
+        label: z.string().min(1).max(200),
+        description: z.string().max(500).optional(),
+      })).max(10).optional(),
+      allowFreeText: z.boolean().optional(),
+    }).strict(), req.body ?? {})
+    const res = await raiseKernelAskUser(
+      { store: hub.store, fanout: hub.fanout, now: nowFn },
+      {
+        sessionId: b.sessionId,
+        question: b.question,
+        ...(b.title !== undefined ? { title: b.title } : {}),
+        ...(b.options !== undefined ? { options: b.options } : {}),
+        ...(b.allowFreeText !== undefined ? { allowFreeText: b.allowFreeText } : {}),
+        actor: p.kind === 'admin' ? 'admin' : p.tokenId,
+      },
+    )
+    await hub.auth.audit(p, 'hitl.ask_user', 'session', b.sessionId, { requestId: res.requestId })
+    void reply.status(201)
+    return res
   })
 
   // ── bots (2026-11-22 bot round) ────────────────────────────────────────────────────────────────────────
@@ -1656,6 +1874,9 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       const firstLen = Math.min(chunkCap, spanLength)
       firstChunk = await ops.readChunk(resolvedPath, start, firstLen)
     }
+    if (reply.raw.destroyed || reply.raw.writableEnded || Boolean(req.raw.aborted) || (req.raw.destroyed && !req.raw.complete)) {
+      return reply
+    }
     const firstBuf = Buffer.from(firstChunk.contentBase64, 'base64')
     const firstSlice = firstBuf.length > spanLength ? firstBuf.subarray(0, spanLength) : firstBuf
     const singleReply = firstSlice.length >= spanLength || firstChunk.eof
@@ -1684,36 +1905,52 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     // Pipeline up to 3 chunk reads in flight while yielding strictly in offset order so 100 MiB downloads stay fast
     // over WAN links without buffering more than ~1.5 MiB in memory.
     const PIPELINE_DEPTH = 3
+    let clientGone = false
+    const onReplyClose = () => {
+      if (!reply.raw.writableEnded) clientGone = true
+    }
+    reply.raw.once('close', onReplyClose)
+    const isAborted = () =>
+      clientGone
+      || reply.raw.destroyed
+      || reply.raw.writableEnded
+      || Boolean(req.raw.aborted)
+      || (req.raw.destroyed && !req.raw.complete)
     const stream = Readable.from((async function* () {
-      yield firstSlice
-      let nextOffset = start + firstSlice.length
-      let remaining = spanLength - firstSlice.length
-      const queue: Array<{ expected: number; promise: Promise<ResultOf<'node.file.read_chunk'>> }> = []
-      const enqueue = () => {
-        while (remaining > 0 && queue.length < PIPELINE_DEPTH) {
-          const len = Math.min(chunkCap, remaining)
-          const off = nextOffset
-          nextOffset += len
-          remaining -= len
-          const promise = ops.readChunk(resolvedPath, off, len)
-          // Prevent unhandled rejection if an earlier chunk fails or downstream closes early.
-          promise.catch(() => undefined)
-          queue.push({ expected: len, promise })
+      try {
+        yield firstSlice
+        let nextOffset = start + firstSlice.length
+        let remaining = spanLength - firstSlice.length
+        const queue: Array<{ expected: number; promise: Promise<ResultOf<'node.file.read_chunk'>> }> = []
+        const enqueue = () => {
+          while (remaining > 0 && queue.length < PIPELINE_DEPTH && !isAborted()) {
+            const len = Math.min(chunkCap, remaining)
+            const off = nextOffset
+            nextOffset += len
+            remaining -= len
+            const promise = ops.readChunk(resolvedPath, off, len)
+            // Prevent unhandled rejection if an earlier chunk fails or downstream closes early.
+            promise.catch(() => undefined)
+            queue.push({ expected: len, promise })
+          }
         }
-      }
-      enqueue()
-      while (queue.length > 0) {
-        const next = queue.shift()!
-        const chunk = await next.promise
-        if (chunk.size !== totalSize || chunk.mtimeMs !== mtimeMs) {
-          throw new ProtocolError('E_CONFLICT', 'file changed while reading', { path: resolvedPath })
-        }
-        const buf = Buffer.from(chunk.contentBase64, 'base64')
-        const piece = buf.length > next.expected ? buf.subarray(0, next.expected) : buf
-        if (piece.length === 0) break
         enqueue()
-        yield piece
-        if (chunk.eof) break
+        while (queue.length > 0 && !isAborted()) {
+          const next = queue.shift()!
+          const chunk = await next.promise
+          if (isAborted()) break
+          if (chunk.size !== totalSize || chunk.mtimeMs !== mtimeMs) {
+            throw new ProtocolError('E_CONFLICT', 'file changed while reading', { path: resolvedPath })
+          }
+          const buf = Buffer.from(chunk.contentBase64, 'base64')
+          const piece = buf.length > next.expected ? buf.subarray(0, next.expected) : buf
+          if (piece.length === 0) break
+          enqueue()
+          yield piece
+          if (chunk.eof) break
+        }
+      } finally {
+        reply.raw.off('close', onReplyClose)
       }
     })())
     return reply.send(stream)
@@ -1816,6 +2053,15 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const q = parse(FilePathQuery, req.query)
     return hub.listFiles(id, q.path)
   })
+  /** Reveal one existing file or directory in the session device's OS file manager (Finder / Explorer / File Manager). */
+  app.post('/api/v1/sessions/:id/files/reveal', async (req) => {
+    const p = await clientAuth(req, 'write')
+    const { id } = parse(IdParam, req.params)
+    const b = parse(FilePathQuery, req.body ?? {})
+    const r = await hub.revealFile(id, b.path)
+    await hub.auth.audit(p, 'file.reveal', 'session', id, { path: r.path, platform: r.platform })
+    return r
+  })
 
   // ── device-level read-only file access (reused by acceptance cards & multi-device sidebar preview) ───────────
   /** Read one text file directly from a paired device (read-only, existing path permissions apply). */
@@ -1859,6 +2105,15 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const { id } = parse(IdParam, req.params)
     const q = parse(FilePathQuery, req.query)
     return hub.listDeviceFiles(id, q.path)
+  })
+  /** Reveal one existing file or directory directly on a paired desktop device's OS file manager. */
+  app.post('/api/v1/devices/:id/files/reveal', async (req) => {
+    const p = await clientAuth(req, 'write')
+    const { id } = parse(IdParam, req.params)
+    const b = parse(FilePathQuery, req.body ?? {})
+    const r = await hub.revealDeviceFile(id, b.path)
+    await hub.auth.audit(p, 'file.reveal', 'device', id, { path: r.path, platform: r.platform })
+    return r
   })
   // ── subagents (right-hand inspector panel, 2026-11-22 contract §1) ───────────────────────────────────────────
   /** Read-only child-session catalog of one session; an engine that cannot list subagents is a 200 `{supported:false}`. */
@@ -1906,6 +2161,8 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       ...(b.inputId !== undefined ? { inputId: b.inputId } : {}),
       ...(b.attachments !== undefined ? { attachments: b.attachments } : {}),
       ...(b.references?.length ? { references: b.references } : {}),
+      ...(b.reviewComments?.length ? { reviewComments: b.reviewComments } : {}),
+      ...(b.quoteRefs?.length ? { quoteRefs: b.quoteRefs } : {}),
       ...(b.keepHumanLease !== undefined ? { keepHumanLease: b.keepHumanLease } : {}),
       origin: b.origin ?? { kind: 'user' },
     })
@@ -2266,7 +2523,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       ...(initialCursor !== undefined ? { 'x-sse-cursor': String(initialCursor) } : {}),
       'access-control-expose-headers': initialCursor !== undefined ? 'x-sse-cursor, x-sse-stream-id' : 'x-sse-stream-id',
     })
-    raw.write(': ok\n\n')
+    raw.write(`: ok\n: stream-id ${streamId}${initialCursor !== undefined ? `\n: cursor ${initialCursor}` : ''}\n\n`)
     const maxBacklog = Math.max(262_144, cfg.AA_STREAM_MAX_BACKLOG)
     const maxQueuedFrames = 2_000
     const maxQueuedBytes = Math.max(4_194_304, maxBacklog * 4)
@@ -2541,7 +2798,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
   app.get('/api/v1/tasks/:id/cancel-preview', async (req) => {
     await clientAuth(req)
     const { id } = parse(z.object({ id: Id }), req.params)
-    return previewCancelTicket(hub.db, id)
+    return previewCancelTicket(hub.db, id, { inboxActive: hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox') })
   })
   app.post('/api/v1/tasks/:id/cancel', async (req) => {
     const p = await clientAuth(req, 'write')
@@ -2559,7 +2816,12 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
         emit: timelineSink(hub.store),
       },
       id,
-      { ...(b.reason !== undefined ? { reason: b.reason } : {}), cancelTodos: b.cancelTodos, now: nowFn() },
+      {
+        ...(b.reason !== undefined ? { reason: b.reason } : {}),
+        cancelTodos: b.cancelTodos,
+        inboxActive: hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
+        now: nowFn(),
+      },
     )
     await hub.auth.audit(p, 'task.cancel', 'task', id, { cancelTodos: b.cancelTodos, stoppedSessions: res.stoppedSessions.length, closedAcceptances: res.closedAcceptances.length })
     return res
@@ -2581,10 +2843,13 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const { id } = parse(z.object({ id: z.string().min(1) }), req.params)
     const b = parse(z.object({ decision: z.enum(['accept', 'reject']), evidence: z.array(z.union([z.number().int(), z.string().max(2_000)])).max(50).optional(), result: z.string().max(20_000).optional(), notification_id: z.number().int().positive().optional() }), req.body ?? {})
     const now = nowFn()
-    const pendingAcc = (await hub.db.query<{ id: string }>(
-      `SELECT id FROM acceptances WHERE task_id = $1 AND proposal_id IS NULL AND status = 'pending' AND COALESCE(card_kind, 'acceptance') <> 'blocker' ORDER BY created_at DESC LIMIT 1`,
-      [id],
-    )).rows[0]
+    const inboxActive = hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')
+    const pendingAcc = inboxActive
+      ? (await hub.db.query<{ id: string }>(
+          `SELECT id FROM acceptances WHERE task_id = $1 AND proposal_id IS NULL AND status = 'pending' AND COALESCE(card_kind, 'acceptance') <> 'blocker' ORDER BY created_at DESC LIMIT 1`,
+          [id],
+        )).rows[0]
+      : undefined
     const note = (b.result ?? '').trim().slice(0, 2_000)
     if (pendingAcc) {
       const r = await decideAcceptance(
@@ -2662,7 +2927,24 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     })
     await registerAttachmentRoutes(app, { store: hub.attachments, clientAuth, anyAuth, verifyDownloadTicket })
   }
-  if (hub.calendarSync) registerCalendarSyncRoutes(app, { service: hub.calendarSync, clientAuth })
+  const dailySvc = hub.daily ?? new DailyService({ db: hub.db, now: nowFn })
+  hub.daily = dailySvc
+  registerDailyRoutes(app, {
+    daily: dailySvc,
+    plugins: hub.plugins,
+    calendarSync: hub.calendarSync,
+    vault: hub.sources?.service.vault,
+    commitDeps: { db: hub.db, log, emit: timelineSink(hub.store), ...(tokenize ? { tokenize } : {}), ...(docNow ? { now: docNow } : {}) },
+    clientAuth,
+    now: nowFn,
+  })
+  if (hub.calendarSync) {
+    registerCalendarSyncRoutes(app, {
+      service: hub.calendarSync,
+      clientAuth,
+      assertEnabled: assertDailyEnabled,
+    })
+  }
   if (hub.mcp) {
     registerMcpRoutes(app, {
       service: hub.mcp,

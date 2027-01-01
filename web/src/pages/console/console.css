@@ -1,12 +1,14 @@
 /* console page — de-noised (DESIGN.md §5.1): rows divided by 1px lines, status = dot + word, no cards except a failed task. */
 .console-split .split-list { overflow-y: auto; }
 .console-embedded { display: flex; flex-direction: column; gap: var(--s5); }
-.console-sum { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); flex-wrap: wrap; }
-.console-kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; flex: 1 1 360px; min-width: 0; }
+.console-embedded > .seg { align-self: flex-start; }
+.console-sum { display: flex; align-items: stretch; justify-content: space-between; gap: var(--s3); flex-wrap: wrap; }
+.console-sum > .btn { align-self: center; }
+.console-kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; flex: 1 1 360px; min-width: 0; }
 .console-kpi {
-  display: flex; flex-direction: column; gap: 2px;
-  padding: 9px 12px; border-radius: 10px;
-  background: var(--surface-card); border: 1px solid var(--line);
+  display: flex; flex-direction: column; justify-content: space-between; gap: 4px;
+  min-height: 78px; padding: 12px 14px; border-radius: var(--r-card, 12px);
+  background: var(--surface-card); border: 1px solid var(--line); box-shadow: var(--shadow-card);
   min-width: 0;
 }
 .console-kpi-link {
@@ -19,9 +21,9 @@
   border-color: var(--line-strong);
 }
 .console-kpi-label { font-size: var(--fs-xs); color: var(--text-3); }
-.console-kpi-val { font-size: 17px; line-height: 1.2; font-weight: var(--fw-semi); color: var(--text); font-variant-numeric: tabular-nums; }
-.console-kpi-val.is-ok { color: var(--ok); }
-.console-kpi-val.is-warn { color: var(--warn); }
+.console-kpi-val { font-size: 20px; line-height: 1.15; font-weight: var(--fw-strong); color: var(--text); font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
+.console-kpi-val.is-ok { color: var(--text); }
+.console-kpi-val.is-warn { color: var(--terra-ink); }
 .console-kpi-sub { font-size: 11px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
 
 .console-agent-groups { display: flex; flex-direction: column; gap: 16px; }
@@ -52,10 +54,11 @@
   .console-embedded .seg button { flex: 1 1 0; min-height: 38px; border-radius: var(--r-pill); }
 }
 
-/* list rows (agents, devices, tasks) */
-.console-list { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
+/* list rows (agents, devices, tasks — Scheme A framed clean monochrome surface) */
+.console-list { list-style: none; margin: 0; padding: 2px 10px; border: 1px solid var(--line); border-radius: var(--r-tray, 16px); background: var(--surface-card); box-shadow: var(--shadow-card); }
 .console-row { display: flex; align-items: flex-start; gap: var(--s2); border-bottom: 1px solid var(--line); border-radius: 0; transition: background var(--t-micro); }
-.console-row.is-sel { background: var(--surface-3); }   /* selection = one cue only */
+.console-row:last-child { border-bottom: 0; }
+.console-row.is-sel { background: var(--surface-3); border-radius: var(--r-control, 8px); }   /* selection = one cue only */
 .console-row-main { display: flex; align-items: flex-start; gap: var(--s3); flex: 1; min-width: 0; padding: var(--s3) var(--s2); text-align: left; border-radius: var(--r-control); }
 .console-row-main:hover { background: var(--surface-2); }
 .console-row.is-sel .console-row-main:hover { background: transparent; }
@@ -76,7 +79,7 @@
   gap: 5px;
   min-height: 28px;
   padding: 0 10px;
-  border-radius: var(--r-pill);
+  border-radius: var(--r-control, 8px);
   background: var(--danger-soft);
   border: 1px solid color-mix(in srgb, var(--danger) 28%, transparent);
   color: var(--danger);
@@ -131,6 +134,7 @@
 
 /* tasks */
 .console-task { padding: var(--s3) var(--s2); border-bottom: 1px solid var(--line); }
+.console-task:last-child { border-bottom: 0; }
 .console-task-title { font-size: var(--fs-md); font-weight: 400; min-width: 0; }
 .console-state { display: inline-flex; align-items: center; gap: var(--s2); font-size: var(--fs-sm); color: var(--text-2); white-space: nowrap; }
 /* a failed task needs your decision → the only boxed item in this view (border only, no fill) */

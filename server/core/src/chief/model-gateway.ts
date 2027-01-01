@@ -4,7 +4,7 @@
  * without depending on Electron's local `window.aaSetup` bridge.
  */
 import { ProtocolError } from '@anywhereai/protocol'
-import { createSsrfGuardedFetch, McpSsrfError } from '../mcp/ssrf.ts'
+import { createSsrfGuardedFetch, McpSsrfError } from '../util/ssrf.ts'
 import {
   normalizeInputModalities,
   normalizeUrl,

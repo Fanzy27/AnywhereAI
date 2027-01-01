@@ -25,6 +25,7 @@ import { MONITOR_MCP_TOOL, enforceMonitorReadOnly } from './monitor-policy.mjs'
 import { REPORTER_MCP_TOOL, enforceReporterPolicy } from './reporter-policy.mjs'
 import { enforceProjectBotPolicy } from './project-bot-policy.mjs'
 import { enforceChiefPolicy, enforceSubordinateBotPolicy, resolveBrowserPluginConfig } from './policy-core.mjs'
+import { isAllowedReadAttachmentPath, isSafeDshStagedAttachmentPath, isSafeSessionAttachmentDir, resolveCandidatePath } from './path-guard.mjs'
 import { buildSubagentPromptRequest, mapSubagentDescendants, subagentHostError } from './subagent-mapping.mjs'
 import {
   enrichImageInputCapabilityError,
@@ -362,10 +363,43 @@ if (role === 'agent') {
   let projectBotsSyncPromise=null
   const projectConfigFingerprint=meta=>meta?JSON.stringify([
     meta.projectId??'',meta.name??'',meta.description??'',meta.status??'',meta.deviceId??'',meta.rootPath??'',
-    meta.docPath??null,meta.configDocPath??null,meta.defaultAgentId??null,meta.defaultAgentName??null,
+    meta.docPath??null,meta.configDocPath??null,meta.docsEnabled??true,meta.defaultAgentId??null,meta.defaultAgentName??null,
     meta.defaultPermission??'full',meta.defaultModeId??null,meta.defaultModel??null,meta.defaultEffort??null,
-    meta.routingHint??'',meta.autonomyMode??'auto_low_risk',meta.codeWritePolicy??meta.code_write_policy??'project_code',meta.updatedAt??0,
+    meta.routingHint??'',meta.autonomyMode??'auto_low_risk',meta.effectiveCodeWritePolicy??meta.codeWritePolicy??meta.code_write_policy??'project_code',meta.updatedAt??0,
   ]):undefined
+  const resolveCoreProjectWritePolicy=(targetPath,opts={})=>{
+    if(typeof targetPath!=='string'||targetPath.trim()==='')return null
+    const filterDevice=typeof opts?.deviceId==='string'&&opts.deviceId.trim()!==''?opts.deviceId.trim():null
+    const norm=(p)=>String(p??'').trim().replace(/\\/g,'/').replace(/\/+$/,'').toLowerCase()
+    const cleanTarget=norm(targetPath)
+    let best=null
+    let bestLen=-1
+    for(const item of projectBotsByAgentId.values()){
+      if(!item?.rootPath)continue
+      if(filterDevice&&item.deviceId&&item.deviceId!==filterDevice)continue
+      const cleanRoot=norm(item.rootPath)
+      if(!cleanRoot)continue
+      if(cleanTarget===cleanRoot||cleanTarget.startsWith(`${cleanRoot}/`)){
+        if(cleanRoot.length>bestLen){
+          bestLen=cleanRoot.length
+          best={
+            rootPath:item.rootPath,
+            codeWritePolicy:item.effectiveCodeWritePolicy??item.codeWritePolicy??item.code_write_policy??'project_code',
+            docsEnabled:item.docsEnabled,
+            deviceId:item.deviceId??null,
+          }
+        }
+      }
+    }
+    return best
+  }
+  const anyProjectDocsEnabled=()=>{
+    for(const item of projectBotsByAgentId.values()){
+      if(item?.docsEnabled===false)return false
+      if(item?.docsEnabled===true)return true
+    }
+    return Boolean(vault)
+  }
   const projectBotInstructions=roleInstructions('project-bot',vault)
   const syncProjectBotsRegistry=async(force=false)=>{
     if(!force&&projectBotsSyncedAt>0&&Date.now()-projectBotsSyncedAt<PROJECT_BOT_REGISTRY_TTL_MS)return
@@ -394,6 +428,19 @@ if (role === 'agent') {
     return false
   }
 
+  const isBotExternalMcpAllowed=(agentId,bot)=>{
+    if(agentId==='chief'||agentId==='dsh')return true
+    // Fail closed until server Bot Registry snapshot has synced at least once so plugin_worker /
+    // scoped_mcp_only bots cannot inherit third-party MCP servers during cold-start race windows.
+    if(!botRegistrySnapshot)return false
+    const reg=findRegistryBot(bot??{id:agentId})
+    if(!reg)return isProjectBot(bot??{id:agentId},projectBotsByAgentId)
+    if(reg.allowExternalMcpRelay===false||reg.headless===true||reg.executionStance==='scoped_mcp_only')return false
+    if(typeof reg.templateId==='string'&&reg.templateId.trim()!=='')return false
+    if(reg.botTier==='plugin_worker')return false
+    return true
+  }
+
   const mcpSync=createHostMcpSyncController({
     ctx,
     api,
@@ -403,6 +450,7 @@ if (role === 'agent') {
     getReporterAgentId:()=>reporterAgentId,
     isMonitorBot,
     isReporterBot,
+    isBotExternalMcpAllowed,
     projectBotsByAgentId,
     lazyWakeNonChief:true,
   })
@@ -417,6 +465,125 @@ if (role === 'agent') {
     }catch{}
   }
 
+  // Strictly per-session read-only attachment allowlists: tracks ONLY the current session's verified
+  // `<AA_HOME>/attachments/<safeSessionId>` directory (keyed by binding so rebinds replace stale dirs)
+  // and exact DSH-staged `$DSH_HOME/attachments/v1/...` or same-session files delivered into THAT session.
+  const sessionAttachmentDirs=new Map()
+  const sessionAllowedReadFiles=new Map()
+  const recordSessionAttachmentDir=(sid,dir,bindingKey='_default')=>{
+    if(typeof sid!=='string'||sid===''||typeof dir!=='string')return
+    const cleanDir=dir.trim()
+    if(!cleanDir||!isSafeSessionAttachmentDir(cleanDir))return
+    const key=typeof bindingKey==='string'&&bindingKey!==''?bindingKey:'_default'
+    let map=sessionAttachmentDirs.get(sid)
+    if(!map){map=new Map();sessionAttachmentDirs.set(sid,map)}
+    map.set(key,cleanDir)
+  }
+  const listSessionAttachmentDirs=(sid)=>{
+    const map=sessionAttachmentDirs.get(sid)
+    return map?[...new Set(map.values())]:[]
+  }
+  const recordSessionAllowedReadFile=(sid,filePath,source='local')=>{
+    if(typeof sid!=='string'||sid===''||typeof filePath!=='string')return
+    const trimmed=filePath.trim()
+    if(!trimmed)return
+    if(source==='staged'){
+      // DSH `fileUploads` host path MUST live strictly inside `$DSH_HOME/attachments/v1/...`.
+      if(!isSafeDshStagedAttachmentPath(trimmed))return
+    }else{
+      // IPC-supplied `localPath`/`normalizedLocalPath` MUST live strictly inside THIS session's
+      // registered `sessionAttachmentDir` (never another session, never `$DSH_HOME/attachments/v1`, never credentials).
+      const allowedReadDirs=listSessionAttachmentDirs(sid)
+      if(allowedReadDirs.length===0)return
+      const resolved=resolveCandidatePath(trimmed,process.cwd())
+      if(!isAllowedReadAttachmentPath(resolved,{mode:'read',rawPath:trimmed,allowedReadDirs}))return
+    }
+    let set=sessionAllowedReadFiles.get(sid)
+    if(!set){set=new Set();sessionAllowedReadFiles.set(sid,set)}
+    if(set.size>=512){
+      const oldest=set.values().next().value
+      if(oldest!==undefined)set.delete(oldest)
+    }
+    set.add(trimmed)
+  }
+  const migrateSessionAttachmentAccess=(oldSid,newSid,bindingKey)=>{
+    if(typeof oldSid!=='string'||oldSid===''||typeof newSid!=='string'||newSid===''||oldSid===newSid)return
+    const oldDirs=sessionAttachmentDirs.get(oldSid)
+    if(oldDirs){
+      if(typeof bindingKey==='string'&&bindingKey!==''&&oldDirs.has(bindingKey)){
+        recordSessionAttachmentDir(newSid,oldDirs.get(bindingKey),bindingKey)
+        oldDirs.delete(bindingKey)
+        if(oldDirs.size===0)sessionAttachmentDirs.delete(oldSid)
+      }else{
+        for(const [k,v] of oldDirs)recordSessionAttachmentDir(newSid,v,k)
+        sessionAttachmentDirs.delete(oldSid)
+      }
+    }
+    const oldFiles=sessionAllowedReadFiles.get(oldSid)
+    if(oldFiles&&oldFiles.size>0){
+      let nextSet=sessionAllowedReadFiles.get(newSid)
+      if(!nextSet){nextSet=new Set();sessionAllowedReadFiles.set(newSid,nextSet)}
+      for(const f of oldFiles){
+        if(nextSet.size>=512){
+          const oldest=nextSet.values().next().value
+          if(oldest!==undefined)nextSet.delete(oldest)
+        }
+        nextSet.add(f)
+      }
+      if(!sessionAttachmentDirs.has(oldSid))sessionAllowedReadFiles.delete(oldSid)
+    }
+  }
+  const clearSessionAttachmentAccess=(...sids)=>{
+    for(const sid of sids){
+      if(typeof sid!=='string'||sid==='')continue
+      sessionAttachmentDirs.delete(sid)
+      sessionAllowedReadFiles.delete(sid)
+    }
+  }
+  const collectSessionHistoryAttachmentFiles=(targetAgent)=>{
+    const out=[]
+    const attStore=ctx?.get?.('attachments')
+    if(!attStore||typeof targetAgent?.session?.snapshotEvents!=='function')return out
+    let events
+    try{events=targetAgent.session.snapshotEvents()}catch{return out}
+    if(!Array.isArray(events)||events.length===0)return out
+    const start=Math.max(0,events.length-250)
+    for(let i=start;i<events.length;i++){
+      const ev=events[i]
+      // Restrict strictly to persisted `user/message` events so tool results or assistant messages can never inject paths.
+      if(ev?.type!=='user/message')continue
+      const content=ev?.data?.message?.content??ev?.data?.content
+      if(!Array.isArray(content))continue
+      for(const block of content){
+        if(!block||typeof block!=='object'||!block.attachment||typeof block.attachment!=='object')continue
+        try{
+          if(block.type==='file'&&typeof attStore.fileHostPath==='function'){
+            const hp=attStore.fileHostPath(block.attachment)
+            if(typeof hp==='string'&&isSafeDshStagedAttachmentPath(hp.trim()))out.push(hp.trim())
+          }else if(block.type==='image'&&typeof attStore.imageHostPath==='function'){
+            const hp=attStore.imageHostPath(block.attachment)
+            if(typeof hp==='string'&&isSafeDshStagedAttachmentPath(hp.trim()))out.push(hp.trim())
+          }
+        }catch{/* ignore malformed or unresolvable historical block */}
+      }
+    }
+    return out
+  }
+  const resolveSessionAttachmentAccess=(targetAgent)=>{
+    const sid=typeof targetAgent?.session?.id==='string'&&targetAgent.session.id!==''
+      ? targetAgent.session.id
+      : (typeof targetAgent?.id==='string'&&targetAgent.id!==''?targetAgent.id:undefined)
+    if(!sid)return {}
+    const allowedReadDirs=listSessionAttachmentDirs(sid)
+    const files=sessionAllowedReadFiles.get(sid)
+    const historyFiles=collectSessionHistoryAttachmentFiles(targetAgent)
+    const allowedReadFiles=[...(files??[]),...historyFiles]
+    return {
+      ...(allowedReadFiles.length>0?{allowedReadFiles}:{}),
+      ...(allowedReadDirs.length>0?{allowedReadDirs}:{}),
+    }
+  }
+
   const pinBotTools=async(bot,hintMeta)=>{
     const monitor=isMonitorBot(bot)
     if(monitor){
@@ -426,7 +593,7 @@ if (role === 'agent') {
       const sid=typeof bot?.sessionId==='string'&&bot.sessionId!==''?bot.sessionId:bot?.id
       if(typeof sid==='string'&&sid!==''){
         const resolved=await ctx.get('sessionController').resolveAgent(sid).catch(()=>undefined)
-        if(resolved?.agent)enforceMonitorReadOnly({agent:resolved.agent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,contractText:monitorContractText})
+        if(resolved?.agent)enforceMonitorReadOnly({agent:resolved.agent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,contractText:monitorContractText,resolveSessionAttachmentAccess})
       }
       if(monitorMcpConfig===undefined&&typeof bot?.id==='string'&&bot.id!==''){
         const fetched=await provisionMonitorBotToken({hubUrl:chiefHubUrl,chiefToken:chiefAgentToken,agentId:bot.id})
@@ -434,7 +601,7 @@ if (role === 'agent') {
       }
       if(monitorMcpConfig===undefined)return {agent:undefined,toolNames:[]}
       const mounted=await mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,config:monitorMcpConfig,requiredTool:MONITOR_MCP_TOOL})
-      enforceMonitorReadOnly({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,contractText:monitorContractText})
+      enforceMonitorReadOnly({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,contractText:monitorContractText,resolveSessionAttachmentAccess})
       return mounted
     }
     const reporter=isReporterBot(bot)
@@ -443,7 +610,7 @@ if (role === 'agent') {
       const sid=typeof bot?.sessionId==='string'&&bot.sessionId!==''?bot.sessionId:bot?.id
       if(typeof sid==='string'&&sid!==''){
         const resolved=await ctx.get('sessionController').resolveAgent(sid).catch(()=>undefined)
-        if(resolved?.agent)enforceReporterPolicy({agent:resolved.agent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,botId:bot?.id??null,contractText:reporterContractText})
+        if(resolved?.agent)enforceReporterPolicy({agent:resolved.agent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,botId:bot?.id??null,contractText:reporterContractText,resolveSessionAttachmentAccess})
       }
       if(reporterMcpConfig===undefined&&typeof bot?.id==='string'&&bot.id!==''){
         const fetched=await provisionReporterBotToken({hubUrl:chiefHubUrl,chiefToken:chiefAgentToken,agentId:bot.id})
@@ -451,7 +618,7 @@ if (role === 'agent') {
       }
       if(reporterMcpConfig===undefined)return {agent:undefined,toolNames:[]}
       const mounted=await mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,config:reporterMcpConfig,requiredTool:REPORTER_MCP_TOOL})
-      enforceReporterPolicy({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,botId:bot?.id??null,contractText:reporterContractText})
+      enforceReporterPolicy({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,botId:bot?.id??null,contractText:reporterContractText,resolveSessionAttachmentAccess})
       return mounted
     }
     if(isProjectBot(bot,projectBotsByAgentId)||Boolean(hintMeta?.projectId)){
@@ -468,7 +635,7 @@ if (role === 'agent') {
         const preAdaptive=resolveAdaptiveToolOpts(`pbot:${sid}`,preMeta,preReg)
         const preResolved=await ctx.get('sessionController').resolveAgent(sid).catch(()=>undefined)
         resolvedAgent=preResolved?.agent
-        if(resolvedAgent)enforceProjectBotPolicy({agent:resolvedAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:preMeta.docPath??null,configDocPath:preMeta.configDocPath??null,rootPath:preMeta.rootPath??null,botId:preMeta.botId??null,codeWritePolicy:preMeta.codeWritePolicy??preMeta.code_write_policy,browserPlugin:browserCfg.plugin,executionStance:preStance,nativeCapabilities:preAdaptive.nativeCapabilities,omittedAdaptiveTools:preAdaptive.omittedAdaptiveTools,excludedMcpTools:preAdaptive.excludedMcpTools,contractText:projectBotContract(vault,preMeta),isUserMcpTool})
+        if(resolvedAgent)enforceProjectBotPolicy({agent:resolvedAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:preMeta.docPath??null,configDocPath:preMeta.configDocPath??null,rootPath:preMeta.rootPath??null,botId:preMeta.botId??null,codeWritePolicy:preMeta.effectiveCodeWritePolicy??preMeta.codeWritePolicy??preMeta.code_write_policy,docsEnabled:preMeta.docsEnabled,browserPlugin:browserCfg.plugin,executionStance:preStance,nativeCapabilities:preAdaptive.nativeCapabilities,omittedAdaptiveTools:preAdaptive.omittedAdaptiveTools,excludedMcpTools:preAdaptive.excludedMcpTools,contractText:projectBotContract(vault,preMeta),isUserMcpTool,resolveSessionAttachmentAccess})
       }
       if(typeof bot?.id==='string'&&bot.id!=='')await syncProjectBotsRegistry(!projectBotsByAgentId.has(bot.id))
       const registryMeta=typeof bot?.id==='string'?projectBotsByAgentId.get(bot.id):undefined
@@ -482,7 +649,7 @@ if (role === 'agent') {
       if(typeof sid==='string'&&sid!==''){
         const resolved=resolvedAgent?{agent:resolvedAgent}:await ctx.get('sessionController').resolveAgent(sid).catch(()=>undefined)
         resolvedAgent=resolved?.agent
-        if(resolvedAgent)enforceProjectBotPolicy({agent:resolvedAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:meta?.docPath??null,configDocPath:meta?.configDocPath??null,rootPath:meta?.rootPath??null,botId:meta?.botId??bot?.id??null,codeWritePolicy:meta?.codeWritePolicy??meta?.code_write_policy,browserPlugin:browserCfg.plugin,executionStance:pbotStance,nativeCapabilities:pbotAdaptive.nativeCapabilities,omittedAdaptiveTools:pbotAdaptive.omittedAdaptiveTools,excludedMcpTools:pbotAdaptive.excludedMcpTools,contractText,isUserMcpTool})
+        if(resolvedAgent)enforceProjectBotPolicy({agent:resolvedAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:meta?.docPath??null,configDocPath:meta?.configDocPath??null,rootPath:meta?.rootPath??null,botId:meta?.botId??bot?.id??null,codeWritePolicy:meta?.effectiveCodeWritePolicy??meta?.codeWritePolicy??meta?.code_write_policy,docsEnabled:meta?.docsEnabled,browserPlugin:browserCfg.plugin,executionStance:pbotStance,nativeCapabilities:pbotAdaptive.nativeCapabilities,omittedAdaptiveTools:pbotAdaptive.omittedAdaptiveTools,excludedMcpTools:pbotAdaptive.excludedMcpTools,contractText,isUserMcpTool,resolveSessionAttachmentAccess})
       }
       if(!registryMeta?.projectId||typeof bot?.id!=='string'||bot.id==='')return {agent:resolvedAgent,toolNames:[]}
       let projectCfg=projectMcpConfigs.get(bot.id)
@@ -502,7 +669,7 @@ if (role === 'agent') {
       }
       if(!projectCfg)return {agent:resolvedAgent,toolNames:[]}
       const mounted=await mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,config:projectCfg.mcpConfig,requiredTool:ANYWHERE_MCP_TOOL,fingerprint:projectConfigFingerprint(registryMeta)})
-      enforceProjectBotPolicy({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:registryMeta.docPath??null,configDocPath:registryMeta.configDocPath??null,rootPath:registryMeta.rootPath??null,botId:bot?.id??null,codeWritePolicy:registryMeta.codeWritePolicy??registryMeta.code_write_policy,browserPlugin:browserCfg.plugin,executionStance:pbotStance,nativeCapabilities:pbotAdaptive.nativeCapabilities,omittedAdaptiveTools:pbotAdaptive.omittedAdaptiveTools,excludedMcpTools:pbotAdaptive.excludedMcpTools,contractText,isUserMcpTool})
+      enforceProjectBotPolicy({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:registryMeta.docPath??null,configDocPath:registryMeta.configDocPath??null,rootPath:registryMeta.rootPath??null,botId:bot?.id??null,codeWritePolicy:registryMeta.effectiveCodeWritePolicy??registryMeta.codeWritePolicy??registryMeta.code_write_policy,docsEnabled:registryMeta.docsEnabled,browserPlugin:browserCfg.plugin,executionStance:pbotStance,nativeCapabilities:pbotAdaptive.nativeCapabilities,omittedAdaptiveTools:pbotAdaptive.omittedAdaptiveTools,excludedMcpTools:pbotAdaptive.excludedMcpTools,contractText,isUserMcpTool,resolveSessionAttachmentAccess})
       void mcpSync.syncBot(bot,mounted.agent).catch(()=>emit({type:'status',code:'E_DSH_MCP_SYNC'}))
       return mounted
     }
@@ -519,10 +686,11 @@ if (role === 'agent') {
     const scopedAdaptive=resolveAdaptiveToolOpts(isChiefBot?'chief':`sub:${bot?.id??bot?.sessionId??'anon'}`,subMeta,scopedRegBot)
     const applyScopedPolicy=(targetAgent)=>{
       if(!targetAgent)return
+      const liveDocsEnabled=anyProjectDocsEnabled()
       if(isChiefBot){
-        enforceChiefPolicy({agent:targetAgent,rootTools:ctx.get('tools'),vault,contractText:scopedContractText,isUserMcpTool,browserPlugin:browserCfg.plugin,executionStance:chiefStance,nativeCapabilities:scopedAdaptive.nativeCapabilities,omittedAdaptiveTools:scopedAdaptive.omittedAdaptiveTools,excludedMcpTools:scopedAdaptive.excludedMcpTools,isBuiltinWorkerTarget,isManagedProjectBotTarget})
+        enforceChiefPolicy({agent:targetAgent,rootTools:ctx.get('tools'),vault,docsEnabled:liveDocsEnabled,contractText:scopedContractText,isUserMcpTool,browserPlugin:browserCfg.plugin,executionStance:chiefStance,nativeCapabilities:scopedAdaptive.nativeCapabilities,omittedAdaptiveTools:scopedAdaptive.omittedAdaptiveTools,excludedMcpTools:scopedAdaptive.excludedMcpTools,isBuiltinWorkerTarget,isManagedProjectBotTarget,resolveProjectWritePolicy:resolveCoreProjectWritePolicy,resolveSessionAttachmentAccess})
       }else{
-        enforceSubordinateBotPolicy({agent:targetAgent,rootTools:ctx.get('tools'),vault,botId:bot?.id??null,contractText:scopedContractText,isUserMcpTool,allowProjectDispatch,allowBrowser:false,browserPlugin:browserCfg.plugin,nativeCapabilities:scopedAdaptive.nativeCapabilities,omittedAdaptiveTools:scopedAdaptive.omittedAdaptiveTools,excludedMcpTools:scopedAdaptive.excludedMcpTools,isBuiltinWorkerTarget,isManagedProjectBotTarget})
+        enforceSubordinateBotPolicy({agent:targetAgent,rootTools:ctx.get('tools'),vault,docsEnabled:liveDocsEnabled,botId:bot?.id??null,contractText:scopedContractText,isUserMcpTool,allowProjectDispatch,allowBrowser:false,browserPlugin:browserCfg.plugin,executionStance:scopedRegBot?.executionStance,nativeToolPolicy:scopedRegBot?.nativeToolPolicy,headless:scopedRegBot?.headless,allowExternalMcpRelay:isBotExternalMcpAllowed(bot?.id,bot),botTier:scopedRegBot?.botTier,templateId:scopedRegBot?.templateId,nativeCapabilities:scopedAdaptive.nativeCapabilities,omittedAdaptiveTools:scopedAdaptive.omittedAdaptiveTools,excludedMcpTools:scopedAdaptive.excludedMcpTools,isBuiltinWorkerTarget,isManagedProjectBotTarget,resolveProjectWritePolicy:resolveCoreProjectWritePolicy,resolveSessionAttachmentAccess})
       }
     }
     const sid=typeof bot?.sessionId==='string'&&bot.sessionId!==''?bot.sessionId:bot?.id
@@ -618,20 +786,21 @@ if (role === 'agent') {
     const liveAgent=ctx.get('agents')?.get?.(sid)
     if(!liveAgent)return
     if(intent.kind==='monitor'){
-      enforceMonitorReadOnly({agent:liveAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,contractText:buildMonitorContractText({id:sid,name:intent.name})})
+      enforceMonitorReadOnly({agent:liveAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,contractText:buildMonitorContractText({id:sid,name:intent.name}),resolveSessionAttachmentAccess})
     }else if(intent.kind==='reporter'){
-      enforceReporterPolicy({agent:liveAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,botId:sid,contractText:buildReporterContractText({id:sid,name:intent.name})})
+      enforceReporterPolicy({agent:liveAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,botId:sid,contractText:buildReporterContractText({id:sid,name:intent.name}),resolveSessionAttachmentAccess})
     }else if(intent.kind==='project-bot'){
       const preOrgMeta=buildBotOrgPromptMeta({id:sid,name:intent.name,brief:intent.role},'project-bot')
       const preMeta={...preOrgMeta,...(intent.projectMeta??{}),botAgentId:sid,botId:sid,botName:intent.name}
       const preAdaptive=resolveAdaptiveToolOpts(`pbot:${sid}`,preMeta,findRegistryBot({id:sid,sessionId:sid}))
       const liveReg=findRegistryBot({id:sid})
       const liveStance=liveReg?.executionStance??'delegate_only'
-      enforceProjectBotPolicy({agent:liveAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:preMeta.docPath??null,configDocPath:preMeta.configDocPath??null,rootPath:preMeta.rootPath??null,botId:sid,codeWritePolicy:preMeta.codeWritePolicy??preMeta.code_write_policy,browserPlugin:browserCfg.plugin,executionStance:liveStance,nativeCapabilities:preAdaptive.nativeCapabilities,omittedAdaptiveTools:preAdaptive.omittedAdaptiveTools,excludedMcpTools:preAdaptive.excludedMcpTools,contractText:projectBotContract(vault,{...preMeta,executionStance:liveStance})})
+      enforceProjectBotPolicy({agent:liveAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:preMeta.docPath??null,configDocPath:preMeta.configDocPath??null,rootPath:preMeta.rootPath??null,botId:sid,codeWritePolicy:preMeta.effectiveCodeWritePolicy??preMeta.codeWritePolicy??preMeta.code_write_policy,docsEnabled:preMeta.docsEnabled,browserPlugin:browserCfg.plugin,executionStance:liveStance,nativeCapabilities:preAdaptive.nativeCapabilities,omittedAdaptiveTools:preAdaptive.omittedAdaptiveTools,excludedMcpTools:preAdaptive.excludedMcpTools,contractText:projectBotContract(vault,{...preMeta,executionStance:liveStance}),resolveSessionAttachmentAccess})
     }else{
       const subMeta={...buildBotOrgPromptMeta({id:sid,name:intent.name,brief:intent.role},'custom'),botId:sid,botName:intent.name,...(intent.role?{role:intent.role}:{})}
-      const subAdaptive=resolveAdaptiveToolOpts(`sub:${sid}`,subMeta,findRegistryBot({id:sid,sessionId:sid}))
-      enforceSubordinateBotPolicy({agent:liveAgent,rootTools:ctx.get('tools'),vault,botId:sid,contractText:platformContract(vault,'subordinate-bot',subMeta),allowProjectDispatch:false,allowBrowser:false,browserPlugin:browserCfg.plugin,nativeCapabilities:subAdaptive.nativeCapabilities,omittedAdaptiveTools:subAdaptive.omittedAdaptiveTools,excludedMcpTools:subAdaptive.excludedMcpTools,isBuiltinWorkerTarget,isManagedProjectBotTarget})
+      const subReg=findRegistryBot({id:sid,sessionId:sid})
+      const subAdaptive=resolveAdaptiveToolOpts(`sub:${sid}`,subMeta,subReg)
+      enforceSubordinateBotPolicy({agent:liveAgent,rootTools:ctx.get('tools'),vault,docsEnabled:anyProjectDocsEnabled(),botId:sid,contractText:platformContract(vault,'subordinate-bot',subMeta),allowProjectDispatch:false,allowBrowser:false,browserPlugin:browserCfg.plugin,executionStance:subReg?.executionStance,nativeToolPolicy:subReg?.nativeToolPolicy,headless:subReg?.headless,allowExternalMcpRelay:isBotExternalMcpAllowed(sid),botTier:subReg?.botTier,templateId:subReg?.templateId,nativeCapabilities:subAdaptive.nativeCapabilities,omittedAdaptiveTools:subAdaptive.omittedAdaptiveTools,excludedMcpTools:subAdaptive.excludedMcpTools,isBuiltinWorkerTarget,isManagedProjectBotTarget,resolveProjectWritePolicy:resolveCoreProjectWritePolicy,resolveSessionAttachmentAccess})
     }
   })
   const extractDutyFromInstructions=raw=>{
@@ -803,7 +972,7 @@ if (role === 'agent') {
   const isUuid=value=>typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
   const syncLiveState=state=>{
     rememberLatestBots(state?.bots)
-    for(const [platformSessionId,held] of bindings){if(held.pinned)continue;const bot=Object.values(state.bots??{}).find(b=>b.id===held.botId);if(bot?.sessionId&&bot.sessionId!==held.sessionId){held.sessionId=bot.sessionId;emit({type:'binding',platformSessionId,engineRef:held.sessionId,botId:held.botId})}}
+    for(const [platformSessionId,held] of bindings){if(held.pinned)continue;const bot=Object.values(state.bots??{}).find(b=>b.id===held.botId);if(bot?.sessionId&&bot.sessionId!==held.sessionId){const prevSid=held.sessionId;held.sessionId=bot.sessionId;migrateSessionAttachmentAccess(prevSid,bot.sessionId,platformSessionId);emit({type:'binding',platformSessionId,engineRef:held.sessionId,botId:held.botId})}}
     const fresh=new Map(pendingFromState(state).map(r=>[r.requestId,r]))
     for(const r of fresh.values())if(!requests.has(r.requestId))emit({type:'request-open',id:r.sessionId,request:r.body})
     for(const [id,r]of requests)if(!fresh.has(id))emit({type:'request-closed',id:r.sessionId,requestId:id})
@@ -1203,7 +1372,8 @@ if (role === 'agent') {
                 return reporterMcpConfig
               },
             })
-            enforceReporterPolicy({agent:workerAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,botId:targetReporter.id,contractText:buildReporterContractText(targetReporter)})
+            enforceReporterPolicy({agent:workerAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,botId:targetReporter.id,contractText:buildReporterContractText(targetReporter),resolveSessionAttachmentAccess})
+            if(typeof p.sessionAttachmentDir==='string'&&p.sessionAttachmentDir!=='')recordSessionAttachmentDir(workerSessionId,p.sessionAttachmentDir,p.platformSessionId)
             const wantPlan=targetPlanFromParams(p)
             if(wantPlan!==undefined&&workerAgent)setPlanState(ctx,workerAgent,wantPlan)
             const planState=workerAgent?readPlanState(ctx,workerAgent):undefined
@@ -1236,7 +1406,8 @@ if (role === 'agent') {
               },
             })
             // Lock the NEW agent scope BEFORE its first turn: native read-only tools + read-only sandbox + monitor contract.
-            enforceMonitorReadOnly({agent:workerAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,contractText:buildMonitorContractText(workerBot)})
+            enforceMonitorReadOnly({agent:workerAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,contractText:buildMonitorContractText(workerBot),resolveSessionAttachmentAccess})
+            if(typeof p.sessionAttachmentDir==='string'&&p.sessionAttachmentDir!=='')recordSessionAttachmentDir(workerSessionId,p.sessionAttachmentDir,p.platformSessionId)
             const wantPlan=targetPlanFromParams(p)
             if(wantPlan!==undefined&&workerAgent)setPlanState(ctx,workerAgent,wantPlan)
             const planState=workerAgent?readPlanState(ctx,workerAgent):undefined
@@ -1254,6 +1425,7 @@ if (role === 'agent') {
         const explicit=p.botId!==undefined||p.engineRef!==undefined
         const bot=await resolveOpenBot({api,p,chief,role,needsState:role!=='chief'||unboundNew||explicit,provider,defaultModel:model,platformInstructions:roleInstructions('agent',vault)})
         const sessionId=bot.sessionId??bot.id
+        if(typeof p.sessionAttachmentDir==='string'&&p.sessionAttachmentDir!=='')recordSessionAttachmentDir(sessionId,p.sessionAttachmentDir,p.platformSessionId)
         bindings.set(p.platformSessionId,{sessionId,botId:bot.id,...(typeof bot.role==='string'?{botRole:bot.role}:{}),...(typeof bot.brief==='string'?{botBrief:bot.brief}:{}),...(typeof bot.name==='string'?{botName:bot.name}:{}),...(typeof bot.instructions==='string'&&bot.instructions.includes('职责：项目管家')?{isProjectBotHint:true}:{})})
         if(!ownSessionIds.includes(p.platformSessionId))ownSessionIds.push(p.platformSessionId)
         const isChiefOpen=bot.id===chief.id||bot.name==='Chief'
@@ -1365,6 +1537,11 @@ if (role === 'agent') {
         lastAppliedRegistryPermission.delete(agentId)
         internalBotUpdateExpiry.delete(agentId)
         activeBrowsers.delete(agentId)
+        const botSessionIdsToClear=[agentId,targetBot?.sessionId]
+        for(const held of bindings.values()){
+          if(held?.botId===agentId&&typeof held.sessionId==='string')botSessionIdsToClear.push(held.sessionId)
+        }
+        clearSessionAttachmentAccess(...botSessionIdsToClear)
         await mcpSync.unmountBot(agentId).catch(()=>undefined)
         void update()
         value={deleted:true}
@@ -1413,11 +1590,12 @@ if (role === 'agent') {
           cwd:typeof p.cwd==='string'&&p.cwd!==''?p.cwd:process.cwd(),
           isBotChat,
           lockPermissions,
+          onAllowedReadPath:(filePath,source)=>recordSessionAllowedReadFile(sessionId,filePath,source),
           dispatchPrompt:async(line,atts)=>{
             if(Array.isArray(atts)&&atts.length>0){
               if(!heldBinding?.pinned)await readPendingState().catch(()=>{})
               const liveSid=nativeFor(p.platformSessionId)
-              await sendPromptWithAttachments({ctx,controller:ctx.get('sessionController'),sessionId:liveSid,requestId:p.inputId||randomUUID(),text:line,attachments:atts})
+              await sendPromptWithAttachments({ctx,controller:ctx.get('sessionController'),sessionId:liveSid,requestId:p.inputId||randomUUID(),text:line,attachments:atts,onAllowedReadPath:(filePath,source)=>recordSessionAllowedReadFile(liveSid,filePath,source)})
             }else{
               await api('send',{sessionId:nativeFor(p.platformSessionId),text:line})
             }
@@ -1469,6 +1647,7 @@ if (role === 'agent') {
                 cwd:typeof p.cwd==='string'&&p.cwd!==''?p.cwd:process.cwd(),
                 isBotChat,
                 lockPermissions,
+                onAllowedReadPath:(filePath,source)=>recordSessionAllowedReadFile(sessionId,filePath,source),
               })
               handledCmd={handledAsCommand:true,...cmdRes}
             }
@@ -1486,6 +1665,7 @@ if (role === 'agent') {
             requestId:p.inputId||randomUUID(),
             text:p.text??'',
             attachments:p.attachments,
+            onAllowedReadPath:(filePath,source)=>recordSessionAllowedReadFile(liveSid,filePath,source),
           })
         }else if(isWakeOrDailyAutomation){
           if(!heldBinding?.pinned)await readPendingState().catch(()=>{})
@@ -1559,6 +1739,7 @@ if (role === 'agent') {
           if(held.closed!==true){
             await closePinnedWorkerSession({held,workspaceRegistry:ctx.get('workspaceRegistry'),controller:ctx.get('sessionController'),agents:ctx.get('agents'),rootCtx:ctx})
             pinnedWorkerSessionIds.delete(held.sessionId)
+            clearSessionAttachmentAccess(held.sessionId)
             const ownIdx=ownSessionIds.indexOf(p.platformSessionId)
             if(ownIdx>=0)ownSessionIds.splice(ownIdx,1)
             rememberClosedBinding(bindings,p.platformSessionId,held)

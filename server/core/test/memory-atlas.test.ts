@@ -4,7 +4,7 @@ import { VAULT_ATLAS_START, VAULT_ATLAS_END, MEMORY_PATH } from '@anywhereai/doc
 import { makeEnv } from './helpers.ts'
 import { commit, syncMemoryAtlas, MemoryAtlasMaintainer, getDoc } from '../src/docs/index.ts'
 import { validateDocBody } from '../src/docs/validate.ts'
-import { buildVaultOverview } from '../src/extract/structure.ts'
+import { buildVaultOverview } from '../src/docs/structure.ts'
 
 test('memory.md auto-maintains Vault Atlas, preserves curated personal memory byte-for-byte, and feeds vaultOverviewText', async () => {
   const env = await makeEnv()

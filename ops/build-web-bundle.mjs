@@ -44,9 +44,44 @@ export function computeDefaultMinNativeVersion(version) {
   const cleaned = String(version || '').trim().replace(/^v/i, '')
   const m = /^(\d+)\.(\d+)\.(\d+)/.exec(cleaned)
   if (!m) return '0.1.2'
-  // Default compatibility floor: same minor line (e.g. 0.1.3 hot-bundle runs on >= 0.1.0 native shells)
+  // Default compatibility floor: same minor line (e.g. 0.1.3 hot-bundle runs on >= 0.1.0 native shells;
+  // prerelease 0.2.0-dev.3 uses 0.2.0-0 so 0.2.0-dev.2 shells remain eligible while 0.1.x stays blocked)
   // unless `package.json -> anywhereai.webCompatMinNativeVersion` or `--min-native-version` pins a higher floor.
-  return `${Number(m[1])}.${Number(m[2])}.0`
+  const isPre = cleaned.split('+')[0].includes('-')
+  return isPre ? `${Number(m[1])}.${Number(m[2])}.0-0` : `${Number(m[1])}.${Number(m[2])}.0`
+}
+
+function compareCoreVersionTriplet(a, b) {
+  const ma = /^(\d+)\.(\d+)\.(\d+)/.exec(String(a || '').trim().replace(/^v/i, ''))
+  const mb = /^(\d+)\.(\d+)\.(\d+)/.exec(String(b || '').trim().replace(/^v/i, ''))
+  if (!ma || !mb) return 0
+  for (let i = 1; i <= 3; i++) {
+    const da = Number(ma[i])
+    const db = Number(mb[i])
+    if (da !== db) return da > db ? 1 : -1
+  }
+  return 0
+}
+
+export function resolveMinNativeFloor(pkgMinNative, sameMinorFloor, webVersion = '') {
+  if (!pkgMinNative) return sameMinorFloor
+  const cleanPkg = String(pkgMinNative).trim().replace(/^v/i, '')
+  const pkgIsPre = cleanPkg.split('+')[0].includes('-')
+  const sameIsPre = String(sameMinorFloor).split('+')[0].includes('-')
+  const cmp = compareCoreVersionTriplet(cleanPkg, sameMinorFloor)
+  if (cmp < 0) return sameMinorFloor
+  if (cmp === 0) {
+    return sameIsPre && !pkgIsPre ? sameMinorFloor : cleanPkg
+  }
+  if (
+    !pkgIsPre &&
+    webVersion &&
+    String(webVersion).split('+')[0].includes('-') &&
+    compareCoreVersionTriplet(cleanPkg, webVersion) === 0
+  ) {
+    return `${cleanPkg.split('+')[0]}-0`
+  }
+  return cleanPkg
 }
 
 export function collectWebFiles(rootDir) {
@@ -99,8 +134,9 @@ export function buildWebBundle(opts = {}) {
     : ''
 
   const webVersion = String(opts.version || pkgVersion).trim().replace(/^v/i, '')
+  const sameMinorFloor = computeDefaultMinNativeVersion(webVersion)
   const minNativeVersion = String(
-    opts.minNativeVersion || process.env.AA_WEB_MIN_NATIVE_VERSION || pkgMinNative || computeDefaultMinNativeVersion(webVersion),
+    opts.minNativeVersion || process.env.AA_WEB_MIN_NATIVE_VERSION || resolveMinNativeFloor(pkgMinNative, sameMinorFloor, webVersion),
   ).trim().replace(/^v/i, '')
 
   if (!existsSync(join(webDir, 'index.html'))) {
@@ -126,7 +162,16 @@ export function buildWebBundle(opts = {}) {
       files,
     }
 
-    const signKeyPem = String(opts.signKeyPem || process.env.AA_WEB_BUNDLE_SIGN_KEY || process.env.AA_RELEASE_SIGN_KEY || '').trim()
+    // Strictly isolated signing key: never fall back to AA_RELEASE_SIGN_KEY (OPUS-M-P0-3 / P2-7).
+    const signKeyPem = String(opts.signKeyPem || process.env.AA_WEB_BUNDLE_SIGN_KEY || '').trim()
+    const requireSigning = Boolean(
+      opts.requireSigning === true ||
+      process.env.REQUIRE_SIGNING === '1' ||
+      String(process.env.REQUIRE_SIGNING || '').toLowerCase() === 'true',
+    )
+    if (requireSigning && !signKeyPem) {
+      throw new Error('AA_WEB_BUNDLE_SIGN_KEY is required when REQUIRE_SIGNING=1')
+    }
     if (signKeyPem) {
       const payload = Buffer.from(canonicalManifestPayload(manifest), 'utf8')
       const sig = cryptoSign(null, payload, signKeyPem)
@@ -151,11 +196,13 @@ export function buildWebBundle(opts = {}) {
     const size = statSync(tarballPath).size
     writeFileSync(`${tarballPath}.sha256`, `${sha256}  ${tarballName}\n`, 'utf8')
 
+    const isPrereleaseWeb = webVersion.split('+')[0].includes('-')
     const meta = {
       schemaVersion: 1,
       filename: tarballName,
       webVersion,
       minNativeVersion,
+      ...(isPrereleaseWeb ? { prerelease: true } : {}),
       size,
       sha256,
       fileCount: manifest.fileCount,
@@ -180,6 +227,7 @@ if (isDirectRun) {
   let outDir = ''
   let version = ''
   let minNativeVersion = ''
+  let requireSigning = false
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
@@ -187,8 +235,9 @@ if (isDirectRun) {
     else if (a === '--out' && argv[i + 1]) outDir = argv[++i]
     else if (a === '--version' && argv[i + 1]) version = argv[++i]
     else if (a === '--min-native-version' && argv[i + 1]) minNativeVersion = argv[++i]
+    else if (a === '--require-signing') requireSigning = true
     else if (a === '-h' || a === '--help') {
-      console.log('Usage: node ops/build-web-bundle.mjs [--web-dir web/dist] [--version X.Y.Z] [--min-native-version X.Y.Z] [--out dir]')
+      console.log('Usage: node ops/build-web-bundle.mjs [--web-dir web/dist] [--version X.Y.Z] [--min-native-version X.Y.Z] [--require-signing] [--out dir]')
       process.exit(0)
     }
   }
@@ -198,6 +247,7 @@ if (isDirectRun) {
     ...(outDir ? { outDir } : {}),
     ...(version ? { version } : {}),
     ...(minNativeVersion ? { minNativeVersion } : {}),
+    ...(requireSigning ? { requireSigning: true } : {}),
   })
   console.log(JSON.stringify({
     ok: true,

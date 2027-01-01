@@ -8,7 +8,16 @@
  * `foldEvents(events)` remains pure and delegates to `TranscriptFolder`.
  */
 import type { ChatMsg } from '../data/types'
-import type { AgentModeDecl, BackgroundTaskSummary, SlashCommandDecl, TurnTrigger, TurnYieldMode, WorkingMode } from './api/protocol'
+import type {
+  AgentModeDecl,
+  BackgroundTaskSummary,
+  MessageQuoteRef,
+  MessageReviewComment,
+  SlashCommandDecl,
+  TurnTrigger,
+  TurnYieldMode,
+  WorkingMode,
+} from './api/protocol'
 import { classifyTool, deriveDiffs, deriveTodos, formatAgentName, type ToolSemantic, type DerivedTodo } from '../../../packages/protocol/src/tool-semantics.ts'
 
 export type ToolKind = 'read' | 'edit' | 'run' | 'search' | 'web' | 'other'
@@ -33,7 +42,7 @@ export interface ApprovalOption { id: string; kind: ApprovalDecision; name: stri
 
 export type AgentEvent = { at: number; seq?: number; /** sub-agent lineage; absent/empty = root agent */ agentPath?: string[] } & (
   | { t:'doc.write'; path:string; revision:number; changesetId:string; change:'create'|'update'|'delete'|'revert'; /** writer label: `agent:<device>` / `vault-files` = observer mirror (hidden), anything else = explicit receipt */ session?:string }
-  | { t: 'user'; id: string; text: string; from?: 'you' | 'chief' | 'project_bot'; attachments?: UserAttachment[]; origin?: { kind: 'user' | 'automation'; source?: string } }
+  | { t: 'user'; id: string; text: string; from?: 'you' | 'chief' | 'project_bot'; attachments?: UserAttachment[]; reviewComments?: MessageReviewComment[]; quoteRefs?: MessageQuoteRef[]; origin?: { kind: 'user' | 'automation'; source?: string } }
   | { t: 'message'; id: string; role: 'user' | 'agent'; text: string; agentId?: string; from?: 'you' | 'chief' | 'project_bot'; result?: boolean; card?: ChatMsg['card']; executedOn?: ChatMsg['executedOn'] }
   | { t: 'turn.start'; turn: number; trigger?: TurnTrigger }
   | { t: 'turn.yield'; turn: number; mode: TurnYieldMode; activeTasks?: number }
@@ -50,7 +59,7 @@ export type AgentEvent = { at: number; seq?: number; /** sub-agent lineage; abse
   | { t: 'question.resolve'; requestId: string; answers: Record<string, string>; declined?: boolean }
   | { t: 'usage'; used?: number; window?: number; tokens?: { input: number; output: number } }
   | { t: 'compaction'; status: 'started' | 'done' | 'failed' | 'cancelled' }
-  | { t: 'notice'; tone: 'info' | 'warn' | 'error' | 'stopped' | 'overflow'; text?: string; code?: string }
+  | { t: 'notice'; tone: 'info' | 'warn' | 'error' | 'stopped' | 'overflow'; text?: string; code?: string; details?: Record<string, unknown> }
   | { t: 'retry'; attempt: number; maxAttempts?: number; delayMs?: number; reason?: string }
   | { t: 'info'; model?: string; effort?: string; serviceTier?: string; goal?: Record<string, unknown> | null }
   | { t: 'input.state'; inputId?: string; requestId?: string; state: 'queued' | 'handled' | 'dropped' | 'withdrawn'; reason?: string }
@@ -70,7 +79,7 @@ export type AgentEvent = { at: number; seq?: number; /** sub-agent lineage; abse
 
 export type TNode =
   | { k:'doc'; id:string; path:string; revision:number; changesetId:string; change:'create'|'update'|'delete'|'revert'; at:number }
-  | { k: 'user'; id: string; text: string; from: 'you' | 'chief' | 'project_bot'; attachments?: UserAttachment[]; at: number }
+  | { k: 'user'; id: string; text: string; from: 'you' | 'chief' | 'project_bot'; attachments?: UserAttachment[]; reviewComments?: MessageReviewComment[]; quoteRefs?: MessageQuoteRef[]; at: number }
   /** A hub/runtime injection (wake batch, agent message, sub-agent settlement) — activity, not the human's own words. */
   | { k: 'hub'; id: string; text: string; source?: string; at: number; turn: number }
   | { k: 'assistant'; id: string; text: string; streaming: boolean; stopped?: boolean; at: number; seq?: number; agentId?: string; result?: boolean; card?: ChatMsg['card']; executedOn?: ChatMsg['executedOn']; turn: number }
@@ -80,7 +89,7 @@ export type TNode =
   | { k: 'approval'; id: string; callId?: string; action: string; detail?: string; options: ApprovalOption[]; requestKind?: string; state: 'pending' | ApprovalDecision | 'expired'; at: number; turn: number; reply?: string }
   | { k: 'question'; id: string; questions: AgentQuestion[]; answers?: Record<string, string>; declined?: boolean; expired?: boolean; persistent?: boolean; at: number; turn: number }
   | { k: 'compaction'; id: string; status: 'started' | 'done' | 'failed' | 'cancelled'; at: number }
-  | { k: 'notice'; id: string; tone: 'info' | 'warn' | 'stopped' | 'error' | 'overflow'; code?: string; text?: string; at: number }
+  | { k: 'notice'; id: string; tone: 'info' | 'warn' | 'stopped' | 'error' | 'overflow'; code?: string; text?: string; details?: Record<string, unknown>; at: number }
   | { k: 'retry'; id: string; attempt: number; maxAttempts?: number; delayMs?: number; reason?: string; at: number }
   | { k: 'info'; id: string; model?: string; effort?: string; serviceTier?: string; goal?: Record<string, unknown> | null; at: number }
   /** A queued input was handled/dropped: a light status line, never a silent drop. */
@@ -182,10 +191,38 @@ export function stripPreTurnContext(text: string): string {
   return out
 }
 
+const SILENT_NO_REPLY_TOKENS = ['[NO_REPLY]', '[PASS]'] as const
+const SILENT_PUNCT_ONLY_RE = /^[\s\[\](){}<>`_#*~|/:;,.!?'"\\\-–—…·•「」『』【】《》〈〉（）［］｛｝、。，！？：；\u200b-\u200d\ufeff]+$/u
+
+function stripSilentWrapper(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^(?:```[a-z0-9_-]*(?:\s+|$)|[`*>#_-])+\s*/i, '')
+    .replace(/\s*(?:```|[`*_])+$/g, '')
+    .trim()
+}
+
 /** True when an assistant message is an intentional silent-absorption marker (`[NO_REPLY]` / `[PASS]`, tolerating a stray 1-char/punctuation EOS artifact like `[NO_REPLY]根`). */
 export function isSilentNoReplyText(text: string): boolean {
   const clean = text.trim().replace(/^`+|`+$/g, '').trim()
   return /^\[(?:NO_REPLY|PASS)\](?:[^\s\p{P}\p{S}]?[\s\p{P}\p{S}]*)$/iu.test(clean)
+}
+
+/**
+ * True when a session preview string is a silent control marker (`[NO_REPLY]` / `[PASS]`),
+ * a truncated streaming prefix of one (`[`, `` ` ``, `**[`, `[NO`, `[NO_REPLY`, `[PASS`),
+ * or bare punctuation/markdown leftovers (`**`, `【`, `...`).
+ */
+export function isSilentPreviewArtifact(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed) return false
+  if (isSilentNoReplyText(trimmed) || SILENT_PUNCT_ONLY_RE.test(trimmed)) return true
+  if (/^`+$/.test(trimmed)) return true
+  const clean = stripSilentWrapper(trimmed)
+  if (!clean) return true
+  if (isSilentNoReplyText(clean)) return true
+  const upper = clean.toUpperCase()
+  return SILENT_NO_REPLY_TOKENS.some((tok) => tok.startsWith(upper))
 }
 
 /** Finished turns that intentionally ended with `[NO_REPLY]` / `[PASS]` and produced no user-facing text. */
@@ -519,7 +556,16 @@ class FlatFolder {
           if (this.turnOpen && (this.turnHasPrompt || this.turnHasAssistant)) {
             this.breakActiveStreamsForMidTurnPrompt(ev.at)
           }
-          this.put({ k: 'user', id: ev.id, text: cleanText, from: fromChief ? 'chief' : fromProjectBot ? 'project_bot' : 'you', attachments: ev.attachments, at: ev.at })
+          this.put({
+            k: 'user',
+            id: ev.id,
+            text: cleanText,
+            from: fromChief ? 'chief' : fromProjectBot ? 'project_bot' : 'you',
+            attachments: ev.attachments,
+            ...(ev.reviewComments?.length ? { reviewComments: ev.reviewComments } : {}),
+            ...(ev.quoteRefs?.length ? { quoteRefs: ev.quoteRefs } : {}),
+            at: ev.at,
+          })
         }
         if (this.turnOpen) this.turnHasPrompt = true
         break
@@ -813,10 +859,22 @@ class FlatFolder {
       case 'compaction':
         this.put({ k: 'compaction', id: `c_${ev.status}_${this.stableSuffix(ev)}`, status: ev.status, at: ev.at })
         break
-      case 'notice':
+      case 'notice': {
         if (ev.code !== undefined && QUIET_RUNTIME_NOTICE_CODES.has(ev.code)) break
-        this.put({ k: 'notice', id: `notice_${ev.seq ?? `a${ev.at}_${this.nodes.length}`}`, tone: ev.tone, ...(ev.code ? { code: ev.code } : {}), text: ev.text ?? ev.code, at: ev.at })
+        const detailObj = ev.details !== null && typeof ev.details === 'object' && !Array.isArray(ev.details)
+          ? (ev.details as Record<string, unknown>)
+          : undefined
+        this.put({
+          k: 'notice',
+          id: `notice_${ev.seq ?? `a${ev.at}_${this.nodes.length}`}`,
+          tone: ev.tone,
+          ...(ev.code ? { code: ev.code } : {}),
+          text: ev.text ?? ev.code,
+          ...(detailObj !== undefined ? { details: detailObj } : {}),
+          at: ev.at,
+        })
         break
+      }
       case 'retry':
         this.put({ k: 'retry', id: `retry_${ev.seq ?? `a${ev.at}_${this.nodes.length}`}`, attempt: ev.attempt, maxAttempts: ev.maxAttempts, delayMs: ev.delayMs, reason: ev.reason, at: ev.at })
         break

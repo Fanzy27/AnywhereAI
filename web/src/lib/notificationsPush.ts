@@ -352,21 +352,31 @@ export function useNotificationPush(opts: NotificationPushOptions = {}): number 
     let stopped = false
     let inFlight = false
     let pendingAgain = false
+    let pendingAgainForce = false
     let initialHydrationPending = true
     let pushTimer: ReturnType<typeof setTimeout> | null = null
     if (seen.current === null) {
       seen.current = loadNotified()
       seenWasEmpty.current = Object.keys(seen.current).length === 0
     }
-    const tick = async () => {
+    const stream = clientStream()
+    const tick = async (background = false) => {
       if (stopped) return
-      if (inFlight) { pendingAgain = true; return }
+      if (background && (stream.state === 'offline' || stream.isRestDegraded)) return
+      if (inFlight) {
+        pendingAgain = true
+        if (!background) pendingAgainForce = true
+        return
+      }
       inFlight = true
+      let succeeded = false
       try {
         const r = await hubClient.get<{ notifications?: UserNotification[]; unread?: number }>('/api/v1/notifications', {
           query: { status: 'all', limit },
+          ...(background ? { retries: 0, priority: 'background' as const } : {}),
         })
         if (stopped) return
+        succeeded = true
         const list = Array.isArray(r?.notifications) ? r.notifications : []
         const count = Number.isFinite(r?.unread) ? Number(r.unread) : list.filter((x) => x.readAt == null).length
         setNotificationState(list, count, true)
@@ -417,28 +427,42 @@ export function useNotificationPush(opts: NotificationPushOptions = {}): number 
       } catch { /* offline / hub gone: keep the last good unread count and retry next tick */ } finally {
         inFlight = false
         if (!stopped && pendingAgain) {
+          const force = pendingAgainForce
           pendingAgain = false
-          void tick()
+          pendingAgainForce = false
+          if (succeeded || force) void tick(force ? false : background)
         }
       }
     }
-    activeRefresh = tick
-    void tick()
-    const timer = setInterval(() => { void tick() }, Math.max(5_000, intervalMs))
-    // Also react promptly when the hub emits `inbox_changed` (e.g. task_review / proactive alerts) instead of waiting 30 s.
-    const unsubInbox = clientStream().subscribeInbox(() => {
+    const refreshNow = () => tick(false)
+    activeRefresh = refreshNow
+    void tick(false)
+    const timer = setInterval(() => { void tick(true) }, Math.max(5_000, intervalMs))
+    const scheduleBackgroundTick = (delayMs: number) => {
       if (stopped || pushTimer !== null) return
       pushTimer = setTimeout(() => {
         pushTimer = null
-        void tick()
-      }, 300)
+        void tick(true)
+      }, delayMs)
+    }
+    // Also react promptly when the hub emits `inbox_changed` (e.g. task_review / proactive alerts) instead of waiting 30 s.
+    const unsubInbox = stream.subscribeInbox(() => scheduleBackgroundTick(300))
+    const unsubReset = stream.subscribeReset(() => scheduleBackgroundTick(1_200))
+    let prevState = stream.state
+    const unsubState = stream.onState((st) => {
+      if (st === 'live' && prevState !== 'live' && stream.shouldReconcileRest()) {
+        scheduleBackgroundTick(800)
+      }
+      prevState = st
     })
     return () => {
       stopped = true
-      if (activeRefresh === tick) activeRefresh = null
+      if (activeRefresh === refreshNow) activeRefresh = null
       clearInterval(timer)
       if (pushTimer !== null) clearTimeout(pushTimer)
       unsubInbox()
+      unsubReset()
+      unsubState()
     }
   }, [live, hubScope, intervalMs, limit])
 

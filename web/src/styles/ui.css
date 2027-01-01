@@ -32,8 +32,8 @@
 .card-agent { box-shadow: inset 2px 0 0 var(--agent); }
 .card-attn { box-shadow: inset 2px 0 0 var(--terra); }
 
-/* ---------- Pills / badges (restrained monochrome-first; no loud rainbow badge walls) ---------- */
-.pill { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: var(--r-pill); font-size: var(--fs-xs); font-weight: 400; background: var(--surface-2); color: var(--text-2); white-space: nowrap; }
+/* ---------- Pills / badges (restrained monochrome-first soft-square tags; no loud rainbow badge walls) ---------- */
+.pill { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: var(--r-tag, 6px); font-size: var(--fs-xs); font-weight: 500; background: var(--surface-2); color: var(--text-2); white-space: nowrap; }
 .pill-accent { background: var(--surface-3); color: var(--text); }
 :root[data-accent]:not([data-accent="ink"]) .pill-accent { background: var(--accent-soft); color: var(--accent); }
 .pill-ok { background: var(--surface-2); color: var(--ok); }
@@ -124,8 +124,8 @@ button.list-row:hover, a.list-row:hover { background: var(--surface-2); }
 .list-row .grow { display: flex; flex-direction: column; gap: 2px; }
 .list-row .sub { font-size: var(--fs-xs); color: var(--text-2); }
 
-/* ---------- Checkbox ---------- */
-.check { width: 16px; height: 16px; border-radius: 5px; border: 1.4px solid var(--line-strong); display: inline-flex; align-items: center; justify-content: center; flex: none; color: transparent; transition: background-color var(--t-micro), border-color var(--t-micro), color var(--t-micro); background: var(--surface-input); position: relative; }
+/* ---------- Checkbox (unified circular geometry across Today Focus, TodoBoard & lists) ---------- */
+.check { width: 16px; height: 16px; padding: 0; border-radius: 50%; border: 1.5px solid var(--line-strong); display: inline-flex; align-items: center; justify-content: center; flex: none; color: transparent; transition: background-color var(--t-micro), border-color var(--t-micro), color var(--t-micro); background: var(--surface-input); position: relative; }
 .check::before { content: ""; position: absolute; inset: -12px; }
 .check:hover { border-color: var(--text-2); }
 .check.is-prio-high { border-color: var(--danger); box-shadow: inset 0 0 0 .35px var(--danger); }
@@ -414,10 +414,10 @@ button.list-row:hover, a.list-row:hover { background: var(--surface-2); }
 .ui-sel-trigger.is-compact {
   width: auto;
   min-height: 30px;
-  padding: 0 9px 0 11px;
-  border-radius: var(--r-pill);
+  padding: 0 9px 0 10px;
+  border-radius: var(--r-control, 8px);
   border: 1px solid var(--line);
-  background: var(--surface);
+  background: var(--surface-card);
   font-size: var(--fs-sm);
   gap: 6px;
 }
@@ -1276,4 +1276,82 @@ button.list-row:hover, a.list-row:hover { background: var(--surface-2); }
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+
+/* Mobile & keyboard-accessible expandable CLI compatibility diagnostics */
+.cli-diag-inline {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+}
+.cli-diag-inline.is-open {
+  flex-basis: 100%;
+}
+.cli-diag-trigger {
+  font: inherit;
+  cursor: pointer;
+  background: var(--surface-2);
+  color: var(--text-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 1px 7px;
+  font-size: 11.5px;
+  line-height: 1.55;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.cli-diag-trigger:hover {
+  border-color: var(--line-2, var(--line));
+  color: var(--text);
+}
+.cli-diag-trigger.is-sub {
+  background: transparent;
+  padding: 0 5px;
+  color: var(--text-3);
+  border-color: color-mix(in srgb, var(--line) 80%, transparent);
+}
+.cli-diag-trigger.is-sub:hover {
+  color: var(--text-2);
+}
+.cli-diag-chev {
+  flex: none;
+  transition: transform 140ms ease;
+}
+.cli-diag-chev.is-open {
+  transform: rotate(180deg);
+}
+.cli-diag-panel {
+  flex-basis: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-2);
+  white-space: normal;
+  word-break: break-word;
+}
+.cli-diag-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 5px;
+}
+.cli-diag-item.is-warn {
+  color: var(--warn);
+}
+.cli-diag-item.is-error {
+  color: var(--danger);
+}
+.cli-diag-code {
+  font-size: 11px;
+  font-weight: 500;
 }

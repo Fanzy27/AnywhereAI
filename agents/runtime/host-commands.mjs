@@ -524,6 +524,7 @@ export async function executeDshCommand({
   isBotChat = false,
   lockPermissions = false,
   dispatchPrompt,
+  onAllowedReadPath,
   signal,
   fsImpl,
 }) {
@@ -550,6 +551,7 @@ export async function executeDshCommand({
       sessionId: sessionId ?? agent?.session?.id,
       attachments,
       fsImpl,
+      onAllowedReadPath,
     })
     const res = await cmdService.execute(agent, line, submittedAttachments, signal ?? new AbortController().signal)
     if (res === undefined) {

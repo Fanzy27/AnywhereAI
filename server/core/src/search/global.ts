@@ -14,10 +14,11 @@ import type { Config } from '../config.ts'
 import { findFirstMatchLine, searchDocs, type DegradedReason } from '../docs/query.ts'
 import type { EmbeddingClient } from '../docs/embeddings.ts'
 import type { Tokenizer } from '../docs/tokenize.ts'
-import { scrubText } from '../digest/scrub.ts'
+import { isSilentPreviewArtifact } from '../store/rows.ts'
+import { scrubText } from '../util/scrub.ts'
 import { resolveMonitorBot } from '../extract/worker.ts'
 import { resolveReporterBot } from '../reports/runner.ts'
-import { structureVersionKey } from '../extract/structure.ts'
+import { structureVersionKey } from '../docs/structure.ts'
 import type { DocQ } from '../docs/types.ts'
 
 export const GLOBAL_SEARCH_TYPES = ['doc', 'session', 'task', 'todo', 'event', 'source', 'project'] as const
@@ -265,6 +266,9 @@ export async function runGlobalSearch(
     docs: GlobalSearchDocHit[]
   }> => {
     if (!types.has('doc')) return { docsMode: 'fts', docsDegradedReason: undefined, docs: [] }
+    if (!deps.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')) {
+      return { docsMode: 'fts', docsDegradedReason: undefined, docs: [] }
+    }
     const res = await searchDocs(deps.hub.db, q, {
       limit,
       tokenize: deps.tokenize,
@@ -398,11 +402,11 @@ export async function runGlobalSearch(
       )
     ).rows
 
-    return rows.map((r) => {
+    return rows.flatMap((r): GlobalSearchSessionHit[] => {
       if (r.privacy !== 'normal') {
         const matchField: GlobalSearchSessionHit['matchField'] =
           !r.title.toLowerCase().includes(ql) && r.agent_id.toLowerCase().includes(ql) ? 'agent' : 'title'
-        return {
+        return [{
           id: r.id,
           agentId: r.agent_id,
           deviceId: r.device_id,
@@ -411,10 +415,10 @@ export async function runGlobalSearch(
           privacy: r.privacy,
           lastAt: Number(r.last_at),
           matchField,
-        }
+        }]
       }
-      const preview = r.last_preview ? scrubText(r.last_preview).text : undefined
-      let matchField: GlobalSearchSessionHit['matchField'] = 'title'
+      const preview = r.last_preview && !isSilentPreviewArtifact(r.last_preview) ? scrubText(r.last_preview).text : undefined
+      let matchField: GlobalSearchSessionHit['matchField'] | null = null
       let rawSnippet: string | undefined
       if (r.title.toLowerCase().includes(ql) || r.id === q) {
         matchField = 'title'
@@ -422,7 +426,7 @@ export async function runGlobalSearch(
       } else if (preview && preview.toLowerCase().includes(ql)) {
         matchField = 'preview'
         rawSnippet = extractSnippet(preview, q)
-      } else if (r.digest_snippet) {
+      } else if (r.digest_snippet && !isSilentPreviewArtifact(r.digest_snippet)) {
         matchField = 'digest'
         rawSnippet = extractSnippet(scrubText(r.digest_snippet).text, q)
       } else if (r.cwd && r.cwd.toLowerCase().includes(ql)) {
@@ -432,7 +436,8 @@ export async function runGlobalSearch(
         matchField = 'agent'
         rawSnippet = preview
       }
-      return {
+      if (!matchField) return []
+      return [{
         id: r.id,
         agentId: r.agent_id,
         deviceId: r.device_id,
@@ -443,7 +448,7 @@ export async function runGlobalSearch(
         ...(preview ? { lastPreview: preview } : {}),
         matchField,
         ...(rawSnippet ? { snippet: rawSnippet } : {}),
-      }
+      }]
     })
   }
 
@@ -493,8 +498,42 @@ export async function runGlobalSearch(
 
   const searchTodosBucket = async (): Promise<GlobalSearchTodoHit[]> => {
     if (!types.has('todo')) return []
+    if (!deps.hub.plugins.isActiveOrUnbootstrapped('anywhere.daily')) return []
     const todos: GlobalSearchTodoHit[] = []
+    const seenIds = new Set<string>()
+    // Query SQL single-SSOT `daily_todos` first (excluding sealed/private)
+    if (deps.hub.daily) {
+      const sqlTodos = await deps.hub.daily.listTodos({
+        search: ql,
+        includePrivate: false,
+        includeSealed: false,
+        limit,
+      }).catch(() => [])
+      for (const item of sqlTodos) {
+        seenIds.add(item.id)
+        const mappedPrio: 'high' | 'medium' | 'low' | undefined =
+          item.priority === 'p0' || item.priority === 'p1'
+            ? 'high'
+            : item.priority === 'p2'
+              ? 'medium'
+              : item.priority === 'p3'
+                ? 'low'
+                : undefined
+        todos.push({
+          id: item.id,
+          text: item.title,
+          done: item.done,
+          ...(item.dueDate ? { due: item.dueDate } : {}),
+          ...(mappedPrio ? { priority: mappedPrio } : {}),
+          ...(item.projectId ? { project: item.projectId } : {}),
+          docPath: item.sourceDocPath ?? 'daily/sql',
+          line: 1,
+        })
+        if (todos.length >= limit) return todos
+      }
+    }
     // Always exclude sealed/ and agent_access='none' documents regardless of includeSealed
+    if (!deps.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')) return todos
     const todoDocs = await cachedDocItems(deps.hub.db, 'todo',
       `body LIKE '%[ ]%' OR body LIKE '%[x]%' OR body LIKE '%[X]%'`,
       (path, body) => {
@@ -503,12 +542,14 @@ export async function runGlobalSearch(
       })
     for (const doc of todoDocs) {
       for (const item of doc.items) {
+        if (seenIds.has(item.id)) continue
         const match =
           item.text.toLowerCase().includes(ql) ||
           (item.project?.toLowerCase().includes(ql) ?? false) ||
           (item.due?.toLowerCase().includes(ql) ?? false) ||
           doc.path.toLowerCase().includes(ql)
         if (!match) continue
+        seenIds.add(item.id)
         todos.push({
           id: item.id,
           text: item.text,
@@ -528,13 +569,41 @@ export async function runGlobalSearch(
 
   const searchEventsBucket = async (): Promise<GlobalSearchEventHit[]> => {
     if (!types.has('event')) return []
+    if (!deps.hub.plugins.isActiveOrUnbootstrapped('anywhere.daily')) return []
     const events: GlobalSearchEventHit[] = []
+    const seenIds = new Set<string>()
+    // Query SQL single-SSOT `daily_events` first (excluding sealed/private)
+    if (deps.hub.daily) {
+      const sqlEvents = await deps.hub.daily.listEvents({
+        search: ql,
+        includePrivate: false,
+        includeSealed: false,
+        limit,
+      }).catch(() => [])
+      for (const ev of sqlEvents) {
+        seenIds.add(ev.id)
+        if (ev.legacyEventId) seenIds.add(ev.legacyEventId)
+        events.push({
+          id: ev.id,
+          title: ev.title,
+          start: ev.startAt,
+          end: ev.endAt ?? ev.startAt,
+          ...(ev.allDay ? { allDay: true } : {}),
+          status: ev.status === 'tentative' ? 'pending' : ev.status,
+          docPath: ev.sourceDocPath ?? 'daily/sql',
+          line: 1,
+        })
+        if (events.length >= limit) return events
+      }
+    }
     // Always exclude sealed/ and agent_access='none' documents regardless of includeSealed
+    if (!deps.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')) return events
     const eventDocs = await cachedDocItems(deps.hub.db, 'event',
       `path LIKE 'calendar/%' OR body LIKE '%<!-- event:%'`,
       (path, body) => parseEvents(path, body))
     for (const doc of eventDocs) {
       for (const ev of doc.items) {
+        if (seenIds.has(ev.id)) continue
         const match =
           ev.title.toLowerCase().includes(ql) ||
           (ev.location?.toLowerCase().includes(ql) ?? false) ||
@@ -543,6 +612,7 @@ export async function runGlobalSearch(
           ev.start.toLowerCase().includes(ql) ||
           doc.path.toLowerCase().includes(ql)
         if (!match) continue
+        seenIds.add(ev.id)
         events.push({
           id: ev.id,
           title: ev.title,
@@ -562,6 +632,7 @@ export async function runGlobalSearch(
 
   const searchSourcesBucket = async (): Promise<GlobalSearchSourceHit[]> => {
     if (!types.has('source')) return []
+    if (!deps.hub.plugins.isActiveOrUnbootstrapped('anywhere.sources')) return []
     const srcSvc = deps.hub.sources?.service ?? new SourcesService(deps.hub.db)
     const allSources = await srcSvc.list()
     return allSources

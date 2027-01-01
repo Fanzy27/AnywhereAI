@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://registry.anywhereai.dev/schemas/revoked.schema.json",
+  "title": "AnywhereAI Emergency Plugin Revocation List (Kill-Switch)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "serial", "generatedAt", "expiresAt", "keyId", "revocations"],
+  "properties": {
+    "schemaVersion": { "type": "string", "const": "1.0" },
+    "serial": { "type": "integer", "minimum": 1 },
+    "generatedAt": { "type": "string", "format": "date-time" },
+    "expiresAt": { "type": "string", "format": "date-time" },
+    "keyId": { "type": "string", "pattern": "^[A-Za-z0-9._-]{2,64}$" },
+    "revocations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["pluginId", "affectedVersions", "severity", "reason", "issuedAt"],
+        "properties": {
+          "pluginId": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{2,80}$",
+            "not": { "pattern": "\\.\\." }
+          },
+          "affectedVersions": { "type": "string", "minLength": 1, "maxLength": 120 },
+          "assetSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "severity": { "type": "string", "enum": ["advisory", "disable", "critical_malware"] },
+          "reason": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["zh", "en"],
+            "properties": {
+              "zh": { "type": "string", "minLength": 1, "maxLength": 500 },
+              "en": { "type": "string", "minLength": 1, "maxLength": 500 }
+            }
+          },
+          "fixedIn": { "type": "string" },
+          "issuedAt": { "type": "string", "format": "date-time" }
+        },
+        "allOf": [
+          {
+            "if": { "properties": { "pluginId": { "pattern": "^anywhere\\." } }, "required": ["pluginId"] },
+            "then": { "properties": { "severity": { "const": "advisory" } } }
+          },
+          {
+            "if": { "properties": { "severity": { "enum": ["disable", "critical_malware"] } }, "required": ["severity"] },
+            "then": {
+              "properties": {
+                "affectedVersions": {
+                  "not": {
+                    "pattern": "(^|\\s|\\.)(\\*|x|X)($|\\s|\\.)"
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

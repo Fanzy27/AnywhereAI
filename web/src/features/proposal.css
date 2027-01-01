@@ -2,8 +2,8 @@
 .pc { transition: border-color var(--t-panel); }
 .pc-focused { border-color: var(--line-strong); }
 .pc-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s2); font-size: var(--fs-xs); color: var(--text-3); }
-.pc-flag { display: inline-flex; align-items: center; gap: 5px; color: var(--text-2); font-weight: 400; }
-.pc-ext-flag { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px; border-radius: var(--r-pill); border: 1px solid var(--line-strong); background: var(--bg); color: var(--text-2); font-size: 11px; font-weight: 400; }
+.pc-flag { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px; border-radius: var(--r-tag, 6px); background: var(--terra-soft); color: var(--terra-ink); font-size: 11px; font-weight: 500; }
+.pc-ext-flag { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px; border-radius: var(--r-tag, 6px); border: 1px solid var(--line-strong); background: var(--bg); color: var(--text-2); font-size: 11px; font-weight: 500; }
 .pc-ext-flag svg { color: var(--terra-ink); }
 .pc-time { margin-left: auto; font-variant-numeric: tabular-nums; }
 .pc-impact { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-sm); color: var(--text-2); line-height: 1.55; }
@@ -21,7 +21,15 @@
 .pc-quote { display: flex; gap: 8px; align-items: flex-start; margin-top: var(--s1); padding: 9px 12px; border-radius: 8px; background: var(--bg); border-left: 2px solid var(--line-strong); color: var(--text-2); font-size: var(--fs-sm); line-height: 1.55; }
 .pc-quote svg { margin-top: 3px; flex: none; color: var(--text-3); }
 .pc-actions { margin-top: var(--s2); }
+.pc-extra-accept {
+  display: inline-flex; align-items: center; gap: 4px;
+  min-height: 26px; padding: 0 8px; border: 0; border-radius: var(--r-tag, 6px);
+  background: transparent; color: var(--text-2); font-size: var(--fs-xs); font-weight: 500;
+  cursor: pointer; white-space: nowrap;
+  transition: background var(--t-micro), color var(--t-micro);
+}
+.pc-extra-accept:hover { background: var(--surface-3); color: var(--text); }
 .pc-toggle { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; color: var(--text-3); font-size: var(--fs-xs); min-height: 26px; padding: 0 7px; border-radius: 7px; }
 .pc-toggle:hover { background: var(--surface-3); color: var(--text); }
-@media (pointer: coarse) { .pc-toggle { min-height: 34px; } }
-@media (max-width: 719px) { .pc .btn-sm { min-height: 34px; min-width: 34px; } }
+@media (pointer: coarse) { .pc-toggle, .pc-extra-accept { min-height: 34px; } }
+@media (max-width: 719px) { .pc .btn-sm, .pc-extra-accept { min-height: 34px; min-width: 34px; } }

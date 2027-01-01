@@ -3,17 +3,18 @@
  * Hub shapes: GET /devices, /agents, /sessions (server/core/src/http/server.ts); SessionMeta in packages/protocol/src/session.ts.
  */
 import type {
-  Agent, AgentPreferences, AgentState, Device, DeviceState, InboxItem, McpEligibleAgent, Platform,
+  Agent, AgentPreferences, AgentState, CliCompatStatus, CliDiagnostic, CliProbeStatus, Device, DeviceState, InboxItem, McpEligibleAgent, Platform,
   ProjectAutonomyMode, ProjectBoard, ProjectPermission, ProjectPin, ProjectStats, ProjectStatus, ProjectStatusMeta, ProjectView,
   Session, Task, TaskState, Tier,
 } from '../../data/types'
 import type {
   AgentDeliveryCapabilities, AgentModeDecl, AskMode, BackgroundTaskSummary, DeliveryMode,
-  HumanPresenceMode, ProjectCodeWritePolicy, SessionMeta, SlashCommandDecl, TaskIntent, WorkingMode,
+  EffectiveCodeWritePolicy, HumanPresenceMode, ProjectCodeWritePolicy, SessionMeta, SlashCommandDecl, TaskIntent, WorkingMode,
 } from './protocol'
 import { inboxItemKey, type InboxPending } from './inbox'
 import { candidateCardsOf, failedTaskCandidatesOf, isAcceptanceActiveForUser, isAcceptanceStaleNoReply, type ExtractionInboxData } from './extraction'
 import { filterEligibleMcpBots, type HubBotEntry } from './mcp'
+import { isSilentPreviewArtifact } from '../agentEvents'
 
 const PLATFORMS: readonly Platform[] = ['macos', 'windows', 'linux', 'android', 'ios', 'web']
 /** Tool tiers a device may declare in `node.hello`; anything else is dropped instead of being shown as a guess. */
@@ -33,7 +34,55 @@ export interface HubDeviceMeta {
   remoteHome?: string
   [k: string]: unknown
 }
-export interface HubAgent { id: string; deviceId: string; deviceName: string; deviceOnline: boolean; deviceMeta?: HubDeviceMeta; kind: string; name?: string; role?: string; instructions?: string | null; color?: string | null; botId?: string; botStatus?: 'active' | 'disabled' | 'deleted'; permissionMode?: 'read' | 'write' | 'full'; permissionModeId?: string | null; executionStance?: 'delegate_only' | 'hands_on' | 'readonly_mcp' | 'vault_mcp_only'; executionMode?: 'server' | 'local'; executorKind?: 'dsh-builtin' | 'local-cli' | 'acp' | 'external-mcp'; executorEngine?: 'dsh' | 'claude' | 'codex' | 'antigravity' | 'external' | 'other'; hostDeviceId?: string | null; hostAgentId?: string | null; primarySessionId?: string | null; runtimeHealth?: 'healthy' | 'degraded' | 'circuit_open'; followChiefConfig?: boolean; inheritedFromChief?: boolean; projectId?: string; state: string; loginHint?: string; loginCommand?: string; resumeCommand?: string; defaultModes?: AgentModeDecl[]; defaultPermission?: 'read' | 'write' | 'full'; preferences?: AgentPreferences; engine?: { runtime?: string; version?: string; model?: string }; capabilities?: { fork?: 'native' | 'snapshot' | 'none'; ask?: AskMode[]; compact?: boolean; steer?: boolean; queue?: { supported?: boolean; durable?: boolean }; commands?: boolean; skills?: boolean; planMode?: boolean; awaitingModel?: boolean; mcpServers?: boolean; transport?: string; dialect?: string }; delivery?: AgentDeliveryCapabilities }
+const CLI_COMPAT_STATUSES: readonly CliCompatStatus[] = ['supported', 'outdated', 'too_old', 'unknown']
+const CLI_PROBE_STATUSES: readonly CliProbeStatus[] = ['ok', 'refused', 'missing', 'timeout', 'cwd_access_denied', 'output_limit', 'unprobed']
+
+function parseCliCompatStatus(v: unknown): CliCompatStatus | undefined {
+  const s = str(v)
+  if (!s) return undefined
+  return (CLI_COMPAT_STATUSES as readonly string[]).includes(s) ? (s as CliCompatStatus) : 'unknown'
+}
+
+function parseCliProbeStatus(v: unknown): CliProbeStatus | undefined {
+  const s = str(v)
+  if (!s) return undefined
+  return (CLI_PROBE_STATUSES as readonly string[]).includes(s) ? (s as CliProbeStatus) : 'unprobed'
+}
+
+function parseCliDiagnostics(raw: unknown): CliDiagnostic[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  const out: CliDiagnostic[] = []
+  for (const item of raw) {
+    if (!isObj(item)) continue
+    const code = str(item.code)
+    const message = typeof item.message === 'string' ? item.message : undefined
+    const levelRaw = str(item.level)
+    const level: CliDiagnostic['level'] = levelRaw === 'error' || levelRaw === 'warn' ? levelRaw : 'info'
+    if (!code || message === undefined) continue
+    out.push({
+      code,
+      level,
+      message,
+      ...(num(item.at) !== undefined ? { at: num(item.at)! } : {}),
+      ...(isObj(item.detail) ? { detail: item.detail } : {}),
+    })
+  }
+  return out.length > 0 ? out : undefined
+}
+
+export interface HubAgentEngine {
+  runtime?: string
+  version?: string
+  model?: string
+  compatStatus?: CliCompatStatus
+  minimumVersion?: string
+  compatWarning?: string
+  upgradeHint?: string
+  probeStatus?: CliProbeStatus
+  diagnostics?: CliDiagnostic[]
+}
+
+export interface HubAgent { id: string; deviceId: string; deviceName: string; deviceOnline: boolean; deviceMeta?: HubDeviceMeta; kind: string; name?: string; role?: string; instructions?: string | null; color?: string | null; botId?: string; botStatus?: 'active' | 'disabled' | 'deleted'; templateId?: string | null; botTier?: 'chief' | 'project_keeper' | 'custom_specialist' | 'plugin_worker'; uiVisibility?: 'sidebar' | 'worker_drawer' | 'project_drawer'; sessionMode?: 'persistent' | 'ephemeral_worker'; permissionMode?: 'read' | 'write' | 'full'; permissionModeId?: string | null; executionStance?: 'delegate_only' | 'hands_on' | 'readonly_mcp' | 'vault_mcp_only' | 'scoped_mcp_only'; executionMode?: 'server' | 'local'; executorKind?: 'dsh-builtin' | 'local-cli' | 'acp' | 'external-mcp'; executorEngine?: 'dsh' | 'claude' | 'codex' | 'antigravity' | 'external' | 'other'; hostDeviceId?: string | null; hostAgentId?: string | null; primarySessionId?: string | null; runtimeHealth?: 'healthy' | 'degraded' | 'circuit_open'; followChiefConfig?: boolean; inheritedFromChief?: boolean; projectId?: string; state: string; loginHint?: string; loginCommand?: string; resumeCommand?: string; defaultModes?: AgentModeDecl[]; defaultPermission?: 'read' | 'write' | 'full'; preferences?: AgentPreferences; engine?: HubAgentEngine; capabilities?: { fork?: 'native' | 'snapshot' | 'none'; ask?: AskMode[]; compact?: boolean; steer?: boolean; queue?: { supported?: boolean; durable?: boolean }; commands?: boolean; skills?: boolean; planMode?: boolean; awaitingModel?: boolean; mcpServers?: boolean; transport?: string; dialect?: string }; delivery?: AgentDeliveryCapabilities }
 /** `presence` / `tools` / `meta` are what the device declared in `node.hello` (GET /devices passes them through). */
 export interface HubDevice { id: string; name: string; platform: string; createdAt: number; revoked: boolean; online: boolean; role?: 'device' | 'client'; clientKind?: string; appVersion?: string; lastUsedAt?: number; lastSeenAt?: number; offlineSince?: number; presence?: { state?: string; lastActivityAt?: number; focusApp?: string; battery?: number; active?: boolean } | null; tools?: { name?: string; tier?: string; description?: string }[]; agents: unknown[]; meta?: HubDeviceMeta }
 
@@ -81,12 +130,18 @@ export function mapDevice(d: HubDevice): Device {
   const presenceState = str(p.state)
   const state: DeviceState = !d.online ? 'offline' : presenceState === 'intermittent' ? 'intermittent' : 'online'
   const platform = (PLATFORMS as readonly string[]).includes(d.platform) ? (d.platform as Platform) : 'linux'
+  const rawCaps = Array.isArray(d.meta?.capabilities)
+    ? d.meta!.capabilities.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+    : undefined
+  const isRemoteRelay = d.meta?.transport === 'ssh-relay'
   return {
     id: d.id, name: d.name, platform, state, active: d.online && p.active === true,
     ...(num(p.battery) !== undefined ? { battery: num(p.battery)! } : {}),
     lastSeen: iso(posNum(d.lastSeenAt) ?? posNum(d.offlineSince) ?? posNum(d.lastUsedAt) ?? posNum(p.lastActivityAt) ?? d.createdAt), // durable presence lastSeenAt from hub, else token/activity/pairing fallback
     ...(str(p.focusApp) ? { focusApp: str(p.focusApp)! } : {}),
     tools: mapTools(d.tools),                                 // declared in node.hello; [] = the device declared none
+    ...(rawCaps ? { capabilities: rawCaps } : {}),
+    ...(isRemoteRelay ? { isRemoteRelay: true } : {}),
   }
 }
 
@@ -97,6 +152,28 @@ export const wireAgentId = (deviceId: string, uiId: string): string => uiId.star
 /** Resolve raw wire agent ID for MCP binding endpoints (never send `deviceId:agentId`). */
 export const mcpWireAgentId = (agent: { id: string; deviceId?: string | null }): string =>
   agent.deviceId ? wireAgentId(agent.deviceId, agent.id) : agent.id
+
+const KNOWN_DEVICE_ID_PREFIX_RE = /^dev_[A-Za-z0-9_.-]+$/
+
+/** Resolve a session's owning deviceId from agent metadata, known device list, or `deviceId:agentId` prefix. */
+export function resolveSessionDeviceId(
+  agentDeviceId: string | null | undefined,
+  sessionAgentId: string | undefined,
+  devices?: readonly { id: string }[],
+): string | undefined {
+  if (typeof agentDeviceId === 'string' && agentDeviceId.trim()) return agentDeviceId.trim()
+  if (typeof sessionAgentId !== 'string' || !sessionAgentId) return undefined
+  if (devices) {
+    const matched = devices.find((d) => d.id && sessionAgentId.startsWith(`${d.id}:`))
+    if (matched) return matched.id
+  }
+  const colon = sessionAgentId.indexOf(':')
+  if (colon > 0) {
+    const prefix = sessionAgentId.slice(0, colon)
+    if (KNOWN_DEVICE_ID_PREFIX_RE.test(prefix)) return prefix
+  }
+  return undefined
+}
 
 export type { HubBotEntry }
 export function mapMcpEligibleAgents(bots: readonly HubBotEntry[], monitorAgentId?: string | null): McpEligibleAgent[] {
@@ -151,6 +228,13 @@ export function mapAgent(a: HubAgent): Agent {
   const permissionMode = a.permissionMode === 'read' || a.permissionMode === 'write' || a.permissionMode === 'full' ? a.permissionMode : undefined
   const defaultPermission = preferences?.permissionMode ?? permissionMode ?? a.defaultPermission
   const delivery = (a.delivery || a.capabilities) ? deriveAgentDelivery(a) : undefined
+  const cliVersion = str(a.engine?.version)
+  const compatStatus = parseCliCompatStatus(a.engine?.compatStatus)
+  const minimumVersion = str(a.engine?.minimumVersion)
+  const compatWarning = str(a.engine?.compatWarning)
+  const upgradeHint = str(a.engine?.upgradeHint)
+  const probeStatus = parseCliProbeStatus(a.engine?.probeStatus)
+  const cliDiagnostics = parseCliDiagnostics(a.engine?.diagnostics)
   return {
     id: uiAgentId(a.deviceId, a.id), name: a.name ?? rt, role: a.role ?? fallbackRole, kind, deviceId: a.deviceId, ...(a.deviceName ? { deviceName: a.deviceName } : {}),
     ...(a.projectId ? { projectId: a.projectId } : {}),
@@ -164,6 +248,13 @@ export function mapAgent(a: HubAgent): Agent {
     ...(preferences ? { preferences } : {}),
     // Engine id (`claude`, `codex`, `dsh`, `antigravity`, …): the key into the native permission-mode table.
     ...(a.engine?.runtime ? { runtime: a.engine.runtime } : {}),
+    ...(cliVersion ? { cliVersion } : {}),
+    ...(compatStatus ? { compatStatus } : {}),
+    ...(minimumVersion ? { minimumVersion } : {}),
+    ...(compatWarning ? { compatWarning } : {}),
+    ...(upgradeHint ? { upgradeHint } : {}),
+    ...(probeStatus ? { probeStatus } : {}),
+    ...(cliDiagnostics ? { cliDiagnostics } : {}),
     // Display-only: the model the device says the agent currently runs. The *switchable* choices come from
     // `useAgentCatalog` (GET /agents/:id/catalog), never from this field.
     model: a.engine?.model ?? rt, tokensToday: 0, docScope: { read: '*', write: '' },
@@ -180,9 +271,13 @@ export function mapAgent(a: HubAgent): Agent {
     ...(a.capabilities?.awaitingModel === true ? { awaitingModel: true } : {}),
     ...(str(a.botId) ? { botId: str(a.botId)! } : {}),
     ...(a.botStatus ? { botStatus: a.botStatus } : {}),
+    ...(str(a.templateId) ? { templateId: str(a.templateId)! } : {}),
+    ...(a.botTier === 'chief' || a.botTier === 'project_keeper' || a.botTier === 'custom_specialist' || a.botTier === 'plugin_worker' ? { botTier: a.botTier } : {}),
+    ...(a.uiVisibility === 'sidebar' || a.uiVisibility === 'worker_drawer' || a.uiVisibility === 'project_drawer' ? { uiVisibility: a.uiVisibility } : {}),
+    ...(a.sessionMode === 'persistent' || a.sessionMode === 'ephemeral_worker' ? { sessionMode: a.sessionMode } : {}),
     ...(permissionMode ? { permissionMode } : {}),
     ...(str(a.permissionModeId) ? { permissionModeId: str(a.permissionModeId)! } : {}),
-    ...(a.executionStance === 'delegate_only' || a.executionStance === 'hands_on' || a.executionStance === 'readonly_mcp' || a.executionStance === 'vault_mcp_only'
+    ...(a.executionStance === 'delegate_only' || a.executionStance === 'hands_on' || a.executionStance === 'readonly_mcp' || a.executionStance === 'vault_mcp_only' || a.executionStance === 'scoped_mcp_only'
       ? { executionStance: a.executionStance }
       : {}),
     ...(str(a.instructions) ? { instructions: str(a.instructions)! } : {}),
@@ -217,7 +312,7 @@ export function mapSession(s: SessionMeta): MappedSession {
     ...(s.model ? { model: s.model } : {}), ...(s.effort ? { effort: s.effort } : {}),
     ...(s.titleSource ? { titleSource: s.titleSource } : {}), ...(typeof s.pendingCount === 'number' ? { pendingCount: s.pendingCount } : {}), ...(s.lastTurnReason ? { lastTurnReason: s.lastTurnReason } : {}),
     ...(s.privacy ? { privacy: s.privacy } : {}),
-    ...(s.lastPreview && (!s.privacy || s.privacy === 'normal') ? { lastPreview: s.lastPreview } : {}),
+    ...(s.lastPreview && (!s.privacy || s.privacy === 'normal') && !isSilentPreviewArtifact(s.lastPreview) ? { lastPreview: s.lastPreview } : {}),
     ...(s.planMode !== undefined ? { planMode: s.planMode } : {}),
     ...(s.modeId ? { modeId: s.modeId } : {}),
     ...(Array.isArray(s.availableModes) ? { availableModes: s.availableModes } : {}),
@@ -463,6 +558,7 @@ const PROJECT_STATUSES: readonly ProjectStatus[] = ['active', 'paused', 'archive
 const PROJECT_PERMS: readonly ProjectPermission[] = ['read', 'write', 'full']
 const PROJECT_AUTONOMY: readonly ProjectAutonomyMode[] = ['ask_all', 'auto_low_risk', 'auto_all']
 const PROJECT_CODE_WRITE_POLICIES: readonly ProjectCodeWritePolicy[] = ['vault_only', 'repo_markdown', 'project_code']
+const EFFECTIVE_CODE_WRITE_POLICIES: readonly EffectiveCodeWritePolicy[] = ['vault_only', 'repo_markdown', 'project_code', 'read_only']
 const PROJECT_PINS: readonly ProjectPin[] = ['auto', 'manual', 'detached']
 const PROJECT_TIERS = new Set(['none', 'read', 'act'])
 
@@ -503,6 +599,11 @@ export function mapProjectView(raw: unknown): ProjectView | null {
     cwpRaw && (PROJECT_CODE_WRITE_POLICIES as readonly string[]).includes(cwpRaw)
       ? (cwpRaw as ProjectCodeWritePolicy)
       : 'project_code'
+  const effCwpRaw = str(raw.effectiveCodeWritePolicy) ?? str(raw.effective_code_write_policy)
+  const effectiveCodeWritePolicy: EffectiveCodeWritePolicy | undefined =
+    effCwpRaw && (EFFECTIVE_CODE_WRITE_POLICIES as readonly string[]).includes(effCwpRaw)
+      ? (effCwpRaw as EffectiveCodeWritePolicy)
+      : undefined
   const botAgentId = str(raw.botAgentId) ?? null
   const stats = mapProjectStats(raw.stats)
   return {
@@ -526,6 +627,7 @@ export function mapProjectView(raw: unknown): ProjectView | null {
     routingHint: typeof raw.routingHint === 'string' ? raw.routingHint : '',
     autonomyMode,
     codeWritePolicy,
+    ...(effectiveCodeWritePolicy ? { effectiveCodeWritePolicy } : {}),
     statusSummary: typeof raw.statusSummary === 'string' ? raw.statusSummary : '',
     statusMeta: mapStatusMeta(raw.statusMeta),
     createdAt: num(raw.createdAt) ?? 0,

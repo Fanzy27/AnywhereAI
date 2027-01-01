@@ -20,7 +20,7 @@ import { join } from 'node:path'
 import { WebSocketServer } from 'ws'
 import { ProtocolError } from '@anywhereai/protocol'
 import { makeEnv, stopShared, type Env } from './helpers.ts'
-import { SecretVault } from '../src/sources/secrets.ts'
+import { SecretVault } from '../src/kernel/secrets.ts'
 import { safeErrMsg, type ConnectorRuntimeCtx } from '../src/sources/connectors/types.ts'
 import {
   encodeFeishuFrame,

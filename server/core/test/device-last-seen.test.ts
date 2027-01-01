@@ -20,7 +20,7 @@ describe('GET /api/v1/devices durable presence lastSeenAt (#45)', () => {
       const joinRes = await env.app.inject({
         method: 'POST',
         url: '/api/v1/join',
-        payload: { code, deviceName: 'Linux Super Agent', platform: 'linux', appVersion: '0.1.9' },
+        payload: { code, deviceName: 'Linux Super Agent', platform: 'linux', appVersion: '0.2.0' },
       })
       assert.equal(joinRes.statusCode, 200)
       const joined = joinRes.json() as { deviceId: string }

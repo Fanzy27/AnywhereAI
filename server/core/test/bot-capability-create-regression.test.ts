@@ -5,6 +5,7 @@
  *  - Genuine missing capability / security gates stay strictly enforced (`cursor`, `codex-acp`, `mcpServers: false`, `ssh-relay`, Standby DSH `awaitingModel`, missing agent `E_NO_AGENT`)
  *  - `GET /api/v1/bots/:id/capabilities` uses `persistedCapabilities` (never shadows live `agentDecl` via stale `overrides`)
  *  - MCP tool-name prefix alias normalization in `injection.ack()` & `evaluateCapabilityParity()`
+ *  - (0.2.0) Disabled official plugins do not trigger false parity rejection
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -50,6 +51,7 @@ test('Bot creation succeeds for Claude, Codex, Antigravity, custom profiles, dev
   const dev = makeDevice(env, pair.token, 'mac-cap-create', {
     meta: { capabilities: ['cli-agent-host'] },
     agents: [
+      // Pre-enrichment / older DeviceNode payload where `mcpServers` is omitted (`undefined`, NOT `false`)
       decl('claude', 'cli', 'Claude Code', { engine: { runtime: 'claude', model: 'claude-sonnet-4-6' }, capabilities: { fork: 'native', transport: 'cli' } }),
       decl('codex', 'cli', 'Codex', { engine: { runtime: 'codex', model: 'gpt-5-codex' }, capabilities: { fork: 'native', transport: 'app-server', mcpServers: true } }),
       decl('antigravity', 'cli', 'Antigravity', { engine: { runtime: 'acp:antigravity', model: 'gemini-3.1-pro' }, capabilities: { fork: 'native', transport: 'acp', dialect: 'antigravity' } }),
@@ -117,6 +119,7 @@ test('Stale needs_login auto-heals via on-demand node.agent.recheck on create & 
   })
   try {
     await dev.connect()
+    // 1. Stale `needs_login` on claude heals via on-demand recheck and succeeds (201)!
     const okRes = await env.http('POST', '/api/v1/bots/registry', {
       body: {
         name: 'Healed Claude Bot',
@@ -130,6 +133,7 @@ test('Stale needs_login auto-heals via on-demand node.agent.recheck on create & 
     assert.equal(okRes.status, 201, JSON.stringify(okRes.body))
     assert.ok(recheckCalls.includes('claude'), 'must invoke node.agent.recheck before rejecting stale needs_login')
 
+    // 2. Truly unauthenticated codex STILL fails 422 E_CAPABILITY_UNSUPPORTED (`executor_not_authenticated`)!
     const badRes = await env.http('POST', '/api/v1/bots/registry', {
       body: {
         name: 'Unauth Codex Bot',
@@ -181,6 +185,7 @@ test('Genuine security & capability gates stay strictly enforced and GET /capabi
 
   try {
     await Promise.all([macDev.connect(), sshDev.connect(), standbyDev.connect()])
+    // 1. Explicit `mcpServers: false`, `bare-cli`, `cursor`, `codex-acp`, `ssh-relay`, Standby DSH -> ALL 422 E_CAPABILITY_UNSUPPORTED
     const rejections: Array<{ body: Record<string, unknown>; expectedPrefix: string }> = [
       { body: { name: 'NoMCP', executionMode: 'local', executorKind: 'local-cli', hostDeviceId: macPair.deviceId, hostAgentId: 'claude-nomcp' }, expectedPrefix: 'session_inspect:' },
       { body: { name: 'Bare', executionMode: 'local', executorKind: 'local-cli', hostDeviceId: macPair.deviceId, hostAgentId: 'bare-cli' }, expectedPrefix: 'executor_not_enabled:' },
@@ -197,12 +202,14 @@ test('Genuine security & capability gates stay strictly enforced and GET /capabi
       assert.ok(reasons.some((x) => x.startsWith(r.expectedPrefix)), `expected prefix ${r.expectedPrefix} in ${JSON.stringify(reasons)}`)
     }
 
+    // 2. Non-existent hostAgentId on device with declared agents returns accurate E_NO_AGENT (`agent_not_on_device`)
     const missingAgent = await env.http('POST', '/api/v1/bots/registry', {
       body: { name: 'Missing', executionMode: 'local', executorKind: 'local-cli', hostDeviceId: macPair.deviceId, hostAgentId: 'does-not-exist' },
     })
     assert.equal(missingAgent.body.error.code, 'E_NO_AGENT')
     assert.equal(missingAgent.body.error.details.reason, 'agent_not_on_device')
 
+    // 3. GET /api/v1/bots/:id/capabilities never lets stale persisted `authReady: false` shadow live ready agentDecl
     const created = await env.http('POST', '/api/v1/bots/registry', {
       body: { name: 'LiveCapCheck', executionMode: 'local', executorKind: 'local-cli', hostDeviceId: macPair.deviceId, hostAgentId: 'claude' },
     })
@@ -249,6 +256,7 @@ test('MCP tool-name prefix aliases are normalized in injection.ack and evaluateC
     const expectedTools = bundle.toolSurface.allowedTools as string[]
     const expectedMem = bundle.toolSurface.expectedMemoryTools as string[]
 
+    // Report every expected tool under mixed valid alias prefixes (`mcp_anywhere_`, `anywhere:`, `anywhere/`)
     const aliasedHubTools = expectedTools.map((t, idx) => {
       if (idx % 3 === 0) return `mcp_anywhere_${t}`
       if (idx % 3 === 1) return `anywhere:${t}`
@@ -283,6 +291,7 @@ test('MCP tool-name prefix aliases are normalized in injection.ack and evaluateC
     assert.deepEqual(ack.body.missingTools ?? [], [])
     assert.deepEqual(ack.body.missingMemoryTools ?? [], [])
 
+    // Also verify evaluateCapabilityParity normalizes verifiedTools / verifiedMemoryTools aliases
     const declared = resolveExecutorCapabilities({
       executionMode: 'local',
       executorKind: 'local-cli',
@@ -302,6 +311,46 @@ test('MCP tool-name prefix aliases are normalized in injection.ack and evaluateC
       allowedTools: expectedTools,
     })
     assert.equal(parity.status, 'full', JSON.stringify(parity.rejectedReasons))
+  } finally {
+    dev.close()
+    await env.close()
+  }
+})
+
+test('0.2.0: Disabling official plugins does not cause false capability parity rejection on Bot creation', async () => {
+  const env = await makeEnv()
+  const pair = await env.pairDevice('mac-plug-off')
+  const dev = makeDevice(env, pair.token, 'mac-plug-off', {
+    meta: { capabilities: ['cli-agent-host'] },
+    agents: [
+      decl('antigravity', 'cli', 'Antigravity', { engine: { runtime: 'acp:antigravity' }, capabilities: { transport: 'acp', dialect: 'antigravity', mcpServers: true } }),
+    ],
+  })
+  try {
+    await dev.connect()
+    // Disable official inbox & docs plugins
+    const disInbox = await env.http('POST', '/api/v1/plugins/anywhere.inbox/disable')
+    assert.equal(disInbox.status, 200, JSON.stringify(disInbox.body))
+    const disDocs = await env.http('POST', '/api/v1/plugins/anywhere.docs/disable')
+    assert.equal(disDocs.status, 200, JSON.stringify(disDocs.body))
+
+    const res = await env.http('POST', '/api/v1/bots/registry', {
+      body: {
+        name: 'PluginOffBot',
+        kind: 'custom',
+        executionMode: 'local',
+        executorKind: 'acp',
+        hostDeviceId: pair.deviceId,
+        hostAgentId: 'antigravity',
+        declaredCapabilities: {
+          // Only kernel tools verified (disabled plugin tools like `review_request` / `inbox_request` / `doc_read` are absent)
+          verifiedTools: ['session_list', 'session_outline', 'session_read', 'session_grep', 'agent_list', 'agent_send', 'agent_ask', 'chief_board', 'device_list', 'device_call', 'notify_anywhere', 'schedule', 'watcher', 'reminder'],
+          verifiedMemoryTools: ['memory_read', 'memory_write'],
+        },
+      },
+    })
+    assert.equal(res.status, 201, `Bot creation must succeed when disabled official plugin tools are absent: ${JSON.stringify(res.body)}`)
+    assert.equal(res.body.bot.capabilityStatus, 'full')
   } finally {
     dev.close()
     await env.close()

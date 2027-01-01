@@ -22,7 +22,8 @@ import { useT } from '../../../lib/i18n'
 import { isBinaryText } from '../model'
 import { classifyFileKind, hasSourceToggle, type ViewerKind } from './fileKind'
 import type { FileApiTarget } from './fileLoader'
-import type { PdfRangeSource } from './PdfViewer'
+import type { PdfRangeSource, PdfRevealTarget } from './PdfViewer'
+import type { PdfNormalizedRect, PdfPageMark } from '../../chat/pdfAnnotationAnchors'
 import { ImageViewer } from './ImageViewer'
 import { MediaViewer } from './MediaViewer'
 import { CsvViewer } from './CsvViewer'
@@ -66,6 +67,20 @@ export interface RichFilePreviewProps {
   resolveHtmlLocalImage?: (rawSrc: string) => Promise<string | null>
   resolveHtmlLocalText?: (rawRef: string, baseDir?: string) => Promise<ResolvedLocalTextFile | null>
   onShowSource?: () => void
+  /** Incrementing signal from the preview `⋮` menu "Search" action (opens PDF Find / focuses CSV filter). */
+  findTriggerTick?: number
+  /** Optional PDF reveal target (e.g. from review comment / quote jump). */
+  pdfRevealTarget?: PdfRevealTarget | null
+  /** Optional server file version hint (`etag` or `mtimeMs`) for PDF fingerprint invalidation. */
+  fileVersionHint?: string
+  /** Valid on-page PDF comment/quote highlight marks (already filtered by active content fingerprint). */
+  pdfMarks?: readonly PdfPageMark[]
+  /** Live pending selection rects while the inline comment composer card is open on a PDF. */
+  pdfPendingRects?: readonly PdfNormalizedRect[]
+  /** Callback invoked when PdfViewer finishes loading a document with its deterministic content fingerprint. */
+  onPdfDocumentLoaded?: (info: { fingerprint: string; numPages: number }) => void
+  /** Callback invoked when the user clicks an interactive PDF mark pill (`💬 N`). */
+  onPdfMarkClick?: (mark: PdfPageMark) => void
 }
 
 function CodePreviewWithLine({
@@ -159,6 +174,13 @@ export const RichFilePreview = memo(function RichFilePreview({
   resolveHtmlLocalImage,
   resolveHtmlLocalText,
   onShowSource,
+  findTriggerTick = 0,
+  pdfRevealTarget = null,
+  fileVersionHint,
+  pdfMarks,
+  pdfPendingRects,
+  onPdfDocumentLoaded,
+  onPdfMarkClick,
 }: RichFilePreviewProps) {
   const t = useT()
   const labels = useMemo(
@@ -195,7 +217,24 @@ export const RichFilePreview = memo(function RichFilePreview({
     }
     return (
       <Suspense fallback={<div className="orca-pane-empty"><Loader2 size={15} className="cx-spin" aria-hidden /><span>{t('insp.files.loading')}</span></div>}>
-        <PdfViewer filePath={path} bytes={pdfBytes} rangeSource={pdfRange} byteSize={byteSize} onDownload={onDownload} />
+        <PdfViewer
+          filePath={path}
+          bytes={pdfBytes}
+          rangeSource={pdfRange}
+          byteSize={byteSize}
+          reloadVersion={reloadVersion}
+          fileVersionHint={fileVersionHint}
+          marks={pdfMarks}
+          pendingRects={pdfPendingRects}
+          onDocumentLoaded={onPdfDocumentLoaded}
+          onMarkClick={onPdfMarkClick}
+          onDownload={onDownload}
+          onRevealInOs={onRevealInOs}
+          revealLabel={revealLabel}
+          revealHint={revealHint}
+          revealTarget={pdfRevealTarget}
+          findTriggerTick={findTriggerTick}
+        />
       </Suspense>
     )
   }
@@ -245,7 +284,7 @@ export const RichFilePreview = memo(function RichFilePreview({
   }
 
   if (effectiveKind === 'csv') {
-    return <CsvViewer filePath={path} text={text} />
+    return <CsvViewer filePath={path} text={text} findTriggerTick={findTriggerTick} />
   }
 
   if (effectiveKind === 'ipynb') {

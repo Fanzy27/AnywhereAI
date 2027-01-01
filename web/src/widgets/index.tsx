@@ -3,7 +3,8 @@
  * Each widget answers one question and links out — none embeds raw markdown or auto-navigates.
  */
 import { useBreakpoint } from '../lib/router'
-import { useCallback, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react'
+import { useActivePage } from '../lib/active'
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react'
 import { Bookmark, CalendarX2, Check, Circle, ExternalLink, Loader2, Plus, RotateCcw, Square, StopCircle } from 'lucide-react'
 import { ChevronLeft, ChevronRight as ChevronRightIc, AiMark, FileText, CalendarDays } from '../ui/icons'
 import type { PageProps } from '../App'
@@ -20,12 +21,13 @@ import { isTemplatePlaceholderText } from '../lib/templates'
 import { CHIEF_SESSION, prefillDraft } from '../features/chat/prefill'
 import { findLatestAgentSession } from '../features/chat/botUi'
 import { computeSilentSources, exportWeeklyDigest, useWeeklyDigest, type WeeklySilentSource } from '../lib/api/weeklyDigest'
+import { usePluginEnabled } from '../kernel/uiRegistry'
 import { openDocQuickPreview } from '../features/docs/docQuickPreview'
 import { useLang, useT } from '../lib/i18n'
 import { TodoLaunchPopover, TodoDetailSheet, TodoRow } from '../features/todo-launch'
 import { buildTodoContextMenu } from '../features/todo-launch/todoContextMenu'
-import { BODIES } from '../pages/docs/data'
-import { parseFrontmatter } from '../pages/docs/validate'
+import { BODIES } from '../kernel/demoDocs'
+import { parseFrontmatter } from '../kernel/docPrimitives'
 import { documentFiles } from '../features/DocumentHub'
 import { buildProjectTree, countSubtreeProjects, isClosedProjectStatus, isPausedProjectStatus, latestSubtreeUpdatedAt, orderFromBody, projectStatusRank } from '../lib/docTree'
 import { relTime, clock, dayLabel } from '../lib/format'
@@ -33,7 +35,7 @@ import { ymd, NOW, currentTime } from '../lib/clock'
 import type { CalEvent, Task, TodoItem } from '../data/types'
 import { AutoGrowTextarea, Button, ConfirmDialog, ContextMenu, IconButton, Pill, Progress, SectionHeader, Skeleton, StatusLabel, cx, useListLongPress, type ContextMenuAnchor, type ContextMenuEntry } from '../ui'
 import { createImeGuard, isImeEvent } from '../ui/ime'
-import { clampHomeLimit, computeLocalWeekBounds } from '../pages/today/todayModel'
+import { clampHomeLimit, computeLocalWeekBounds, resolveStableTodayTodos } from '../pages/today/todayModel'
 
 // ---- shared helpers --------------------------------------------------------
 
@@ -88,6 +90,7 @@ function WidgetShell({
 // ---- WidgetSchedule --------------------------------------------------------
 
 export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeader, onResetToday, railVariant }: WidgetProps) {
+  const dailyEnabled = usePluginEnabled('anywhere.daily')
   const { events, putEvent, toast } = useStore()
   const t = useT(); const lang = useLang()
   const [contextMenu, setContextMenu] = useState<{ event: CalEvent; anchor: ContextMenuAnchor } | null>(null)
@@ -178,6 +181,7 @@ export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeade
     </div>
   )
 
+  if (!dailyEnabled) return null
   if (!matchingEvs.length) return (
     <WidgetShell id="schedule" title={t('home.widget.schedule')} action={headerAction} hideHeader={hideHeader}>
       {railVariant ? (
@@ -307,6 +311,7 @@ export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeade
 // ---- WidgetTodos -----------------------------------------------------------
 
 export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader, weekFilter, onWeekFilterChange }: WidgetProps) {
+  const dailyEnabled = usePluginEnabled('anywhere.daily')
   const { todos, toggleTodo, addTodo, updateTodo, deleteTodo, toast } = useStore()
   const t = useT()
   const phone = useBreakpoint() === 'phone'
@@ -330,25 +335,64 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
   const [draft, setDraft] = useState('')
   const draftImeRef = useRef(createImeGuard())
 
-  const allOpen = useMemo(() => {
-    const prio = { high: 0, medium: 1, low: 2 } as const
-    return todos
-      .filter((x) => !x.done)
-      .sort((a, b) => {
-        // Dated/open work first (overdue earliest), unscheduled work after it; priority breaks ties.
-        const ad = a.due ?? '9999-99-99', bd = b.due ?? '9999-99-99'
-        if (ad !== bd) return ad < bd ? -1 : 1
-        return prio[a.priority ?? 'low'] - prio[b.priority ?? 'low']
-      })
-  }, [todos, today])
+  const onActive = useActivePage()
+  const [heldDoneIds, setHeldDoneIds] = useState<Set<string>>(() => new Set())
+  useEffect(() => {
+    setHeldDoneIds((prev) => (prev.size === 0 ? prev : new Set()))
+  }, [filter])
+  const prevActiveRef = useRef(onActive)
+  useEffect(() => {
+    if (prevActiveRef.current && !onActive) {
+      setHeldDoneIds((prev) => (prev.size === 0 ? prev : new Set()))
+    }
+    prevActiveRef.current = onActive
+  }, [onActive])
+  // Prune any held id whose todo was deleted or reopened elsewhere.
+  useEffect(() => {
+    setHeldDoneIds((prev) => {
+      if (prev.size === 0) return prev
+      const doneSet = new Set(todos.filter((x) => x.done).map((x) => x.id))
+      let changed = false
+      const next = new Set<string>()
+      for (const id of prev) {
+        if (doneSet.has(id)) next.add(id)
+        else changed = true
+      }
+      return changed ? next : prev
+    })
+  }, [todos])
 
-  const filteredOpen = useMemo(
-    () => (showWeekFilter && filter === 'week' ? allOpen.filter((x) => Boolean(x.due && x.due <= weekEnd)) : allOpen),
-    [allOpen, filter, showWeekFilter, weekEnd],
+  const { openCount, visible, remaining } = useMemo(
+    () => resolveStableTodayTodos({
+      todos,
+      showWeekFilter: Boolean(showWeekFilter),
+      filter,
+      weekEnd,
+      limit,
+      heldDoneIds,
+    }),
+    [todos, showWeekFilter, filter, weekEnd, limit, heldDoneIds],
   )
 
-  const visible = useMemo(() => filteredOpen.slice(0, limit), [filteredOpen, limit])
-  const remaining = Math.max(0, filteredOpen.length - visible.length)
+  const handleToggleTodo = useCallback((todo: TodoItem) => {
+    setHeldDoneIds((prev) => {
+      const next = new Set(prev)
+      if (prev.has(todo.id)) next.delete(todo.id)
+      else if (!todo.done) next.add(todo.id)
+      return next
+    })
+    toggleTodo(todo.id)
+  }, [toggleTodo])
+
+  const handleDeleteTodo = useCallback((todoId: string) => {
+    setHeldDoneIds((prev) => {
+      if (!prev.has(todoId)) return prev
+      const next = new Set(prev)
+      next.delete(todoId)
+      return next
+    })
+    deleteTodo(todoId)
+  }, [deleteTodo])
 
   const submitQuickTodo = () => {
     const text = draft.trim()
@@ -381,11 +425,13 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
     </div>
   ) : null
 
+  if (!dailyEnabled) return null
+
   return (
     <WidgetShell
       id="todos"
       title={t('home.widget.todos')}
-      sub={!phone ? <span className="wb-sec-count">{allOpen.length}</span> : undefined}
+      sub={!phone ? <span className="wb-sec-count">{openCount}</span> : undefined}
       hideHeader={hideHeader}
       action={
         <div className="wb-head-actions">
@@ -434,8 +480,8 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
               variant="workbench"
               splitSubtitle
               swipeEnabled={phone}
-              onToggle={() => toggleTodo(todo.id)}
-              onDelete={() => deleteTodo(todo.id)}
+              onToggle={() => handleToggleTodo(todo)}
+              onDelete={() => handleDeleteTodo(todo.id)}
               onStart={() => setLaunching(todo.id)}
               onOpenDetail={() => setDetail(todo.id)}
               onOpenSession={(id) => go('chat', id)}
@@ -457,7 +503,7 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
         ariaLabel={todoCtx?.todo.text}
         items={todoCtx ? buildTodoContextMenu(todoCtx.todo, {
           t,
-          onToggle: (item) => toggleTodo(item.id),
+          onToggle: (item) => handleToggleTodo(item),
           onEditDetail: (item) => setDetail(item.id),
           onLaunch: (item) => setLaunching(item.id),
           onOpenSession: (sid) => go('chat', sid),
@@ -466,7 +512,7 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
             toast(t(due ? 'todo.toast.dueUpdated' : 'todo.toast.dueCleared'), { tone: 'ok' })
           },
           onOpenDoc: (path) => go('docs', path),
-          onDelete: (item) => deleteTodo(item.id),
+          onDelete: (item) => handleDeleteTodo(item.id),
           onToast: toast,
         }) : []}
         onClose={() => setTodoCtx(null)}
@@ -491,8 +537,10 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
 // ---- WidgetInbox -----------------------------------------------------------
 
 export function WidgetInbox({ go }: { go: PageProps['go'] }) {
+  const inboxEnabled = usePluginEnabled('anywhere.inbox')
   const { inbox } = useStore()
   const t = useT()
+  if (!inboxEnabled) return null
   const blocking = inbox.filter((i) => i.urgency === 'blocking')
   const pending  = inbox.filter((i) => i.urgency === 'pending')
 
@@ -925,6 +973,7 @@ export function WidgetCapture({ go, hideHeader }: WidgetProps) {
 // ---- WidgetCalendar (mini month grid) -------------------------------------
 
 export function WidgetCalendar({ go }: { go: PageProps['go'] }) {
+  const dailyEnabled = usePluginEnabled('anywhere.daily')
   const { events } = useStore()
   const t = useT(); const lang = useLang()
   const [offset, setOffset] = useState(0) // months from now
@@ -959,6 +1008,8 @@ export function WidgetCalendar({ go }: { go: PageProps['go'] }) {
 
     return { year, month, days, eventDays, monthLabel }
   }, [offset, events, lang])
+
+  if (!dailyEnabled) return null
 
   const todayD = NOW.getFullYear() === year && NOW.getMonth() === month ? NOW.getDate() : -1
 
@@ -1057,15 +1108,21 @@ export function WidgetWeeklyDigest({ go }: { go: PageProps['go'] }) {
   const { settled, undoSettled, sources, lang, toast, agents, sessions } = useStore()
   const t = useT()
   const live = useLiveMode()
+  const reportsEnabled = usePluginEnabled('anywhere.reports')
+  const sourcesEnabled = usePluginEnabled('anywhere.sources')
   const digest = useWeeklyDigest(7, live)
   const [exporting, setExporting] = useState(false)
   const [revertingId, setRevertingId] = useState<string | null>(null)
   const askingRef = useRef(false)
 
   const silentSources = useMemo(
-    () => computeSilentSources({ live, digest: digest.data, demoSources: sources, nowMs: live ? undefined : NOW.getTime() }),
-    [live, digest.data, sources],
+    () =>
+      computeSilentSources({ live, digest: digest.data, demoSources: sources, nowMs: live ? undefined : NOW.getTime() })
+        .filter((s) => sourcesEnabled || s.entityKind === 'calendar_sync'),
+    [live, digest.data, sources, sourcesEnabled],
   )
+
+  if (live && !reportsEnabled) return null
 
   const askChief = async () => {
     const prompt = t('home.digest.askPrompt')

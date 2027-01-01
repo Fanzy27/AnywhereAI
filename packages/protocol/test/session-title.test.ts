@@ -135,8 +135,8 @@ describe('session-title distillation', () => {
     const withLine = '排查 /Users/alice/work/repo/server/core/src/hub/hub.ts:2843 的竞态问题'
     assert.equal(deriveSessionTitle(withLine), '排查 hub.ts:2843 的竞态问题')
 
-    // Non-path slashes like CI/CD or version dots like v0.1.10 must remain intact.
-    assert.equal(deriveSessionTitle('修复 CI/CD 发布 v0.1.10 的签名问题'), '修复 CI/CD 发布 v0.1.10 的签名问题')
+    // Non-path slashes like CI/CD or version dots like v0.2.0 must remain intact.
+    assert.equal(deriveSessionTitle('修复 CI/CD 发布 v0.2.0-dev.1 的签名问题'), '修复 CI/CD 发布 v0.2.0-dev.1 的签名问题')
   })
 
   test('handles multiline text, unclosed brackets, dangling punctuation, and emoji safely', () => {

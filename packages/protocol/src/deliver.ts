@@ -7,6 +7,22 @@ import { z } from 'zod'
 import { looseObject, Id, Uuid, LongText, Seq, EpochMs } from './common.ts'
 import { InputOriginSchema } from './events.ts'
 import { AskModeSchema, type AgentCapabilities, type AskMode } from './node-hello.ts'
+import {
+  MESSAGE_QUOTE_REF_LIMIT,
+  MESSAGE_REVIEW_COMMENT_LIMIT,
+  MessageQuoteRefSchema,
+  MessageReviewCommentSchema,
+  type MessageQuoteRef,
+  type MessageReviewComment,
+} from './review-annotations.ts'
+export {
+  MESSAGE_QUOTE_REF_LIMIT,
+  MESSAGE_REVIEW_COMMENT_LIMIT,
+  MessageQuoteRefSchema,
+  MessageReviewCommentSchema,
+  type MessageQuoteRef,
+  type MessageReviewComment,
+}
 export { ATTACHMENT_LIMITS } from './limits.ts'
 
 /** Canonical user/caller-facing delivery semantics for a session: interrupt | queue | ask. */
@@ -111,6 +127,10 @@ export const DeliverParamsSchema = looseObject({
   attachments: z.array(InputAttachmentSchema).max(50).optional(),
   /** Optional structured `@` mention targets (e.g. referenced sessions with exact `sessionId`) attached to this user message. */
   references: z.array(MessageMentionRefSchema).max(MESSAGE_MENTION_LIMIT).optional(),
+  /** Optional batched file review comments anchored to passages in the right sidebar (`N Comments`). */
+  reviewComments: z.array(MessageReviewCommentSchema).max(MESSAGE_REVIEW_COMMENT_LIMIT).optional(),
+  /** Optional inline file quote chips (`引用 ⌘L`) attached to this user message. */
+  quoteRefs: z.array(MessageQuoteRefSchema).max(MESSAGE_QUOTE_REF_LIMIT).optional(),
   when: DeliverWhenSchema.default('now'),
   /** Explicit opt-in for `steer=false` runtimes when `when='interrupt'`: cancel the current turn first, then send. */
   stopAndSend: z.boolean().optional(),
@@ -134,6 +154,7 @@ export const DeliverParamsSchema = looseObject({
       text: z.string().max(40_000),
     })).max(16),
     expectedTools: z.array(z.string().min(1).max(120)).max(200).optional(),
+    expectedKernelTools: z.array(z.string().min(1).max(120)).max(200).optional(),
     expectedMemoryTools: z.array(z.string().min(1).max(120)).max(50).optional(),
   }).optional(),
 })
@@ -162,6 +183,10 @@ export const QueueItemSchema = looseObject({
   text: z.string().max(40_000).optional(),
   /** True when full user text exceeds the inline `text` cap (>40,000 chars) so UI never silently overwrites it with a 200-char preview. */
   textTruncated: z.boolean().optional(),
+  /** Optional structured file review comments attached to this queued user message. */
+  reviewComments: z.array(MessageReviewCommentSchema).max(MESSAGE_REVIEW_COMMENT_LIMIT).optional(),
+  /** Optional inline file quote chips attached to this queued user message. */
+  quoteRefs: z.array(MessageQuoteRefSchema).max(MESSAGE_QUOTE_REF_LIMIT).optional(),
   enqueuedAt: EpochMs.optional(),
   /** `queue_dispatch_unknown`: crashed while sending; never auto-resent (dev-standards §4.7). */
   failure: z.string().max(100).optional(),

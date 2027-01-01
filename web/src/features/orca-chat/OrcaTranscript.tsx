@@ -26,7 +26,7 @@ import {
   type TouchEvent as ReactTouchEvent,
   type WheelEvent as ReactWheelEvent,
 } from 'react'
-import { useVirtualizer } from '@tanstack/react-virtual'
+import { elementScroll, useVirtualizer } from '@tanstack/react-virtual'
 import { AlertCircle, ChevronDown, ChevronUp, CircleHelp, Copy, ExternalLink, Eye, FolderOpen, Loader2, ShieldQuestion } from 'lucide-react'
 import { Check, Search, X } from '../../ui/icons'
 import { MarkdownDelegateProvider, StateDot, type MarkdownFileMentions, type MarkdownMenuTarget } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -51,12 +51,14 @@ import {
   type Transcript as FoldedTranscript,
 } from '../../lib/agentEvents'
 import { commandFilePath, toolFilePaths, type FileOpenRequest } from '../inspector/model'
-import { parseCircuitBreakerDiagnostics } from '../../lib/api/botExecutorHelpers'
+import { parseCircuitBreakerDiagnostics, sanitizeCircuitBreakerText } from '../../lib/api/botExecutorHelpers'
 import type { Session } from '../../data/types'
 import type { PageProps } from '../../App'
 import { cx } from '../../ui'
 import { answerLabel } from '../chat/questionPresentation'
-import { docPathFromHref, extractAcceptanceIdFromText, friendlyNoticeKey, sessionIdFromHref, workerSessionFromHref } from '../chat/wikilinks'
+import { docPathFromHref, extractAcceptanceIdFromText, formatFriendlyNotice, friendlyNoticeKey, sessionIdFromHref, workerSessionFromHref } from '../chat/wikilinks'
+import { activateSessionRef } from '../chat/sessionRefStore'
+import { isPluginEnabled } from '../../kernel/uiRegistry'
 import { openWorkerDrawer } from '../../lib/api/reports'
 import { openDocQuickPreview } from '../docs/docQuickPreview'
 import { createChatFileMentions, resolveChatFilePath } from '../chat/fileLinks'
@@ -106,6 +108,8 @@ import {
   collectTurnAcceptances,
   type TurnAcceptanceAttachment,
 } from './ChatInlineAcceptanceCard'
+import { usePluginEnabled, useUiContributions } from '../../kernel/uiRegistry'
+import { dispatchPluginLinkClick } from '../../kernel/linkSchemes'
 
 type Block = { k: 'node'; n: TNode; key: string } | { k: 'proc'; nodes: ProcNode[]; key: string }
 type RenderBlockEntry = Block | SilentRunBlock
@@ -545,7 +549,8 @@ function TurnAcceptanceSlot({
   onOpenAcceptance?: (acceptanceId?: string) => void
 }) {
   const env = useContext(ProjectTranscriptContext)
-  if (!attachments || attachments.length === 0) return null
+  const inboxEnabled = usePluginEnabled('anywhere.inbox')
+  if (!inboxEnabled || !attachments || attachments.length === 0) return null
   return (
     <ChatTurnAcceptanceList
       attachments={attachments}
@@ -592,13 +597,14 @@ interface RenderBlockProps {
   onOpenUrl?: (url: string) => void
   onOpenWorkSession?: (sessionId: string) => void
   onOpenAcceptance?: (acceptanceId?: string) => void
+  currentSessionId?: string
   sessions?: Session[]
   go: PageProps['go']
 }
 
 const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
   const t = useT()
-  const { b, headerTurn, turnMeta, closure, turnAcceptances, foldable, collapsed, tailId, keepBodyWhenCollapsed, flatBotTimeline, chiefSession, running, canResult, onResult, onForkMessage, onReplyMessage, onToggleTurn, onOpenFile, cwd, knownPaths, fileMentions, onOpenSubagent, onOpenDiff, onOpenTerminal, onOpenUrl, onOpenWorkSession, onOpenAcceptance, sessions, go } = p
+  const { b, headerTurn, turnMeta, closure, turnAcceptances, foldable, collapsed, tailId, keepBodyWhenCollapsed, flatBotTimeline, chiefSession, running, canResult, onResult, onForkMessage, onReplyMessage, onToggleTurn, onOpenFile, cwd, knownPaths, fileMentions, onOpenSubagent, onOpenDiff, onOpenTerminal, onOpenUrl, onOpenWorkSession, onOpenAcceptance, currentSessionId, sessions, go } = p
 
   const header = headerTurn !== undefined && turnMeta !== undefined ? (
     <TurnHeader turn={headerTurn} meta={turnMeta} foldable={foldable} open={!collapsed} onToggle={() => onToggleTurn(headerTurn)} />
@@ -621,6 +627,7 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
             nodes={b.nodes}
             live={running && p.isLastBlock}
             flatBotTimeline={flatBotTimeline}
+            cwd={cwd}
             onOpenFile={onOpenFile}
             onOpenSubagent={onOpenSubagent}
             onOpenDiff={onOpenDiff}
@@ -643,12 +650,12 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
       return header ? (
         <div className="cx-process-seat" data-orca-key={b.key} data-orca-gidx={p.groupIndex}>
           {header}
-          <HubRow n={n} sessions={sessions} go={go} onOpenWorkSession={onOpenWorkSession} onOpenAcceptance={onOpenAcceptance} />
+          <HubRow n={n} sessions={sessions} currentSessionId={currentSessionId} go={go} onOpenWorkSession={onOpenWorkSession} onOpenAcceptance={onOpenAcceptance} />
         </div>
       ) : (
-        <HubRow n={n} sessions={sessions} go={go} onOpenWorkSession={onOpenWorkSession} onOpenAcceptance={onOpenAcceptance} anchorKey={b.key} groupIndex={p.groupIndex} />
+        <HubRow n={n} sessions={sessions} currentSessionId={currentSessionId} go={go} onOpenWorkSession={onOpenWorkSession} onOpenAcceptance={onOpenAcceptance} anchorKey={b.key} groupIndex={p.groupIndex} />
       )
-    case 'user': return <UserMsg n={n} groupIndex={p.groupIndex} anchorKey={b.key} onOpenUrl={onOpenUrl} onOpenWorkSession={onOpenWorkSession} />
+    case 'user': return <UserMsg n={n} groupIndex={p.groupIndex} anchorKey={b.key} currentSessionId={currentSessionId} onOpenUrl={onOpenUrl} onOpenWorkSession={onOpenWorkSession} />
     case 'assistant': {
       const isTail = tailId === n.id
       const showBody = !collapsed || isTail || keepBodyWhenCollapsed
@@ -661,6 +668,7 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
               tail={isTail}
               turnMeta={turnMeta}
               chiefSession={chiefSession}
+              currentSessionId={currentSessionId}
               canResult={canResult}
               onResult={onResult}
               onForkMessage={onForkMessage}
@@ -747,28 +755,66 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
       if (isCircuitBreakerNotice) {
         const diag = parseCircuitBreakerDiagnostics({ reason: n.text })
         const missingCount = diag.missingTools.length + diag.missingMemoryTools.length
+        const causeLabel = diag.cause === 'token_revoked'
+          ? t('settings.botExec.breaker.cause.tokenRevoked')
+          : diag.cause === 'auth_expired'
+            ? t('settings.botExec.breaker.cause.authExpired')
+            : diag.cause === 'device_offline'
+              ? t('settings.botExec.breaker.cause.deviceOffline')
+              : diag.cause === 'runtime_exited'
+                ? t('settings.botExec.breaker.cause.runtimeExited')
+                : diag.cause === 'mcp_error'
+                  ? t('settings.botExec.breaker.cause.mcpError')
+                  : diag.cause === 'missing_tools'
+                    ? t('settings.botExec.breaker.cause.missingTools')
+                    : t('settings.botExec.breaker.cause.generic')
         const summaryText = diag.cause === 'token_revoked'
           ? t('settings.botExec.breaker.tokenRevokedHeadline')
-          : diag.cause === 'mcp_error'
-            ? t('settings.botExec.breaker.mcpErrorHeadline')
-            : diag.cause === 'missing_tools'
-              ? t('settings.botExec.breaker.missingToolsHeadline', { n: missingCount })
-              : (diag.plainReason || t('live.err.E_BOT_CIRCUIT_OPEN'))
+          : diag.cause === 'auth_expired'
+            ? t('settings.botExec.breaker.authExpiredHeadline')
+            : diag.cause === 'device_offline'
+              ? t('settings.botExec.breaker.deviceOfflineHeadline')
+              : diag.cause === 'runtime_exited'
+                ? t('settings.botExec.breaker.runtimeExitedHeadline')
+                : diag.cause === 'mcp_error'
+                  ? t('settings.botExec.breaker.mcpErrorHeadline')
+                  : diag.cause === 'missing_tools'
+                    ? t('settings.botExec.breaker.missingToolsHeadline', { n: missingCount })
+                    : (diag.plainReason || t('live.err.E_BOT_CIRCUIT_OPEN'))
+        const showDetails = diag.hasDetails || Boolean(n.code)
         return (
           <div
-            className="cx-notice is-error is-breaker"
+            className="cx-notice is-breaker"
             role="alert"
             data-testid="transcript-breaker-notice"
             data-orca-key={b.key}
             data-orca-gidx={p.groupIndex}
           >
-            <AlertCircle size={14} aria-hidden />
+            <span className="cx-notice-breaker-ic" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" />
+                <line x1="10" y1="9.5" x2="10" y2="14.5" />
+                <line x1="14" y1="9.5" x2="14" y2="14.5" />
+              </svg>
+            </span>
             <div className="cx-notice-body">
-              <span className="cx-notice-text">{summaryText}</span>
-              {diag.hasDetails && (
+              <div className="cx-notice-breaker-head">
+                <span className="cx-notice-breaker-cause">{causeLabel}</span>
+                <span className="cx-notice-text">{summaryText}</span>
+              </div>
+              {showDetails && (
                 <details className="cx-notice-details" data-testid="transcript-breaker-details">
-                  <summary>{t('settings.botExec.breaker.detailsToggle')}</summary>
+                  <summary>
+                    <span>{t('settings.botExec.breaker.detailsToggle')}</span>
+                    <ChevronDown size={12} className="cx-notice-details-chev" aria-hidden />
+                  </summary>
                   <div className="cx-notice-details-body">
+                    {n.code && (
+                      <div className="cx-notice-detail-kv">
+                        <span className="cx-notice-detail-label">{t('settings.botExec.breaker.metaCode')}</span>
+                        <code className="cx-notice-chip">{n.code}</code>
+                      </div>
+                    )}
                     {diag.mcpServerErrors.length > 0 && (
                       <div className="cx-notice-detail-sec">
                         <span className="cx-notice-detail-label">{t('settings.botExec.breaker.mcpErrorsLabel')}</span>
@@ -803,6 +849,30 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
                         </div>
                       </div>
                     )}
+                    {diag.unauthorizedExtraTools.length > 0 && (
+                      <div className="cx-notice-detail-sec">
+                        <span className="cx-notice-detail-label">
+                          {t('settings.botExec.breaker.extraToolsLabel', { n: diag.unauthorizedExtraTools.length })}
+                        </span>
+                        <div className="cx-notice-chip-list">
+                          {diag.unauthorizedExtraTools.map((toolName) => (
+                            <code key={toolName} className="cx-notice-chip">{toolName}</code>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {diag.missingSections.length > 0 && (
+                      <div className="cx-notice-detail-sec">
+                        <span className="cx-notice-detail-label">
+                          {t('settings.botExec.breaker.missingSectionsLabel', { n: diag.missingSections.length })}
+                        </span>
+                        <div className="cx-notice-chip-list">
+                          {diag.missingSections.map((secName) => (
+                            <code key={secName} className="cx-notice-chip">{secName}</code>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                     {diag.rawDetail && (
                       <div className="cx-notice-detail-sec">
                         <span className="cx-notice-detail-label">{t('settings.botExec.breaker.rawLabel')}</span>
@@ -816,10 +886,15 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
           </div>
         )
       }
-      const friendly = friendlyNoticeKey(n.code, n.text)
+      const formatted = formatFriendlyNotice(t, n.code, n.text, n.details)
+      const isNonErrorFriendly = Boolean(formatted?.isFriendly)
+      const isResumeFallbackNotice = friendlyNoticeKey(n.code, n.text) === 'cx.notice.acpResumeFallback'
+      const sanitizedResumeDetail = isResumeFallbackNotice && n.text && n.text.trim() !== formatted?.text
+        ? sanitizeCircuitBreakerText(n.text.trim())
+        : null
       const label = n.tone === 'stopped' ? t('cx.notice.stopped')
         : n.tone === 'overflow' ? t('cx.notice.overflow')
-          : friendly ? t(friendly)
+          : formatted ? formatted.text
             : n.text || (n.tone === 'warn' ? t('cx.notice.warn') : n.tone === 'info' ? t('cx.notice.info') : t('cx.notice.error'))
       const noticeAccId = extractAcceptanceIdFromText(n.text ?? '')
       const isAccNotice = Boolean(
@@ -837,9 +912,34 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
             .trim()
         : label
       return (
-        <div className={cx('cx-notice', n.tone === 'error' && !friendly && 'is-error')} data-orca-key={b.key} data-orca-gidx={p.groupIndex}>
+        <div
+          className={cx('cx-notice', n.tone === 'error' && !isNonErrorFriendly && 'is-error', sanitizedResumeDetail && 'has-resume-details')}
+          data-orca-key={b.key}
+          data-orca-gidx={p.groupIndex}
+        >
           <AlertCircle size={14} aria-hidden />
-          <span className="cx-notice-text">{displayLabel}</span>
+          {sanitizedResumeDetail ? (
+            <div className="cx-notice-body">
+              <span className="cx-notice-text">{displayLabel}</span>
+              <details className="cx-notice-details is-quiet" data-testid="transcript-resume-fallback-details">
+                <summary>
+                  <span>{t('settings.botExec.breaker.detailsToggle')}</span>
+                  <ChevronDown size={12} className="cx-notice-details-chev" aria-hidden />
+                </summary>
+                <div className="cx-notice-details-body">
+                  {n.code && (
+                    <div className="cx-notice-detail-kv">
+                      <span className="cx-notice-detail-label">{t('settings.botExec.breaker.metaCode')}</span>
+                      <code className="cx-notice-chip">{n.code}</code>
+                    </div>
+                  )}
+                  <pre className="cx-notice-raw">{sanitizedResumeDetail}</pre>
+                </div>
+              </details>
+            </div>
+          ) : (
+            <span className="cx-notice-text">{displayLabel}</span>
+          )}
           {handoffDocPath && (
             <button
               type="button"
@@ -925,9 +1025,7 @@ export interface OrcaTranscriptProps {
   onOpenFile?: (target: FileOpenRequest, opts?: { newTab?: boolean }) => void
   /** Session working directory used to resolve relative file citations in chat messages. */
   cwd?: string
-  /** Bound session ID (for context-menu reveal / attribution). */
-  sessionId?: string
-  /** Bound device ID for strict cross-device fail-closed native file reveal. */
+  /** Bound device ID of this session (used for fail-closed cross-device Reveal checks in artifact menus). */
   deviceId?: string
   /** Deep-link from a subagent card/tool row into that subagent's lane in the right Orca workbench. */
   onOpenSubagent?: (id: string) => void
@@ -957,6 +1055,9 @@ export interface OrcaTranscriptProps {
   scrollTarget?: ChatScrollTarget | null
   /** Called once an explicit one-shot `scrollTarget` has been applied/dismissed so the caller can strip stale query params. */
   onConsumeScrollTarget?: (token: string) => void
+  /** Active session id & privacy level for `ui.linkSchemes` & `Selection <-> Reveal` privacy gate. */
+  sessionId?: string
+  sessionPrivacy?: 'normal' | 'private' | 'sensitive'
 }
 
 export const OrcaTranscript = memo(function OrcaTranscript({
@@ -979,7 +1080,6 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   onLoadOlder,
   onOpenFile,
   cwd,
-  sessionId,
   deviceId,
   onOpenSubagent,
   onOpenDiff,
@@ -991,9 +1091,12 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   scrollMemoryKey,
   scrollTarget = null,
   onConsumeScrollTarget,
+  sessionId,
+  sessionPrivacy = 'normal',
 }: OrcaTranscriptProps) {
   const t = useT()
-  const { lang } = useStore()
+  const { lang, toast } = useStore()
+  const uiContrib = useUiContributions()
   const activePage = useActivePage()
   const activePageRef = useRef(activePage); activePageRef.current = activePage
   const scroller = useRef<HTMLDivElement>(null)
@@ -1009,10 +1112,10 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   const [findQuery, setFindQuery] = useState('')
   const [findIdx, setFindIdx] = useState(0)
   const [fileCtxMenu, setFileCtxMenu] = useState<FileContextMenuState | null>(null)
-  const fileReveal = useFileReveal({ deviceId, sessionId, baseDir: cwd })
-  const fileRevealRef = useRef(fileReveal); fileRevealRef.current = fileReveal
   const findInputRef = useRef<HTMLInputElement | null>(null)
   const findImeRef = useRef(createImeGuard())
+  const fileReveal = useFileReveal({ deviceId, sessionId, baseDir: cwd })
+  const fileRevealRef = useRef(fileReveal); fileRevealRef.current = fileReveal
 
   const [collapsedTurns, setCollapsedTurns] = useState<Set<string>>(() => new Set())
   const [expandedTurns, setExpandedTurns] = useState<Set<string>>(() => new Set())
@@ -1421,6 +1524,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   // Orca reader-intent autoscroll
   const progMarks = useMemo(() => createProgrammaticScrollMarks(), [])
   const prevDistRef = useRef(0)
+  const smoothJumpingRef = useRef(false)
 
   // Engage Flow-Spacer virtualization only for genuinely long transcripts (160+ groups) and never toggle modes
   // mid-prepend while detached (still allow initial hydration before `landed` engages virtualization).
@@ -1438,6 +1542,23 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     anchorTo: 'end',
     followOnAppend: false,
     getItemKey: (index) => renderGroups[index]?.[0]?.key ?? index,
+    scrollToFn: (offset, options, instance) => {
+      const el = instance.scrollElement
+      if (!el) return
+      // Flow-spacer `.cx-vrow` items already occupy their real DOM height in `scrollHeight`; while pinned at the tail
+      // (`stick.current`), TanStack's `anchorTo: 'end'` estimate-to-actual `adjustments` (< 0 when actual < 96px)
+      // would otherwise pull `scrollTop` backward away from the bottom for 1-2 frames on every new tail row.
+      if (options.adjustments && stick.current && !touchActive.current && !smoothJumpingRef.current) {
+        const bottom = Math.max(0, el.scrollHeight - el.clientHeight)
+        if (Math.abs(el.scrollTop - bottom) > 0.5) {
+          progMarks.mark(bottom)
+          el.scrollTop = bottom
+        }
+        prevDistRef.current = 0
+        return
+      }
+      elementScroll(offset, options, instance)
+    },
   })
   const virtualItems = useVirtual ? virtualizer.getVirtualItems() : []
   const topSpacerPx = useVirtual && virtualItems.length > 0 ? virtualItems[0]!.start : 0
@@ -1573,6 +1694,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
 
   const cancelJumpToBottom = useCallback(() => {
     jumpingToBottom.current = false
+    smoothJumpingRef.current = false
     if (jumpSettleFrame.current) {
       cancelAnimationFrame(jumpSettleFrame.current)
       jumpSettleFrame.current = 0
@@ -1655,6 +1777,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     if (wantSmooth) {
       const target = Math.max(0, el.scrollHeight - el.clientHeight)
       jumpingToBottom.current = true
+      smoothJumpingRef.current = true
       jumpLastScrollTop.current = el.scrollTop
       jumpDeadline.current = Date.now() + 900
       progMarks.mark(target)
@@ -1663,15 +1786,20 @@ export const OrcaTranscript = memo(function OrcaTranscript({
       const settleSmooth = () => {
         jumpSettleFrame.current = 0
         const s = scroller.current
-        if (!s || !stick.current || !jumpingToBottom.current) return
+        if (!s || !stick.current || !jumpingToBottom.current) {
+          smoothJumpingRef.current = false
+          return
+        }
         const d = distanceFromBottom(geometryOf(s))
         if (d <= 4) {
           jumpingToBottom.current = false
+          smoothJumpingRef.current = false
           return
         }
         framesLeft--
         if (framesLeft <= 0 || Date.now() >= jumpDeadline.current) {
           jumpingToBottom.current = false
+          smoothJumpingRef.current = false
           const finalTarget = Math.max(0, s.scrollHeight - s.clientHeight)
           progMarks.mark(finalTarget)
           s.scrollTop = s.scrollHeight
@@ -2006,6 +2134,10 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     if (!el || !activePageRef.current || !hasMeasurableViewport(el)) return
     const isRestoring = restoringRef.current || restoringOlderRef.current
     const geo = geometryOf(el)
+    // Ignore browser-synthesized clamp `scroll` events emitted while `.chat-scroll.clientHeight` changed
+    // before the scroller `ResizeObserver` reconciles `lastScrollerHeightRef`: otherwise the clamp would
+    // overwrite pre-clamp `view.current.scrollTop` or falsely re-arm `stick.current` for detached readers.
+    if (lastScrollerHeightRef.current > 0 && Math.abs(geo.clientHeight - lastScrollerHeightRef.current) > 0.5) return
     const dist = distanceFromBottom(geo)
     const programmatic = progMarks.consume(geo.scrollTop)
     if (stick.current) {
@@ -2457,6 +2589,28 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     }
 
     const v = view.current
+    if (
+      sc
+      && inn
+      && stick.current
+      && landed.current
+      && !touchActive.current
+      && !smoothJumpingRef.current
+      && !restoringRef.current
+      && !restoringOlderRef.current
+      && activePageRef.current
+      && hasMeasurableViewport(sc)
+    ) {
+      // Pin synchronously before paint whenever tail content grows (optimistic send, echo, Bot turn handoff, streaming)
+      // so the newly committed bubble never paints clipped below the fold for 1-3 frames before ResizeObserver rAF catches up.
+      const maxTop = Math.max(0, sc.scrollHeight - sc.clientHeight)
+      if (maxTop - sc.scrollTop > 0.5) {
+        progMarks.mark(maxTop)
+        sc.scrollTop = maxTop
+        prevDistRef.current = 0
+      }
+      return
+    }
     if (!sc || !inn || !v || stick.current || restoringRef.current || restoringOlderRef.current || !activePageRef.current || !hasMeasurableViewport(sc)) return
 
     // Fast path while scrolled up in virtualized mode during pure tail streaming:
@@ -2563,7 +2717,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
       persistCurrentPosition(false)
     }
     remember()
-  }, [renderGroups, loadingHistory, collapsedTurns, expandedTurns, cancelSnapBack, persistCurrentPosition, progMarks, remember, useVirtual, virtualizer])
+  }, [renderGroups, loadingHistory, collapsedTurns, expandedTurns, pendingSend?.at, showPendingBubble, showPendingHeader, cancelSnapBack, persistCurrentPosition, progMarks, remember, useVirtual, virtualizer])
 
   // Content height growth (streaming tokens, image load, above-viewport child disclosure toggle)
   useEffect(() => {
@@ -2634,12 +2788,23 @@ export const OrcaTranscript = memo(function OrcaTranscript({
         }
         return
       }
-      const shrink = lastScrollerHeightRef.current - h
+      const deltaH = lastScrollerHeightRef.current - h
       lastScrollerHeightRef.current = h
-      if (shrink <= 0.5 || restoringRef.current || restoringOlderRef.current) return
-      const nextTop = stick.current ? Math.max(0, sc.scrollHeight - h) : sc.scrollTop + shrink
-      progMarks.mark(nextTop)
-      sc.scrollTop = nextTop
+      if (Math.abs(deltaH) <= 0.5 || restoringRef.current || restoringOlderRef.current) return
+      const maxScroll = Math.max(0, sc.scrollHeight - h)
+      // Keep the bottom edge of the viewport anchored cleanly both when the composer grows (deltaH > 0)
+      // and when it shrinks back (deltaH < 0). When detached and growing viewport height, anchor from the
+      // remembered pre-clamp `scrollTop` so a browser clamp near the tail is never double-subtracted.
+      const baseTop = (deltaH < 0 && view.current) ? view.current.scrollTop : sc.scrollTop
+      const nextTop = stick.current
+        ? maxScroll
+        : Math.max(0, Math.min(maxScroll, baseTop + deltaH))
+      if (Math.abs(nextTop - sc.scrollTop) > 0.5) {
+        progMarks.mark(nextTop)
+        sc.scrollTop = nextTop
+      } else if (stick.current) {
+        progMarks.mark(sc.scrollTop)
+      }
       remember()
     })
     ro.observe(sc)
@@ -2648,7 +2813,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
 
   // Track newly completed unread agent replies at the tail (never count raw mid-turn events, streaming deltas,
   // silent `[NO_REPLY]` turns, or prepended history; only auto-scroll on a NEW user message from `'you'`).
-  useEffect(() => {
+  useLayoutEffect(() => {
     const sc = scroller.current
     const awayFromBottom = (activePageRef.current && hasMeasurableViewport(sc) && !restoringRef.current && !restoringOlderRef.current)
       ? shouldShowJumpToLatest(stick.current, geometryOf(sc))
@@ -2667,7 +2832,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     if (res.newTailUser) toBottom()
   }, [nodes, turns, running, toBottom])
 
-  useEffect(() => { if (pendingSend) toBottom() }, [pendingSend?.at, toBottom]) // eslint-disable-line react-hooks/exhaustive-deps
+  useLayoutEffect(() => { if (pendingSend) toBottom() }, [pendingSend?.at, toBottom]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const prevSubagentNamesRef = useRef<Map<string, string>>(new Map())
   const prevSubagentToolLinksRef = useRef<Map<string, string>>(new Map())
@@ -2881,6 +3046,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
         onOpenUrl={stableOpenUrl}
         onOpenWorkSession={stableOpenWorkSession}
         onOpenAcceptance={stableOpenAcceptance}
+        currentSessionId={sessionId}
         sessions={b.k === 'node' && b.n.k === 'hub' ? sessions : undefined}
         go={stableGo}
       />
@@ -2896,6 +3062,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
             run={b}
             groupIndex={gi}
             sessions={sessions}
+            cwd={cwd}
             go={stableGo}
             onBeforeExpand={prepareSilentExpand}
             onOpenFile={stableOpenFile}
@@ -2965,7 +3132,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
           break
         }
       }
-      liveHeadline = botStepHeadline(activeNode ?? procNodes[procNodes.length - 1]!, t)
+      liveHeadline = botStepHeadline(activeNode ?? procNodes[procNodes.length - 1]!, t, cwd)
     }
     const streamingReply = isRunningTurn && liveTails.has(turn)
 
@@ -3194,7 +3361,18 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     }
     if (pendingBreak !== undefined) items.push(<ChatTimeDivider key="pending-break" at={pendingBreak} />)
     if (showPendingBubble && pendingSend) {
-      items.push(<OptimisticBubble key={`pending-bubble:${pendingSend.at}`} text={pendingSend.text} attachments={pendingSend.attachments} />)
+      items.push(
+        <OptimisticBubble
+          key={`pending-bubble:${pendingSend.at}`}
+          text={pendingSend.text}
+          attachments={pendingSend.attachments}
+          reviewComments={pendingSend.reviewComments}
+          quoteRefs={pendingSend.quoteRefs}
+          currentSessionId={sessionId}
+          onOpenUrl={stableOpenUrl}
+          onOpenSession={stableOpenWorkSession}
+        />,
+      )
     }
     if (pendingHeaderEl && !placedPendingHeader && pendingHeaderGroupIndex < 0) {
       items.push(pendingHeaderEl)
@@ -3218,16 +3396,49 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     const targetSessionId = sessionIdFromHref(href)
     if (targetSessionId !== undefined) {
       e.preventDefault()
-      if (openWorkSessionRef.current) openWorkSessionRef.current(targetSessionId)
-      else go('chat', targetSessionId)
+      if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+      activateSessionRef(targetSessionId, {
+        currentSessionId: sessionId,
+        label: target?.textContent?.trim() || undefined,
+        toast,
+        t,
+        onNavigate: (sid) => {
+          if (openWorkSessionRef.current) openWorkSessionRef.current(sid)
+          else go('chat', sid)
+        },
+      })
       return
     }
     const docPath = docPathFromHref(href)
     if (docPath !== undefined) {
       e.preventDefault()
-      openDocQuickPreview({ path: docPath })
+      if (isPluginEnabled('anywhere.docs')) openDocQuickPreview({ path: docPath })
+      return
     }
-  }, [go])
+    const handledPluginLink = dispatchPluginLinkClick(href, uiContrib.linkSchemes, {
+      sessionId,
+      sessionPrivacy,
+      onNavigate: (route) => {
+        if (typeof window !== 'undefined') window.location.hash = route
+      },
+      onPrivacyBlocked: () => {
+        toast(t('plugins.privacyBlocked.title'), { tone: 'danger' })
+      },
+      onUnregisteredScheme: (scheme) => {
+        if (scheme === 'paper') {
+          const msgKey = uiContrib.disabledPluginIds.has('community.literature')
+            ? 'lit.schemePluginDisabled'
+            : 'lit.schemePluginMissing'
+          toast(t(msgKey))
+          return
+        }
+        toast(t('plugins.linkScheme.unavailable', { scheme: `${scheme}://` }))
+      },
+    })
+    if (handledPluginLink) {
+      e.preventDefault()
+    }
+  }, [go, uiContrib.linkSchemes, uiContrib.disabledPluginIds, sessionId, sessionPrivacy, toast, t])
 
   return (
     <MarkdownDelegateProvider openFile={handleMarkdownOpenFile} openExternalLink={handleMarkdownExternalLink} getTriggerProps={handleMarkdownTriggerProps}>

@@ -15,6 +15,7 @@ import { onIdle } from '../../lib/cache'
 import { DocumentStream, type LibraryChange, type LibrarySnapshot } from '../../lib/api/documentStream'
 import { libraryStore, type CachedDoc, type LibraryMeta } from './libraryCache'
 import { isApiError } from '../../lib/api/client'
+import { isPluginEnabled } from '../../kernel/uiRegistry'
 import { errText } from './errors'
 import type { CommitOutcome, DocBackend, DocIssue, FolderOutcome, MoveOutcome, PathWarnings, RemoteDoc } from '../../lib/api/docBackend'
 
@@ -214,6 +215,7 @@ const chains = new Map<string, Promise<void>>()
 const pushed = new Map<string, (string | null)[]>()
 let host: DocSyncHost | null = null
 let library: DocumentStream | undefined
+let retryStartLibrary: (() => void) | undefined
 let libraryEpoch = 0
 let libraryCursor = 0
 /** The persisted cache of `libOwner` was read into `accepted` (so incremental writes are enough). */
@@ -225,7 +227,15 @@ export const docSync = {
   get state(): DocSyncState { return state },
   attach(h: DocSyncHost): void { host = h },
   /** Forget everything (hub disconnected / switched). */
-  reset(): void { persistLibrary(); libOwner = undefined; libLoaded = false; libMeta = null; libReplaceAll = false; libMetaDirty = false; dirtyDocs.clear(); accepted.clear(); libraryEpoch++; library?.stop(); library = undefined; draftKey = undefined; drafts = {}; libraryCursor = 0; revisions.clear(); latest.clear(); changesets.clear(); chains.clear(); pushed.clear(); pendingApproval = null; state = empty(); for (const s of subs) s() },
+  reset(): void { persistLibrary(); libOwner = undefined; libLoaded = false; libMeta = null; libReplaceAll = false; libMetaDirty = false; dirtyDocs.clear(); accepted.clear(); libraryEpoch++; retryStartLibrary = undefined; library?.stop(); library = undefined; draftKey = undefined; drafts = {}; libraryCursor = 0; revisions.clear(); latest.clear(); changesets.clear(); chains.clear(); pushed.clear(); pendingApproval = null; state = empty(); for (const s of subs) s() },
+  /** Force-reconnect the document library SSE stream (or immediately trigger initial hydrate if still retrying). */
+  reconnect(): void {
+    if (library) {
+      library.kick(true)
+      return
+    }
+    retryStartLibrary?.()
+  },
   revisionOf: (path: string): number | undefined => revisions.get(path),
   /** First-run writes have already passed commit/approval; mirror them without a second HTTP write or conflict. */
   acceptCommitted(docs: RemoteDoc[]): void {
@@ -256,11 +266,12 @@ export const docSync = {
   },
 
   /** Transaction-consistent library followed by its durable change log. */
-  async hydrate(): Promise<number> {
-    if (docBackend().kind !== 'http' || !host) return 0
+  async hydrate(prefetched?: LibrarySnapshot): Promise<number> {
+    if (docBackend().kind !== 'http' || !host || !isPluginEnabled('anywhere.docs')) return 0
     const epoch = libraryEpoch
-    const snapshot = await hubClient.get<LibrarySnapshot>('/api/v1/docs/sync')
+    const snapshot = prefetched ?? await hubClient.get<LibrarySnapshot>('/api/v1/docs/sync')
     if (epoch !== libraryEpoch || !host) return 0
+    if (snapshot.feature_disabled === true) return 0
     const present = new Set(snapshot.docs.map(d => d.path))
     const previous = new Set([...(host.paths?.() ?? []), ...revisions.keys(), ...state.unsynced])
     const batch: Array<{ path: string; body: string | undefined }> = []
@@ -300,8 +311,8 @@ export const docSync = {
    * returns), or a backlog bigger than CHANGES_PAGE × 4 changes (each change carries a full body; past that the snapshot is
    * cheaper). Changes already applied stay applied; the snapshot then reconciles the rest.
    */
-  async catchUp(): Promise<boolean> {
-    if (docBackend().kind !== 'http' || !host || !libMeta || !libLoaded || libOwner !== libraryId()) return false
+  async catchUp(signal?: AbortSignal): Promise<boolean> {
+    if (docBackend().kind !== 'http' || !host || !isPluginEnabled('anywhere.docs') || !libMeta || !libLoaded || libOwner !== libraryId()) return false
     const epoch = libraryEpoch
     let after = libMeta.asOfSeq
     let structural = libMeta.structSeq > libMeta.redirectsAt
@@ -309,8 +320,8 @@ export const docSync = {
     const batch: Array<{ path: string; body: string | undefined }> = []
     let complete = false
     for (let page = 0; page < 4; page++) {
-      const r = await hubClient.get<{ changes: LibraryChange[]; cursor: number }>('/api/v1/docs/changes', { query: { after, limit: CHANGES_PAGE } })
-      if (epoch !== libraryEpoch || !host) return false
+      const r = await hubClient.get<{ changes: LibraryChange[]; cursor: number }>('/api/v1/docs/changes', { query: { after, limit: CHANGES_PAGE }, ...(signal ? { signal } : {}) })
+      if (epoch !== libraryEpoch || !host || signal?.aborted) return false
       const list = Array.isArray(r?.changes) ? r.changes : []
       for (const c of list) {
         if (c.change === 'delete' || c.change === 'revert') structural = true
@@ -325,8 +336,8 @@ export const docSync = {
     }
     if (!complete || structural) return false
     try {
-      const f = await hubClient.get<{ folders?: unknown }>('/api/v1/docs/folders')
-      if (epoch !== libraryEpoch || !host) return false
+      const f = await hubClient.get<{ folders?: unknown }>('/api/v1/docs/folders', signal ? { signal } : undefined)
+      if (epoch !== libraryEpoch || !host || signal?.aborted) return false
       if (Array.isArray(f?.folders)) {
         const folders = f.folders.filter((x): x is string => typeof x === 'string')
         host.setFolders?.(folders)
@@ -344,10 +355,27 @@ export const docSync = {
     library?.stop()
     let stopped = false
     let retry: ReturnType<typeof setTimeout> | undefined
+    let attemptGen = 0
+    let attemptCtl: AbortController | undefined
+    const triggerNow = (): void => {
+      if (stopped || epoch !== libraryEpoch || library) return
+      if (retry) { clearTimeout(retry); retry = undefined }
+      // Abort any hung initial catchUp / /docs/sync attempt so manual reconnect retries immediately.
+      if (attemptCtl) {
+        try { attemptCtl.abort() } catch { /* ignore */ }
+        attemptCtl = undefined
+      }
+      void start()
+    }
+    retryStartLibrary = triggerNow
     const start = async (): Promise<void> => {
+      if (stopped || epoch !== libraryEpoch || library) return
+      const myGen = ++attemptGen
+      const ctl = new AbortController()
+      attemptCtl = ctl
       try {
         const hub = getHub()
-        if (!hub) return
+        if (!hub || !isPluginEnabled('anywhere.docs')) return
         const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(hub.url + '\0' + hub.token))
         if (stopped || epoch !== libraryEpoch) return
         const lib = libraryId()
@@ -383,10 +411,15 @@ export const docSync = {
             set({ unsynced: Object.keys(drafts) })
           }
         } catch { /* malformed or unavailable cache */ }
-        const caughtUp = await docSync.catchUp().catch(() => false)
-        if (stopped || epoch !== libraryEpoch) return
-        if (!caughtUp) await docSync.hydrate()
-        if (stopped || epoch !== libraryEpoch) return
+        const caughtUp = await docSync.catchUp(ctl.signal).catch(() => false)
+        if (stopped || epoch !== libraryEpoch || myGen !== attemptGen || ctl.signal.aborted || !isPluginEnabled('anywhere.docs')) return
+        const hasLeftoverDrafts = state.unsynced.some((p) => !chains.has(p))
+        if (!caughtUp || hasLeftoverDrafts) {
+          const snapshot = await hubClient.get<LibrarySnapshot>('/api/v1/docs/sync', { signal: ctl.signal })
+          if (stopped || epoch !== libraryEpoch || myGen !== attemptGen || ctl.signal.aborted || !host || snapshot.feature_disabled === true) return
+          await docSync.hydrate(snapshot)
+        }
+        if (stopped || epoch !== libraryEpoch || myGen !== attemptGen || ctl.signal.aborted || !isPluginEnabled('anywhere.docs')) return
         library = new DocumentStream({
           client: hubClient,
           after: libraryCursor,
@@ -415,12 +448,28 @@ export const docSync = {
           },
         })
         library.start()
-      } catch {
-        if (!stopped && epoch === libraryEpoch) retry = setTimeout(() => void start(), 1000)
+      } catch (err) {
+        // Stop cleanly without retry storm when `anywhere.docs` plugin is disabled/uninstalled.
+        if (isApiError(err) && err.code === 'E_PLUGIN_DISABLED') return
+        if (!stopped && epoch === libraryEpoch && myGen === attemptGen) {
+          // If reloading offline with persisted unsent drafts from a previous session, surface them in UnsyncedBanner.
+          const leftover = state.unsynced.filter((p) => !chains.has(p) && !state.unsyncedConflicts.includes(p))
+          if (leftover.length > 0) set({ unsyncedConflicts: [...state.unsyncedConflicts, ...leftover] })
+          retry = setTimeout(() => { retry = undefined; void start() }, 1000)
+        }
+      } finally {
+        if (attemptCtl === ctl) attemptCtl = undefined
       }
     }
     void start()
-    return () => { stopped = true; if (retry) clearTimeout(retry); if (epoch === libraryEpoch) { libraryEpoch++; library?.stop(); library = undefined } }
+    return () => {
+      stopped = true
+      attemptGen++
+      if (attemptCtl) { try { attemptCtl.abort() } catch { /* ignore */ } attemptCtl = undefined }
+      if (retry) clearTimeout(retry)
+      if (retryStartLibrary === triggerNow) retryStartLibrary = undefined
+      if (epoch === libraryEpoch) { libraryEpoch++; library?.stop(); library = undefined }
+    }
   },
 
   /** Apply conflict choices (from the dialog). */
@@ -564,7 +613,7 @@ export const docSync = {
     if (docBackend().kind !== 'http' || !h) return
     drafts[path] = localBody
     h.putLocal(path, localBody)
-    markUnsynced(path)
+    markUnsynced(path, true)
     persistUnsynced(state.unsynced)
     const conflict: ConflictEntry = {
       path,
@@ -617,7 +666,7 @@ export const docSync = {
   /** Called by the store after it applied a local change. `body === undefined` = delete. */
   push(path: string, body: string | undefined): void {
     const b = docBackend()
-    if (b.kind !== 'http' || !host) return
+    if (b.kind !== 'http' || !host || !isPluginEnabled('anywhere.docs')) return
     drafts[path] = body ?? null
     const own = pushed.get(path) ?? []
     own.push(body ?? null); if (own.length > 8) own.shift()
@@ -854,18 +903,22 @@ async function settle(b: DocBackend, path: string, body: string | null, lang: La
     } catch {
       // Fallback to stale reload prompt if remote fetch is unreachable.
     }
+    markUnsynced(path, true)
     set({ stale: { path } })
     return
   }
+  markUnsynced(path, true)
   set({ issues: { path, list: mine, code: r.code } })
 }
 
-function markUnsynced(path: string): void {
+function markUnsynced(path: string, isConflict = false): void {
   if (!state.unsynced.includes(path)) set({ unsynced: [...state.unsynced, path] })
-  if (!state.unsyncedConflicts.includes(path)) set({ unsyncedConflicts: [...state.unsyncedConflicts, path] })
+  if (isConflict && !state.unsyncedConflicts.includes(path)) {
+    set({ unsyncedConflicts: [...state.unsyncedConflicts, path] })
+  }
 }
 function fail(path: string, e: unknown): void {
-  markUnsynced(path)
+  markUnsynced(path, true)
   const h = host
   if (!h) return
   const code = isApiError(e) ? e.code : 'E_INTERNAL'

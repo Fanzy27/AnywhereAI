@@ -26,7 +26,7 @@ import { makeEnv, TestDevice, nodeHello, type Env } from './helpers.ts'
 import { openWindowSession } from '../src/extract/worker-session.ts'
 import { MONITOR_BOT_TOOLS } from '../src/extract/worker.ts'
 import { PeriodicReportRunner, REPORTER_BOT_NAME, REPORTER_BOT_TOOLS } from '../src/reports/runner.ts'
-import { localDayStart } from '../src/digest/daily.ts'
+import { localDayStart } from '../src/util/time.ts'
 
 const decl = (id: string, kind: string, name: string, extra: Record<string, unknown> = {}) => ({
   ...(nodeHello().agents[0] as Record<string, unknown>),

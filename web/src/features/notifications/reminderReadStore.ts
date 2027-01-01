@@ -91,6 +91,7 @@ class ReminderReadStore {
   private teardown: (() => void) | null = null
   private inflight: Promise<void> | null = null
   private again = false
+  private againForce = false
   private pushTimer: number | null = null
   private lastAt = 0
 
@@ -134,12 +135,16 @@ class ReminderReadStore {
     this.hydrated = false
     this.recompute()
     void this.load()
-    const poll = window.setInterval(() => { void this.load() }, READ_POLL_MS)
+    const stream = clientStream()
+    const poll = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      if (stream.state === 'offline' || stream.isRestDegraded) return
+      void this.load(true)
+    }, READ_POLL_MS)
     const onVis = () => {
-      if (document.visibilityState !== 'hidden' && Date.now() - this.lastAt > READ_POLL_MS / 2) this.schedule()
+      if (document.visibilityState !== 'hidden' && Date.now() - this.lastAt > READ_POLL_MS / 2 && stream.state !== 'offline' && !stream.isRestDegraded) this.schedule()
     }
     document.addEventListener('visibilitychange', onVis)
-    const stream = clientStream()
     let last = stream.state
     const offInbox = stream.subscribeInbox(() => this.schedule())
     const offReset = stream.subscribeReset(() => this.schedule(1_500))
@@ -165,6 +170,7 @@ class ReminderReadStore {
     this.teardown = null
     this.inflight = null
     this.again = false
+    this.againForce = false
     this.serverMap = {}
     this.hydrated = false
     this.hubKey = ''
@@ -175,21 +181,27 @@ class ReminderReadStore {
     if (this.pushTimer !== null) return
     this.pushTimer = window.setTimeout(() => {
       this.pushTimer = null
-      void this.load()
+      void this.load(true)
     }, delayMs)
   }
 
-  load = async (): Promise<void> => {
+  load = async (background = false): Promise<void> => {
     if (this.hubKey === '') return
     if (this.inflight) {
       this.again = true
+      if (!background) this.againForce = true
       return this.inflight
     }
     const key = this.hubKey
+    let succeeded = false
     const run = (async () => {
       try {
-        const res = await hubClient.get<{ reads?: Record<string, unknown> }>('/api/v1/reminders/reads')
+        const res = await hubClient.get<{ reads?: Record<string, unknown> }>(
+          '/api/v1/reminders/reads',
+          background ? { retries: 0, priority: 'background' } : undefined,
+        )
         if (this.hubKey !== key) return
+        succeeded = true
         const next: ReadTimestampMap = {}
         if (res?.reads && typeof res.reads === 'object') {
           for (const [k, v] of Object.entries(res.reads)) {
@@ -213,10 +225,12 @@ class ReminderReadStore {
     })()
     this.inflight = run
     await run
-    this.inflight = null
+    if (this.inflight === run) this.inflight = null
     if (this.again) {
+      const force = this.againForce
       this.again = false
-      await this.load()
+      this.againForce = false
+      if (succeeded || force) await this.load(force ? false : background)
     }
   }
 

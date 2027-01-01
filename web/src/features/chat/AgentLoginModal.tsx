@@ -51,6 +51,7 @@ export function AgentLoginModal({
   labelsRef.current = t
 
   const [mode, setMode] = useState<'idle' | 'detecting' | 'local' | 'remote'>('idle')
+  const directFallbackRef = useRef<string | null>(null)
   const [termStatus, setTermStatus] = useState<'opening' | 'running' | 'exited' | 'error'>('opening')
   const [termError, setTermError] = useState<string | null>(null)
   const [attempt, setAttempt] = useState(0)
@@ -68,6 +69,7 @@ export function AgentLoginModal({
   )
 
   useEffect(() => {
+    directFallbackRef.current = null
     if (!open || !agent) {
       setMode('idle')
       setVerifiedReady(false)
@@ -182,9 +184,15 @@ export function AgentLoginModal({
       const observer = new ResizeObserver(resize)
       observer.observe(hostRef.current)
 
+      const fallbackKey = `${deviceId}:${attempt}`
       void bridge.open({ id, cols: 80, rows: 22, deviceId }).then((result) => {
         if (closed) { void bridge.close({ id }).catch(() => undefined); return }
         if (!result.ok) {
+          if ((result.error.code === 'E_TERMINAL_UNAVAILABLE' || result.error.code === 'E_NOT_FOUND') && directFallbackRef.current !== fallbackKey) {
+            directFallbackRef.current = fallbackKey
+            setMode('remote')
+            return
+          }
           setTermStatus('error')
           setTermError(result.error.code)
           return
@@ -193,7 +201,13 @@ export function AgentLoginModal({
         resize()
         screen.focus()
       }).catch(() => {
-        if (!closed) { setTermStatus('error'); setTermError('E_TERMINAL_UNAVAILABLE') }
+        if (closed) return
+        if (directFallbackRef.current !== fallbackKey) {
+          directFallbackRef.current = fallbackKey
+          setMode('remote')
+          return
+        }
+        setTermStatus('error'); setTermError('E_TERMINAL_UNAVAILABLE')
       })
 
       const input = screen.onData((data) => { if (!closed) void bridge.input({ id, data }).catch(() => undefined) })

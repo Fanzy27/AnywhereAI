@@ -23,7 +23,7 @@ import type { InspectorTab } from './useInspector'
 
 export const MAX_WORKSPACE_TABS = 24
 
-export type WorkspaceTabKind = 'launcher' | 'files' | 'terminal' | 'browser' | 'subagents' | 'acceptance' | 'info'
+export type WorkspaceTabKind = 'launcher' | 'files' | 'terminal' | 'browser' | 'subagents' | 'acceptance' | 'info' | 'plugin'
 
 export type FileHistoryEntry =
   | { view: 'hub' }
@@ -33,6 +33,10 @@ export type FileHistoryEntry =
 export interface WorkspaceTab {
   id: string
   kind: WorkspaceTabKind
+  /** Registered plugin Inspector tab id when `kind === 'plugin'`. */
+  pluginTabId?: string
+  /** If this plugin tab replaced a core tab (e.g. `"changes"`), persist it so cold-mount fallback always restores Core `Changes`. */
+  replacesCoreTab?: 'changes'
   /** In-tab navigation stack for `files` tabs (`hub` ↔ `changes` ↔ `file`). */
   fileHistory?: FileHistoryEntry[]
   fileHistoryIdx?: number
@@ -147,7 +151,7 @@ function countBrowserTabs(tabs: readonly WorkspaceTab[]): number {
 }
 
 export function isTabAllowed(kind: WorkspaceTabKind, allowedTabs?: readonly InspectorTab[]): boolean {
-  if (kind === 'launcher') return true
+  if (kind === 'launcher' || kind === 'plugin') return true
   if (!allowedTabs || allowedTabs.length === 0) return true
   return allowedTabs.includes(kind)
 }
@@ -158,6 +162,7 @@ export function inspectorTabOf(tab: WorkspaceTab | undefined): InspectorTab {
     return currentFileEntry(tab).view === 'changes' ? 'changes' : 'files'
   }
   if (tab.kind === 'launcher') return 'files'
+  if (tab.kind === 'plugin') return tab.pluginTabId ? `plugin:${tab.pluginTabId}` : 'files'
   return tab.kind
 }
 
@@ -262,7 +267,7 @@ export function sanitizeWorkspaceTabs(
   for (const raw of saved.tabs) {
     if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || !raw.id || seenIds.has(raw.id)) continue
     const kind = raw.kind
-    if (kind !== 'launcher' && kind !== 'files' && kind !== 'terminal' && kind !== 'browser' && kind !== 'subagents' && kind !== 'acceptance' && kind !== 'info') continue
+    if (kind !== 'launcher' && kind !== 'files' && kind !== 'terminal' && kind !== 'browser' && kind !== 'subagents' && kind !== 'acceptance' && kind !== 'info' && kind !== 'plugin') continue
     if (!isTabAllowed(kind, opts.allowedTabs)) continue
 
     seenIds.add(raw.id)
@@ -310,6 +315,20 @@ export function sanitizeWorkspaceTabs(
         kind: 'terminal',
         terminalKey: typeof raw.terminalKey === 'string' && raw.terminalKey ? raw.terminalKey : `${opts.sessionId}:${raw.id}`,
       })
+    } else if (kind === 'plugin') {
+      if (typeof raw.pluginTabId === 'string' && raw.pluginTabId.trim()) {
+        const normalizedId = raw.pluginTabId.trim().replace(/^community\.orca-git:/, 'community.git-worktree:')
+        const replacesCoreTab =
+          raw.replacesCoreTab === 'changes' || normalizedId === 'community.git-worktree:worktree-pr'
+            ? ('changes' as const)
+            : undefined
+        tabs.push({
+          id: raw.id,
+          kind: 'plugin',
+          pluginTabId: normalizedId,
+          ...(replacesCoreTab ? { replacesCoreTab } : {}),
+        })
+      }
     } else {
       tabs.push({ id: raw.id, kind })
     }
@@ -386,6 +405,7 @@ export function convertTabTo(
     | { kind: 'subagents' }
     | { kind: 'acceptance' }
     | { kind: 'info' }
+    | { kind: 'plugin'; pluginTabId: string; replacesCoreTab?: 'changes' }
     | { kind: 'browser'; url?: string },
 ): WorkspaceTabMutation {
   const index = state.tabs.findIndex((t) => t.id === tabId)
@@ -444,6 +464,13 @@ export function convertTabTo(
     replacement = { id: tabId, kind: 'acceptance' }
   } else if (target.kind === 'info') {
     replacement = { id: tabId, kind: 'info' }
+  } else if (target.kind === 'plugin') {
+    replacement = {
+      id: tabId,
+      kind: 'plugin',
+      pluginTabId: target.pluginTabId,
+      ...(target.replacesCoreTab ? { replacesCoreTab: target.replacesCoreTab } : {}),
+    }
   } else {
     replacement = { id: tabId, kind: 'subagents' }
   }

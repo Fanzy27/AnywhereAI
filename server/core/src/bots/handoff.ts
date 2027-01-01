@@ -11,9 +11,10 @@
  *  4. One-time post-rebind injection snapshot (`handoff_acked_at` tracked in Postgres so Core restarts
  *     never re-inject stale handoffs indefinitely).
  */
-import { botDirSegment } from '@anywhereai/docs'
+import { botDirSegment } from '@anywhereai/protocol'
 import type { BotRegistryRecord, BotSwitchHandoffMode, SessionEvent } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
+import { queryActivePluginsMap } from '../kernel/plugins/manager.ts'
 import { commit, type DocDeps } from '../docs/commit.ts'
 import type { Hub } from '../hub/hub.ts'
 import type { SessionRow } from '../store/rows.ts'
@@ -272,15 +273,16 @@ export async function requestOutgoingAgentHandover(
   if (Number(sess.turn_count) === 0 && Number(sess.last_seq) === 0) return undefined
 
   const seqBefore = Number(sess.last_seq)
+  const inboxOn = hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')
   const prompt = [
     '[系统交接请求 · 仅内部交接，不直接向用户寒暄]',
     `你即将把「${bot.name}」的执行权交接给新的执行器（${toLabel}）。${reason ? `切换原因：${reason}。` : ''}`,
     '请直接输出一份 200~500 字的结构化交接备忘录（Markdown 列表），供继任执行器无缝接管：',
     '1. 当前进行中的事项与最新结论',
     '2. 关键上下文、用户偏好与已达成的约定',
-    '3. 尚未收口的风险、阻塞项或待办提醒',
+    '3. 尚未收口的风险、阻塞项或后续跟进要点',
     '4. 建议继任者优先跟进的下一步',
-    '要求：直接输出备忘录正文，不要调用外部派单或发卡工具。',
+    inboxOn ? '要求：直接输出备忘录正文，不要调用外部派单或发卡工具。' : '要求：直接输出备忘录正文，不要调用外部派单工具。',
   ].join('\n')
 
   let resolveDone: ((finished: boolean) => void) | undefined
@@ -409,21 +411,43 @@ export async function writeSwitchHandoffDocument(
   const dateStr = formatDateIso(switchedAt)
   const docPath = `bots/${seg}/handoffs/${dateStr}-${switchId}`
 
+  // Security (ADR-4): check session privacy BEFORE extracting or persisting any conversation transcripts!
+  let sessionPrivacy: 'normal' | 'private' | 'sensitive' = 'normal'
+  if (sessionId) {
+    try {
+      const sRow = await hub.store.getRow(sessionId)
+      if (sRow) sessionPrivacy = sRow.privacy
+    } catch {
+      sessionPrivacy = 'sensitive'
+    }
+  }
+  const fromDescPre = `${input.fromDeviceName} · ${input.fromEngine} (${input.fromMode}/${input.fromExecutorKind})`
+  const toDescPre = `${input.toDeviceName} · ${input.toEngine} (${input.toMode}/${input.toExecutorKind})`
+  if (sessionPrivacy === 'sensitive') {
+    // Sensitive sessions NEVER persist verbatim conversation turns, memos, queue previews, or Vault docs.
+    return { docPath: '', summaryText: `敏感会话执行器切换：${fromDescPre} → ${toDescPre}（已按隐私策略省略正文落盘）` }
+  }
+
+  const inboxActive = hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')
   const [turns, accRes, taskRes, wakeRes, recentDocsRes] = await Promise.all([
-    sessionId ? extractRecentConversationTurns(hub.db, sessionId, { maxDigests: 10, maxTailEvents: 300, maxCombined: 12 }) : Promise.resolve([]),
-    hub.db.query<{ id: string; title: string; card_kind: string; turn_state: string; updated_at: number }>(
-      `SELECT id, title, card_kind, turn_state, updated_at
-         FROM acceptances
-        WHERE status = 'pending'
-          AND (
-            ($1::text IS NOT NULL AND owner_session_id = $1)
-            OR ($2 = 'chief' AND owner_agent_id IS NULL)
-            OR owner_agent_id = $2
-          )
-        ORDER BY updated_at DESC
-        LIMIT 10`,
-      [sessionId, bot.id],
-    ).catch(() => ({ rows: [] as Array<{ id: string; title: string; card_kind: string; turn_state: string; updated_at: number }> })),
+    sessionId && sessionPrivacy === 'normal'
+      ? extractRecentConversationTurns(hub.db, sessionId, { maxDigests: 10, maxTailEvents: 300, maxCombined: 12 })
+      : Promise.resolve([]),
+    inboxActive
+      ? hub.db.query<{ id: string; title: string; card_kind: string; turn_state: string; updated_at: number }>(
+          `SELECT id, title, card_kind, turn_state, updated_at
+             FROM acceptances
+            WHERE status = 'pending'
+              AND (
+                ($1::text IS NOT NULL AND owner_session_id = $1)
+                OR ($2 = 'chief' AND owner_agent_id IS NULL)
+                OR owner_agent_id = $2
+              )
+            ORDER BY updated_at DESC
+            LIMIT 10`,
+          [sessionId, bot.id],
+        ).catch(() => ({ rows: [] as Array<{ id: string; title: string; card_kind: string; turn_state: string; updated_at: number }> }))
+      : Promise.resolve({ rows: [] as Array<{ id: string; title: string; card_kind: string; turn_state: string; updated_at: number }> }),
     hub.db.query<{ id: string; title: string; state: string; progress: number | null; updated_at: number }>(
       `SELECT id, title, state, progress, updated_at
          FROM tasks
@@ -479,11 +503,18 @@ export async function writeSwitchHandoffDocument(
     '',
   ]
 
-  if (input.outgoingMemo) {
+  if (input.outgoingMemo && sessionPrivacy === 'normal') {
     sections.push(
       '## 前任执行器交接备忘录',
       '',
       sanitizeForVaultMarkdown(input.outgoingMemo),
+      '',
+    )
+  } else if (sessionPrivacy === 'private') {
+    sections.push(
+      '## 隐私保护说明',
+      '',
+      '- 当前会话为私密模式，切换交接仅记录元数据，省略对话正文与排队消息原文。',
       '',
     )
   }
@@ -517,7 +548,7 @@ export async function writeSwitchHandoffDocument(
     sections.push('')
   }
 
-  if (input.preservedQueuePreviews.length > 0 || wakeRes.rows.length > 0) {
+  if (sessionPrivacy === 'normal' && (input.preservedQueuePreviews.length > 0 || wakeRes.rows.length > 0)) {
     sections.push('## 保留的排队消息与待处理唤醒', '')
     for (const qp of input.preservedQueuePreviews.slice(0, 10)) {
       sections.push(`- [排队消息] ${sanitizeForVaultMarkdown(qp.replace(/\s+/g, ' ').slice(0, 220))}`)
@@ -528,19 +559,54 @@ export async function writeSwitchHandoffDocument(
     sections.push('')
   }
 
-  sections.push(
-    '## 记忆与关联文档',
-    `- 专属长期记忆：[[${bot.memoryPath}]]`,
-    '- 共享全局记忆：[[memory]]',
-  )
-  for (const r of recentDocsRes.rows) {
-    if (r.path && r.path !== docPath) {
-      sections.push(`- 近期写入文档：[[${r.path}]]`)
+  const docsActive = hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')
+  if (docsActive) {
+    sections.push(
+      '## 记忆与关联文档',
+      `- 专属长期记忆：[[${bot.memoryPath}]]`,
+      '- 共享全局记忆：[[memory]]',
+    )
+    for (const r of recentDocsRes.rows) {
+      if (r.path && r.path !== docPath) {
+        sections.push(`- 近期写入文档：[[${r.path}]]`)
+      }
     }
+    sections.push('')
   }
-  sections.push('')
+
+  const cardClause = inboxActive ? `、${String(accRes.rows.length)} 张未结卡片` : ''
+  const summaryText = input.outgoingMemo
+    ? boundText(input.outgoingMemo, 1_500, '\n... [memo truncated]')
+    : `切换自 ${fromDesc} 至 ${toDesc}（保留 ${String(turns.length)} 轮上下文${cardClause}、${String(taskRes.rows.length)} 项任务）`
 
   const body = sections.join('\n')
+  // Always persist durably in permanent microkernel `bot_handoffs` first (ADR-3).
+  await hub.botHandoffs.record({
+    botId: bot.id,
+    projectId: bot.projectId ?? null,
+    fromExecutor: fromDesc,
+    toExecutor: toDesc,
+    fromSessionId: sessionId,
+    toSessionId: sessionId,
+    summaryMarkdown: body,
+    extraContext: {
+      switchId,
+      handoffMode: input.handoffMode,
+      preservedTurnCount: input.preservedTurnCount,
+      preservedLastSeq: input.preservedLastSeq,
+      ...(input.reason ? { reason: input.reason } : {}),
+    },
+    mirroredDocPath: docsActive ? docPath : null,
+    now: switchedAt,
+  }).catch((err: unknown) => {
+    hub.log.warn({ botId: bot.id, switchId, err: err instanceof Error ? err.message : String(err) }, 'failed to persist kernel bot_handoffs row')
+  })
+
+  const safeSummaryText = sessionPrivacy === 'normal' ? summaryText : ''
+  if (!docsActive || sessionPrivacy !== 'normal') {
+    return { docPath: '', summaryText: safeSummaryText }
+  }
+
   const deps: DocDeps = {
     db: hub.db,
     log: hub.log,
@@ -552,28 +618,26 @@ export async function writeSwitchHandoffDocument(
       {
         session: 'bot-switch',
         lang: 'zh',
-        source: 'human',
+        source: 'sync',
         description: `bot:switch_handoff:${bot.id}:${switchId}`,
         writes: [{ path: docPath, body }],
         deletes: [],
         docScope: [],
       },
       deps,
+      { writer: { role: 'system' } },
     )
     if (!res.ok) {
       hub.log.warn({ botId: bot.id, switchId, docPath, code: res.code, issues: res.issues }, 'switch handoff doc commit rejected')
-      return undefined
+      return { docPath: '', summaryText }
     }
-    const summaryText = input.outgoingMemo
-      ? boundText(input.outgoingMemo, 1_500, '\n... [memo truncated]')
-      : `切换自 ${fromDesc} 至 ${toDesc}（保留 ${String(turns.length)} 轮上下文、${String(accRes.rows.length)} 张未结卡片、${String(taskRes.rows.length)} 项任务）`
     return { docPath, summaryText }
   } catch (err) {
     hub.log.warn(
       { botId: bot.id, switchId, docPath, err: err instanceof Error ? err.message : String(err) },
       'switch handoff doc commit threw',
     )
-    return undefined
+    return { docPath: '', summaryText }
   }
 }
 
@@ -637,17 +701,40 @@ export async function buildPostRebindHandoffSnapshot(
     if (legacyReboundAt <= 0) return undefined
   }
 
+  // Security (S5): check session privacy fail-closed before pulling raw conversation history.
+  let sessPrivacy: 'normal' | 'private' | 'sensitive' = 'sensitive'
+  try {
+    const pRow = (await db.query<{ privacy: string }>(
+      `SELECT privacy FROM sessions WHERE id = $1 LIMIT 1`,
+      [sessionId],
+    )).rows[0]
+    if (pRow?.privacy === 'normal' || pRow?.privacy === 'private' || pRow?.privacy === 'sensitive') {
+      sessPrivacy = pRow.privacy
+    }
+  } catch {
+    sessPrivacy = 'sensitive'
+  }
+  if (sessPrivacy === 'sensitive') return undefined
+
+  const pluginFlags = await queryActivePluginsMap(db, ['anywhere.inbox', 'anywhere.docs'])
+  const inboxActive = pluginFlags.get('anywhere.inbox') ?? true
+  const docsActive = pluginFlags.get('anywhere.docs') ?? true
+
   const [turns, accRes, taskRes] = await Promise.all([
-    extractRecentConversationTurns(db, sessionId, { maxDigests: 6, maxTailEvents: 200, maxCombined: 6 }),
-    db.query<{ id: string; title: string; card_kind: string; turn_state: string }>(
-      `SELECT id, title, card_kind, turn_state
-         FROM acceptances
-        WHERE status = 'pending'
-          AND (owner_session_id = $1 OR ($2 = 'chief' AND owner_agent_id IS NULL) OR owner_agent_id = $2)
-        ORDER BY updated_at DESC
-        LIMIT 5`,
-      [sessionId, bot.id],
-    ),
+    sessPrivacy === 'private'
+      ? Promise.resolve([])
+      : extractRecentConversationTurns(db, sessionId, { maxDigests: 6, maxTailEvents: 200, maxCombined: 6 }),
+    inboxActive
+      ? db.query<{ id: string; title: string; card_kind: string; turn_state: string }>(
+          `SELECT id, title, card_kind, turn_state
+             FROM acceptances
+            WHERE status = 'pending'
+              AND (owner_session_id = $1 OR ($2 = 'chief' AND owner_agent_id IS NULL) OR owner_agent_id = $2)
+            ORDER BY updated_at DESC
+            LIMIT 5`,
+          [sessionId, bot.id],
+        ).catch(() => ({ rows: [] as Array<{ id: string; title: string; card_kind: string; turn_state: string }> }))
+      : Promise.resolve({ rows: [] as Array<{ id: string; title: string; card_kind: string; turn_state: string }> }),
     db.query<{ id: string; title: string; state: string }>(
       `SELECT id, title, state
          FROM tasks
@@ -666,12 +753,16 @@ export async function buildPostRebindHandoffSnapshot(
       `本会话执行器已从 ${unacked.from_mode}/${unacked.from_executor_kind} 切换为 ${unacked.to_mode}/${unacked.to_executor_kind}` +
       `${unacked.reason ? `（原因：${unacked.reason}）` : ''}。以下为切换前保留的上下文与未结事项，请在此基础上无缝继续：`,
     )
-    if (unacked.handoff_doc_path) {
+    if (unacked.handoff_doc_path && docsActive) {
       lines.push(`完整交接文档：[[${unacked.handoff_doc_path}]]（如需完整背景请调用 \`doc_read\` 查阅；专属记忆在 [[${bot.memoryPath}]]）。`)
     }
     if (unacked.handoff_summary && unacked.handoff_mode === 'graceful') {
       lines.push('前任执行器交接备忘录：')
-      lines.push(boundText(unacked.handoff_summary, 1_100, '\n... [备忘录节选，完整内容见交接文档]'))
+      lines.push(boundText(
+        unacked.handoff_summary,
+        1_100,
+        docsActive && unacked.handoff_doc_path ? '\n... [备忘录节选，完整内容见交接文档]' : '\n... [备忘录节选]',
+      ))
     }
   } else {
     lines.push(`[会话执行器切换续接快照 reboundAt=${String(legacyReboundAt)}]`)
@@ -719,13 +810,18 @@ export function buildExecutorTakeoverWakeText(input: {
   handoffDocPath?: string | undefined
   memoryPath: string
   reason?: string | undefined
+  docsEnabled?: boolean | undefined
+  inboxEnabled?: boolean | undefined
 }): string {
+  const docsOn = input.docsEnabled !== false
+  const inboxOn = input.inboxEnabled !== false
+  const readLine = docsOn && input.handoffDocPath
+    ? `请先调用 \`anywhere-memory\` 的 \`doc_read\` 阅读交接文档 \`${input.handoffDocPath}\`（[[${input.handoffDocPath}]]），并调用 \`memory_read\` 确认长期记忆（[[${input.memoryPath}]]），掌握前任交接内容、进行中的事项${inboxOn ? '、未结收件箱卡片' : ''}和用户约定。`
+    : `请先调用 \`anywhere-memory\` 的 \`memory_read\` 阅读长期记忆并吸收上方的切换交接快照，掌握当前进行中的事项${inboxOn ? '与未结卡片' : ''}。`
   return [
     `[执行器切换接管通知 · switchId=${input.switchId}]`,
     `你已正式接任「${input.botName}」的执行器（由 ${input.fromLabel} 切换至 ${input.toLabel}）${input.reason ? `，原因：${input.reason}` : ''}。`,
-    input.handoffDocPath
-      ? `请先调用 \`anywhere-memory\` 的 \`doc_read\` 阅读交接文档 \`${input.handoffDocPath}\`（[[${input.handoffDocPath}]]），并调用 \`memory_read\` 确认长期记忆（[[${input.memoryPath}]]），掌握前任交接内容、进行中的事项、未结收件箱卡片和用户约定。`
-      : `请先调用 \`anywhere-memory\` 的 \`memory_read\` 阅读长期记忆（[[${input.memoryPath}]]）并吸收上方的切换交接快照，掌握当前进行中的事项与未结卡片。`,
-    '完成阅读吸收后，请用 2~4 句简明扼要的话直接向用户确认已完成交接（说明当前执行器身份、是否已读交接文档、当前进行中事项/未结卡片概况，或说明暂无待处理事项），不要输出 `[NO_REPLY]`，也不要长篇寒暄或调用派单/发卡工具。',
+    readLine,
+    `完成阅读吸收后，请用 2~4 句简明扼要的话直接向用户确认已完成交接（说明当前执行器身份、当前进行中事项${inboxOn ? '/未结卡片' : ''}概况，或说明暂无待处理事项），不要输出 \`[NO_REPLY]\`，也不要长篇寒暄或调用派单工具。`,
   ].join('\n')
 }

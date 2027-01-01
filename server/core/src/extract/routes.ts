@@ -19,6 +19,8 @@ import { listCandidates, getCandidate, viewOf, markCandidate, applyCandidate, ba
 import { windowStats, retryWindow } from './windows.ts'
 import { closePendingTail } from './windows.ts'
 import { loadPolicy, savePolicy } from './policy.ts'
+import { resolveTimezone } from '../analytics/aggregator.ts'
+import { localDayStart, localParts } from '../util/time.ts'
 import type { SourceRow } from '../sources/types.ts'
 import {
   listProposals,
@@ -39,7 +41,7 @@ import {
   sweepStaleAcceptances,
 } from '../proposals/service.ts'
 import { type ExtractionWorker, resolveMonitorBot } from './worker.ts'
-import { inboxBus } from './inbox-bus.ts'
+import { inboxBus } from '../kernel/event-bus.ts'
 import { emitTaskCandidate } from './notify.ts'
 import { buildAutonomySummary } from './autonomy.ts'
 import { listCompletedSessionConfirmations, listSessionConfirmations } from '../chief/confirmations.ts'
@@ -87,6 +89,24 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
     if (p.kind === 'token' && p.role !== 'client') throw new ProtocolError('E_FORBIDDEN', 'a client token is required')
     if (write) requireScope(p, 'write', 'monitoring configuration')
   }
+  const sourcesClient = async (req: FastifyRequest, write = false): Promise<void> => {
+    await client(req, write)
+    if (!hub.plugins.isActiveOrUnbootstrapped('anywhere.sources')) {
+      throw new ProtocolError('E_PLUGIN_DISABLED', 'Plugin "anywhere.sources" is disabled or uninstalled', {
+        pluginId: 'anywhere.sources',
+        feature_disabled: true,
+      })
+    }
+  }
+  const inboxClient = async (req: FastifyRequest, write = false): Promise<void> => {
+    await client(req, write)
+    if (!hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')) {
+      throw new ProtocolError('E_PLUGIN_DISABLED', 'Plugin "anywhere.inbox" is disabled or uninstalled', {
+        pluginId: 'anywhere.inbox',
+        feature_disabled: true,
+      })
+    }
+  }
   const parse = <T extends z.ZodType>(schema: T, v: unknown): z.output<T> => {
     const r = schema.safeParse(v)
     if (!r.success) throw new ProtocolError('E_VALIDATION', 'invalid input', { issues: issuesOf(r.error) as unknown as JsonValue })
@@ -104,7 +124,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
 
   // ── candidates ──────────────────────────────────────────────────────────────────────────────────────────
   app.get('/api/v1/candidates', async (req) => {
-    await client(req)
+    await sourcesClient(req)
     const q = parse(CandidateQ, req.query)
     const candidates = await listCandidates(hub.db, { limit: q.limit, ...(q.status !== undefined ? { status: q.status } : {}), ...(q.kind !== undefined ? { kind: q.kind } : {}), ...(q.source !== undefined ? { sourceId: q.source } : {}), ...(q.before !== undefined ? { before: q.before } : {}) })
     return { candidates }
@@ -112,7 +132,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
 
   /** One candidate plus the exact change that approving it would make (the approval card's diff). */
   app.get('/api/v1/candidates/:id', async (req) => {
-    await client(req)
+    await sourcesClient(req)
     const id = parse(z.object({ id: Id }), req.params).id
     const row = await getCandidate(hub.db, id)
     if (row === undefined) throw new ProtocolError('E_NOT_FOUND', 'candidate not found')
@@ -145,7 +165,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   })
 
   app.post('/api/v1/candidates/batch-decide', async (req) => {
-    await client(req, true)
+    await sourcesClient(req, true)
     const body = parse(CandidateBatchDecision, req.body ?? {})
     const res = await batchDecideCandidates(
       { db: hub.db, ...(d.tokenize !== undefined ? { tokenize: d.tokenize } : {}), log, ...(d.emit !== undefined ? { emit: d.emit } : {}) },
@@ -172,7 +192,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   })
 
   app.post('/api/v1/candidates/:id/decide', async (req) => {
-    await client(req, true)
+    await sourcesClient(req, true)
     const id = parse(z.object({ id: Id }), req.params).id
     const body = parse(DecideCandidateBody, req.body)
     const row = await getCandidate(hub.db, id)
@@ -227,7 +247,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
 
   /** Re-queue a candidate whose automatic handling failed (needs_review) so it can be decided/retried. */
   app.post('/api/v1/candidates/:id/retry', async (req) => {
-    await client(req, true)
+    await sourcesClient(req, true)
     const id = parse(z.object({ id: Id }), req.params).id
     const row = await getCandidate(hub.db, id)
     if (row === undefined) throw new ProtocolError('E_NOT_FOUND', 'candidate not found')
@@ -261,13 +281,13 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   }
 
   app.get('/api/v1/windows', async (req) => {
-    await client(req)
+    await sourcesClient(req)
     return { windows: await windowsOf(parse(WindowQ, req.query)) }
   })
 
   /** The same list scoped to one source (source-detail "最近的窗口" view). */
   app.get('/api/v1/sources/:id/windows', async (req) => {
-    await client(req)
+    await sourcesClient(req)
     const id = parse(z.object({ id: z.string().max(120) }), req.params).id
     await sourceIdOf(id)
     const q = parse(WindowQ, req.query)
@@ -275,7 +295,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   })
 
   app.post('/api/v1/windows/:id/retry', async (req) => {
-    await client(req, true)
+    await sourcesClient(req, true)
     const id = parse(z.object({ id: Id }), req.params).id
     const ok = await retryWindow(hub.db, id)
     if (!ok) throw new ProtocolError('E_CONFLICT', 'window is not in a retryable state')
@@ -284,7 +304,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
 
   // ── source analysis status / run / policy ──────────────────────────────────────────────────────────────
   app.get('/api/v1/sources/:id/analysis', async (req) => {
-    await client(req)
+    await sourcesClient(req)
     const id = parse(z.object({ id: z.string().max(120) }), req.params).id
     const source = await sourceIdOf(id)
     const stats = (await windowStats(hub.db, id))[0]
@@ -311,7 +331,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   })
 
   app.post('/api/v1/sources/:id/analysis/run', async (req) => {
-    await client(req, true)
+    await sourcesClient(req, true)
     const id = parse(z.object({ id: z.string().max(120) }), req.params).id
     const source = await sourceIdOf(id)
     if (source.paused) throw new ProtocolError('E_ANALYSIS_UNAVAILABLE', 'source is paused')
@@ -327,14 +347,14 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   })
 
   app.get('/api/v1/sources/:id/policy', async (req) => {
-    await client(req)
+    await sourcesClient(req)
     const id = parse(z.object({ id: z.string().max(120) }), req.params).id
     await sourceIdOf(id)
     return { policy: await loadPolicy(hub.db, id) }
   })
 
   app.put('/api/v1/sources/:id/policy', async (req) => {
-    await client(req, true)
+    await sourcesClient(req, true)
     const id = parse(z.object({ id: z.string().max(120) }), req.params).id
     await sourceIdOf(id)
     const body = parse(PolicyBody, req.body)
@@ -344,13 +364,13 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
 
   // ── proposals (gate 1) ──────────────────────────────────────────────────────────────────────────────────
   app.get('/api/v1/proposals', async (req) => {
-    await client(req)
+    await inboxClient(req)
     const q = parse(ProposalQ, req.query)
     return { proposals: await listProposals(hub.db, { limit: q.limit, ...(q.status !== undefined ? { status: q.status } : {}) }) }
   })
 
   app.get('/api/v1/proposals/:id', async (req) => {
-    await client(req)
+    await inboxClient(req)
     const id = parse(z.object({ id: Id }), req.params).id
     const row = await getProposalRow(hub.db, id)
     if (row === undefined) throw new ProtocolError('E_NOT_FOUND', 'proposal not found')
@@ -359,7 +379,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   })
 
   app.post('/api/v1/proposals/:id/decide', async (req) => {
-    await client(req, true)
+    await inboxClient(req, true)
     const id = parse(z.object({ id: Id }), req.params).id
     const body = parse(DecideProposalBody, req.body)
     const r = await decideProposal({ db: hub.db, hub, tasks: d.tasks, ...(log ? { log } : {}), ...(d.events !== undefined ? { events: d.events } : {}) }, id, body)
@@ -373,7 +393,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
 
   // ── delivery & Super Agent acceptances ─────────────────────────────────────────────────────────────────
   app.get('/api/v1/acceptances', async (req) => {
-    await client(req)
+    await inboxClient(req)
     await sweepStale()
     const q = parse(z.object({
       status: z.string().max(40).optional(),
@@ -390,7 +410,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   })
 
   app.get('/api/v1/acceptances/:id', async (req) => {
-    await client(req)
+    await inboxClient(req)
     await sweepStale()
     const id = parse(z.object({ id: Id }), req.params).id
     const acceptance = await getAcceptanceView(hub.db, id)
@@ -399,7 +419,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   })
 
   app.post('/api/v1/acceptances/:id/read', async (req) => {
-    await client(req, true)
+    await inboxClient(req, true)
     const id = parse(z.object({ id: Id }), req.params).id
     const ok = await markAcceptanceRead(hub.db, id, nowFn())
     await hub.notifications?.markReadByRef(`#/inbox/${id}`)
@@ -407,7 +427,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   })
 
   app.post('/api/v1/acceptances/:id/reopen', async (req) => {
-    await client(req, true)
+    await inboxClient(req, true)
     const id = parse(z.object({ id: Id }), req.params).id
     const body = parse(z.object({ note: z.string().max(2000).optional() }).default({}), req.body ?? {})
     const acceptance = await reopenAcceptance(hub.db, id, { ...(body.note !== undefined ? { note: body.note } : {}), now: nowFn() })
@@ -415,7 +435,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   })
 
   app.post('/api/v1/acceptances/:id/retry', async (req) => {
-    await client(req, true)
+    await inboxClient(req, true)
     const id = parse(z.object({ id: Id }), req.params).id
     const body = parse(z.object({ note: z.string().max(2000).optional() }).default({}), req.body ?? {})
     return retryAcceptanceRework(
@@ -434,7 +454,13 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   })
 
   app.post('/api/v1/acceptances/:id/sync-doc', async (req) => {
-    await client(req, true)
+    await inboxClient(req, true)
+    if (!hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')) {
+      throw new ProtocolError('E_PLUGIN_DISABLED', 'Plugin "anywhere.docs" is disabled or uninstalled', {
+        pluginId: 'anywhere.docs',
+        feature_disabled: true,
+      })
+    }
     const id = parse(z.object({ id: Id }), req.params).id
     const body = parse(
       z.object({
@@ -467,7 +493,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   })
 
   app.post('/api/v1/acceptances/:id/decide', async (req) => {
-    await client(req, true)
+    await inboxClient(req, true)
     const id = parse(z.object({ id: Id }), req.params).id
     const body = parse(DecideAcceptanceBody, req.body)
     const r = await decideAcceptance(
@@ -497,7 +523,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
 
   // ── the monitor itself: status + recent activity (shown in the Sources screen, never in Chat) ──────────
   app.get('/api/v1/monitor', async (req) => {
-    await client(req)
+    await sourcesClient(req)
     const cfg = hub.cfg
     const st = await d.worker?.status()
     const resolved = st ? st.bot : await resolveMonitorBot(hub.db, hub, cfg)
@@ -526,14 +552,15 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
     const last = (await hub.db.query<{ at: number | null }>(
       `SELECT GREATEST((SELECT max(ended_at) FROM extraction_runs), (SELECT max(processed_at) FROM source_windows)) AS at`)).rows[0]
     const lastError = (await hub.db.query<{ error_code: string }>(`SELECT error_code FROM extraction_runs WHERE error_code IS NOT NULL ORDER BY started_at DESC LIMIT 1`)).rows[0]
-    const dayStart = new Date(); dayStart.setHours(0, 0, 0, 0)
-    const counts = (await hub.db.query<{ kind: string; n: string }>(`SELECT kind, count(*)::text AS n FROM candidates WHERE created_at >= $1 GROUP BY kind`, [dayStart.getTime()])).rows
+    const tz = await resolveTimezone(hub.db).catch(() => 'Asia/Shanghai')
+    const dayStartMs = localDayStart(localParts(Date.now(), tz).date, tz)
+    const counts = (await hub.db.query<{ kind: string; n: string }>(`SELECT kind, count(*)::text AS n FROM candidates WHERE created_at >= $1 GROUP BY kind`, [dayStartMs])).rows
     const today: Record<string, number> = { doc_patch: 0, todo: 0, task: 0 }
     for (const c of counts) today[c.kind] = Number(c.n)
-    const tokens = (await hub.db.query<{ n: string }>(`SELECT COALESCE(sum(tokens_in+tokens_out),0)::text AS n FROM extraction_runs WHERE started_at >= $1`, [dayStart.getTime()])).rows[0]
+    const tokens = (await hub.db.query<{ n: string }>(`SELECT COALESCE(sum(tokens_in+tokens_out),0)::text AS n FROM extraction_runs WHERE started_at >= $1`, [dayStartMs])).rows[0]
     /** today's finished windows (done + skipped) — the "自动整理" card shows this next to the candidate counts */
     const doneWindows = (await hub.db.query<{ n: string }>(
-      `SELECT count(*)::text AS n FROM source_windows WHERE state IN ('done','skipped') AND processed_at >= $1`, [dayStart.getTime()])).rows[0]
+      `SELECT count(*)::text AS n FROM source_windows WHERE state IN ('done','skipped') AND processed_at >= $1`, [dayStartMs])).rows[0]
     /** windows currently handled in their own worker session (context isolation) */
     const activeWorkerSessions = (await hub.db.query<{ n: string }>(
       `SELECT count(*)::text AS n FROM source_windows WHERE state='processing' AND session_id IS NOT NULL`)).rows[0]
@@ -580,14 +607,21 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   app.get('/api/v1/extraction/inbox', async (req) => {
     await client(req)
     const now = nowFn()
-    const candidates = [...(await listCandidates(hub.db, { status: 'pending', limit: 100 })), ...(await listCandidates(hub.db, { status: 'needs_review', limit: 50 }))]
-    const proposals = await listProposals(hub.db, { status: 'pending', limit: 50 })
-    await sweepAcceptances({ db: hub.db, hub, tasks: d.tasks, ...(log ? { log } : {}), ...(d.events !== undefined ? { events: d.events } : {}) }, now)
-    await sweepStale()
-    const acceptances = await listAcceptances(hub.db, { status: 'pending', includeDrafting: false, limit: 50 })
-    const draftingAcceptances = await listDraftingAcceptances(hub.db, 20)
+    const sourcesActive = hub.plugins.isActiveOrUnbootstrapped('anywhere.sources')
+    const inboxActive = hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')
+    const dailyActive = hub.plugins.isActiveOrUnbootstrapped('anywhere.daily')
+    const candidates = sourcesActive
+      ? [...(await listCandidates(hub.db, { status: 'pending', limit: 100 })), ...(await listCandidates(hub.db, { status: 'needs_review', limit: 50 }))]
+      : []
+    const proposals = inboxActive ? await listProposals(hub.db, { status: 'pending', limit: 50 }) : []
+    if (inboxActive) {
+      await sweepAcceptances({ db: hub.db, hub, tasks: d.tasks, ...(log ? { log } : {}), ...(d.events !== undefined ? { events: d.events } : {}) }, now)
+      await sweepStale()
+    }
+    const acceptances = inboxActive ? await listAcceptances(hub.db, { status: 'pending', includeDrafting: false, limit: 50 }) : []
+    const draftingAcceptances = inboxActive ? await listDraftingAcceptances(hub.db, 20) : []
     const confirmations = await listSessionConfirmations(hub.db, { status: 'pending', limit: 50 })
-    const calendarConflicts = hub.calendarSync ? await hub.calendarSync.listConflicts({ status: 'pending', limit: 50 }) : []
+    const calendarConflicts = (dailyActive && hub.calendarSync) ? await hub.calendarSync.listConflicts({ status: 'pending', limit: 50 }) : []
     const [inProgressTasks, waitingLeaseRows] = await Promise.all([
       d.tasks.list({ open: true, limit: 50 }).catch(() => []),
       hub.db.query<{ id: string; session_id: string; project_id: string | null; task_id: string | null; title: string; created_at: number }>(
@@ -606,6 +640,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
       }))).catch(() => []),
     ])
     return {
+      ...(!inboxActive ? { feature_disabled: true, inbox_disabled: true } : {}),
       candidates,
       proposals,
       acceptances,
@@ -620,10 +655,11 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   // ── completed archive for the inbox page (acceptances + agent-initiated approvals only) ───────────────
   app.get('/api/v1/inbox/completed', async (req) => {
     await client(req)
+    const inboxActive = hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')
     const q = parse(z.object({ limit: z.coerce.number().int().min(1).max(100).default(50) }), req.query ?? {})
     const [acceptances, proposals, confirmations] = await Promise.all([
-      listCompletedAcceptances(hub.db, q.limit),
-      listCompletedProposals(hub.db, q.limit),
+      inboxActive ? listCompletedAcceptances(hub.db, q.limit) : Promise.resolve([]),
+      inboxActive ? listCompletedProposals(hub.db, q.limit) : Promise.resolve([]),
       listCompletedSessionConfirmations(hub.db, q.limit),
     ])
     type CompletedEntry =
@@ -655,6 +691,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
     ]
     merged.sort((a, b) => (b.decidedAt - a.decidedAt) || (b.createdAt - a.createdAt) || b.id.localeCompare(a.id))
     return {
+      ...(!inboxActive ? { feature_disabled: true, inbox_disabled: true } : {}),
       items: merged.slice(0, q.limit).map(({ createdAt: _createdAt, ...rest }) => rest),
     }
   })

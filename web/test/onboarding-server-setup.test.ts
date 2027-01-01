@@ -44,6 +44,7 @@ const makeViteShimPlugin = (): Plugin => ({
       contents: `
         let currentLang = 'zh'
         export const __setTestLang = (l) => { currentLang = l }
+        export const useOptionalStoreBox = () => null
         export const useStore = () => ({
           lang: currentLang,
           setLang: (l) => { currentLang = l },

@@ -93,6 +93,22 @@ export const ERROR_REGISTRY = {
   E_WARM_SESSION_EXISTS: spec(409, false, 'own', 'An idle reusable warm session already exists for this task/todo; continue it via session="ses_xxx" or provide an explicit new_session_reason to force a new session.'),
   E_MODEL_UNSUPPORTED: spec(422, false, 'own', 'Requested model is not supported by this agent or runtime; never misreport as E_AGENT_UNAVAILABLE.'),
   E_EFFORT_UNSUPPORTED: spec(422, false, 'own', 'Requested reasoning effort is not supported for this model or agent; never misreport as E_AGENT_UNAVAILABLE.'),
+  E_PLUGIN_DISABLED: spec(404, false, 'own', 'The requested plugin or plugin-backed feature is disabled or uninstalled.'),
+  E_PLUGIN_HOST_OFFLINE: spec(503, true, 'own', 'The plugin sidecar host is currently offline.'),
+  E_DEVICE_UPGRADE_REQUIRED: spec(409, false, 'own', 'Target device node must be upgraded to support required protocol features.'),
+  E_GIT_UNSAFE_CONFIG: spec(403, false, 'own', 'Target repository .git/config or worktree config contains dangerous hooks, filters, drivers, credentials, or includes.'),
+  E_GIT_TOO_OLD: spec(422, false, 'own', 'Device git binary is unavailable or older than the minimum required version (>= 2.45.1).'),
+  E_WORKTREE_BUSY: spec(409, false, 'own', 'Git worktree or branch is currently locked, dirty, or bound to an active session.'),
+  E_AGENT_TODO_DONE: spec(403, false, 'own', 'Agents may not mark todos done directly without human confirmation or a verified humanDecisionId.'),
+  E_REGISTRY_ROLLBACK: spec(409, false, 'own', 'Plugin registry index or revocation list serial regressed (possible rollback attack).'),
+  E_REGISTRY_SIGNATURE: spec(403, false, 'own', 'Plugin registry signature or Merkle SHA-256 verification failed.'),
+  E_REGISTRY_EXPIRED: spec(409, false, 'own', 'Plugin registry index has expired beyond clock skew tolerance.'),
+  E_OWNERSHIP_CHANGED: spec(403, false, 'own', 'Plugin GitHub repository ID, owner ID, or maintainer identity changed unexpectedly.'),
+  E_PLUGIN_REVOKED: spec(403, false, 'own', 'Plugin version is revoked by the security kill-switch and cannot be installed or enabled.'),
+  E_UNSUPPORTED_MEDIA: spec(422, false, 'own', 'Attachment or image format is unsupported, corrupted, or rejected by the target runtime.'),
+  E_CLI_VERSION_UNSUPPORTED: spec(422, false, 'own', 'Installed agent CLI version is older than the minimum supported version or lacks required model/protocol support.'),
+  E_CLI_FLAG_UNSUPPORTED: spec(422, false, 'own', 'Installed agent CLI rejected a launch flag or subcommand.'),
+  E_CLI_PROTOCOL_INCOMPATIBLE: spec(422, false, 'own', 'Installed agent CLI speaks an incompatible protocol version or lacks mandatory handshake capabilities.'),
 } as const satisfies Record<string, ErrorSpec>
 
 export type ErrorCode = keyof typeof ERROR_REGISTRY

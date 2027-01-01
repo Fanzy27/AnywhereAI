@@ -37,9 +37,9 @@ import {
 import { ExtractionWorker, MONITOR_BOT_TOOLS } from '../src/extract/worker.ts'
 import { insertCandidates, applyCandidate, verifyEvidence, getCandidate } from '../src/extract/candidates.ts'
 import { loadPolicy, savePolicy, resolveLevel, presetRules, forbiddenTarget } from '../src/extract/policy.ts'
-import { loadStructure, buildVaultOverview, zoneOf } from '../src/extract/structure.ts'
+import { loadStructure, buildVaultOverview, zoneOf } from '../src/docs/structure.ts'
 import { applyPatch } from '../src/extract/patch.ts'
-import { extractJson, LlmClient, LlmError } from '../src/extract/llm.ts'
+import { extractJson, LlmClient, LlmError } from '../src/kernel/llm.ts'
 import { buildExtractMessages } from '../src/extract/prompts.ts'
 import {
   isUrgentTodoCandidate,

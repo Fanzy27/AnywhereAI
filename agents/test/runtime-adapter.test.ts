@@ -1267,3 +1267,59 @@ test('DshAdapter recovers idle state after post-turn compaction, part rotation, 
 
   await a.dispose()
 })
+
+test('DshAdapter forwards sessionAttachmentDir on open and preserves normalizedLocalPath & imageError across IPC send', async () => {
+  const calls: Array<{ method: string; params: any }> = []
+  const channel = {
+    ready: Promise.resolve({}),
+    onMessage() { return () => {} },
+    async request(method: string, params: any) {
+      calls.push({ method, params })
+      if (method === 'open') return { engineRef: 'native:' + params.platformSessionId }
+      return { accepted: true }
+    },
+    async dispose() {},
+  }
+  const a = createDshAdapter({ channel, DraftEmitter, role: 'chief' })
+  const s = await a.open({
+    sessionId: 'ses_att_ipc',
+    cwd: '/tmp/ws',
+    sessionAttachmentDir: '/Users/alice/.anywhereai/attachments/ses_att_ipc',
+  })
+  const openCall = calls.find((c) => c.method === 'open')!
+  assert.equal(openCall.params.sessionAttachmentDir, '/Users/alice/.anywhereai/attachments/ses_att_ipc')
+
+  await s.prompt('in-1', 'check image', { kind: 'user' }, [
+    {
+      id: 'att_ipc_1',
+      name: 'shot.webp',
+      kind: 'image',
+      mediaType: 'image/png',
+      localPath: '/Users/alice/.anywhereai/attachments/ses_att_ipc/att_ipc_1_shot.webp',
+      normalizedLocalPath: '/Users/alice/.anywhereai/attachments/ses_att_ipc/att_ipc_1_shot.webp.norm.png',
+      base64Image: 'iVBORw0KGgo=',
+    },
+    {
+      id: 'att_ipc_2',
+      name: 'broken.heic',
+      kind: 'image',
+      mediaType: 'image/heic',
+      localPath: '/Users/alice/.anywhereai/attachments/ses_att_ipc/att_ipc_2_broken.heic',
+      imageError: {
+        code: 'E_UNSUPPORTED_MEDIA',
+        reason: 'transcode_unavailable',
+        fileName: 'broken.heic',
+        declaredMediaType: 'image/heic',
+      },
+    },
+  ])
+  const sendCall = calls.find((c) => c.method === 'send')!
+  assert.equal(sendCall.params.attachments[0].normalizedLocalPath, '/Users/alice/.anywhereai/attachments/ses_att_ipc/att_ipc_1_shot.webp.norm.png')
+  assert.deepEqual(sendCall.params.attachments[1].imageError, {
+    code: 'E_UNSUPPORTED_MEDIA',
+    reason: 'transcode_unavailable',
+    fileName: 'broken.heic',
+    declaredMediaType: 'image/heic',
+  })
+  await a.dispose()
+})

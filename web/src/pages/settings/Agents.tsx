@@ -53,6 +53,8 @@ import { AgentLoginModal } from '../../features/chat/AgentLoginModal'
 import { ImportSessionModal, type ImportSessionLaunchOpts } from '../../features/chat/ImportSession'
 import { SshRelayModal } from '../../features/chat/SshRelayForm'
 import { recheckAgentAuth, removeCachedBotAgent, useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions } from '../../features/live/useLive'
+import { CliCompatNoticeText, CliDiagnosticsToggle } from '../../features/live/CliCompatBadges'
+import { formatCliCompatTooltip, isProbeFailureStatus, probeStatusLabelKey } from '../../features/live/cliCompatUi'
 import { ensureSnapshot } from '../../features/live/sessionStore'
 import { deleteChatScrollPositions } from '../../features/orca-chat/chatScrollMemory'
 import { errText } from '../../features/live/errors'
@@ -507,15 +509,27 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
     if (!a.deviceId || recheckBusyId) return
     setRecheckBusyId(a.id)
     try {
-      const res = await recheckAgentAuth(a.id, a.deviceId)
+      const res = await recheckAgentAuth(a.id, a.deviceId, { force: true })
       await liveAgents.refresh().catch(() => undefined)
-      if (res.agent?.state === 'ready') {
-        toast(t('cx.login.ready', { name: a.name }), { tone: 'ok' })
+      const nextCompat = res.agent?.engine?.compatStatus
+      if (nextCompat === 'too_old') {
+        toast(t('live.cliCompat.recheckStillTooOld', { name: a.name }), { tone: 'danger' })
+      } else if (res.agent?.state === 'ready') {
+        toast(
+          nextCompat === 'outdated'
+            ? t('live.cliCompat.recheckStillOutdated', { name: a.name })
+            : (a.compatStatus === 'too_old' || a.compatStatus === 'outdated'
+              ? t('live.cliCompat.recheckSupported', { name: a.name })
+              : t('cx.login.ready', { name: a.name })),
+          { tone: nextCompat === 'outdated' ? undefined : 'ok' },
+        )
+      } else if (res.agent?.state === 'unavailable') {
+        toast(t('live.cliCompat.recheckUnavailable', { name: a.name }), { tone: 'danger' })
       } else {
         toast(t('cx.login.stillNeeded', { name: a.name }))
       }
     } catch (err) {
-      toast(isApiError(err) ? errText(t, err.code, undefined, err.message) : errText(t, 'E_NETWORK'), { tone: 'danger' })
+      toast(isApiError(err) ? errText(t, err.code, err.details, err.message) : errText(t, 'E_NETWORK'), { tone: 'danger' })
     } finally {
       setRecheckBusyId(null)
     }
@@ -695,13 +709,31 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
                       {(botReg?.status === 'disabled' || a.botStatus === 'disabled') && (
                         <Pill tone="warn">{t('botSettings.badge.disabled')}</Pill>
                       )}
-                      {breakerOpen && <Pill tone="danger">{t('settings.botExec.badge.breakerOpen')}</Pill>}
+                      {breakerOpen && <Pill tone="warn">{t('settings.botExec.badge.breakerOpen')}</Pill>}
                       {a.awaitingModel && <Pill tone="warn">{t('status.agent.awaitingModel')}</Pill>}
+                      {a.compatStatus === 'too_old' && (
+                        <span title={formatCliCompatTooltip(a.compatStatus, a.compatWarning, a.upgradeHint)}>
+                          <Pill tone="danger">{t('live.cliCompat.tooOld')}</Pill>
+                        </span>
+                      )}
+                      {a.compatStatus === 'outdated' && (
+                        <span title={formatCliCompatTooltip(a.compatStatus, a.compatWarning, a.upgradeHint)}>
+                          <Pill tone="warn">{t('live.cliCompat.outdated')}</Pill>
+                        </span>
+                      )}
                     </span>
                     <span className="settings-meta-chips">
                       {hostText && <span className="settings-meta-chip">{hostText}</span>}
                       {engineText && <span className="settings-meta-chip">{engineText}</span>}
+                      {a.cliVersion && <span className="settings-meta-chip">{a.cliVersion}</span>}
                     </span>
+                    <CliCompatNoticeText
+                      compatStatus={a.compatStatus}
+                      compatWarning={a.compatWarning}
+                      upgradeHint={a.upgradeHint}
+                      className="settings-hint"
+                      style={{ fontSize: 12 }}
+                    />
                   </span>
                   <div className="row gap-1" style={{ flexShrink: 0 }}>
                     <Button
@@ -771,13 +803,31 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
                         <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
                           <span className="clamp-1">{a.name}</span>
                           {followsChief && <Pill>{t('settings.botExec.followChief.badge')}</Pill>}
-                          {breakerOpen && <Pill tone="danger">{t('settings.botExec.badge.breakerOpen')}</Pill>}
+                          {breakerOpen && <Pill tone="warn">{t('settings.botExec.badge.breakerOpen')}</Pill>}
+                          {a.compatStatus === 'too_old' && (
+                            <span title={formatCliCompatTooltip(a.compatStatus, a.compatWarning, a.upgradeHint)}>
+                              <Pill tone="danger">{t('live.cliCompat.tooOld')}</Pill>
+                            </span>
+                          )}
+                          {a.compatStatus === 'outdated' && (
+                            <span title={formatCliCompatTooltip(a.compatStatus, a.compatWarning, a.upgradeHint)}>
+                              <Pill tone="warn">{t('live.cliCompat.outdated')}</Pill>
+                            </span>
+                          )}
                         </span>
                         <span className="settings-meta-chips">
                           {hostText && <span className="settings-meta-chip">{hostText}</span>}
                           {engineText && <span className="settings-meta-chip">{engineText}</span>}
                           {modelText && modelText !== 'dsh-default' && <span className="settings-meta-chip">{modelText}</span>}
+                          {a.cliVersion && <span className="settings-meta-chip">{a.cliVersion}</span>}
                         </span>
+                        <CliCompatNoticeText
+                          compatStatus={a.compatStatus}
+                          compatWarning={a.compatWarning}
+                          upgradeHint={a.upgradeHint}
+                          className="settings-hint"
+                          style={{ fontSize: 12 }}
+                        />
                       </span>
                       <div className="row gap-1" style={{ flexShrink: 0 }}>
                         {builtinRuleKey && (
@@ -834,40 +884,81 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
             const boundCount = botBindingsByAgent[rawId]?.filter((b) => b.enabled).length ?? 0
             const dev = a.deviceId ? liveDevices.data.find((d) => d.id === a.deviceId) : undefined
             const deviceState = dev ? dev.state : (a.state === 'offline' ? 'offline' : 'online')
+            const isTooOld = a.compatStatus === 'too_old'
+            const isOutdated = a.compatStatus === 'outdated'
+            const probeFailKey = isProbeFailureStatus(a.probeStatus) ? probeStatusLabelKey(a.probeStatus) : undefined
+            const hasDiagnostics = Boolean(a.cliDiagnostics && a.cliDiagnostics.length > 0)
+            const showForceRecheck = Boolean(
+              a.deviceId
+              && deviceState !== 'offline'
+              && (rawId !== 'dsh' || a.needsLogin || isTooOld || isOutdated || hasDiagnostics || Boolean(probeFailKey)),
+            )
             return (
               <div key={a.id} className="settings-agent-manage">
                 <AgentTile agent={a} />
                 <span className="grow stack gap-1" style={{ minWidth: 0 }}>
                   <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
                     <span className="clamp-1">{a.name}</span>
+                    {isTooOld && (
+                      <span title={formatCliCompatTooltip(a.compatStatus, a.compatWarning, a.upgradeHint)}>
+                        <Pill tone="danger">{t('live.cliCompat.tooOld')}</Pill>
+                      </span>
+                    )}
+                    {isOutdated && (
+                      <span title={formatCliCompatTooltip(a.compatStatus, a.compatWarning, a.upgradeHint)}>
+                        <Pill tone="warn">{t('live.cliCompat.outdated')}</Pill>
+                      </span>
+                    )}
+                    {probeFailKey && (
+                      <Pill tone="warn">{t(probeFailKey)}</Pill>
+                    )}
                     {a.needsLogin ? (
                       <Pill tone="warn">{t('status.agent.needsLogin')}</Pill>
-                    ) : (
+                    ) : !isTooOld || a.state === 'offline' || deviceState === 'offline' ? (
                       <StatusLabel state={a.state === 'offline' ? 'offline' : deviceState} kind="device" />
-                    )}
+                    ) : null}
                   </span>
-                  {(a.deviceName ?? a.deviceId) && (
+                  {(a.deviceName || a.deviceId || a.cliVersion || ((isTooOld || isOutdated) && a.minimumVersion) || hasDiagnostics) && (
                     <span className="settings-meta-chips">
-                      <span className="settings-meta-chip">{a.deviceName ?? a.deviceId}</span>
+                      {(a.deviceName ?? a.deviceId) && <span className="settings-meta-chip">{a.deviceName ?? a.deviceId}</span>}
+                      {a.cliVersion && <span className="settings-meta-chip">{a.cliVersion}</span>}
+                      {(isTooOld || isOutdated) && a.minimumVersion && (
+                        <span className="settings-meta-chip">{t('live.cliCompat.minVersion', { version: a.minimumVersion })}</span>
+                      )}
+                      {hasDiagnostics && (
+                        <CliDiagnosticsToggle
+                          diagnostics={a.cliDiagnostics}
+                          label={t('live.cliCompat.diagnosticsCount', { n: a.cliDiagnostics!.length })}
+                        />
+                      )}
                     </span>
                   )}
+                  <CliCompatNoticeText
+                    compatStatus={a.compatStatus}
+                    compatWarning={a.compatWarning}
+                    upgradeHint={a.upgradeHint}
+                    className="settings-hint"
+                    style={{ fontSize: 12 }}
+                  />
                 </span>
                 <div className="row gap-1 wrap" style={{ flexShrink: 0 }}>
                   {a.needsLogin && a.deviceId && deviceState !== 'offline' && (
-                    <>
-                      <Button variant="primary" size="sm" icon={Terminal} onClick={() => setLoginTargetId(a.id)}>
-                        {t('cx.login.openTerminal')}
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        icon={RefreshCw}
-                        disabled={recheckBusyId === a.id}
-                        onClick={() => void handleRecheckConnectedAgent(a)}
-                      >
-                        {recheckBusyId === a.id ? t('cx.login.rechecking') : t('cx.login.recheck')}
-                      </Button>
-                    </>
+                    <Button variant="primary" size="sm" icon={Terminal} onClick={() => setLoginTargetId(a.id)}>
+                      {t('cx.login.openTerminal')}
+                    </Button>
+                  )}
+                  {showForceRecheck && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      icon={RefreshCw}
+                      disabled={recheckBusyId === a.id}
+                      onClick={() => void handleRecheckConnectedAgent(a)}
+                    >
+                      {recheckBusyId === a.id
+                        ? t('live.cliCompat.rechecking')
+                        : t(a.needsLogin && !isTooOld && !isOutdated ? 'cx.login.recheck' : 'live.cliCompat.forceRecheck')}
+                    </Button>
                   )}
                   {mcpEligible && (
                     <Button variant="ghost" size="sm" icon={Plug} onClick={() => setMcpTarget({ id: rawId, name: a.name })}>
@@ -974,14 +1065,46 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
                         <span className="clamp-1">{a.name}{a.version ? ` ${a.version}` : ''}</span>
                         {a.transport === 'acp' && <Pill>ACP</Pill>}
                         {a.custom && <Pill tone="accent">{t('settings.acp.custom.badge')}</Pill>}
+                        {a.compatStatus === 'too_old' && (
+                          <span title={formatCliCompatTooltip(a.compatStatus, a.compatWarning, a.upgradeHint)}>
+                            <Pill tone="danger">{t('live.cliCompat.tooOld')}</Pill>
+                          </span>
+                        )}
+                        {a.compatStatus === 'outdated' && (
+                          <span title={formatCliCompatTooltip(a.compatStatus, a.compatWarning, a.upgradeHint)}>
+                            <Pill tone="warn">{t('live.cliCompat.outdated')}</Pill>
+                          </span>
+                        )}
+                        {a.diagnostics && a.diagnostics.length > 0 && (
+                          <CliDiagnosticsToggle
+                            diagnostics={a.diagnostics}
+                            label={t('live.cliCompat.diagnosticsCount', { n: a.diagnostics.length })}
+                          />
+                        )}
                       </span>
+                      <CliCompatNoticeText
+                        compatStatus={a.compatStatus}
+                        compatWarning={a.compatWarning}
+                        upgradeHint={a.upgradeHint}
+                        minVersionText={a.minimumVersion ? t('live.cliCompat.minVersion', { version: a.minimumVersion }) : undefined}
+                        className="settings-hint"
+                        style={{ fontSize: 12 }}
+                      />
                       {a.loginHint && a.readiness === 'needs_login' && (
                         <span className="settings-hint" style={{ fontSize: 12 }}>{a.loginHint}</span>
                       )}
                     </span>
                   </label>
                   <span className="settings-hint">
-                    {t(!a.installed ? 'chat.init.absent' : a.readiness === 'needs_login' ? 'chat.init.login' : a.selected ? 'chat.init.selected' : 'chat.init.available')}
+                    {t(
+                      !a.installed
+                        ? (isProbeFailureStatus(a.probeStatus) ? (probeStatusLabelKey(a.probeStatus) ?? 'chat.init.absent') : 'chat.init.absent')
+                        : a.readiness === 'needs_login'
+                          ? 'chat.init.login'
+                          : a.selected
+                            ? 'chat.init.selected'
+                            : 'chat.init.available',
+                    )}
                   </span>
                   {a.custom && window.aaSetup?.deleteCustomAcp && (
                     <Button size="sm" variant="ghost" icon={Trash2} onClick={() => setCustomDeleteId(a.id)}>

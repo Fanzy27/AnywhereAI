@@ -11,7 +11,8 @@ import {
   type BotExecutorEngine,
   type BotExecutorKind,
 } from '@anywhereai/protocol'
-import { botMemoryPath, extractBotMemoryText } from '@anywhereai/docs'
+import { botMemoryPath } from '@anywhereai/protocol'
+import { extractBotMemoryText } from '@anywhereai/docs'
 import type { Config } from '../config.ts'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
@@ -19,19 +20,21 @@ import type { Hub } from '../hub/hub.ts'
 import type { Tokenizer } from '../docs/tokenize.ts'
 import type { DocEventSink } from '../docs/types.ts'
 import { TaskService } from '../chief/tasks.ts'
-import { LlmClient, LlmError } from './llm.ts'
+import { LlmClient, LlmError } from '../kernel/llm.ts'
 import { buildExtractMessages, buildScreenMessages, buildAssessMessages, candidatesOf, assessmentsOf, type WindowPacket } from './prompts.ts'
 import { buildWindows, claimWindow, completeWindow, windowEvents, requeueStaleWindows, type WindowRow } from './windows.ts'
 import { previousWindowBrief, openWindowSession, archiveWindowSession, sweepWindowSessions, type WorkerSessionDeps, type PreviousWindowBrief } from './worker-session.ts'
-import { loadStructure, structureText, vaultOverviewText, pickTodoDoc, zoneOf } from './structure.ts'
+import { loadStructure, structureText, vaultOverviewText, pickTodoDoc, zoneOf } from '../docs/structure.ts'
 import { findSimilarDocs } from './dedupe.ts'
 import { insertCandidates, applyCandidate, markCandidate, type CandidateRow } from './candidates.ts'
 import { loadPolicy, resolveLevel, autoAppliedToday } from './policy.ts'
-import { buildInventory, createProposal, dispatchProposal, decideProposal, decideAcceptance, sweepAcceptances, type DecideProposalDeps } from '../proposals/service.ts'
+import { buildInventory, createProposal, decideProposal, decideAcceptance } from '../proposals/service.ts'
 import { newId } from '../util/ids.ts'
 import type { ChiefEvents } from '../chief/events.ts'
 import { buildMonitorSessionContext } from '../chief/board.ts'
 import { loadActiveBuiltinBotPrompt } from '../bots/builtin-rules.ts'
+import { resolveTimezone } from '../analytics/aggregator.ts'
+import { localDayStart, localParts } from '../util/time.ts'
 import { dispatchTodoCandidatePush, emitTaskCandidate, maybeEmitPendingPatchHandoff, type PendingPatchHandoffCandidate } from './notify.ts'
 
 export const MONITOR_BOT_NAME = BUILTIN_MONITOR_BOT_NAME
@@ -78,9 +81,12 @@ export interface ResolvedMonitorBot {
  */
 export async function resolveMonitorBot(
   db: Db,
-  hub: Pick<Hub, 'isOnline'> & { botRegistry?: Hub['botRegistry'] | undefined },
+  hub: Pick<Hub, 'isOnline'> & { botRegistry?: Hub['botRegistry'] | undefined; plugins?: Hub['plugins'] | undefined },
   cfg: Pick<Config, 'AA_MONITOR_AGENT_ID'>,
 ): Promise<ResolvedMonitorBot | null> {
+  if (hub.plugins && !hub.plugins.isActiveOrUnbootstrapped('anywhere.sources')) {
+    return null
+  }
   const regBot = hub.botRegistry
     ? await hub.botRegistry.findBuiltinWorkerBot('monitor').catch(() => undefined)
     : undefined
@@ -210,6 +216,18 @@ export class ExtractionWorker {
    */
   async status(): Promise<{ mode: 'bot' | 'worker' | 'idle'; enabled: boolean; configured: boolean; botKnown: boolean; botAvailable: boolean; botAgentId: string; requested: 'auto' | 'worker' | 'bot'; bot: ResolvedMonitorBot | null }> {
     const requested = this.d.cfg.AA_MONITOR_MODE
+    if (this.d.hub.plugins && !this.d.hub.plugins.isActiveOrUnbootstrapped('anywhere.sources')) {
+      return {
+        mode: 'idle',
+        enabled: false,
+        configured: false,
+        botKnown: false,
+        botAvailable: false,
+        botAgentId: this.d.cfg.AA_MONITOR_AGENT_ID,
+        requested,
+        bot: null,
+      }
+    }
     const bot = await resolveMonitorBot(this.d.db, this.d.hub, this.d.cfg)
     const botKnown = bot !== null
     const botAvailable = bot?.online === true
@@ -224,6 +242,9 @@ export class ExtractionWorker {
 
   start(): void {
     if (this.timer !== undefined) return
+    if (this.d.hub.plugins && !this.d.hub.plugins.isActiveOrUnbootstrapped('anywhere.sources')) {
+      return
+    }
     if (!this.enabled) {
       this.d.log.info('monitor disabled (AA_EXTRACT_ENABLED=false)')
       return
@@ -246,6 +267,9 @@ export class ExtractionWorker {
 
   /** One pass: build windows, process up to `maxWindows`, assess task candidates, sweep deliveries. Exposed for tests/API. */
   async runOnce(o: { maxWindows?: number; forceSource?: string | undefined } = {}): Promise<{ windows: number; candidates: number; proposals: number; autoApplied: number; errors: number }> {
+    if (this.d.hub.plugins && !this.d.hub.plugins.isActiveOrUnbootstrapped('anywhere.sources')) {
+      return { windows: 0, candidates: 0, proposals: 0, autoApplied: 0, errors: 0 }
+    }
     if (this.running) return { windows: 0, candidates: 0, proposals: 0, autoApplied: 0, errors: 0 }
     this.running = true
     const out = { windows: 0, candidates: 0, proposals: 0, autoApplied: 0, errors: 0 }
@@ -289,8 +313,6 @@ export class ExtractionWorker {
             if (!(await this.handToBot(win))) out.errors++
           }
         }
-        await this.dispatchPending()
-        await sweepAcceptances({ db: this.d.db, hub: this.d.hub, tasks: this.d.tasks, ...(this.d.log ? { log: this.d.log } : {}), ...(this.d.events !== undefined ? { events: this.d.events } : {}) }, this.now())
         return out
       }
       for (let i = 0; i < (o.maxWindows ?? 3); i++) {
@@ -308,8 +330,6 @@ export class ExtractionWorker {
         }
       }
       if (this.d.cfg.AA_MONITOR_ASSESS === 'worker') out.proposals += await this.assessPending()
-      await this.dispatchPending()
-      await sweepAcceptances({ db: this.d.db, hub: this.d.hub, tasks: this.d.tasks, ...(this.d.log ? { log: this.d.log } : {}), ...(this.d.events !== undefined ? { events: this.d.events } : {}) }, this.now())
       return out
     } finally {
       this.running = false
@@ -554,10 +574,11 @@ export class ExtractionWorker {
   }
 
   private async overBudget(): Promise<boolean> {
-    const start = new Date(this.now()); start.setHours(0, 0, 0, 0)
+    const tz = await resolveTimezone(this.d.db).catch(() => 'Asia/Shanghai')
+    const startMs = localDayStart(localParts(this.now(), tz).date, tz)
     const r = (await this.d.db.query<{ tokens: string; n: string }>(
       `SELECT COALESCE(sum(tokens_in+tokens_out),0)::text AS tokens,
-              (SELECT count(*)::text FROM candidates WHERE created_at >= $1) AS n FROM extraction_runs WHERE started_at >= $1`, [start.getTime()])).rows[0]
+              (SELECT count(*)::text FROM candidates WHERE created_at >= $1) AS n FROM extraction_runs WHERE started_at >= $1`, [startMs])).rows[0]
     const tokens = Number(r?.tokens ?? 0)
     const n = Number(r?.n ?? 0)
     return tokens >= this.d.cfg.AA_EXTRACT_TOKENS_PER_DAY || n >= this.d.cfg.AA_EXTRACT_CANDIDATES_PER_DAY
@@ -885,18 +906,6 @@ export class ExtractionWorker {
     const structure = rows.length > 0 ? await loadStructure(this.d.db, {}) : undefined
     for (const row of rows) if (await this.assessOne(row, structure)) n++
     return n
-  }
-
-  /** Approved proposals whose dispatch failed earlier (device offline, session gone) are retried here. */
-  private async dispatchPending(): Promise<void> {
-    const rows = (await this.d.db.query<{ id: string }>(
-      `SELECT id FROM proposals WHERE status='approved' AND task_id IS NULL AND updated_at <= $1 ORDER BY updated_at LIMIT 5`,
-      [this.now() - 60_000])).rows
-    for (const r of rows) {
-      const deps: DecideProposalDeps = { db: this.d.db, hub: this.d.hub, tasks: this.d.tasks, ...(this.d.log ? { log: this.d.log } : {}), ...(this.d.events !== undefined ? { events: this.d.events } : {}) }
-      const prop = (await this.d.db.query<import('../proposals/service.ts').ProposalRow>(`SELECT * FROM proposals WHERE id=$1`, [r.id])).rows[0]
-      if (prop !== undefined) await dispatchProposal(deps, prop, this.now())
-    }
   }
 }
 

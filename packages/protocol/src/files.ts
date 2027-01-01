@@ -22,14 +22,24 @@ export const FILE_IMAGE_MIME_TYPES: Readonly<Record<string, string>> = Object.fr
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
+  '.jpe': 'image/jpeg',
+  '.jfif': 'image/jpeg',
   '.gif': 'image/gif',
   '.svg': 'image/svg+xml',
   '.webp': 'image/webp',
   '.bmp': 'image/bmp',
+  '.dib': 'image/bmp',
   '.ico': 'image/x-icon',
+  '.cur': 'image/x-icon',
   '.avif': 'image/avif',
+  '.heic': 'image/heic',
+  '.heif': 'image/heif',
+  '.hif': 'image/heif',
   '.tif': 'image/tiff',
   '.tiff': 'image/tiff',
+  '.jp2': 'image/jp2',
+  '.j2k': 'image/jp2',
+  '.jxl': 'image/jxl',
 })
 
 export const FILE_MEDIA_MIME_TYPES: Readonly<Record<string, string>> = Object.freeze({
@@ -187,3 +197,16 @@ export const FileListResultSchema = looseObject({
   truncated: z.boolean(),
 })
 export type FileListResult = z.infer<typeof FileListResultSchema>
+
+/** `node.file.reveal` params: reveal one existing file or directory in the device's native OS file manager. */
+export const FileRevealParamsSchema = looseObject({
+  path: z.string().min(1).max(4_000),
+})
+export type FileRevealParams = z.infer<typeof FileRevealParamsSchema>
+
+export const FileRevealResultSchema = looseObject({
+  path: z.string().max(4_000),
+  revealed: z.boolean(),
+  platform: z.enum(['darwin', 'win32', 'linux', 'other']),
+})
+export type FileRevealResult = z.infer<typeof FileRevealResultSchema>

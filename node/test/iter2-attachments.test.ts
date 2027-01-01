@@ -25,7 +25,7 @@ test('AttachmentCache downloads with device token, sanitizes traversal paths, en
     ['/api/v1/attachments/att_img', { data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]), contentType: 'image/png' }],
     ['/api/v1/attachments/att_doc', { data: Buffer.from('hello file', 'utf8'), contentType: 'text/plain' }],
     ['/api/v1/attachments/att_big', { data: Buffer.alloc(6 * 1024 * 1024, 0x41), contentType: 'image/png' }],
-    ['/api/v1/attachments/att_gif', { data: Buffer.concat([Buffer.from('GIF89a'), Buffer.alloc(6 * 1024 * 1024, 0x42)]), contentType: 'image/gif' }],
+    ['/api/v1/attachments/att_gif', { data: Buffer.concat([Buffer.from([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00]), Buffer.alloc(6 * 1024 * 1024 - 4, 0x42)]), contentType: 'image/gif' }],
     ['/api/v1/attachments/att_huge', { data: Buffer.alloc(11 * 1024 * 1024, 0x43), contentType: 'image/png' }],
   ])
   const authSeen: string[] = []

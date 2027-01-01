@@ -780,7 +780,7 @@ test('Batch 2.4: Lossless mode switching (server -> local CLI -> offline target 
     const cardCall = await botClient.mcpCallTool('review_request', {
       title: '切换前创建的待验收卡',
       summary: '验证切换执行器后此验收卡依然保持 pending 且指向原会话。',
-      sessionId: sesId,
+      session: sesId,
     })
     assert.notEqual(cardCall.isError, true, JSON.stringify(cardCall.raw))
 

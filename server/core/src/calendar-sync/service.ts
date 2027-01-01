@@ -23,9 +23,9 @@ import { KeyedQueue } from '../util/sync.ts'
 import { newId } from '../util/ids.ts'
 import { commit, onDocCommitted, type DocDeps } from '../docs/commit.ts'
 import { getDoc } from '../docs/query.ts'
-import { SecretVault } from '../sources/secrets.ts'
-import { safeErrMsg } from '../sources/connectors/types.ts'
-import { inboxBus } from '../extract/inbox-bus.ts'
+import { SecretVault } from '../kernel/secrets.ts'
+import { safeErrMsg } from '../util/http.ts'
+import { inboxBus } from '../kernel/event-bus.ts'
 import { validateCalendarUrl } from './http-guard.ts'
 import { pullIcsFeed, type IcsCredentials } from './providers/ics.ts'
 import {
@@ -554,6 +554,27 @@ export class CalendarSyncService {
         resetCursors,
       ],
     )
+    // Keep `daily_oauth_tokens` in sync when Feishu credentials are rotated or cleared via `patchAccount()`,
+    // so stale migrated tokens never shadow newly saved account credentials.
+    if (cur.provider === 'feishu' && input.credentials !== undefined) {
+      if (nextCredsEnc) {
+        const cfgObj = nextUrl ? { apiBase: nextUrl } : {}
+        await this.db.query(
+          `INSERT INTO daily_oauth_tokens (id, provider, account_id, config_json, secret_enc, created_at, updated_at)
+           VALUES ($1, 'feishu', $2, $3::jsonb, $4, $5, $5)
+           ON CONFLICT (provider, account_id) WHERE account_id IS NOT NULL DO UPDATE SET
+             config_json = COALESCE(daily_oauth_tokens.config_json, '{}'::jsonb) || EXCLUDED.config_json,
+             secret_enc = EXCLUDED.secret_enc,
+             updated_at = EXCLUDED.updated_at`,
+          [newId('dot'), id, JSON.stringify(cfgObj), nextCredsEnc, this.now()],
+        ).catch(() => undefined)
+      } else {
+        await this.db.query(
+          `DELETE FROM daily_oauth_tokens WHERE provider = 'feishu' AND account_id = $1`,
+          [id],
+        ).catch(() => undefined)
+      }
+    }
     return this.getAccountView(id)
   }
 

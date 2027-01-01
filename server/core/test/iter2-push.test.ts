@@ -11,7 +11,7 @@ import { purgePushDedupe } from '../src/push/service.ts'
 import { SourcesService } from '../src/sources/service.ts'
 import { buildWindows, claimWindow, windowEvents } from '../src/extract/windows.ts'
 import { getCandidate, insertCandidates } from '../src/extract/candidates.ts'
-import { loadStructure } from '../src/extract/structure.ts'
+import { loadStructure } from '../src/docs/structure.ts'
 
 interface CapturedPush {
   method: string | undefined

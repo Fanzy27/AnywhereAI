@@ -12,7 +12,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync,
 import { isIP } from 'node:net'
 import { join, resolve, sep } from 'node:path'
 import { ProtocolError } from '@anywhereai/protocol'
-import { isLoopbackHost, isLoopbackIp, isMetadataIp } from '../mcp/ssrf.ts'
+import { isLoopbackHost, isLoopbackIp, isMetadataIp } from '../util/ssrf.ts'
 import type { Log } from '../util/logger.ts'
 
 export interface BrowserTabInfo { [key: string]: unknown; tab: string; title: string; url: string }

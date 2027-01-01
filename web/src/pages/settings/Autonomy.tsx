@@ -15,19 +15,31 @@ import { hubKey, useHub } from '../../lib/api/hub'
 import { errorCodeOf, policyPresetOf, type PolicyPreset } from '../../lib/api/extraction'
 import {
   fetchAutonomySummary,
+  fetchPermissionsMatrix,
   updateAgentDeviceTier,
   updateDeviceChiefTier,
   updateSourcePolicy,
+  type AutonomyDevice,
   type AutonomySource,
   type AutonomySummary,
   type PermissionTier,
 } from '../../lib/api/autonomy'
 import { errText } from '../../features/live/errors'
+import { registerAutonomySubCard, usePluginEnabled, useUiContributions } from '../../kernel/uiRegistry'
 import { flashSaved } from './prefs'
 import { Advanced, Saved } from './shared'
 
 const PRESETS: readonly PolicyPreset[] = ['conservative', 'daily', 'hands_off']
 const TIERS: readonly PermissionTier[] = ['none', 'read', 'act']
+
+// Register the `anywhere.sources` extraction quota sub-card via the kernel UI contribution registry
+// so disabling/uninstalling `anywhere.sources` leaves the kernel permission matrix completely intact.
+registerAutonomySubCard({
+  id: 'anywhere.sources:extraction-quotas',
+  pluginId: 'anywhere.sources',
+  title: { zh: '信息源提取策略', en: 'Source extraction policies' },
+  order: 10,
+})
 
 export function Autonomy({ go }: { go?: PageProps['go'] }) {
   const t = useT()
@@ -35,10 +47,16 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
   const live = useLiveMode()
   const hub = useHub()
   const activeHub = hub ? hubKey(hub) : ''
+  const sourcesEnabled = usePluginEnabled('anywhere.sources')
+  const uiSnap = useUiContributions()
+  const hasSourcesSubCard = sourcesEnabled && uiSnap.autonomySubCards.some((c) => c.pluginId === 'anywhere.sources')
 
   const [summary, setSummary] = useState<AutonomySummary | null>(null)
+  const [matrixDevices, setMatrixDevices] = useState<AutonomyDevice[] | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [sourcesError, setSourcesError] = useState<string | null>(null)
+  const lastHubRef = useRef<string>('')
   const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set())
   const busyKeysRef = useRef<Set<string>>(new Set())
   const [pendingHandsOff, setPendingHandsOff] = useState<AutonomySource | null>(null)
@@ -49,8 +67,13 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
   >(null)
   const [capDrafts, setCapDrafts] = useState<Record<string, string>>({})
   const [forbiddenHint, setForbiddenHint] = useState(false)
-  const [subTab, setSubTab] = useState<'sources' | 'matrix'>('sources')
+  const [subTab, setSubTab] = useState<'sources' | 'matrix'>(() => (hasSourcesSubCard ? 'sources' : 'matrix'))
   const [pendingSubTab, setPendingSubTab] = useState<'sources' | 'matrix' | null>(null)
+  useEffect(() => {
+    if (!hasSourcesSubCard && subTab === 'sources') {
+      setSubTab('matrix')
+    }
+  }, [hasSourcesSubCard, subTab])
   const [expandedDevices, setExpandedDevices] = useState<ReadonlySet<string>>(() => new Set())
   const toggleExpandDevice = (deviceId: string) => {
     setExpandedDevices((prev) => {
@@ -91,25 +114,78 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
   const load = useCallback(async () => {
     const req = ++loadReqRef.current
     if (!live || !activeHub) {
+      lastHubRef.current = ''
       setSummary(null)
+      setMatrixDevices(null)
       setError(null)
+      setSourcesError(null)
       setLoading(false)
       return
     }
+    if (lastHubRef.current !== activeHub) {
+      lastHubRef.current = activeHub
+      setSummary(null)
+      setMatrixDevices(null)
+      setCapDrafts({})
+    }
     setLoading(true)
     setError(null)
+    setSourcesError(null)
     try {
-      const data = await fetchAutonomySummary(7)
+      const [matrixRes, summaryRes] = await Promise.allSettled([
+        fetchPermissionsMatrix(),
+        sourcesEnabled ? fetchAutonomySummary(7) : Promise.resolve(null),
+      ])
       if (!alive.current || req !== loadReqRef.current) return
-      setSummary(data)
-      setCapDrafts(Object.fromEntries(data.sources.map((s) => [s.sourceId, String(s.policy.dailyCap)])))
+      const nextSummary = summaryRes.status === 'fulfilled' ? summaryRes.value : null
+      const nextDevices = matrixRes.status === 'fulfilled'
+        ? matrixRes.value.devices
+        : (nextSummary ? nextSummary.devices : null)
+      if (!nextSummary && !nextDevices) {
+        const firstErr = matrixRes.status === 'rejected'
+          ? matrixRes.reason
+          : (summaryRes.status === 'rejected' ? summaryRes.reason : new Error('load failed'))
+        setError(errorCodeOf(firstErr))
+        return
+      }
+      setMatrixDevices(nextDevices)
+      if (nextSummary) {
+        setSummary(nextSummary)
+        setCapDrafts(Object.fromEntries(nextSummary.sources.map((s) => [s.sourceId, String(s.policy.dailyCap)])))
+      } else {
+        if (summaryRes.status === 'rejected') {
+          const err = summaryRes.reason
+          const code = errorCodeOf(err)
+          const sourcesDisabled =
+            (isApiError(err) && err.status === 404) ||
+            code === 'E_NOT_FOUND' ||
+            code === 'E_FEATURE_DISABLED' ||
+            code === 'E_PLUGIN_DISABLED'
+          setSourcesError(sourcesDisabled ? null : code)
+        }
+        setSummary({
+          windowDays: 7,
+          calibration: {
+            reviewedTotal: 0,
+            approvedCount: 0,
+            approvalRate: null,
+            autoAppliedCount: 0,
+            autoUndoneCount: 0,
+            acceptancesAccepted: 0,
+            acceptancesRejected: 0,
+          },
+          sources: [],
+          devices: nextDevices ?? [],
+        })
+        setCapDrafts({})
+      }
     } catch (e) {
       if (!alive.current || req !== loadReqRef.current) return
       setError(errorCodeOf(e))
     } finally {
       if (alive.current && req === loadReqRef.current) setLoading(false)
     }
-  }, [live, activeHub])
+  }, [live, activeHub, sourcesEnabled])
 
   useEffect(() => {
     alive.current = true
@@ -182,20 +258,18 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
     try {
       const res = await updateDeviceChiefTier(deviceId, tier)
       if (!alive.current) return
-      setSummary((prev) => prev
-        ? {
-            ...prev,
-            devices: prev.devices.map((d) =>
-              d.deviceId !== deviceId
-                ? d
-                : {
-                    ...d,
-                    chiefTier: res.tier,
-                    agents: d.agents.map((a) => (a.inherited ? { ...a, tier: res.tier } : a)),
-                  },
-            ),
-          }
-        : prev)
+      const applyDevicePatch = (list: AutonomyDevice[]) =>
+        list.map((d) =>
+          d.deviceId !== deviceId
+            ? d
+            : {
+                ...d,
+                chiefTier: res.tier,
+                agents: d.agents.map((a) => (a.inherited ? { ...a, tier: res.tier } : a)),
+              },
+        )
+      setMatrixDevices((prev) => (prev ? applyDevicePatch(prev) : prev))
+      setSummary((prev) => (prev ? { ...prev, devices: applyDevicePatch(prev.devices) } : prev))
       flashSaved(`auto-dev-${deviceId}`)
       toast(t('settings.auto.matrix.saved'), { tone: 'ok' })
     } catch (e) {
@@ -219,21 +293,19 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
     try {
       const res = await updateAgentDeviceTier(deviceId, agentId, pick === 'inherit' ? null : pick)
       if (!alive.current) return
-      setSummary((prev) => prev
-        ? {
-            ...prev,
-            devices: prev.devices.map((d) =>
-              d.deviceId !== deviceId
-                ? d
-                : {
-                    ...d,
-                    agents: d.agents.map((a) =>
-                      a.agentId !== agentId ? a : { ...a, tier: res.tier, inherited: res.inherited },
-                    ),
-                  },
-            ),
-          }
-        : prev)
+      const applyAgentPatch = (list: AutonomyDevice[]) =>
+        list.map((d) =>
+          d.deviceId !== deviceId
+            ? d
+            : {
+                ...d,
+                agents: d.agents.map((a) =>
+                  a.agentId !== agentId ? a : { ...a, tier: res.tier, inherited: res.inherited },
+                ),
+              },
+        )
+      setMatrixDevices((prev) => (prev ? applyAgentPatch(prev) : prev))
+      setSummary((prev) => (prev ? { ...prev, devices: applyAgentPatch(prev.devices) } : prev))
       flashSaved(`auto-ag-${deviceId}-${agentId}`)
       toast(t('settings.auto.matrix.saved'), { tone: 'ok' })
     } catch (e) {
@@ -294,25 +366,29 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
     )
   }
 
+  const devices = matrixDevices ?? summary?.devices ?? []
   const cal = summary?.calibration
   const days = summary?.windowDays ?? 7
+  const activeTab: 'sources' | 'matrix' = hasSourcesSubCard ? subTab : 'matrix'
 
   return (
     <div className="settings-stack">
-      <div className="settings-subtabs">
-        <Segmented<'sources' | 'matrix'>
-          label={t('settings.auto.tabs')}
-          value={subTab}
-          onChange={requestSubTab}
-          options={[
-            { value: 'sources', label: t('settings.auto.tab.sources') },
-            { value: 'matrix', label: t('settings.auto.tab.matrix') },
-          ]}
-        />
-      </div>
+      {hasSourcesSubCard && (
+        <div className="settings-subtabs">
+          <Segmented<'sources' | 'matrix'>
+            label={t('settings.auto.tabs')}
+            value={activeTab}
+            onChange={requestSubTab}
+            options={[
+              { value: 'sources', label: t('settings.auto.tab.sources') },
+              { value: 'matrix', label: t('settings.auto.tab.matrix') },
+            ]}
+          />
+        </div>
+      )}
 
-      {/* (a) Source Extraction Autonomy */}
-      {subTab === 'sources' && (
+      {/* (a) Source Extraction Autonomy (contributed by `anywhere.sources` plugin) */}
+      {hasSourcesSubCard && activeTab === 'sources' && (
       <Card className="settings-card" data-testid="autonomy-sources">
         <SectionHeader
           title={t('settings.auto.sources.title')}
@@ -323,7 +399,14 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
             </Button>
           }
         />
-        {!summary || summary.sources.length === 0 ? (
+        {sourcesError ? (
+          <div className="settings-banner" role="alert">
+            <div className="grow stack gap-1">
+              <p className="settings-err">{t('settings.auto.loadFailed', { error: errText(t, sourcesError) })}</p>
+            </div>
+            <Button size="sm" icon={RefreshCw} onClick={() => void load()}>{t('live.server.browser.refresh')}</Button>
+          </div>
+        ) : !summary || summary.sources.length === 0 ? (
           <div className="settings-panel">
             <EmptyState
               icon={ShieldCheck}
@@ -403,8 +486,8 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
       </Card>
       )}
 
-      {/* (b) Agent × Device Permission Matrix */}
-      {subTab === 'matrix' && (
+      {/* (b) Agent × Device Permission Matrix (permanent microkernel capability) */}
+      {activeTab === 'matrix' && (
       <Card className="settings-card" data-testid="autonomy-matrix">
         <SectionHeader title={t('settings.auto.matrix.title')} />
         {forbiddenHint && (
@@ -412,11 +495,11 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
             <p className="settings-err">{t('settings.auto.matrix.forbidden')}</p>
           </div>
         )}
-        {!summary || summary.devices.length === 0 ? (
+        {devices.length === 0 ? (
           <p className="settings-hint">{t('settings.auto.matrix.empty')}</p>
         ) : (
           <div className="stack gap-3">
-            {summary.devices.map((dev) => {
+            {devices.map((dev) => {
               const devBusy = busyKeys.has(`dev:${dev.deviceId}`)
               const overrideCount = dev.agents.filter((ag) => !ag.inherited).length
               const isOpen = expandedDevices.has(dev.deviceId)
@@ -534,8 +617,8 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
       </Card>
       )}
 
-      {/* (c) 7-Day Calibration */}
-      {subTab === 'sources' && (
+      {/* (c) 7-Day Calibration (contributed by `anywhere.sources` plugin) */}
+      {hasSourcesSubCard && activeTab === 'sources' && (
       <Card className="settings-card" flat data-testid="autonomy-calibration">
         <div className="eyebrow">{t('settings.auto.calib.title')}</div>
         {!cal || cal.approvalRate === null || cal.reviewedTotal === 0 ? (

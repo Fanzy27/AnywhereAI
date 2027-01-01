@@ -39,6 +39,7 @@ function normPath(raw: string): string {
 export function isAgentSystemFolderPath(path: string): boolean {
   const n = normPath(path).toLowerCase()
   if (isAgentSystemPath(n)) return true
+  if (n === 'literature/_items' || n.startsWith('literature/_items/')) return true
   if (n === 'inbox/task-details' || n.startsWith('inbox/task-details/')) return true
   if (/\/task-details(?:\/|$)/.test(n)) return true
   if (/^projects\/.+\/tasks(?:\/|$)/.test(n)) return true

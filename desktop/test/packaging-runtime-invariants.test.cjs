@@ -13,7 +13,7 @@ const REPO_ROOT = path.resolve(DESKTOP_DIR, "..");
 test("repo-wide package, lockfile, Android, iOS, and release-notes versions stay aligned", () => {
   const rootPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
   const expected = rootPkg.version;
-  assert.match(expected, /^\d+\.\d+\.\d+$/, `root version must be semver: ${expected}`);
+  assert.match(expected, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, `root version must be semver: ${expected}`);
 
   const manifests = [
     "package.json",
@@ -64,17 +64,18 @@ test("repo-wide package, lockfile, Android, iOS, and release-notes versions stay
   assert.ok(mGradle, "mobile/android/app/build.gradle must declare fallback versionName");
   assert.equal(mGradle[1], expected, `Android fallback versionName (${mGradle[1]}) drifted from ${expected}`);
 
-  // iOS MARKETING_VERSION across all build configs in project.pbxproj
+  // iOS MARKETING_VERSION across all build configs in project.pbxproj (Xcode requires numeric X.Y.Z without prerelease suffix)
+  const expectedIos = expected.split("-")[0];
   const pbx = fs.readFileSync(path.join(REPO_ROOT, "mobile/ios/App/App.xcodeproj/project.pbxproj"), "utf8");
   const iosVersions = [...pbx.matchAll(/MARKETING_VERSION\s*=\s*([^;]+);/g)].map((m) => m[1].trim());
   assert.ok(iosVersions.length >= 2, "iOS project.pbxproj must declare MARKETING_VERSION");
   for (const v of iosVersions) {
-    assert.equal(v, expected, `iOS MARKETING_VERSION (${v}) drifted from ${expected}`);
+    assert.equal(v, expectedIos, `iOS MARKETING_VERSION (${v}) drifted from ${expectedIos}`);
   }
 
   // Release notes header matches v<expected>
   const notes = fs.readFileSync(path.join(REPO_ROOT, "ops/release-notes.md"), "utf8");
-  assert.match(notes, new RegExp(`^##\\s+AnywhereAI\\s+v${expected.replace(/\./g, "\\.")}\\b`, "m"));
+  assert.match(notes, new RegExp(`^##\\s+AnywhereAI\\s+v${expected.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\$&")}\\b`, "m"));
 });
 
 test("desktop/runtime-package.json, desktop/runtime-package-lock.json, and desktop/package.json packaging invariants hold", () => {

@@ -8,8 +8,11 @@ import type { PageId } from '../../lib/router'
 import { hubClient } from '../../lib/api'
 import type { HubClient } from '../../lib/api/client'
 import type { DocSearchMode } from '../../lib/api/docBackend'
-import { cleanBotDutyText, collectProjectBotIds, findLatestAgentSession, isBot, isBuiltinWorkerBot, isProjectBotAgent } from '../chat/botUi'
+import { cleanBotDutyText, collectProjectBotIds, findLatestAgentSession, isBot, isBuiltinWorkerBot, isProjectBotAgent, isWorkerDrawerAgent } from '../chat/botUi'
+import { isSilentPreviewArtifact } from '../chat/sessionPreview'
 import { sessionTitle } from '../chat/sessionTitle'
+import { getUiContributionsSnapshot, hasActiveTodayWidgets, isPluginEnabled, pluginNavParamOf } from '../../kernel/uiRegistry'
+import { resolvePluginText } from '../../lib/api/plugins'
 
 export type CommandGroup = 'nav' | 'action' | 'settings' | 'bot' | 'project' | 'session' | 'doc' | 'task' | 'todo' | 'event' | 'source'
 
@@ -225,7 +228,8 @@ export function createLatestSearchGate(): LatestSearchGate {
 /** Privacy guard: never expose or match `lastPreview` when `privacy !== 'normal'`. */
 export function safeSessionPreview(s: Pick<Session, 'privacy' | 'lastPreview'>): string | undefined {
   if (s.privacy && s.privacy !== 'normal') return undefined
-  return s.lastPreview?.trim() ? s.lastPreview : undefined
+  const trimmed = s.lastPreview?.trim()
+  return trimmed && !isSilentPreviewArtifact(trimmed) ? s.lastPreview : undefined
 }
 
 /** Privacy guard: never expose or match `cwd` when `privacy !== 'normal'`. */
@@ -290,7 +294,7 @@ export function parseGlobalSearchResponse(raw: unknown): GlobalSearchResponse {
       privacy,
       lastAt: num(item.lastAt) ?? 0,
       matchField: privacy === 'normal' ? matchField : (matchField === 'agent' ? 'agent' : 'title'),
-      ...(privacy === 'normal' && str(item.lastPreview) ? { lastPreview: item.lastPreview as string } : {}),
+      ...(privacy === 'normal' && str(item.lastPreview) && !isSilentPreviewArtifact(item.lastPreview as string) ? { lastPreview: item.lastPreview as string } : {}),
       ...(privacy === 'normal' && str(item.snippet) ? { snippet: item.snippet as string } : {}),
     })
   }
@@ -428,6 +432,7 @@ export const SETTINGS_SUBPAGE_DEFS: readonly SettingsSubpageDef[] = [
   { id: 'appearance', titleKey: 'settings.sec.appearance', subKey: 'settings.sec.appearance.sub', aliases: ['appearance', 'theme', 'language', 'dark', 'light', 'locale', 'font', '外观', '语言', '主题', '浅色', '深色', '中文', '英文'] },
   { id: 'mcp', titleKey: 'mcp.cmd.openMcp', subKey: 'mcp.cmd.openMcpSub', aliases: ['mcp', 'apps', 'integrations', 'connectors', 'plugins', 'tools', '应用', '插件', '连接', '工具', 'mcp服务'] },
   { id: 'console', titleKey: 'settings.sec.console', subKey: 'settings.sec.console.sub', aliases: ['console', 'agent console', 'runtime', 'monitor', '控制台', '运行态', '监控'] },
+  { id: 'plugins', titleKey: 'settings.sec.plugins', subKey: 'settings.sec.plugins.sub', aliases: ['plugins', 'plugin', 'marketplace', 'extensions', 'registry', 'sideload', '插件', '插件市场', '扩展', '管理插件'] },
   { id: 'tokens', titleKey: 'settings.tokens.cmd.open', subKey: 'settings.tokens.cmd.openSub', aliases: ['token', 'tokens', 'usage', 'cost', 'analytics', 'quota', 'billing', '消耗', '用量', '统计', '每日', '费用', 'token消耗'] },
   { id: 'autonomy', titleKey: 'settings.sec.autonomy', subKey: 'settings.sec.autonomy.sub', aliases: ['autonomy', 'permissions', 'approval', 'policy', 'tier', '自主权', '权限', '审批', '策略', '放行'] },
   { id: 'daily', titleKey: 'settings.sec.daily', subKey: 'settings.sec.daily.sub', aliases: ['daily', 'digest', 'report', 'briefing', 'summary', '日报', '每日日报', '简报', '汇总'] },
@@ -546,6 +551,7 @@ const NAV_DEFS: { page: PageId; aliases: string[] }[] = [
   { page: 'chat', aliases: ['chat', 'conversations', 'messages', '对话', '聊天', '会话'] },
   { page: 'calendar', aliases: ['calendar', 'schedule', 'events', 'cal', '日历', '日程'] },
   { page: 'docs', aliases: ['docs', 'documents', 'notes', 'vault', 'markdown', '文档', '知识库', '笔记'] },
+  { page: 'plugins', aliases: ['plugins', 'plugin', 'store', 'marketplace', 'bundles', 'extensions', '插件', '插件市场', '插件包', '应用商店', '套装'] },
   { page: 'sources', aliases: ['sources', 'monitor', 'extract', '信源', '信息源', '监控'] },
   { page: 'console', aliases: ['console', 'agents', 'devices', 'tasks', '控制台', '设备', '任务'] },
   { page: 'settings', aliases: ['settings', 'preferences', 'config', '设置', '偏好', '配置'] },
@@ -642,9 +648,19 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
   }
 
   // 1. Navigation items
+  const sourcesEnabled = isPluginEnabled('anywhere.sources')
+  const inboxEnabled = isPluginEnabled('anywhere.inbox')
+  const dailyEnabled = isPluginEnabled('anywhere.daily')
+  const docsEnabled = isPluginEnabled('anywhere.docs')
+  const hasToday = hasActiveTodayWidgets()
   const navItems: CommandItem[] = []
   if (allow('nav')) {
     for (const def of NAV_DEFS) {
+      if (def.page === 'sources' && !sourcesEnabled) continue
+      if (def.page === 'inbox' && !inboxEnabled) continue
+      if (def.page === 'today' && !hasToday) continue
+      if (def.page === 'calendar' && !dailyEnabled) continue
+      if (def.page === 'docs' && !docsEnabled) continue
       const label = t(`nav.${def.page}`)
       const sc = scoreMatch(ql, [label, ...def.aliases])
       if (ql && sc === 0) continue
@@ -656,13 +672,31 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
         exec: { kind: 'nav', page: def.page },
       })
     }
+    const uiSnap = getUiContributionsSnapshot()
+    for (const pnav of uiSnap.pluginNavItems) {
+      const label = resolvePluginText(pnav.label, input.lang) || pnav.id
+      const aliases = [pnav.pluginId, pnav.slug, pnav.id, resolvePluginText(pnav.label, input.lang === 'zh' ? 'en' : 'zh')]
+      const sc = scoreMatch(ql, [label, ...aliases])
+      if (ql && sc === 0) continue
+      navItems.push({
+        id: `nav:plugin:${pnav.pluginId}:${pnav.id}`,
+        group: 'nav',
+        title: t('cmd.goto', { page: label }),
+        subtitle: pnav.pluginId,
+        score: sc,
+        exec: { kind: 'nav', page: 'p', param: pluginNavParamOf(pnav) },
+      })
+    }
     navItems.sort((a, b) => b.score - a.score)
   }
 
-  // 1.5 All 16 Settings subpages (always shown in `settings` scope; matched on any non-empty query in `all` scope)
+  // 1.5 Settings subpages (dynamically filters out disabled plugin sections such as `anywhere.reports` -> `daily` and `anywhere.sources` -> `sources`)
   const settingsItems: CommandItem[] = []
   if (allow('settings') && (scope === 'settings' || Boolean(ql))) {
     for (const sub of SETTINGS_SUBPAGE_DEFS) {
+      if (sub.id === 'daily' && !isPluginEnabled('anywhere.reports')) continue
+      if (sub.id === 'sources' && !sourcesEnabled) continue
+      if (sub.id === 'home' && !hasToday) continue
       const label = t(sub.titleKey)
       const subtitle = t(sub.subKey)
       const sc = scoreMatch(ql, [label, subtitle, sub.id, ...sub.aliases])
@@ -708,7 +742,7 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
       title: t('cmd.action.capture'),
       subtitle: t('cmd.action.captureSub'),
       aliases: ['capture', 'quick capture', '快速记录', '随手记', '记一笔'],
-      visible: true,
+      visible: dailyEnabled || docsEnabled,
     },
     {
       id: 'action:today-journal',
@@ -716,7 +750,7 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
       title: t('cmd.action.todayJournal'),
       subtitle: t('cmd.action.todayJournalSub'),
       aliases: ['journal', 'daily', 'diary', '今日日记', '日记', '复盘'],
-      visible: true,
+      visible: docsEnabled,
     },
     {
       id: 'action:sync-calendars',
@@ -726,7 +760,7 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
         ? t('cmd.action.syncCalendarsSub', { n: input.calendarAccountCount ?? 0 })
         : t('cmd.action.syncCalendarsEmpty'),
       aliases: ['sync', 'calendar sync', '同步日历', '外部日历', 'caldav', 'ics', 'feishu'],
-      visible: true,
+      visible: dailyEnabled,
     },
     {
       id: 'action:toggle-theme',
@@ -780,7 +814,7 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
     for (const p of input.projects ?? []) {
       if (p.botAgentId) projectByBotId.set(p.botAgentId, p)
     }
-    const visibleBots = input.agents.filter((a) => !isBuiltinWorkerBot(a) && a.botStatus !== 'deleted' && isBot(a))
+    const visibleBots = input.agents.filter((a) => !isWorkerDrawerAgent(a) && a.botStatus !== 'deleted' && isBot(a))
     for (const bot of visibleBots) {
       const isChief = bot.kind === 'super'
       const isKeeper = isProjectBotAgent(bot, projectBotIds)
@@ -886,7 +920,7 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
     for (const s of input.sessions) {
       if (s.state === 'archived') continue
       const ag = agentMap.get(s.agentId)
-      if (ag && isBuiltinWorkerBot(ag)) continue
+      if (ag && isWorkerDrawerAgent(ag)) continue
       if (s.agentId === 'ag_reporter') continue
       const title = sessionTitle(s.title, t)
       const agentName = ag?.name ?? s.agentId
@@ -915,7 +949,7 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
         const isPrivate = r.privacy !== 'normal'
         const title = sessionTitle(r.title, t)
         const agentName = resolveAgentName(r.agentId, r.deviceId)
-        const safePrev = isPrivate ? undefined : (r.lastPreview?.trim() || undefined)
+        const safePrev = isPrivate ? undefined : (r.lastPreview?.trim() && !isSilentPreviewArtifact(r.lastPreview) ? r.lastPreview.trim() : undefined)
         const safeSnip = isPrivate ? undefined : (r.snippet?.trim() || undefined)
         const subParts = [agentName]
         if (isPrivate) subParts.push(t('inbox.extract.confirm.privateTitle'))
@@ -947,7 +981,7 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
   const docFiles = flattenDocNodes(input.docs)
   const includeGuides = ql.includes('agents') || ql.includes('/')
   const docMap = new Map<string, CommandItem & { _recency?: number; _isSystem?: boolean }>()
-  if (allow('doc')) {
+  if (allow('doc') && docsEnabled) {
     for (const d of docFiles) {
       if (d.zone === 'sealed' || isSealedPath(d.path)) continue
       if ((d.path === 'AGENTS.md' || d.path.endsWith('/AGENTS.md')) && !includeGuides) continue
@@ -1034,7 +1068,7 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
 
   // 6. Todos (local + remote deduped by id; never expose sealed/ todos; routes directly to Today TodoBoard + detail sheet!)
   const todoMap = new Map<string, CommandItem>()
-  if (allow('todo') && (ql || scope === 'todo')) {
+  if (allow('todo') && dailyEnabled && (ql || scope === 'todo')) {
     for (const td of input.todos) {
       if (isSealedPath(td.doc?.path)) continue
       if (!ql && td.done) continue
@@ -1092,7 +1126,7 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
 
   // 7. Calendar Events (local + remote deduped by id; never expose sealed/ events)
   const eventMap = new Map<string, CommandItem>()
-  if (allow('event') && ql) {
+  if (allow('event') && dailyEnabled && ql) {
     for (const ev of input.events) {
       if (ev.status === 'cancelled' || isSealedPath(ev.doc?.path)) continue
       const sc = scoreMatch(ql, [ev.title, ev.location, ev.project, ev.start])
@@ -1124,7 +1158,7 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
 
   // 8. Information Sources (local + remote deduped by id, ALWAYS routing to `sources` page, never `/monitor`)
   const sourceMap = new Map<string, CommandItem>()
-  if (allow('source') && ql) {
+  if (allow('source') && ql && sourcesEnabled) {
     for (const src of input.sources) {
       const sc = scoreMatch(ql, [src.name, src.kind, src.id])
       if (sc === 0) continue

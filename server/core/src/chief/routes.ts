@@ -5,8 +5,7 @@
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
-import { ProtocolError, issuesOf, Id, ChiefEventKindSchema, PermissionTierSchema, PROJECT_BOT_TOOLS, type ChiefEventKind, type JsonValue } from '@anywhereai/protocol'
-import { projectConfigDocPath } from '@anywhereai/docs'
+import { ProtocolError, issuesOf, Id, ChiefEventKindSchema, PermissionTierSchema, PROJECT_BOT_TOOLS, projectConfigDocPath, resolveEffectiveCodeWritePolicy, type ChiefEventKind, type JsonValue } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
 import type { Principal } from '../auth/service.ts'
 import { requireScope } from '../auth/service.ts'
@@ -14,7 +13,7 @@ import type { RateLimiter } from '../util/ratelimit.ts'
 import type { ChiefService } from './service.ts'
 import { buildChiefBoard } from './board.ts'
 import { listHubGatewayModels, verifyHubGatewayModel } from './model-gateway.ts'
-import { buildVaultOverview } from '../extract/structure.ts'
+import { buildVaultOverview } from '../docs/structure.ts'
 import { buildBotMemoryContext } from '../docs/memory.ts'
 import { MONITOR_BOT_NAME, MONITOR_BOT_TOOLS } from '../extract/worker.ts'
 import { REPORTER_BOT_NAME, REPORTER_BOT_TOOLS } from '../reports/runner.ts'
@@ -268,13 +267,33 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     assertChiefRuntimeOnly(p, 'chief runtime model config')
     return chief.modelConfig.getRuntime()
   })
-  app.get('/api/v1/digest/weekly', async (req) => {
-    await userAuth(req)
+  const reportsGate = hub.plugins.routeGate('anywhere.reports')
+  const sourcesGate = hub.plugins.routeGate('anywhere.sources')
+  const docsGate = hub.plugins.routeGate('anywhere.docs')
+  // Always authenticate & rate-limit BEFORE evaluating the plugin switch gate so unauthenticated callers
+  // never receive a plugin-state enumeration oracle (`401` vs `404 E_PLUGIN_DISABLED`).
+  const reportsUserReadPre = [async (req: FastifyRequest) => { await userAuth(req) }, reportsGate]
+  const reportsUserWritePre = [async (req: FastifyRequest) => { await userAuth(req, 'write') }, reportsGate]
+  const reportsAndDocsUserWritePre = [async (req: FastifyRequest) => { await userAuth(req, 'write') }, reportsGate, docsGate]
+  const reportsChiefPre = [
+    async (req: FastifyRequest) => {
+      const p = await chiefAuth(req)
+      assertChiefRuntimeOnly(p, 'reports runtime endpoint')
+    },
+    reportsGate,
+  ]
+  const sourcesChiefPre = [
+    async (req: FastifyRequest) => {
+      const p = await chiefAuth(req)
+      assertChiefRuntimeOnly(p, 'provisioning monitor bot')
+    },
+    sourcesGate,
+  ]
+  app.get('/api/v1/digest/weekly', { preHandler: reportsUserReadPre }, async (req) => {
     const q = parse(WeeklyDigestQuery, req.query ?? {})
     return buildWeeklyDigest(hub.db, hub, q)
   })
-  app.post('/api/v1/digest/weekly/export', async (req) => {
-    await userAuth(req, 'write')
+  app.post('/api/v1/digest/weekly/export', { preHandler: reportsAndDocsUserWritePre }, async (req) => {
     const b = parse(WeeklyDigestExportBody, req.body ?? {})
     return exportWeeklyDigestDoc({ db: hub.db, hub, log: hub.log }, b)
   })
@@ -373,7 +392,8 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
       })
       return { ok: true, confirmation: updated }
     }
-    const targetSession = await hub.store.getRow(row.session_id)
+    const isSessionStopOrArchive = row.action === 'agent_stop' || row.action === 'session_archive'
+    const targetSession = isSessionStopOrArchive ? await hub.store.getRow(row.session_id) : undefined
     const suppressOwner = targetSession ? await resolveSuppressOwnerForActor(hub.db, row.requested_by) : undefined
     const suppressed = targetSession && suppressOwner
       ? await suppressDispatchesForStop(hub, targetSession, suppressOwner, {
@@ -382,7 +402,10 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
           reason: row.reason || (row.action === 'session_archive' ? 'user confirmed archive' : 'user confirmed stop'),
         })
       : undefined
-    let result: Awaited<ReturnType<typeof hub.stopSession>> | Awaited<ReturnType<typeof hub.archiveSession>>
+    let result:
+      | Awaited<ReturnType<typeof hub.stopSession>>
+      | Awaited<ReturnType<typeof hub.archiveSession>>
+      | { approved: true; action: typeof row.action }
     try {
       if (row.action === 'agent_stop') {
         const stopRes = await hub.stopSession(row.session_id, row.drop_queue, row.reason || 'user confirmed stop')
@@ -394,7 +417,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
           })
         }
         result = stopRes
-      } else {
+      } else if (row.action === 'session_archive') {
         const arch = await hub.archiveSession(row.session_id)
         if (!arch.archived) throw new ProtocolError('E_CONFLICT', 'device declined session archive')
         if (suppressed) {
@@ -404,6 +427,10 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
           })
         }
         result = arch
+      } else {
+        // Bound single-use tool/workspace confirmations (`mcp_tool_call`, `workspace_destructive`) are
+        // marked approved here and consumed atomically by the re-issued tool/workspace call via `humanDecisionId`.
+        result = { approved: true, action: row.action }
       }
     } catch (err) {
       if (suppressed) await restoreSuppressedDispatches(hub, chief.events, suppressed).catch(() => undefined)
@@ -423,22 +450,22 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
   })
 
   // ── Chief runtime ───────────────────────────────────────────────────────────────────────────────────────
-  // ── daily journal automation (2026-11-24) ────────────────────────────────────────────────────────────────
-  app.get('/api/v1/daily-digest', async (req) => {
-    await userAuth(req)
+  // ── daily journal automation (2026-11-24; Tier 0 plugin `anywhere.reports`) ──────────────────────────────
+  app.get('/api/v1/daily-digest', { preHandler: reportsUserReadPre }, async () => {
     if (!hub.dailyDigest) return { enabled: false, localTime: '22:00', timezone: 'Asia/Shanghai', lastRunDate: null }
     return hub.dailyDigest.get()
   })
-  app.patch('/api/v1/daily-digest', async (req) => {
-    await userAuth(req, 'write')
+  app.patch('/api/v1/daily-digest', { preHandler: reportsUserWritePre }, async (req) => {
     if (!hub.dailyDigest) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'daily digest is not configured')
     const b = z.object({ enabled: z.boolean().optional(), localTime: z.string().max(5).optional(), timezone: z.string().min(1).max(80).optional() }).strict().parse(req.body ?? {})
-    return hub.dailyDigest.update(b)
+    const updated = await hub.dailyDigest.update(b)
+    if (typeof b.enabled === 'boolean' && hub.plugins.isInstalled('anywhere.reports')) {
+      await hub.plugins.updateConfig('anywhere.reports', { dailyEnabled: updated.enabled }, { skipHook: true })
+    }
+    return updated
   })
-  // The Chief runtime polls this; Core claims the run atomically, so duplicate ticks/restarts cannot produce two reports.
-  app.post('/api/v1/daily-digest/run', async (req) => {
-    const p = await chiefAuth(req)
-    assertChiefRuntimeOnly(p, 'daily-digest/run')
+  // Core-scheduled fallback run endpoint (legacy bridge 30s poll abolished in 0.2.0 Phase 1).
+  app.post('/api/v1/daily-digest/run', { preHandler: reportsChiefPre }, async () => {
     if (!hub.dailyDigest) return { ok: false }
     if (hub.reports?.enabled && await hub.reports.isAvailable()) return { ok: false }
     // When Super Agent is connected via DeviceNode, route due daily digests through the unified WakeDispatcher -> SessionQueue
@@ -460,8 +487,8 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     const r = await hub.dailyDigest.prepareRun()
     return r ? { ok: true, date: r.date, prompt: r.prompt } : { ok: false }
   })
-  // ── Monitor bot self-provisioning (Chief runtime boots 监控员 automatically with restricted MCP tools) ──
-  app.post('/api/v1/chief/monitor-bot', async (req) => {
+  // ── Monitor bot self-provisioning (Chief runtime boots 监控员 automatically with restricted MCP tools; Tier 0 plugin `anywhere.sources`) ──
+  app.post('/api/v1/chief/monitor-bot', { preHandler: sourcesChiefPre }, async (req) => {
     const p = await chiefAuth(req)
     assertChiefRuntimeOnly(p, 'provisioning monitor bot')
     const b = parse(z.object({ agentId: Id }), req.body ?? {})
@@ -490,7 +517,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     return { agentId: b.agentId, botKind: 'monitor' as const, token: issued.token, tools: [...MONITOR_BOT_TOOLS] }
   })
   // ── Reporter bot self-provisioning (Chief runtime boots 报告员 automatically with restricted MCP tools) ──
-  app.post('/api/v1/chief/reporter-bot', async (req) => {
+  app.post('/api/v1/chief/reporter-bot', { preHandler: reportsChiefPre }, async (req) => {
     const p = await chiefAuth(req)
     assertChiefRuntimeOnly(p, 'provisioning reporter bot')
     const b = parse(z.object({ agentId: Id }), req.body ?? {})
@@ -738,6 +765,8 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
       projectBots: rows.map((r) => {
         const declName = r.bot_node_hello?.agents?.find((a) => a.id === r.bot_agent_id)?.name
         const botName = (r.bot_session_title && r.bot_session_title.trim() !== '' ? r.bot_session_title : undefined) ?? declName ?? `${r.name} 管家`
+        const docsEnabled = hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')
+        const effectiveCodeWritePolicy = resolveEffectiveCodeWritePolicy(r.code_write_policy ?? 'project_code', docsEnabled)
         const defaultAgentName = r.default_agent_id
           ? (r.device_node_hello?.agents?.find((a) => a.id === r.default_agent_id)?.name ?? null)
           : null
@@ -750,17 +779,20 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
           deviceId: r.device_id,
           deviceName: r.device_name ?? r.device_id,
           rootPath: r.root_path,
-          docPath: r.doc_path,
-          configDocPath: projectConfigDocPath(r.doc_path, r.slug),
+          docPath: docsEnabled ? r.doc_path : null,
+          configDocPath: docsEnabled ? projectConfigDocPath(r.doc_path, r.slug) : null,
+          docsEnabled,
           botAgentId: r.bot_agent_id,
           botName,
           botSessionId: r.bot_session_id,
           routingHint: r.routing_hint,
           autonomyMode: r.autonomy_mode,
-          codeWritePolicy: r.code_write_policy ?? 'project_code',
+          codeWritePolicy: effectiveCodeWritePolicy,
+          effectiveCodeWritePolicy,
+          configuredCodeWritePolicy: r.code_write_policy ?? 'project_code',
           defaultAgentId: r.default_agent_id,
           defaultAgentName,
-          defaultPermission: r.default_permission,
+          defaultPermission: effectiveCodeWritePolicy === 'read_only' ? 'read' : r.default_permission,
           defaultModeId: r.default_mode_id ?? null,
           defaultModel: r.default_model ?? null,
           defaultEffort: r.default_effort ?? null,
@@ -770,8 +802,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     }
   })
   // ── Periodic report worker sessions & history (read-only UI drawer / journal backlinks / settings) ──
-  app.get('/api/v1/reports/workers', async (req) => {
-    await userAuth(req)
+  app.get('/api/v1/reports/workers', { preHandler: reportsUserReadPre }, async (req) => {
     if (!hub.reports) return { workers: [] }
     const q = parse(z.object({
       doc_path: z.string().max(500).optional(),
@@ -787,13 +818,12 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     })
     return { workers }
   })
-  app.get('/api/v1/reports/recent', async (req) => {
-    await userAuth(req)
+  app.get('/api/v1/reports/recent', { preHandler: reportsUserReadPre }, async (req) => {
     if (!hub.reports) return { reports: [] }
     const q = parse(z.object({ limit: z.coerce.number().int().min(1).max(100).default(30) }), req.query)
     return { reports: await hub.reports.listRecentReports(q.limit) }
   })
-  app.post('/api/v1/reports/:id/retry-handoff', async (req) => {
+  app.post('/api/v1/reports/:id/retry-handoff', { preHandler: reportsUserWritePre }, async (req) => {
     const p = await userAuth(req, 'write')
     if (!hub.reports) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'periodic report runner is not configured')
     const { id } = parse(IdParam, req.params)
@@ -803,6 +833,28 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
   })
 
   // ── durable Chief wake queue (P0) ────────────────────────────────────────────────────────────────────────
+  const stampPollWakeTaint = async (w: import('./wakes.ts').WakeRow | undefined): Promise<import('./wakes.ts').WakeRow | null> => {
+    if (!w) return null
+    if (w.taintLevel === 'external_untrusted' || w.payload?.['taintLevel'] === 'external_untrusted') {
+      const botId = w.targetAgentId ?? 'chief'
+      let targetSid: string | undefined
+      const bot = await hub.botRegistry?.getBot(botId).catch(() => undefined)
+      targetSid = bot?.primarySessionId ?? undefined
+      if (!targetSid) {
+        const sRow = (await hub.db.query<{ id: string }>(
+          botId === 'chief'
+            ? `SELECT id FROM sessions WHERE (bot_id = 'chief' OR (bot_id IS NULL AND agent_id IN ('chief', 'dsh'))) AND state <> 'archived' ORDER BY last_at DESC LIMIT 1`
+            : `SELECT id FROM sessions WHERE (bot_id = $1 OR agent_id = $1) AND state <> 'archived' ORDER BY last_at DESC LIMIT 1`,
+          botId === 'chief' ? [] : [botId],
+        ).catch(() => ({ rows: [] as Array<{ id: string }> }))).rows[0]
+        targetSid = sRow?.id
+      }
+      if (targetSid) {
+        await hub.sessionTaint.markUntrusted(targetSid, `wake_poll:${w.kind}:${String(w.id)}`, { sticky: false }).catch(() => undefined)
+      }
+    }
+    return w
+  }
   app.get('/api/v1/chief/wakes/next', async (req) => {
     const p = await chiefAuth(req)
     const rawQ = (req.query ?? {}) as Record<string, unknown>
@@ -819,20 +871,20 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
       }
       if (excludeTargets.excludeAgentIds.includes(p.agentId)) return { wake: null }
       const w = await chief.wakes.claim({ targetAgentId: p.agentId, excludeTargets })
-      return { wake: w ?? null }
+      return { wake: await stampPollWakeTaint(w) }
     }
     if (q.targetAgentId === '*') {
       const w = await chief.wakes.claim({ includeAnyTarget: true, excludeTargets })
-      return { wake: w ?? null }
+      return { wake: await stampPollWakeTaint(w) }
     }
     if (q.targetAgentId) {
       if (excludeTargets.excludeAgentIds.includes(q.targetAgentId)) return { wake: null }
       const w = await chief.wakes.claim({ targetAgentId: q.targetAgentId, excludeTargets })
-      return { wake: w ?? null }
+      return { wake: await stampPollWakeTaint(w) }
     }
     if (excludeTargets.excludeGlobal) return { wake: null }
     const w = await chief.wakes.claim({ targetAgentId: null, excludeTargets })
-    return { wake: w ?? null }
+    return { wake: await stampPollWakeTaint(w) }
   })
   app.post('/api/v1/chief/wakes/:id/ack', async (req) => {
     const caller = await chiefAuth(req)
@@ -912,6 +964,12 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
   app.get('/api/v1/chief/vault-overview', async (req, reply) => {
     const p = await chiefAuth(req)
     assertChiefRuntimeOnly(p, 'chief/vault-overview')
+    if (!hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')) {
+      throw new ProtocolError('E_PLUGIN_DISABLED', 'Plugin "anywhere.docs" is disabled or uninstalled', {
+        pluginId: 'anywhere.docs',
+        feature_disabled: true,
+      })
+    }
     const botTeamSummary = await hub.botOrg?.buildChiefTeamOverview().catch(() => undefined)
     const v = await buildVaultOverview(hub.db, {
       maxChars: hub.cfg.AA_CHIEF_VAULT_CHARS,
@@ -935,6 +993,31 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     const q = (req.query ?? {}) as { bot_id?: unknown }
     const rawBotId = typeof q.bot_id === 'string' ? q.bot_id.trim().slice(0, 120) : ''
     const botId = rawBotId || 'chief'
+    if (!hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')) {
+      const botRec = await hub.botRegistry?.getBot(botId).catch(() => null)
+      const projectScope = botRec?.kind === 'project' ? (botRec.projectId ?? null) : undefined
+      const kv = await hub.botKvMemory.buildFallbackMemoryContext({
+        botId,
+        ...(projectScope !== undefined ? { projectId: projectScope } : {}),
+        includeShared: true,
+        includePrivate: true,
+      })
+      const etag = `"${kv.hash}"`
+      void reply.header('etag', etag)
+      const inm = req.headers['if-none-match']
+      if (typeof inm === 'string' && inm.split(',').map((s) => s.trim()).includes(etag)) {
+        return reply.status(304).send()
+      }
+      return {
+        backend: 'bot_kv_memory',
+        text: kv.text,
+        hash: kv.hash,
+        chars: kv.text.length,
+        globalChars: 0,
+        botChars: kv.text.length,
+        botMemoryPath: null,
+      }
+    }
     const m = await buildBotMemoryContext(hub.db, {
       botId,
       includeActiveProjects: botId !== 'chief',

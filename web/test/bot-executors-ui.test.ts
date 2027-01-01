@@ -5,6 +5,7 @@ import { resolve, dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
 import {
+  buildCircuitBreakerDiagnosticsText,
   canSubmitExecutorCandidate,
   capabilityItemNote,
   collectBreakerIssues,
@@ -15,6 +16,7 @@ import {
   isExternalBotRoleAllowedInUi,
   normalizeCapabilityItemStatus,
   parseCircuitBreakerDiagnostics,
+  sanitizeCircuitBreakerText,
   type BotExecutorCandidateView,
 } from '../src/lib/api/botExecutorHelpers.ts'
 import type { Agent, Device, Session } from '../src/data/types.ts'
@@ -543,10 +545,32 @@ test('Bug 1 & Bug 3: parseCircuitBreakerDiagnostics parses long unbroken drift/4
   const bannerSrc = readFileSync(resolve(here, '..', 'src/features/bots/BotCircuitBreakerBanner.tsx'), 'utf8')
   const transcriptSrc = readFileSync(resolve(here, '..', 'src/features/orca-chat/OrcaTranscript.tsx'), 'utf8')
   assert.ok(bannerSrc.includes('parseCircuitBreakerDiagnostics'))
+  assert.ok(bannerSrc.includes('resetBotCircuitBreaker'))
+  assert.ok(bannerSrc.includes('data-testid="bot-circuit-reset-btn"'))
   assert.ok(bannerSrc.includes('data-testid="bot-circuit-breaker-details"'))
   assert.ok(bannerSrc.includes('data-testid="bot-circuit-fallback-btn"'))
   assert.ok(transcriptSrc.includes('parseCircuitBreakerDiagnostics'))
   assert.ok(transcriptSrc.includes('cx-notice-details'))
+
+  // Specific circuit-breaker cause classification for runtime exit, offline disconnect, and expired auth
+  assert.equal(
+    parseCircuitBreakerDiagnostics({
+      breaker: { open: true, code: 'E_BOT_CIRCUIT_OPEN', causeCode: 'E_RUNTIME_EXITED', reason: 'E_RUNTIME_EXITED: ACP exited (1)', triggeredAt: Date.now() },
+    }).cause,
+    'runtime_exited',
+  )
+  assert.equal(
+    parseCircuitBreakerDiagnostics({
+      breaker: { open: true, code: 'E_BOT_CIRCUIT_OPEN', causeCode: 'E_DEVICE_OFFLINE', reason: 'E_DEVICE_OFFLINE: host disconnected mid-turn', triggeredAt: Date.now() },
+    }).cause,
+    'device_offline',
+  )
+  assert.equal(
+    parseCircuitBreakerDiagnostics({
+      breaker: { open: true, code: 'E_BOT_CIRCUIT_OPEN', causeCode: 'E_UNAUTHENTICATED', reason: 'E_UNAUTHENTICATED: API_KEY_INVALID', triggeredAt: Date.now() },
+    }).cause,
+    'auth_expired',
+  )
 
   for (const rel of [
     'src/features/bots/bot-executors.css',
@@ -561,4 +585,219 @@ test('Bug 1 & Bug 3: parseCircuitBreakerDiagnostics parses long unbroken drift/4
     const css = readFileSync(resolve(here, '..', rel), 'utf8')
     assert.ok(css.includes('overflow-wrap: anywhere'), `${rel} must guard long unbroken strings with overflow-wrap: anywhere`)
   }
+})
+
+test('Scheme D Circuit Breaker rollout: composer-docked amber capsule, upward diagnostics, inline confirm/copy, unified timeline notice, and friendly ACP resume fallback', async () => {
+  const bannerSrc = readFileSync(resolve(here, '..', 'src/features/bots/BotCircuitBreakerBanner.tsx'), 'utf8')
+  const bannerCss = readFileSync(resolve(here, '..', 'src/features/bots/bot-executors.css'), 'utf8')
+  const chatSrc = readFileSync(resolve(here, '..', 'src/pages/chat/index.tsx'), 'utf8')
+  const agentsSrc = readFileSync(resolve(here, '..', 'src/pages/settings/Agents.tsx'), 'utf8')
+  const transcriptSrc = readFileSync(resolve(here, '..', 'src/features/orca-chat/OrcaTranscript.tsx'), 'utf8')
+  const chatExtCss = readFileSync(resolve(here, '..', 'src/features/chat/chat-ext.css'), 'utf8')
+
+  // 1. BotCircuitBreakerBanner implements Scheme D dock/inline placements, upward drawer, inline confirm, copy & error feedback
+  assert.ok(bannerSrc.includes("placement?: 'dock' | 'inline'"))
+  assert.ok(bannerSrc.includes("isDock ? 'is-above' : 'is-below'"))
+  assert.ok(bannerSrc.includes('data-testid="bot-circuit-fallback-confirm"'))
+  assert.ok(bannerSrc.includes('data-testid="bot-circuit-fallback-confirm-btn"'))
+  assert.ok(bannerSrc.includes('data-testid="bot-circuit-fallback-cancel-btn"'))
+  assert.ok(bannerSrc.includes('data-testid="bot-circuit-copy-btn"'))
+  assert.ok(bannerSrc.includes('data-testid="bot-circuit-inline-error"'))
+  assert.ok(bannerSrc.includes('data-testid="bot-circuit-executors-btn"'))
+  assert.ok(!bannerSrc.includes('variant="primary"'), 'Scheme D must not use heavy solid-black primary Button slab')
+
+  // 2. Chat mounts Scheme D in .chat-bottom-dock (zero top banner above <Transcript>) + quiet amber header dot
+  const transcriptPos = chatSrc.indexOf('<Transcript ')
+  const bottomDockPos = chatSrc.indexOf('className="chat-bottom-dock"')
+  const dockElUsePos = chatSrc.indexOf('{botBreakerDockEl}')
+  assert.ok(transcriptPos > 0 && bottomDockPos > transcriptPos, 'chat-bottom-dock sits below Transcript')
+  assert.ok(dockElUsePos > bottomDockPos, 'botBreakerDockEl is mounted inside chat-bottom-dock, not above Transcript')
+  assert.ok(chatSrc.includes('placement="dock"'), 'chat mounts BotCircuitBreakerBanner in dock placement')
+  assert.ok(chatSrc.includes('data-testid="chat-float-pill-breaker-dot"'), 'desktop header shows quiet amber pause dot when breaker is open')
+
+  // 3. Settings > Agents aligns breaker status pill to protective amber (`warn`) instead of loud `danger`
+  assert.ok(!agentsSrc.includes('<Pill tone="danger">{t(\'settings.botExec.badge.breakerOpen\')}</Pill>'))
+  assert.ok(agentsSrc.includes('<Pill tone="warn">{t(\'settings.botExec.badge.breakerOpen\')}</Pill>'))
+
+  // 4. CSS uses protective amber tokens + mobile / keyboard-open bounded drawer caps
+  assert.ok(bannerCss.includes('.bot-breaker-banner.is-dock'))
+  assert.ok(bannerCss.includes('.bot-breaker-drawer.is-above'))
+  assert.ok(bannerCss.includes('.app-phone.kb-open .bot-breaker-banner.is-dock .bot-breaker-drawer'))
+  assert.ok(chatExtCss.includes('.cx-notice.is-breaker') && chatExtCss.includes('--cx-cb-bg:'))
+
+  // 5. OrcaTranscript inline breaker notice uses calm amber (not .is-error) and handles all cause buckets
+  assert.ok(transcriptSrc.includes('className="cx-notice is-breaker"'))
+  assert.ok(transcriptSrc.includes("diag.cause === 'auth_expired'"))
+  assert.ok(transcriptSrc.includes("diag.cause === 'device_offline'"))
+  assert.ok(transcriptSrc.includes("diag.cause === 'runtime_exited'"))
+
+  // 6. Runtime helper checks: diagnostics copy payload & friendly ACP resume fallback formatting
+  const webDir = resolve(here, '..')
+  const cacheRoot = join(webDir, 'node_modules', '.cache', 'bot-executors-ui-test')
+  mkdirSync(cacheRoot, { recursive: true })
+  const dir = mkdtempSync(join(cacheRoot, 'scheme-d-'))
+  const outfile = join(dir, 'bundle.mjs')
+  try {
+    await build({
+      stdin: {
+        contents: `
+          export { formatFriendlyNotice } from './src/features/chat/wikilinks'
+          export { default as zhChat } from './src/i18n/zh/chat'
+          export { default as enChat } from './src/i18n/en/chat'
+        `,
+        resolveDir: webDir,
+        loader: 'ts',
+      },
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      outfile,
+    })
+    const mod = await import(pathToFileURL(outfile).href) as {
+      formatFriendlyNotice: (t: (k: string) => string, code?: string, text?: string) => { text: string; isFriendly: boolean } | undefined
+      zhChat: Record<string, string>
+      enChat: Record<string, string>
+    }
+
+    const diag = parseCircuitBreakerDiagnostics({
+      breaker: {
+        open: true,
+        code: 'E_BOT_CIRCUIT_OPEN',
+        causeCode: 'E_MCP_ERROR',
+        reason: 'drift detected: missing_tools:session_list,project_dispatch; mcp_server_errors:anywhere: ECONNREFUSED 127.0.0.1:41901',
+        receiptId: 'inj_H0oPPodQlukuUgT4',
+        triggeredAt: 1_767_000_000_000,
+      },
+    })
+    const copied = buildCircuitBreakerDiagnosticsText({
+      bot: { name: 'opsd-shift 管家', executorKind: 'acp', executorEngine: 'antigravity', hostDeviceId: 'dev_mac' },
+      breaker: {
+        open: true,
+        code: 'E_BOT_CIRCUIT_OPEN',
+        causeCode: 'E_MCP_ERROR',
+        reason: 'mcp error',
+        receiptId: 'inj_H0oPPodQlukuUgT4',
+        triggeredAt: 1_767_000_000_000,
+      },
+      diag,
+      headline: 'MCP 连接异常',
+    })
+    assert.ok(copied.includes('Bot: opsd-shift 管家'))
+    assert.ok(copied.includes('Code: E_BOT_CIRCUIT_OPEN (E_MCP_ERROR)'))
+    assert.ok(copied.includes('Receipt: inj_H0oPPodQlukuUgT4'))
+    assert.ok(copied.includes('Missing Tools: session_list, project_dispatch'))
+    assert.ok(copied.includes('MCP Errors: anywhere: ECONNREFUSED 127.0.0.1:41901'))
+
+    const tZh = (k: string) => mod.zhChat[k] ?? k
+    const tEn = (k: string) => mod.enChat[k] ?? k
+    const rawAcpErr = 'Could not resume ACP session 240570a5-38da-4e45-9f63-aadcdae0e5a1; started a fresh session instead (Session not found: 240570a5-38da-4e45-9f63-aadcdae0e5a1 belongs to another app (app data dir mismatch))'
+    const resZh = mod.formatFriendlyNotice(tZh, 'E_ACP_RESUME_FALLBACK', rawAcpErr)
+    const resEn = mod.formatFriendlyNotice(tEn, 'E_ACP_RESUME_FALLBACK', rawAcpErr)
+    const resRawTextOnly = mod.formatFriendlyNotice(tZh, undefined, rawAcpErr)
+    const resCodexRawOnly = mod.formatFriendlyNotice(tZh, undefined, 'Could not resume thread thr_123; started a fresh thread (not found)')
+    assert.equal(resZh?.isFriendly, true)
+    assert.ok(resZh?.text.includes('自动开启新会话'))
+    assert.ok(!resZh?.text.includes('belongs to another app'))
+    assert.equal(resEn?.isFriendly, true)
+    assert.ok(resEn?.text.includes('fresh session'))
+    assert.equal(resRawTextOnly?.text, resZh?.text)
+    assert.equal(resCodexRawOnly?.text, resZh?.text)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Scheme D adversarial review regressions: redaction, Escape isolation, copy failure fallback, cross-bot guards, layout alignment, and resume-fallback details', () => {
+  const bannerSrc = readFileSync(resolve(here, '..', 'src/features/bots/BotCircuitBreakerBanner.tsx'), 'utf8')
+  const bannerCss = readFileSync(resolve(here, '..', 'src/features/bots/bot-executors.css'), 'utf8')
+  const chatSrc = readFileSync(resolve(here, '..', 'src/pages/chat/index.tsx'), 'utf8')
+  const dailySrc = readFileSync(resolve(here, '..', 'src/pages/settings/DailyDigest.tsx'), 'utf8')
+  const transcriptSrc = readFileSync(resolve(here, '..', 'src/features/orca-chat/OrcaTranscript.tsx'), 'utf8')
+  const chatExtCss = readFileSync(resolve(here, '..', 'src/features/chat/chat-ext.css'), 'utf8')
+
+  // 1. Privacy & Sanitization: redacts tokens, keys, JWTs, URL creds, query secrets, and OS user paths
+  // while preserving error codes, localhost ports, receipt IDs, and relative ~/.anywhereai paths
+  const sensitiveSample = [
+    'Authorization: Bearer tok_sess_secret1234567890',
+    'Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyMSJ9.signature1234567890',
+    'https://alice:hunter2@hub.example.com/mcp?token=abc999xyz&api_key=sk-ant-api03-secretkey1234567890&ok=1',
+    'OPENAI_API_KEY=sk-proj-verysecret1234567890abcdef',
+    'E_UNAUTHENTICATED: API_KEY_INVALID',
+    'ECONNREFUSED 127.0.0.1:41901',
+    'app data dir /Users/alice/.anywhereai/node/bot-executors/bot_1',
+    'win path C:\\Users\\bob\\.anywhereai\\node',
+    'linux path /home/carol/.config/agy',
+  ].join(' ; ')
+  const clean = sanitizeCircuitBreakerText(sensitiveSample)
+  assert.ok(!clean.includes('tok_sess_secret1234567890'), 'session token must be redacted')
+  assert.ok(!clean.includes('eyJhbGciOiJIUzI1NiJ9'), 'JWT must be redacted')
+  assert.ok(!clean.includes('alice:hunter2'), 'URL userinfo must be redacted')
+  assert.ok(!clean.includes('abc999xyz'), 'URL query token must be redacted')
+  assert.ok(!clean.includes('sk-ant-api03-secretkey1234567890'), 'Anthropic key must be redacted')
+  assert.ok(!clean.includes('sk-proj-verysecret1234567890abcdef'), 'OpenAI key must be redacted')
+  assert.ok(!clean.includes('/Users/alice/'), 'macOS username must be redacted')
+  assert.ok(!clean.includes('C:\\Users\\bob\\'), 'Windows username must be redacted')
+  assert.ok(!clean.includes('/home/carol/'), 'Linux username must be redacted')
+  assert.ok(clean.includes('E_UNAUTHENTICATED: API_KEY_INVALID'), 'error code API_KEY_INVALID must stay intact')
+  assert.ok(clean.includes('ECONNREFUSED 127.0.0.1:41901'), 'localhost port must stay intact')
+  assert.ok(clean.includes('~/.anywhereai/node/bot-executors/bot_1'), 'relative ~/.anywhereai path must stay intact')
+  assert.ok(clean.includes('~\\.anywhereai\\node'), 'Windows relative ~\\ path must stay intact')
+  assert.ok(clean.includes('~/.config/agy'), 'Linux relative ~/.config path must stay intact')
+
+  // parseCircuitBreakerDiagnostics classifies cause BEFORE redaction and deduplicates redacted MCP errors
+  const diagRedacted = parseCircuitBreakerDiagnostics({
+    breaker: {
+      open: true,
+      code: 'E_BOT_CIRCUIT_OPEN',
+      reason: 'drift detected: mcp_server_errors:anywhere: HTTP 401 E_TOKEN_REVOKED Authorization: Bearer tok_sess_11111111111111; anywhere: HTTP 401 E_TOKEN_REVOKED Authorization: Bearer tok_sess_22222222222222',
+      receiptId: 'inj_H0oPPodQlukuUgT4',
+      triggeredAt: Date.now(),
+    },
+  })
+  assert.equal(diagRedacted.cause, 'token_revoked')
+  assert.equal(diagRedacted.mcpServerErrors.length, 1, 'identical errors after token redaction must deduplicate')
+  assert.ok(!diagRedacted.mcpServerErrors[0]!.includes('tok_sess_'))
+  assert.ok(!diagRedacted.rawDetail!.includes('tok_sess_'))
+
+  const copiedRedacted = buildCircuitBreakerDiagnosticsText({
+    bot: { name: 'opsd-shift', executorKind: 'acp', executorEngine: 'antigravity', hostDeviceId: 'dev_1' },
+    breaker: {
+      open: true,
+      code: 'E_BOT_CIRCUIT_OPEN',
+      reason: 'Bearer sk-ant-api03-abcdefghijklmnopqrstuv at /Users/alice/.anywhereai/node',
+      receiptId: 'inj_H0oPPodQlukuUgT4',
+      triggeredAt: Date.now(),
+    },
+    diag: diagRedacted,
+    headline: 'Error at /Users/alice/.anywhereai/node',
+  })
+  assert.ok(copiedRedacted.includes('Receipt: inj_H0oPPodQlukuUgT4'), 'receipt ID must remain intact')
+  assert.ok(!copiedRedacted.includes('/Users/alice/'), 'OS username must not leak into copied payload')
+  assert.ok(!copiedRedacted.includes('sk-ant-api03-'), 'API key must not leak into copied payload')
+
+  // 2. State machine & interaction hardening in BotCircuitBreakerBanner + Chat
+  assert.ok(bannerSrc.includes('busyRef.current'), 'synchronous ref guard prevents double-click re-entry')
+  assert.ok(bannerSrc.includes('actionGenRef.current'), 'generation counter prevents cross-bot stale async updates')
+  assert.ok(bannerSrc.includes('clearCopyTimer()'), 'copy timeout is cleared on bot switch and unmount')
+  assert.ok(bannerSrc.includes("setCopyState('failed')"), 'clipboard failure surfaces explicit fallback feedback')
+  assert.ok(bannerSrc.includes("t('settings.botExec.breaker.copyFailed')"), 'clipboard failure shows localized toast')
+  assert.ok(bannerSrc.includes("document.addEventListener('keydown', onKey, true)"), 'capture-phase Escape avoids dismissing outer Overlay or stopping chat')
+  assert.ok(bannerSrc.includes('e.stopImmediatePropagation()') && bannerSrc.includes('isImeEvent(e)'))
+  assert.ok(bannerSrc.includes("aria-label={t('settings.botExec.fallback.confirmAria')}"), 'role="region" has accessible name')
+  assert.ok(bannerSrc.includes('aria-controls={confirmFallback ? confirmId : undefined}'))
+  assert.ok(bannerSrc.includes('className="bot-breaker-drawer-scroll"'), 'drawer body scrolls independently while copy footer stays pinned')
+  assert.ok(chatSrc.includes('key={liveBotReg.id}') && chatSrc.includes('cur.id !== updated.id'), 'Chat prevents cross-bot liveBotReg overwrite')
+
+  // 3. Layout alignment, phone breathing margin, WKWebView focus fallback, and pinned footer CSS
+  assert.ok(bannerCss.includes('width: min(calc(100% - 2 * var(--s5, 20px)), 780px);'), 'desktop dock capsule aligns with 780px composer track')
+  assert.ok(bannerCss.includes('margin: 6px 10px 6px;'), 'phone dock capsule reserves top breathing gap above transcript edge')
+  assert.ok(bannerCss.includes('.app-phone .chat-bottom-dock:has(.chat-input:focus) .bot-breaker-banner.is-dock'), 'WKWebView focus fallback caps dock height')
+  assert.ok(bannerCss.includes('@media (max-height: 680px)'), 'short desktop viewports cap dock capsule height')
+  assert.ok(bannerCss.includes('.bot-breaker-copy-btn.is-failed'))
+
+  // 4. Transcript chevron indicator, resume-fallback collapsible troubleshooting details, and DailyDigest warn pill
+  assert.ok(transcriptSrc.includes('data-testid="transcript-resume-fallback-details"'), 'E_ACP_RESUME_FALLBACK retains sanitized troubleshooting detail in collapsible disclosure')
+  assert.ok(transcriptSrc.includes('cx-notice-details-chev'), 'transcript disclosure summary renders visible chevron indicator')
+  assert.ok(chatExtCss.includes('.cx-notice-details[open] > summary .cx-notice-details-chev'))
+  assert.ok(dailySrc.includes('<Pill tone="warn">{t(\'settings.botExec.badge.breakerOpen\')}</Pill>'), 'DailyDigest displays matching warn breaker badge')
 })

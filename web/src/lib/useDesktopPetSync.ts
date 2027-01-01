@@ -19,6 +19,7 @@ import { compressImageIfNeeded, uploadAttachment } from './api/attachments'
 import { useLiveInbox } from './api/inbox'
 import { newAnswerKey, submitAnswer, type AnswerPayload } from './api/answers'
 import { useServerReminders } from './reminders'
+import { usePluginEnabled } from '../kernel/uiRegistry'
 import {
   buildDesktopPetSnapshot,
   electronPet,
@@ -30,7 +31,7 @@ import {
 import { openLiveSession } from '../features/live/useLive'
 import { findLatestAgentSession } from '../features/chat/botUi'
 import { ensureSnapshot, storeView, subscribeSession } from '../features/live/sessionStore'
-import { getPrefs, setPrefs, usePrefs } from '../pages/settings/prefs'
+import { getPrefs, setPrefs, usePrefs } from '../kernel/prefs'
 import type { InputAttachment } from '../../../packages/protocol/src/deliver.ts'
 
 function base64ToFile(att: PetUploadAttachment): File {
@@ -76,7 +77,8 @@ export function useDesktopPetSync(): void {
   const demo = useDemoMode()
   const store = useStore()
   const liveInbox = useLiveInbox()
-  const serverReminders = useServerReminders()
+  const dailyEnabled = usePluginEnabled('anywhere.daily')
+  const serverReminders = useServerReminders(dailyEnabled)
   const prefs = usePrefs()
 
   const [minuteTick, setMinuteTick] = useState(0)
@@ -395,7 +397,7 @@ export function useDesktopPetSync(): void {
             const wireAttachments: InputAttachment[] = []
             for (const rawAtt of atts) {
               const file = base64ToFile(rawAtt)
-              const compressed = await compressImageIfNeeded(file)
+              const compressed = await compressImageIfNeeded(file, { rasterizeSvg: true })
               const uploaded = await uploadAttachment(compressed.blob, {
                 name: compressed.name,
                 kind: rawAtt.kind,

@@ -3,7 +3,8 @@
  *  1. Custom ACP profile extending `antigravity` advertises canonical `dialect: 'antigravity'` and `mcpServers: true`.
  *  2. DeviceNode adopts live HTTP-probed tools when CLI confirms MCP server `Connected` without enumerating `tools[]`,
  *     normalizes MCP tool-name prefix aliases (`mcp_anywhere_`, `anywhere:`, `anywhere-memory:`),
- *     and still strictly returns `E_BOT_CIRCUIT_OPEN` when a required tool is genuinely missing.
+ *     and (0.2.0) gates `E_BOT_CIRCUIT_OPEN` on `expectedKernelTools` so plugin churn never trips the breaker
+ *     while genuine missing kernel tools STILL strictly trip `E_BOT_CIRCUIT_OPEN`.
  *  3. Codex `inspectCapabilities()` polls through cold-start `connecting` state and parses both array `tools`
  *     and `{ type: 'Connected' }` `runtimeStatus`.
  */
@@ -40,7 +41,7 @@ test('Custom ACP profile extending antigravity advertises canonical dialect=anti
   }
 })
 
-test('DeviceNode handles connected unenumerated MCP tools, alias prefixes, and genuine missing tools', async () => {
+test('DeviceNode handles connected unenumerated MCP tools, alias prefixes, and 0.2.0 expectedKernelTools breaker isolation', async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'aa-node-cap-intro-')))
   const homeDir = join(root, 'home'); mkdirSync(homeDir, { recursive: true })
   const stateDir = join(root, 'state'); mkdirSync(stateDir, { recursive: true })
@@ -121,7 +122,7 @@ test('DeviceNode handles connected unenumerated MCP tools, alias prefixes, and g
     stateDir,
     locations: resolveLocations({ homeDir, userDataDir: join(root, 'shell'), args: { home: join(root, 'data'), vault: join(root, 'vault'), workspace: projectDir } }),
     store: fileTokenStore(join(stateDir, 'token')),
-    device: { name: 'mac-cap-intro', platform: 'macos', os: { name: 'darwin' }, app: { name: 'AnywhereAI', version: '0.1.10' } },
+    device: { name: 'mac-cap-intro', platform: 'macos', os: { name: 'darwin' }, app: { name: 'AnywhereAI', version: '0.2.0' } },
     agents: [{ id: 'claude', name: 'Claude Code', adapter }],
   })
 
@@ -166,6 +167,7 @@ test('DeviceNode handles connected unenumerated MCP tools, alias prefixes, and g
         contractHash: 'ch1',
         sections: [],
         expectedTools: ['session_list', 'session_read', 'agent_send'],
+        expectedKernelTools: ['session_list', 'session_read', 'agent_send'],
         expectedMemoryTools: ['memory_read', 'memory_write'],
       },
     })) as { landed: string; code?: string }
@@ -195,17 +197,17 @@ test('DeviceNode handles connected unenumerated MCP tools, alias prefixes, and g
         contractHash: 'ch2',
         sections: [],
         expectedTools: ['session_list', 'session_read', 'agent_send'],
+        expectedKernelTools: ['session_list', 'session_read', 'agent_send'],
         expectedMemoryTools: ['memory_read', 'memory_write'],
       },
     })) as { landed: string; code?: string }
     assert.equal(resAliased.landed, 'prompt', `Aliased MCP prefixes must succeed: ${JSON.stringify(resAliased)}`)
 
-    // 3. Genuine missing tool (`agent_send` missing from CLI & live probe) MUST STILL trip E_BOT_CIRCUIT_OPEN!
-    liveHubTools = ['session_list', 'session_read']
-    const resMissing = (await hub.call('node.session.send', {
+    // 3. (0.2.0) Plugin tool churn (`report_deliver` in expectedTools, NOT in expectedKernelTools) MUST NOT trip breaker!
+    const resPluginChurn = (await hub.call('node.session.send', {
       sessionId: sid,
       inputId: randomUUID(),
-      text: 'turn 3 missing tool',
+      text: 'turn 3 plugin churn',
       when: 'now',
       contextEnvelope: {
         receiptId: 'inj_3',
@@ -213,13 +215,34 @@ test('DeviceNode handles connected unenumerated MCP tools, alias prefixes, and g
         bundleHash: 'bh3',
         contractHash: 'ch3',
         sections: [],
+        expectedTools: ['session_list', 'session_read', 'agent_send', 'report_deliver'],
+        expectedKernelTools: ['session_list', 'session_read', 'agent_send'],
+        expectedMemoryTools: ['memory_read', 'memory_write'],
+      },
+    })) as { landed: string; code?: string }
+    assert.equal(resPluginChurn.landed, 'prompt', `Missing plugin tool must not trip E_BOT_CIRCUIT_OPEN: ${JSON.stringify(resPluginChurn)}`)
+
+    // 4. Genuine missing KERNEL tool (`agent_send` missing from CLI & live probe) MUST STILL trip E_BOT_CIRCUIT_OPEN!
+    liveHubTools = ['session_list', 'session_read']
+    const resKernelMissing = (await hub.call('node.session.send', {
+      sessionId: sid,
+      inputId: randomUUID(),
+      text: 'turn 4 missing kernel tool',
+      when: 'now',
+      contextEnvelope: {
+        receiptId: 'inj_4',
+        botId: 'bot_cap_intro',
+        bundleHash: 'bh4',
+        contractHash: 'ch4',
+        sections: [],
         expectedTools: ['session_list', 'session_read', 'agent_send'],
+        expectedKernelTools: ['session_list', 'session_read', 'agent_send'],
         expectedMemoryTools: ['memory_read', 'memory_write'],
       },
     })) as { landed: string; code?: string; reason?: string }
-    assert.equal(resMissing.landed, 'rejected')
-    assert.equal(resMissing.code, 'E_BOT_CIRCUIT_OPEN')
-    assert.match(String(resMissing.reason ?? ''), /agent_send/)
+    assert.equal(resKernelMissing.landed, 'rejected')
+    assert.equal(resKernelMissing.code, 'E_BOT_CIRCUIT_OPEN')
+    assert.match(String(resKernelMissing.reason ?? ''), /agent_send/)
   } finally {
     globalThis.fetch = originalFetch
     await node.stop()

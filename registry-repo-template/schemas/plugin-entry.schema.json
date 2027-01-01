@@ -1,0 +1,192 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://registry.anywhereai.dev/schemas/plugin-entry.schema.json",
+  "title": "AnywhereAI Registry Plugin Entry",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "slug",
+    "repo",
+    "githubRepoId",
+    "githubOwnerId",
+    "trustTier",
+    "capabilityTier",
+    "categories",
+    "maintainers",
+    "license",
+    "latestVersion",
+    "versions"
+  ],
+  "allOf": [
+    {
+      "if": { "properties": { "capabilityTier": { "const": "high_risk_human_gate" } }, "required": ["capabilityTier"] },
+      "then": {
+        "properties": {
+          "releaseChannel": {
+            "properties": {
+              "indexingPolicy": { "const": "human_gate_every_release" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "releaseChannel": {
+            "properties": { "indexingPolicy": { "const": "auto_index_low_risk_delayed_24h" } },
+            "required": ["indexingPolicy"]
+          }
+        },
+        "required": ["releaseChannel"]
+      },
+      "then": {
+        "properties": {
+          "capabilityTier": { "const": "low_risk_auto_index" },
+          "releaseChannel": {
+            "properties": {
+              "requireImmutableReleases": { "const": true },
+              "requireAttestation": { "const": true }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "properties": {
+    "$schema": { "type": "string" },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{2,80}$",
+      "not": { "anyOf": [{ "pattern": "^anywhere\\." }, { "pattern": "\\.\\." }] },
+      "description": "Reverse-domain unique plugin ID; reserved anywhere.* namespace is forbidden for community entries."
+    },
+    "slug": {
+      "type": "string",
+      "pattern": "^[a-z0-9]{2,16}$"
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}$",
+      "not": { "anyOf": [{ "pattern": "/\\.$" }, { "pattern": "\\.\\." }] }
+    },
+    "githubRepoId": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Immutable numeric GitHub repository ID."
+    },
+    "githubOwnerId": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Immutable numeric GitHub owner/org ID (guards against repository transfer)."
+    },
+    "trustTier": {
+      "type": "string",
+      "enum": ["verified", "community"]
+    },
+    "capabilityTier": {
+      "type": "string",
+      "enum": ["high_risk_human_gate", "low_risk_auto_index"]
+    },
+    "categories": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 4,
+      "items": {
+        "type": "string",
+        "enum": ["productivity", "knowledge", "integration", "devtools", "research", "agent", "ui"]
+      }
+    },
+    "tags": {
+      "type": "array",
+      "maxItems": 12,
+      "items": { "type": "string", "minLength": 1, "maxLength": 32 }
+    },
+    "maintainers": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["github", "githubUserId"],
+        "properties": {
+          "github": { "type": "string", "minLength": 1, "maxLength": 39 },
+          "githubUserId": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    "homepage": { "type": "string", "format": "uri", "pattern": "^https://[^@\\s]+$" },
+    "license": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "releaseChannel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tagPattern", "signerWorkflow", "requireImmutableReleases", "requireAttestation", "indexingPolicy"],
+      "properties": {
+        "tagPattern": { "type": "string" },
+        "signerWorkflow": { "type": "string", "pattern": "^\\.github/workflows/[A-Za-z0-9._-]+\\.ya?ml$" },
+        "requireImmutableReleases": { "type": "boolean" },
+        "requireAttestation": { "type": "boolean" },
+        "indexingPolicy": { "type": "string", "enum": ["human_gate_every_release", "auto_index_low_risk_delayed_24h"] }
+      }
+    },
+    "localization": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "zh": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "summary"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+            "summary": { "type": "string", "minLength": 1, "maxLength": 240 }
+          }
+        },
+        "en": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "summary"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+            "summary": { "type": "string", "minLength": 1, "maxLength": 240 }
+          }
+        }
+      }
+    },
+    "latestVersion": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z.-]+)?$"
+    },
+    "versions": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["version", "pluginApiVersion", "engines", "assetUrl", "assetSha256"],
+        "properties": {
+          "version": { "type": "string", "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z.-]+)?$" },
+          "pluginApiVersion": { "type": "string", "const": "1.0" },
+          "engines": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["anywhereai"],
+            "properties": {
+              "anywhereai": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "protocolFeatures": { "type": "array", "items": { "type": "string" } }
+            }
+          },
+          "assetUrl": { "type": "string", "format": "uri", "pattern": "^https://[^@\\s]+$" },
+          "assetSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "manifestSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "releaseTag": { "type": "string" },
+          "releaseAuthorUserId": { "type": "integer", "minimum": 1 },
+          "publishedAt": { "type": "string", "format": "date-time" },
+          "reviewed": { "type": "boolean" }
+        }
+      }
+    }
+  }
+}

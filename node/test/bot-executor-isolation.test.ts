@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, lstatSync, realpathSync, existsSync, symlinkSync, statSync, utimesSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, lstatSync, realpathSync, existsSync, symlinkSync, linkSync, statSync, utimesSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import type { SessionEventDraft } from '@anywhereai/protocol'
@@ -15,14 +16,20 @@ import {
   extractNonMcpNativeTools,
   isAllowedAcpBotMcpTool,
   isAllowedBotMcpTool,
+  isSafeBotSessionAttachmentDir,
   materializeBotExecutorSandbox,
   probeLiveMcpServerTools,
   resolveBotWorkingDir,
 } from '../src/bot-executor-isolation.ts'
+import { AttachmentCache } from '../src/attachments.ts'
+import { assertDevicePathAllowed } from '../src/path-guard.ts'
+import { statLocalFile, readLocalFileChunk } from '../src/file-access.ts'
+import { buildDeviceTools } from '../src/tools.ts'
 import { buildNodeInjectionAck, formatContextEnvelope, stripContextEnvelopePrefix } from '../src/bot-runtime-client.ts'
-import { detectAntigravityErrorText } from '../src/adapters/acp.ts'
+import { buildAcpPromptBlocks, detectAntigravityErrorText } from '../src/adapters/acp.ts'
+import { buildClaudeUserContent } from '../src/adapters/claude-sdk.ts'
 import { createClaudeAdapter } from '../src/adapters/claude.ts'
-import { createCodexAdapter } from '../src/adapters/codex.ts'
+import { buildCodexUserInputs, createCodexAdapter } from '../src/adapters/codex.ts'
 import { DeviceNode } from '../src/node.ts'
 import type { AgentAdapter, AdapterSession } from '../src/adapters/index.ts'
 import { fileTokenStore } from '../src/link/token-store.ts'
@@ -2175,6 +2182,318 @@ test('DeviceNode skips redundant second MCP HTTP probe when inspectCapabilities 
     globalThis.fetch = originalFetch
     await node.stop().catch(() => undefined)
     await hub.close().catch(() => undefined)
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Session-scoped read-only attachment exemption across isolated CLI/ACP Bots blocks credentials, cross-session reads, symlinks, writes, and shell commands while keeping node/path-guard.ts locked', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'aa-bot-att-iso-')))
+  try {
+    const fakeHome = join(root, 'home')
+    const aaHome = join(fakeHome, '.anywhereai')
+    const botWs = join(aaHome, 'node', 'bot-executors', 'chief', 'antigravity', 'workspace')
+    const otherBotCfg = join(aaHome, 'node', 'bot-executors', 'other-bot', 'claude', 'config')
+    const sesADir = join(aaHome, 'attachments', 'ses_A')
+    const sesBDir = join(aaHome, 'attachments', 'ses_B')
+    const sshDir = join(fakeHome, '.ssh')
+    for (const d of [botWs, otherBotCfg, sesADir, sesBDir, sshDir]) mkdirSync(d, { recursive: true })
+
+    const attA = join(sesADir, 'att_a1_screen.png')
+    const attB = join(sesBDir, 'att_b1_private.png')
+    const tokenFile = join(aaHome, 'node', 'device-token.json')
+    const otherMcp = join(otherBotCfg, 'mcp-config.json')
+    const sshKey = join(sshDir, 'id_rsa')
+    writeFileSync(attA, Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+    writeFileSync(attB, Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+    writeFileSync(tokenFile, '{"token":"secret"}')
+    writeFileSync(otherMcp, '{"token":"other-bot"}')
+    writeFileSync(sshKey, 'PRIVATE')
+
+    const symLeaf = join(sesADir, 'att_sym_escape.png')
+    symlinkSync(sshKey, symLeaf)
+    const symSub = join(sesADir, 'sub')
+    symlinkSync(sshDir, symSub)
+
+    // 1. AttachmentCache.sessionDir returns strictly `<rootDir>/<safeSession>`
+    const cache = new AttachmentCache({ rootDir: join(aaHome, 'attachments'), hubUrl: 'ws://127.0.0.1:4310/api/v1/link', getToken: () => 't' })
+    assert.equal(cache.sessionDir('ses_A'), sesADir)
+
+    // 2. Fail-closed directory structural validator
+    assert.equal(isSafeBotSessionAttachmentDir(sesADir), true)
+    assert.equal(isSafeBotSessionAttachmentDir('/var/lib/anywhereai-chief/home/attachments/ses_srv'), true)
+    assert.equal(isSafeBotSessionAttachmentDir(aaHome), false)
+    assert.equal(isSafeBotSessionAttachmentDir(join(aaHome, 'attachments')), false)
+    assert.equal(isSafeBotSessionAttachmentDir(join(aaHome, 'attachments', 'v1')), false)
+    assert.equal(isSafeBotSessionAttachmentDir('/var/lib/anywhereai/data/attachments/ab'), false)
+
+    const baseOpts = {
+      allowedMcpServerNames: ['anywhere', 'anywhere-memory'],
+      cwd: botWs,
+      hostHomeDir: fakeHome,
+      botHomeDir: join(aaHome, 'node', 'bot-executors', 'chief', 'antigravity', 'home'),
+      botWorkspaceDir: botWs,
+      botReadOnlyAttachmentDirs: [sesADir],
+      botKind: 'chief' as const,
+      engine: 'antigravity' as const,
+      permissionMode: 'full' as const,
+    }
+
+    // 3. Positive: single-file read tools SUCCEED on own session attachments across delegate_only, hands_on, readonly_sandbox, project_scoped
+    for (const override of [
+      { executionStance: 'delegate_only' as const },
+      { executionStance: 'hands_on' as const },
+      { nativeToolPolicy: 'readonly_sandbox' as const },
+      { nativeToolPolicy: 'project_scoped' as const },
+    ]) {
+      for (const [tool, input] of [
+        ['read_file', { Path: attA }],
+        ['Read', { file_path: attA }],
+        ['view_file', { path: attA }],
+        ['read_image', { file_path: attA }],
+      ] as const) {
+        const res = evaluateBotToolPermission(tool, input, { ...baseOpts, ...override })
+        assert.equal(res.allowed, true, `expected allow for ${tool} under ${JSON.stringify(override)}: ${JSON.stringify(res)}`)
+      }
+    }
+
+    // Linux server path `/var/lib/anywhereai-chief/home/attachments/<sid>/<file>` allowed strictly for its own session
+    assert.equal(
+      evaluateBotToolPermission('read_file', { Path: '/var/lib/anywhereai-chief/home/attachments/ses_srv/att_1_shot.png' }, {
+        ...baseOpts,
+        executionStance: 'delegate_only',
+        botReadOnlyAttachmentDirs: ['/var/lib/anywhereai-chief/home/attachments/ses_srv'],
+      }).allowed,
+      true,
+    )
+    // Mixed { Path: ownAttachment, cwd: botWs } under delegate_only is allowed (real ACP/CLI payload shape)
+    assert.equal(
+      evaluateBotToolPermission('read_file', { Path: attA, cwd: botWs }, {
+        ...baseOpts,
+        executionStance: 'delegate_only',
+      }).allowed,
+      true,
+    )
+    // Windows session attachment path allowed strictly for own session; cross-session/ADS/UNC blocked
+    const winSesDir = 'C:\\Users\\alice\\.anywhereai\\attachments\\ses_win'
+    const winAtt = 'C:\\Users\\alice\\.anywhereai\\attachments\\ses_win\\att_w1_shot.png'
+    assert.equal(
+      evaluateBotToolPermission('read_file', { Path: winAtt }, {
+        ...baseOpts,
+        hostHomeDir: 'C:\\Users\\alice',
+        executionStance: 'delegate_only',
+        botReadOnlyAttachmentDirs: [winSesDir],
+      }).allowed,
+      true,
+    )
+    assert.equal(
+      evaluateBotToolPermission('read_file', { Path: 'C:\\Users\\alice\\.anywhereai\\attachments\\ses_other\\att_w2.png' }, {
+        ...baseOpts,
+        hostHomeDir: 'C:\\Users\\alice',
+        executionStance: 'hands_on',
+        botReadOnlyAttachmentDirs: [winSesDir],
+      }).allowed,
+      false,
+    )
+    assert.equal(
+      evaluateBotToolPermission('read_file', { Path: `${winAtt}:Zone.Identifier` }, {
+        ...baseOpts,
+        hostHomeDir: 'C:\\Users\\alice',
+        executionStance: 'delegate_only',
+        botReadOnlyAttachmentDirs: [winSesDir],
+      }).allowed,
+      false,
+    )
+    assert.equal(
+      evaluateBotToolPermission('read_file', { Path: `\\\\?\\${winAtt}` }, {
+        ...baseOpts,
+        hostHomeDir: 'C:\\Users\\alice',
+        executionStance: 'hands_on',
+        botReadOnlyAttachmentDirs: [winSesDir],
+      }).allowed,
+      false,
+    )
+    assert.equal(
+      evaluateBotToolPermission('read_file', { Path: '\\\\?\\C:\\Users\\alice\\.anywhereai\\node\\device-token.json' }, {
+        ...baseOpts,
+        hostHomeDir: 'C:\\Users\\alice',
+        executionStance: 'hands_on',
+        botReadOnlyAttachmentDirs: [winSesDir],
+      }).allowed,
+      false,
+    )
+    const nestedAttSubdir = join(sesADir, 'nested_dir')
+    mkdirSync(nestedAttSubdir, { recursive: true })
+
+    // 4. Negative security red lines: EVERY forbidden vector MUST remain DENIED
+    const deniedCases: Array<[string, string, Record<string, unknown>, Record<string, unknown>?]> = [
+      ['cross-session attachment', 'read_file', { Path: attB }],
+      ['session attachment directory root', 'read_file', { Path: sesADir }],
+      ['subdirectory inside session attachment dir', 'read_file', { Path: nestedAttSubdir }],
+      ['parent attachments root', 'read_file', { Path: join(aaHome, 'attachments') }],
+      ['symlink leaf escape to ~/.ssh', 'read_file', { Path: symLeaf }],
+      ['symlink subdir escape to ~/.ssh', 'read_file', { Path: join(symSub, 'id_rsa') }],
+      ['dotdot traversal to sibling session', 'read_file', { Path: `${sesADir}/../ses_B/att_b1_private.png` }],
+      ['dotdot traversal to device token', 'read_file', { Path: `${sesADir}/../../node/device-token.json` }],
+      ['device-token.json inside .anywhereai', 'read_file', { Path: tokenFile }],
+      ['other Bot mcp-config.json', 'read_file', { Path: otherMcp }],
+      ['Core data dir attachment blob', 'read_file', { Path: '/var/lib/anywhereai/data/attachments/ab/deadbeef' }],
+      ['server chief device-token.json', 'read_file', { Path: '/var/lib/anywhereai-chief/node/device-token.json' }],
+      ['write_file to own attachment', 'write_file', { Path: attA, content: 'pwn' }, { executionStance: 'hands_on' }],
+      ['edit_file to own attachment', 'edit_file', { Path: attA }, { executionStance: 'hands_on' }],
+      ['glob listing attachment dir', 'glob', { path: sesADir }, { executionStance: 'hands_on' }],
+      ['list_dir on attachment dir', 'list_dir', { path: sesADir }, { executionStance: 'hands_on' }],
+      ['shell command cat own attachment', 'run_command', { command: `cat ${attA}` }, { executionStance: 'hands_on' }],
+      ['Bash command reading own attachment', 'Bash', { command: `cat ${attA}` }, { executionStance: 'hands_on' }],
+      ['deny_all blocks even own attachment', 'read_file', { Path: attA }, { nativeToolPolicy: 'deny_all' }],
+      ['scoped_mcp_only blocks even own attachment', 'read_file', { Path: attA }, { executionStance: 'scoped_mcp_only' }],
+    ]
+    for (const [label, tool, input, extra] of deniedCases) {
+      const res = evaluateBotToolPermission(tool, input, { ...baseOpts, executionStance: 'hands_on', ...(extra ?? {}) })
+      assert.equal(res.allowed, false, `SECURITY VIOLATION: ${label} must be DENIED, got ${JSON.stringify(res)}`)
+      assert.equal(res.action, 'deny')
+    }
+
+    // 5. Device-wide path guard (`node/src/path-guard.ts` / `statLocalFile` / `readLocalFileChunk` / `fs.read`) stays 100% LOCKED (E_FORBIDDEN)
+    const locs = resolveLocations({ homeDir: fakeHome, userDataDir: join(root, 'shell') })
+    assert.throws(
+      () => assertDevicePathAllowed(attA, { homeDir: fakeHome, locations: locs, mode: 'read' }),
+      /E_FORBIDDEN|forbidden/i,
+    )
+    assert.throws(
+      () => statLocalFile(attA, fakeHome, locs),
+      /E_FORBIDDEN|forbidden/i,
+    )
+    assert.throws(
+      () => readLocalFileChunk(attA, fakeHome, 0, 1024, locs),
+      /E_FORBIDDEN|forbidden/i,
+    )
+    const fsReadTool = buildDeviceTools({ locations: locs, homeDir: fakeHome }).find((t) => t.decl.name === 'fs.read')!
+    await assert.rejects(
+      () => fsReadTool.run({ path: attA }),
+      /E_FORBIDDEN|forbidden/i,
+    )
+    assert.throws(
+      () => assertDevicePathAllowed('/var/lib/anywhereai-chief/home/attachments/ses_srv/att_1.png', { homeDir: fakeHome, locations: locs, mode: 'read' }),
+      /E_FORBIDDEN|forbidden/i,
+    )
+
+    // 5b. Adversarial red-team checks: symlinked session dir, symlinked attachments parent, hardlink, FIFO,
+    //     prefix collision (`ses_A` vs `ses_Ab`), nested subdirs, sensitive ancestors, and Windows 8.3/NT/trailing-space/shell
+    const sesAbDir = join(fakeHome, '.anywhereai', 'attachments', 'ses_Ab')
+    mkdirSync(sesAbDir, { recursive: true })
+    const attAb = join(sesAbDir, 'att_ab_secret.png')
+    writeFileSync(attAb, 'OTHER_AB')
+
+    // Symlinked session dir (`ses_link -> ses_Ab`) must NEVER be accepted as a safe session attachment dir
+    const sesLinkDir = join(fakeHome, '.anywhereai', 'attachments', 'ses_link')
+    symlinkSync(sesAbDir, sesLinkDir)
+    assert.equal(isSafeBotSessionAttachmentDir(sesLinkDir), false)
+    assert.equal(
+      evaluateBotToolPermission('read_file', { Path: join(sesLinkDir, 'att_ab_secret.png') }, {
+        ...baseOpts,
+        botReadOnlyAttachmentDirs: [sesLinkDir],
+      }).allowed,
+      false,
+    )
+
+    // Symlinked `attachments/` parent directory must be rejected
+    const fakeEvilHome = join(root, 'evil-home')
+    mkdirSync(fakeEvilHome, { recursive: true })
+    const linkedAttParent = join(fakeEvilHome, 'attachments')
+    symlinkSync(join(fakeHome, '.anywhereai', 'attachments'), linkedAttParent)
+    assert.equal(isSafeBotSessionAttachmentDir(join(linkedAttParent, 'ses_A')), false)
+
+    // Sensitive credential ancestor directories must be rejected structurally
+    for (const badDir of [
+      join(fakeHome, '.ssh', 'attachments', 'ses_1'),
+      join(fakeHome, '.aws', 'attachments', 'ses_1'),
+      join(fakeHome, '.anywhereai', 'node', 'attachments', 'ses_1'),
+      '/var/lib/anywhereai-chief/node/attachments/ses_1',
+      join(fakeHome, 'Library', 'Keychains', 'attachments', 'ses_1'),
+      join(root, 'vault', 'sealed', 'attachments', 'ses_1'),
+    ]) {
+      assert.equal(isSafeBotSessionAttachmentDir(badDir), false, `must reject unsafe bot attachment dir: ${badDir}`)
+    }
+
+    // Hardlink inside ses_a pointing to device-token.json MUST be denied (`nlink > 1`)
+    const hardlinkToken = join(sesADir, 'att_hardlink.png')
+    linkSync(tokenFile, hardlinkToken)
+    assert.equal(evaluateBotToolPermission('read_file', { Path: hardlinkToken }, baseOpts).allowed, false)
+
+    // Real POSIX FIFO inside ses_a MUST be denied
+    if (process.platform !== 'win32') {
+      const fifoPath = join(sesADir, 'att_fifo.png')
+      execFileSync('mkfifo', [fifoPath])
+      assert.equal(evaluateBotToolPermission('read_file', { Path: fifoPath }, baseOpts).allowed, false)
+    }
+
+    // Prefix collision (`ses_ab` against `ses_a`) and nested subdir file MUST be denied
+    assert.equal(evaluateBotToolPermission('read_file', { Path: attAb }, baseOpts).allowed, false)
+    const nestedSub = join(sesADir, 'nested')
+    mkdirSync(nestedSub, { recursive: true })
+    const nestedAtt = join(nestedSub, 'att_nested.png')
+    writeFileSync(nestedAtt, 'NESTED')
+    assert.equal(evaluateBotToolPermission('read_file', { Path: nestedAtt }, baseOpts).allowed, false)
+
+    // Windows 8.3 short names, trailing space/dot traversal, drive-relative, NT `\??\`, and Windows shell commands MUST be denied
+    const rtWinHome = 'C:\\Users\\alice'
+    const rtWinSesDir = 'C:\\Users\\alice\\.anywhereai\\attachments\\ses_win'
+    const rtWinOpts = {
+      ...baseOpts,
+      hostHomeDir: rtWinHome,
+      botReadOnlyAttachmentDirs: [rtWinSesDir],
+    }
+    assert.equal(evaluateBotToolPermission('read_file', { Path: 'c:/Users/Alice/.anywhereai/attachments/ses_win/att_1.png' }, rtWinOpts).allowed, true)
+    for (const badWinPath of [
+      'C:\\Users\\alice\\.anywhereai\\attachments\\SES_WI~1\\att_1.png',
+      'C:\\Users\\alice\\ANYWHE~1\\attachments\\ses_win\\att_1.png',
+      'C:\\Users\\alice\\.anywhereai\\attachments\\ses_win\\.. \\ses_other\\att_2.png',
+      'C:\\Users\\alice\\.anywhereai\\attachments\\ses_win.\\att_1.png',
+      'C:\\Users\\alice\\.anywhereai\\attachments\\ses_win\\att_1.png ',
+      'C:.anywhereai\\attachments\\ses_win\\att_1.png',
+      '\\??\\C:\\Users\\alice\\.anywhereai\\attachments\\ses_win\\att_1.png',
+      '\\??\\C:\\Users\\alice\\.anywhereai\\node\\device-token.json',
+    ]) {
+      assert.equal(
+        evaluateBotToolPermission('read_file', { Path: badWinPath }, rtWinOpts).allowed,
+        false,
+        `Windows bypass must be denied: ${badWinPath}`,
+      )
+    }
+    assert.equal(
+      evaluateBotToolPermission('read_file', { Path: 'C:\\Users\\alice\\ANYWHE~1\\node\\device-token.json' }, rtWinOpts).allowed,
+      false,
+      'Windows 8.3 short-name bypass of ~/.anywhereai must be denied even in hands_on mode',
+    )
+    assert.equal(
+      evaluateBotToolPermission('read_file', { Path: 'C:\\Users\\RUNNER~1\\project\\app.ts' }, {
+        ...baseOpts,
+        hostHomeDir: 'C:\\Users\\RUNNER~1',
+        botReadOnlyAttachmentDirs: [],
+      }).allowed,
+      true,
+      'Windows 8.3 short-name username in homeDir itself must not cause false positive on normal project paths',
+    )
+    assert.equal(
+      checkBotCommandSensitivePaths('type C:\\Users\\alice\\.anywhereai\\attachments\\ses_win\\att_1.png', rtWinOpts).ok,
+      false,
+      'Windows shell command reading attachment path must be denied',
+    )
+    assert.equal(
+      checkBotCommandSensitivePaths('type \\\\?\\C:\\Users\\alice\\.anywhereai\\node\\device-token.json', rtWinOpts).ok,
+      false,
+      'Windows shell command reading device-token via \\\\?\\ must be denied',
+    )
+
+    // 6. Isolated Bot prompt builders include `attachment_id=att_*` while ordinary sessions preserve existing format
+    const imgAtt = { id: 'att_bot_123', name: 'shot.png', kind: 'image' as const, mediaType: 'image/png', localPath: attA, base64Image: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64') }
+    const acpBotBlocks = buildAcpPromptBlocks('check', [imgAtt], true, { includeAttachmentId: true })
+    assert.ok(String((acpBotBlocks[0] as any).text).includes('attachment_id=att_bot_123'))
+    const claudeBotBlocks = buildClaudeUserContent('check', [imgAtt], { includeAttachmentId: true })
+    assert.ok(String((claudeBotBlocks[0] as any).text).includes('attachment_id=att_bot_123'))
+    const codexBotBlocks = buildCodexUserInputs('check', [imgAtt], undefined, { includeAttachmentId: true })
+    assert.ok(String((codexBotBlocks[0] as any).text).includes('attachment_id=att_bot_123'))
+  } finally {
     rmSync(root, { recursive: true, force: true })
   }
 })

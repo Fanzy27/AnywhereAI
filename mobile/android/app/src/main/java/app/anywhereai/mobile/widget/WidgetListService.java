@@ -79,15 +79,15 @@ public class WidgetListService extends RemoteViewsService {
             String effectiveFilterLabel = (ov != null && ov.projectFilter != null) ? ov.projectFilterLabel : cfg.projectFilterLabel;
             int maxItems = (ov != null && ov.maxItems > 0) ? ov.maxItems : cfg.maxItems;
             int scheduleDays = (ov != null && ov.scheduleDays > 0) ? ov.scheduleDays : cfg.scheduleDays;
-            String today = WidgetMarkdownParser.formatYmd(new Date(), 0);
-            String lastDay = WidgetMarkdownParser.formatYmd(new Date(), Math.max(0, scheduleDays - 1));
+            String today = WidgetModels.formatYmd(new Date(), 0);
+            String lastDay = WidgetModels.formatYmd(new Date(), Math.max(0, scheduleDays - 1));
 
             if (WidgetModels.CAT_TODOS.equals(category)) {
                 for (TodoEntry t : snap.todos) {
                     if (rows.size() >= maxItems) break;
                     boolean isOverdue = (t.due != null && !t.due.isEmpty()) ? t.due.compareTo(today) < 0 : t.overdue;
                     if (!cfg.includeOverdueTodos && isOverdue) continue;
-                    if (!WidgetMarkdownParser.matchesProject(effectiveFilter, effectiveFilterLabel, t.project, t.projectPath, t.docPath)) {
+                    if (!WidgetModels.matchesProject(effectiveFilter, effectiveFilterLabel, t.project, t.projectPath, t.docPath)) {
                         continue;
                     }
                     int dot = isOverdue
@@ -128,7 +128,7 @@ public class WidgetListService extends RemoteViewsService {
                     String endDay = ev.end != null && ev.end.length() >= 10 ? ev.end.substring(0, 10) : startDay;
                     if (!endDay.isEmpty() && endDay.compareTo(today) < 0) continue;
                     if (!startDay.isEmpty() && startDay.compareTo(lastDay) > 0) continue;
-                    if (!WidgetMarkdownParser.matchesProject(effectiveFilter, effectiveFilterLabel, ev.project, null, null)) {
+                    if (!WidgetModels.matchesProject(effectiveFilter, effectiveFilterLabel, ev.project, null, null)) {
                         continue;
                     }
                     int dot = ev.ongoing ? R.drawable.widget_dot_ok : R.drawable.widget_dot_normal;

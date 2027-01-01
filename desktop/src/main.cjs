@@ -5,6 +5,7 @@
 // Later it also hosts the device node (tools the Super Agent can call on this computer) — see design doc §3.2.
 const path = require('node:path')
 const fs = require('node:fs')
+const { isAllowedTailscaleAuthUrl } = require('./personal-server.cjs')
 
 const MAC = process.platform === 'darwin'
 const STRIP_H = 38                 // height of the web drag strip == window controls overlay height
@@ -375,7 +376,7 @@ function clampWindowBoundsToDisplays(bounds, displays = [], primaryDisplay = nul
   }
 }
 
-function sanitizeTitleBarOverlay(opts, fallback = { color: '#ededed', symbolColor: '#141414' }) {
+function sanitizeTitleBarOverlay(opts, fallback = { color: '#fafafa', symbolColor: '#0a0a0b' }) {
   const rawColor = typeof opts?.color === 'string' ? opts.color.trim() : ''
   const rawSym = typeof opts?.symbolColor === 'string' ? opts.symbolColor.trim() : ''
   const color = HEX_COLOR_RE.test(rawColor) ? rawColor : fallback.color
@@ -929,7 +930,22 @@ function createQuitCoordinator({
 }
 
 function startDesktopShell() {
-  const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, nativeTheme, net, powerMonitor, screen, shell, session, dialog, safeStorage, clipboard, systemPreferences, desktopCapturer, utilityProcess } = require('electron')
+  const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, nativeTheme, net, powerMonitor, powerSaveBlocker, protocol, screen, shell, session, dialog, safeStorage, clipboard, systemPreferences, desktopCapturer, utilityProcess } = require('electron')
+  const {
+    AA_PLUGIN_SCHEME,
+    AA_PLUGIN_PRIVILEGES,
+    buildPluginOrigin,
+    computeHubOriginHash,
+    createPluginNonceStore,
+    createPluginProtocolHandler,
+    isAllowedAnySubframeNavigation,
+    isAllowedPluginFrameNavigation,
+  } = require('./plugin-protocol.cjs')
+  // MUST be called synchronously before `app.whenReady()` so `aa-plugin://` has standard secure origins without SWs.
+  protocol?.registerSchemesAsPrivileged?.([AA_PLUGIN_PRIVILEGES])
+  const pluginNonceStore = createPluginNonceStore()
+  const activePluginWebviews = new Map()
+  let lastPluginHubKey = ''
   const { registerDeviceIpc } = require('./device-node.cjs')
   const { createSetupRuntime } = require('./setup.cjs')
   const { createBootstrapAgentManager } = require('./bootstrap-agent.cjs')
@@ -939,7 +955,7 @@ function startDesktopShell() {
   const { createDesktopPetManager } = require('./desktop-pet.cjs')
   const { createTrayPopoverManager } = require('./tray-popover.cjs')
   const { getDesktopSystemLocales, resolveDesktopInitialLang } = require('./locale.cjs')
-  const { createAppUpdater } = require('./updater.cjs')
+  const { createAppUpdater, readSavedUpdateChannel } = require('./updater.cjs')
   const { createWebHotUpdater } = require('./web-hot-updater.cjs')
   const { createServerUpdater } = require('./server-updater.cjs')
   const { createDiagnosticsManager, registerDiagnosticsIpc, parseElectronConsoleMessageArgs } = require('./diagnostics.cjs')
@@ -986,7 +1002,7 @@ function startDesktopShell() {
   let desktopPet = null
   let quitting = false
   let pendingActivate = false
-  let overlayTheme = { color: '#ededed', symbolColor: '#141414' }
+  let overlayTheme = { color: '#fafafa', symbolColor: '#0a0a0b' }
   const commandBuffer = createMainWindowCommandBuffer()
   const deepLinks = createDeepLinkCoordinator({
     isAppReady: () => shellReady,
@@ -1119,6 +1135,7 @@ function startDesktopShell() {
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
+        webviewTag: false,
         spellcheck: false,
         backgroundThrottling: false,
       },
@@ -1145,7 +1162,45 @@ function startDesktopShell() {
     createdWin.once('closed', () => clearTimeout(revealFallbackTimer))
 
     // Navigation lock: the window may only ever show our own UI. Everything else opens in the system browser.
+    const allowedAppOrigins = () => {
+      const origins = []
+      if (uiOrigin) origins.push(uiOrigin)
+      if (DEV) {
+        try { origins.push(new URL(DEV_URL).origin) } catch { /* ignore */ }
+      }
+      return origins
+    }
+    win.webContents.on('will-attach-webview', (e) => { e.preventDefault() })
     win.webContents.on('will-navigate', (e, url) => { if (!isAppUrl(url)) { e.preventDefault(); openExternal(url) } })
+    // Subframe navigation & redirect lock: ALL non-main frames (including `aa-plugin://` and `about:srcdoc`)
+    // are strictly confined to their permitted origin (never external URLs, host UI, or cross-plugin origins).
+    win.webContents.on('will-frame-navigate', (details) => {
+      const targetUrl = typeof details?.url === 'string' ? details.url : ''
+      const frame = details?.frame
+      if (!frame || frame === win?.webContents?.mainFrame) return
+      const frameUrl = typeof frame.url === 'string' ? frame.url : ''
+      if (frameUrl.startsWith(`${AA_PLUGIN_SCHEME}://`) || targetUrl.startsWith(`${AA_PLUGIN_SCHEME}://`)) {
+        if (!isAllowedPluginFrameNavigation(frameUrl, targetUrl)) {
+          details.preventDefault?.()
+        }
+        return
+      }
+      if (!isAllowedAnySubframeNavigation(frameUrl, targetUrl, allowedAppOrigins())) {
+        details.preventDefault?.()
+      }
+    })
+    win.webContents.on('will-redirect', (details, legacyUrl, _legacyInPlace, legacyIsMainFrame) => {
+      const isMain = typeof details?.isMainFrame === 'boolean' ? details.isMainFrame : Boolean(legacyIsMainFrame)
+      const targetUrl = typeof details?.url === 'string' ? details.url : (typeof legacyUrl === 'string' ? legacyUrl : '')
+      if (isMain) {
+        if (!isAppUrl(targetUrl)) details.preventDefault?.()
+        return
+      }
+      const frameUrl = typeof details?.frame?.url === 'string' ? details.frame.url : ''
+      if (!isAllowedAnySubframeNavigation(frameUrl, targetUrl, allowedAppOrigins())) {
+        details.preventDefault?.()
+      }
+    })
     win.webContents.setWindowOpenHandler(({ url }) => { openExternal(url); return { action: 'deny' } })
     win.webContents.on('console-message', (event, level, message, line, sourceId) => {
       const parsed = parseElectronConsoleMessageArgs(event, level, message, line, sourceId)
@@ -1281,8 +1336,8 @@ function startDesktopShell() {
   const trusted = e => { if (!win || win.isDestroyed() || e.sender !== win.webContents || e.senderFrame !== win.webContents.mainFrame || !isAppUrl(e.senderFrame.url)) throw new Error('forbidden') }
 
   // ---------- IPC (validated: the page is untrusted input to main) ----------
-  ipcMain.on('aa:version', (e) => { e.returnValue = (win && !win.isDestroyed() && e.sender === win.webContents) ? app.getVersion() : '' })
-  ipcMain.on('aa:is-fullscreen', (e) => { e.returnValue = !!win && !win.isDestroyed() && e.sender === win.webContents && isWindowFullscreen(win) })
+  ipcMain.on('aa:version', (e) => { try { trusted(e) } catch { e.returnValue = ''; return } e.returnValue = app.getVersion() })
+  ipcMain.on('aa:is-fullscreen', (e) => { try { trusted(e) } catch { e.returnValue = false; return } e.returnValue = isWindowFullscreen(win) })
   ipcMain.on('aa:toggle-maximize', (e) => { try { trusted(e) } catch { return } if (!win || win.isDestroyed()) return; win.isMaximized() ? win.unmaximize() : win.maximize() })
   // Sync desktop window backing color (all platforms) and Windows/Linux OS caption buttons with the page theme.
   ipcMain.on('aa:titlebar-overlay', (e, opts) => {
@@ -1354,6 +1409,7 @@ function startDesktopShell() {
         app,
         fetchImpl: updaterFetch,
         builtinWebDir: path.dirname(WEB_INDEX),
+        updateChannel: readSavedUpdateChannel(app.getPath('userData'), process.env),
         onReloadWindow: () => {
           try { win?.webContents?.reloadIgnoringCache?.() } catch { /* window closed */ }
         },
@@ -1398,6 +1454,10 @@ function startDesktopShell() {
     onLocalCoreReady: () => {
       try { win?.webContents?.send('aa:system-resume') } catch { /* window closed */ }
     },
+    onPersonalServerChanged: (status) => {
+      try { win?.webContents?.send('aa:setup:personal-server-changed', status) } catch { /* window closed */ }
+    },
+    powerSaveBlocker,
     // Local Core + embedded PG run in a utility process (set AA_INPROCESS_CORE=1 to keep them in main).
     utilityProcess,
     diagnostics,
@@ -1511,7 +1571,7 @@ function startDesktopShell() {
     openExternal,
     webHotUpdater,
     autoDownload: process.env.AA_DISABLE_AUTO_UPDATE_DOWNLOAD !== '1',
-    hubManifestFetcher: async ({ refresh = false } = {}) => {
+    hubManifestFetcher: async ({ refresh = false, channel = 'stable' } = {}) => {
       const st = await setup.status().catch(() => null)
       if (!st || st.mode !== 'remote' || !st.hub?.url || !st.hub?.token) return null
       let hubUrl
@@ -1526,7 +1586,12 @@ function startDesktopShell() {
         ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(hubUrl.hostname.toLowerCase())
       if (!isHttpsHub && !isLoopbackHttpHub) return null
       const base = `${hubUrl.origin}${hubUrl.pathname}`.replace(/\/+$/, '')
-      const url = `${base}/api/v1/update/manifest${refresh ? '?refresh=1' : ''}`
+      const qs = new URLSearchParams()
+      if (refresh) qs.set('refresh', '1')
+      const normCh = String(channel || '').trim().toLowerCase()
+      if (normCh === 'beta' || normCh === 'prerelease') qs.set('channel', 'beta')
+      else qs.set('channel', 'stable')
+      const url = `${base}/api/v1/update/manifest?${qs.toString()}`
       const ctl = new AbortController()
       const timer = setTimeout(() => ctl.abort(), 10_000)
       timer.unref?.()
@@ -1614,6 +1679,7 @@ function startDesktopShell() {
   handleUpdater('aa:updater:install', (opts) => appUpdater.installAndRestart(opts))
   handleUpdater('aa:updater:set-mirror', (input) => appUpdater.setMirrorPrefix(typeof input?.mirrorPrefix === 'string' ? input.mirrorPrefix : ''))
   handleUpdater('aa:updater:set-auto-download', (input) => appUpdater.setAutoDownload(input?.enabled !== false))
+  handleUpdater('aa:updater:set-channel', (input) => appUpdater.setUpdateChannel(typeof input?.channel === 'string' ? input.channel : 'stable', { checkNow: input?.checkNow !== false }))
   handleUpdater('aa:updater:web-apply', (opts) => appUpdater.applyWebHotUpdate(opts))
   handleUpdater('aa:updater:web-reload', () => appUpdater.reloadWebBundle())
   handleUpdater('aa:updater:web-cancel', () => appUpdater.cancelWebHotUpdate())
@@ -1629,7 +1695,7 @@ function startDesktopShell() {
   handleUpdater('aa:updater:server-auto-state', () => serverUpdater.getAutoState())
   handleUpdater('aa:updater:server-auto-reset', () => serverUpdater.resetAutoState())
   handleUpdater('aa:updater:server-cancel', () => serverUpdater.cancelUpgrade())
-  for (const method of ['status', 'disconnect', 'startLocal', 'connectRemote', 'scanAgents', 'scanSshHosts', 'configureModel', 'syncModelToServer', 'listModels', 'enableAgents', 'openAssistant', 'disconnectAgent', 'joinRemote', 'inspectMigration', 'connectRemoteWithMigrationCheck', 'completeRemoteSwitch', 'resolvePendingMigration', 'cancelPendingRemoteSwitch', 'vaultSyncStatus', 'probeServer', 'provisionServer', 'listCustomAcp', 'saveCustomAcp', 'deleteCustomAcp', 'getInteropPrefs', 'setInteropPrefs']) {
+  for (const method of ['status', 'disconnect', 'reconnect', 'startLocal', 'connectRemote', 'scanAgents', 'scanSshHosts', 'configureModel', 'syncModelToServer', 'listModels', 'enableAgents', 'openAssistant', 'disconnectAgent', 'joinRemote', 'inspectMigration', 'connectRemoteWithMigrationCheck', 'completeRemoteSwitch', 'resolvePendingMigration', 'cancelPendingRemoteSwitch', 'vaultSyncStatus', 'probeServer', 'provisionServer', 'listCustomAcp', 'saveCustomAcp', 'deleteCustomAcp', 'getInteropPrefs', 'setInteropPrefs', 'personalServerStatus', 'personalServerProbeTailscale', 'personalServerEnable', 'personalServerDisable', 'personalServerVerifyTunnel', 'personalServerListLanInterfaces', 'personalServerSetPrefs']) {
     ipcMain.handle('aa:setup:' + method, async (e, input) => {
       trusted(e)
       try {
@@ -1643,6 +1709,9 @@ function startDesktopShell() {
             message: String(err?.message || 'Setup failed').slice(0, 240),
             ...(typeof err?.phase === 'string' ? { phase: err.phase.slice(0, 40) } : {}),
             ...(typeof err?.detail === 'string' && err.detail ? { detail: err.detail.slice(0, 600) } : {}),
+            ...(typeof err?.authUrl === 'string' && isAllowedTailscaleAuthUrl(err.authUrl) ? { authUrl: err.authUrl.slice(0, 1024) } : {}),
+            ...(Number.isInteger(err?.conflictPort) ? { conflictPort: err.conflictPort } : {}),
+            ...(typeof err?.conflictTarget === 'string' && err.conflictTarget ? { conflictTarget: err.conflictTarget.slice(0, 240) } : {}),
           },
         }
       }
@@ -1791,6 +1860,98 @@ function startDesktopShell() {
     // Scoped permissions: notifications, clipboard-sanitized-write, and audio-only microphone access
     // for the owned main window (triggering macOS systemPreferences.askForMediaAccess when needed).
     installMicrophonePermissions({ session: session.defaultSession, getWindow: () => win, isAppUrl, systemPreferences })
+    // Register hardened `aa-plugin://<slug>.<hubHash>.plugin.local` custom protocol handler (anti-CSRF, strict CSP, symlink-safe)
+    const resolveAuthoritativePluginHub = () => {
+      const ident = setup.getActiveHubIdentity?.() || { mode: '', canonicalKey: '', baseUrl: '', token: '' }
+      const canonicalKey = typeof ident.canonicalKey === 'string' ? ident.canonicalKey.trim() : ''
+      if (canonicalKey !== lastPluginHubKey) {
+        lastPluginHubKey = canonicalKey
+        pluginNonceStore.revokeAll()
+        activePluginWebviews.clear()
+      }
+      return {
+        canonicalKey,
+        baseUrl: typeof ident.baseUrl === 'string' ? ident.baseUrl.trim() : '',
+        token: typeof ident.token === 'string' ? ident.token.trim() : '',
+      }
+    }
+    protocol?.handle?.(
+      AA_PLUGIN_SCHEME,
+      createPluginProtocolHandler({
+        getActiveHub: () => {
+          const h = resolveAuthoritativePluginHub()
+          return { baseUrl: h.baseUrl, token: h.token }
+        },
+        getUiOrigin: () => uiOrigin || '',
+        resolvePluginBySlug: (slug, hubHash) => activePluginWebviews.get(`${slug}:${hubHash}`) || null,
+        verifyNonce: (origin, nonce) => pluginNonceStore.verify(origin, nonce),
+        fetchHub: (url, init) => fetch(url, { ...init, redirect: 'error' }),
+      }),
+    )
+    ipcMain.handle('aa:plugin:prepare-webview', (e, input) => {
+      trusted(e)
+      const pluginId = typeof input?.pluginId === 'string' ? input.pluginId.trim() : ''
+      const slug = typeof input?.slug === 'string' ? input.slug.trim().toLowerCase() : ''
+      const sessionId = typeof input?.sessionId === 'string' ? input.sessionId.trim() : ''
+      const sessionPrivacy = input?.sessionPrivacy === 'sensitive' || input?.sessionPrivacy === 'private'
+        ? input.sessionPrivacy
+        : 'normal'
+      const trustTier = input?.trustTier === 'official' || input?.trustTier === 'verified'
+        ? input.trustTier
+        : 'community_local'
+      if (!pluginId || !slug) throw new Error('invalid plugin webview parameters')
+      if (sessionPrivacy === 'sensitive' && trustTier !== 'official') {
+        throw new Error('E_FORBIDDEN: Non-official plugin webviews are blocked in sensitive sessions')
+      }
+      const hub = resolveAuthoritativePluginHub()
+      if (!hub.canonicalKey || !hub.baseUrl) {
+        throw new Error('active hub is not configured')
+      }
+      const hubHash = computeHubOriginHash(hub.canonicalKey)
+      // Validate slug & hubHash via `buildPluginOrigin` BEFORE mutating activePluginWebviews or issuing nonces
+      buildPluginOrigin(slug, hubHash)
+      const issued = pluginNonceStore.issue(pluginId, slug, hubHash, {
+        ...(sessionId ? { sessionId } : {}),
+        sessionPrivacy,
+        trustTier,
+      })
+      activePluginWebviews.set(`${slug}:${hubHash}`, {
+        pluginId,
+        slug,
+        hubHash,
+        ...(sessionId ? { sessionId } : {}),
+        sessionPrivacy,
+        trustTier,
+      })
+      return issued
+    })
+    ipcMain.handle('aa:plugin:revoke-webview', (e, input) => {
+      trusted(e)
+      const origin = typeof input?.origin === 'string' ? input.origin.trim() : ''
+      const nonce = typeof input?.nonce === 'string' ? input.nonce.trim() : undefined
+      if (!origin || !origin.startsWith(`${AA_PLUGIN_SCHEME}://`)) return { ok: false }
+      pluginNonceStore.revoke(origin, nonce)
+      return { ok: true }
+    })
+    ipcMain.handle('aa:plugin:clear-storage', async (e, input) => {
+      trusted(e)
+      const slug = typeof input?.slug === 'string' ? input.slug.trim().toLowerCase() : ''
+      const hub = resolveAuthoritativePluginHub()
+      const hubKey = hub.canonicalKey || (typeof input?.hubUrl === 'string' ? input.hubUrl.trim() : '')
+      if (!slug || !hubKey) return { ok: false }
+      let origin
+      let hubHash
+      try {
+        hubHash = computeHubOriginHash(hubKey)
+        origin = buildPluginOrigin(slug, hubHash)
+      } catch {
+        return { ok: false }
+      }
+      pluginNonceStore.revoke(origin)
+      activePluginWebviews.delete(`${slug}:${hubHash}`)
+      await session.defaultSession.clearStorageData({ origin })
+      return { ok: true, origin }
+    })
     // Tight CSP for the packaged UI: only own files, inline styles (React style props), data:/blob: images; preserve existing CSP & /api/ responses.
     if (!DEV) session.defaultSession.webRequest.onHeadersReceived((d, cb) => cb({ responseHeaders: applyPackagedUiCsp(d.responseHeaders, d.url) }))
     shortcutManager.register(SHORTCUT, [DEFAULT_CAPTURE_SHORTCUT, ...FALLBACK_CAPTURE_SHORTCUTS])
@@ -1805,7 +1966,7 @@ function startDesktopShell() {
       // Coalesce back-to-back OS wake signals (e.g. macOS/Windows firing `resume` followed immediately by `unlock-screen`).
       if (now - lastSystemWakeAt < 500) return
       lastSystemWakeAt = now
-      try { setup.wakeConnections?.() } catch { /* ignore */ }
+      try { setup.wakeConnections?.({ force: true, closeSse: false, reason: 'wake' }) } catch { /* ignore */ }
       try { appUpdater?.maybeCheckOnActivity?.({ reason: 'wake' }) } catch { /* ignore */ }
       if (win && !win.isDestroyed()) {
         try { win.webContents.send('aa:system-resume') } catch { /* ignore */ }

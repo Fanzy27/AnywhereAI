@@ -5,7 +5,7 @@
 //                                toggleMaximize, setTitleBarOverlay, notify, setBadge, onCapture, onNavigate, openExternal }
 //   Capacitor injects          window.Capacitor + plugins (LocalNotifications, Badge via app plugin) — loaded lazily by name.
 
-import { shouldSilenceInQuietHours, type QuietCategory, type QuietHoursConfig } from '../pages/settings/quietHours'
+import { shouldSilenceInQuietHours, type QuietCategory, type QuietHoursConfig } from '../kernel/quietHours'
 
 type Kind = 'electron' | 'capacitor' | 'web'
 export interface TitleBarInfo {
@@ -527,7 +527,7 @@ export function readThemeChromeColor(dark: boolean, isPhone?: boolean): string {
   const phone = isPhone ?? (typeof window !== 'undefined' && typeof window.matchMedia === 'function'
     ? window.matchMedia('(max-width: 719px)').matches
     : true)
-  const fallback = dark ? (phone ? '#070708' : '#111115') : '#ededed'
+  const fallback = dark ? (phone ? '#151518' : '#0e0e10') : '#fafafa'
   if (typeof document === 'undefined' || typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
     return fallback
   }
@@ -600,8 +600,8 @@ export function syncTitleBarOverlay(theme: 'light' | 'dark') {
   const css = getComputedStyle(document.documentElement)
   const read = (name: string, fallback: string) => css.getPropertyValue(name).trim() || fallback
   b.setTitleBarOverlay({
-    color: read('--bg', theme === 'dark' ? '#111115' : '#ededed'),
-    symbolColor: read('--text', theme === 'dark' ? '#f8f8fa' : '#141414'),
+    color: read('--bg', theme === 'dark' ? '#0e0e10' : '#fafafa'),
+    symbolColor: read('--text', theme === 'dark' ? '#f4f4f6' : '#0a0a0b'),
     height: b.titleBar.height,
   })
 }

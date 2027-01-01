@@ -64,6 +64,8 @@ export function errText(t: TFn, code: string, details?: unknown, message?: strin
   const mime = typeof d?.mime === 'string' && d.mime
     ? d.mime
     : (typeof d?.mediaType === 'string' && d.mediaType ? d.mediaType : undefined)
+  const fileName = typeof d?.fileName === 'string' && d.fileName.trim() ? d.fileName.trim() : undefined
+  const detectedMime = typeof d?.detectedMediaType === 'string' && d.detectedMediaType.trim() ? d.detectedMediaType.trim() : undefined
 
   if (code === 'E_NOT_FOUND') {
     if (reason === 'no_such_route' || /^no such route$/i.test(rawMsg)) {
@@ -112,9 +114,107 @@ export function errText(t: TFn, code: string, details?: unknown, message?: strin
       ? t('live.err.effortUnsupported.withEffort', { effort })
       : t('live.err.E_EFFORT_UNSUPPORTED')
   }
+  if (code === 'E_CLI_VERSION_UNSUPPORTED') {
+    const installedVersion = typeof d?.installedVersion === 'string' && d.installedVersion.trim() ? d.installedVersion.trim() : undefined
+    const minimumVersion = typeof d?.minimumVersion === 'string' && d.minimumVersion.trim() ? d.minimumVersion.trim() : undefined
+    const upgradeHint = typeof d?.upgradeHint === 'string' && d.upgradeHint.trim() ? d.upgradeHint.trim() : undefined
+    const model = typeof d?.model === 'string' && d.model.trim() ? d.model.trim() : undefined
+    let base: string
+    if (model && installedVersion) {
+      base = t('live.err.cliVersion.forModelWithInstalled', { model, installed: installedVersion })
+    } else if (model) {
+      base = t('live.err.cliVersion.forModel', { model })
+    } else if (installedVersion && minimumVersion) {
+      base = t('live.err.cliVersion.withVersions', { installed: installedVersion, minimum: minimumVersion })
+    } else if (minimumVersion) {
+      base = t('live.err.cliVersion.withMin', { minimum: minimumVersion })
+    } else if (installedVersion) {
+      base = t('live.err.cliVersion.withInstalled', { installed: installedVersion })
+    } else if (rawMsg && rawMsg !== code) {
+      base = rawMsg
+    } else {
+      base = t('live.err.E_CLI_VERSION_UNSUPPORTED')
+    }
+    return upgradeHint && !base.includes(upgradeHint)
+      ? `${base}${t('live.err.cliVersion.upgradeSuffix', { hint: upgradeHint })}`
+      : base
+  }
+  if (code === 'E_CLI_FLAG_UNSUPPORTED') {
+    const flag = typeof d?.flag === 'string' && d.flag.trim() ? d.flag.trim() : undefined
+    const upgradeHint = typeof d?.upgradeHint === 'string' && d.upgradeHint.trim() ? d.upgradeHint.trim() : undefined
+    const base = flag
+      ? t('live.err.cliFlag.withFlag', { flag })
+      : (rawMsg && rawMsg !== code ? rawMsg : t('live.err.E_CLI_FLAG_UNSUPPORTED'))
+    return upgradeHint && !base.includes(upgradeHint)
+      ? `${base}${t('live.err.cliVersion.upgradeSuffix', { hint: upgradeHint })}`
+      : base
+  }
+  if (code === 'E_CLI_PROTOCOL_INCOMPATIBLE') {
+    const protocolVersion =
+      typeof d?.protocolVersion === 'string' && d.protocolVersion.trim()
+        ? d.protocolVersion.trim()
+        : (typeof d?.protocolVersion === 'number' && Number.isFinite(d.protocolVersion) ? String(d.protocolVersion) : undefined)
+    const minimumVersion = typeof d?.minimumVersion === 'string' && d.minimumVersion.trim() ? d.minimumVersion.trim() : undefined
+    const upgradeHint = typeof d?.upgradeHint === 'string' && d.upgradeHint.trim() ? d.upgradeHint.trim() : undefined
+    let base: string
+    if (protocolVersion && minimumVersion) {
+      base = t('live.err.cliProtocol.withVersions', { protocol: protocolVersion, minimum: minimumVersion })
+    } else if (protocolVersion) {
+      base = t('live.err.cliProtocol.withProtocol', { protocol: protocolVersion })
+    } else if (minimumVersion) {
+      base = t('live.err.cliProtocol.withMin', { minimum: minimumVersion })
+    } else if (rawMsg && rawMsg !== code) {
+      base = rawMsg
+    } else {
+      base = t('live.err.E_CLI_PROTOCOL_INCOMPATIBLE')
+    }
+    return upgradeHint && !base.includes(upgradeHint)
+      ? `${base}${t('live.err.cliVersion.upgradeSuffix', { hint: upgradeHint })}`
+      : base
+  }
+  if (code === 'E_UNSUPPORTED_MEDIA') {
+    if (reason === 'mime_mismatch') {
+      return t('live.err.attachment.mimeMismatch', {
+        name: fileName || t('live.err.attachment.unnamed'),
+        declared: mime ?? 'unknown',
+        detected: detectedMime ?? 'unknown',
+      })
+    }
+    if (reason === 'corrupt_image') {
+      return t('live.err.attachment.corruptImage', {
+        name: fileName || t('live.err.attachment.unnamed'),
+        mime: mime ?? 'unknown',
+      })
+    }
+    if (reason === 'transcode_unavailable') {
+      return t('live.err.attachment.transcodeFailed', {
+        name: fileName || t('live.err.attachment.unnamed'),
+        mime: mime ?? 'unknown',
+      })
+    }
+    if (reason === 'blocked_svg' || reason === 'svg_unsafe') {
+      return t('live.err.attachment.svgUnsafe', { name: fileName || 'image.svg' })
+    }
+    if (fileName) {
+      return t('live.err.attachment.unsupportedImageWithFile', {
+        name: fileName,
+        mime: detectedMime ?? mime ?? 'unknown',
+      })
+    }
+    return t('live.err.E_UNSUPPORTED_MEDIA')
+  }
   if (code === 'E_VALIDATION') {
-    if (reason === 'blocked_mime') return t('live.err.attachment.blockedMime', { mime: mime ?? 'unknown' })
-    if (reason === 'unsupported_mime' || reason === 'mime_too_long') return t('live.err.attachment.unsupportedMime', { mime: mime ?? 'unknown' })
+    if (reason === 'svg_unsafe') return t('live.err.attachment.svgUnsafe', { name: fileName || 'image.svg' })
+    if (reason === 'blocked_mime') {
+      return fileName
+        ? t('live.err.attachment.blockedMimeWithFile', { name: fileName, mime: mime ?? 'unknown' })
+        : t('live.err.attachment.blockedMime', { mime: mime ?? 'unknown' })
+    }
+    if (reason === 'unsupported_mime' || reason === 'mime_too_long') {
+      return fileName
+        ? t('live.err.attachment.unsupportedMimeWithFile', { name: fileName, mime: mime ?? 'unknown' })
+        : t('live.err.attachment.unsupportedMime', { mime: mime ?? 'unknown' })
+    }
     if (reason === 'empty_body') return t('live.err.attachment.emptyBody')
     const dirPath = typeof d?.path === 'string' && d.path.trim() ? d.path.trim() : undefined
     if (
@@ -226,6 +326,13 @@ export function errText(t: TFn, code: string, details?: unknown, message?: strin
       ? parity!.rejectedReasons.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
       : []
     const hasPrefix = (p: string) => reasons.some((r) => r.startsWith(p))
+    if (hasPrefix('cli_version_too_old')) {
+      const matched = reasons.find((r) => r.startsWith('cli_version_too_old')) ?? ''
+      const detail = matched.replace(/^cli_version_too_old\s*[:：]?\s*/i, '').trim()
+      return detail
+        ? t('live.err.cap.cliVersionTooOldWithDetail', { detail })
+        : t('live.err.cap.cliVersionTooOld')
+    }
     if (hasPrefix('ssh_relay_unsupported')) return t('live.err.cap.sshRelay')
     if (hasPrefix('dsh_awaiting_model')) return t('live.err.cap.dshAwaitingModel')
     if (hasPrefix('executor_not_authenticated')) return t('live.err.cap.notAuthenticated')
@@ -329,4 +436,89 @@ export function fileReadErrorText(t: TFn, code: string, details?: unknown, messa
     return t('live.err.file.scopeForbidden')
   }
   return errText(t, code, details, message)
+}
+
+/**
+ * User-facing error text for `POST /api/v1/sessions/:id/terminal-handoff` (e.g. "Fork in Antigravity CLI").
+ * Translates legacy Hub 404 (`no such route`), outdated DeviceNode (`E_UNSUPPORTED_METHOD`), and CLI/runtime
+ * failures into actionable guidance rather than surfacing raw protocol strings.
+ */
+export function terminalHandoffErrorText(t: TFn, reason: unknown): string {
+  const errObj = reason && typeof reason === 'object' ? (reason as Record<string, unknown>) : undefined
+  const code = typeof errObj?.code === 'string' ? errObj.code : undefined
+  const rawMsg = typeof errObj?.message === 'string'
+    ? errObj.message.trim()
+    : (reason instanceof Error ? reason.message.trim() : '')
+  const details = errObj?.details
+
+  if (code) {
+    if (
+      isUnsupportedRouteError({ code, message: rawMsg, details })
+      || (code === 'E_NOT_FOUND' && details === undefined && /^HTTP 404$/i.test(rawMsg))
+    ) {
+      return t('insp.terminal.handoffErrHubOutdated')
+    }
+    if (code === 'E_UNSUPPORTED_METHOD') {
+      return t('insp.terminal.handoffErrNodeOutdated')
+    }
+    if (code === 'E_FORK_UNSUPPORTED') {
+      return t('insp.terminal.handoffErrForkUnsupported')
+    }
+    if (code === 'E_NO_ENGINE_REF') {
+      return t('insp.terminal.handoffErrNoConversation')
+    }
+    if (code === 'E_DEVICE_OFFLINE') {
+      return t('insp.terminal.handoffErrOffline')
+    }
+    if (code === 'E_TIMEOUT') {
+      return t('insp.terminal.handoffErrTimeout')
+    }
+    if (code === 'E_FORBIDDEN') {
+      if (/\barchived\b/i.test(rawMsg)) return t('live.err.E_SESSION_ARCHIVED')
+      if (/\bisolated\s+bot\b|\bbot\s+sessions?\b/i.test(rawMsg)) return t('insp.terminal.handoffErrBotForbidden')
+      return errText(t, code, details, rawMsg)
+    }
+    if (code === 'E_NOT_FOUND') {
+      if (/not found on disk|conversation\s+\S+\s+(?:(?:was\s+)?not found|disappeared)/i.test(rawMsg)) {
+        return t('insp.terminal.handoffErrConversationMissing')
+      }
+      if (/^(?:unknown device|device not found)$/i.test(rawMsg)) {
+        return t('live.err.notFound.device')
+      }
+      return errText(t, code, details, rawMsg)
+    }
+    if (code === 'E_UNAUTHENTICATED') {
+      if (/antigravity|\bagy\b/i.test(rawMsg)) {
+        return t('insp.terminal.handoffErrCliAuth')
+      }
+      return errText(t, code, details, rawMsg)
+    }
+    if (code === 'E_INTERNAL') {
+      if (/concurrently while exporting/i.test(rawMsg)) {
+        return t('insp.terminal.handoffErrBusy')
+      }
+      if (/\btimed?\s*out\b/i.test(rawMsg)) {
+        return t('insp.terminal.handoffErrTimeout')
+      }
+      if (
+        /\bspawn\b.*\bENOENT\b/i.test(rawMsg)
+        || /\b(?:agy|antigravity(?:-cli)?)(?:\.exe|\.cmd)?:\s*not found\b/i.test(rawMsg)
+        || (
+          /^(?:[A-Za-z]:)?[^\s:]+:\s*not found(?:\s+on\s+\S.*)?$/i.test(rawMsg)
+          && !/^(?:error|session|file|method|conversation|route|device):/i.test(rawMsg)
+        )
+      ) {
+        return t('insp.terminal.handoffErrCliMissing')
+      }
+    }
+    return errText(t, code, details, rawMsg)
+  }
+
+  if (errObj?.name === 'ZodError' && Array.isArray(errObj?.issues)) {
+    return errText(t, 'E_INTERNAL')
+  }
+  if (/^no such route$/i.test(rawMsg)) {
+    return t('insp.terminal.handoffErrHubOutdated')
+  }
+  return rawMsg || errText(t, 'E_INTERNAL')
 }
