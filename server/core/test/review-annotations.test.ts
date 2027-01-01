@@ -6,6 +6,7 @@ import {
   formatReviewAnnotationsContext,
   sanitizeQuoteRefs,
   sanitizeReviewComments,
+  stripRedundantClientFallbackReviewContext,
 } from '../src/hub/review-annotations.ts'
 
 after(async () => { await stopShared() })
@@ -65,6 +66,12 @@ test('review-annotations helpers sanitize envelope injection tags, normalize inv
   assert.ok(block.includes('docs/paper_outline.md (L24-L28)'))
   assert.ok(block.includes('[Referenced File Excerpts]'))
   assert.ok(block.includes('src/rl/trainer.py (L18)'))
+
+  // Redundant client-fallback review context is stripped while unrelated user text is preserved
+  const fallbackWrapped = `[Anywhere Pre-Turn Context]\n${block}\n[/Anywhere Pre-Turn Context]\n\n请修改第一段`
+  assert.equal(stripRedundantClientFallbackReviewContext(fallbackWrapped), '请修改第一段')
+  assert.equal(stripRedundantClientFallbackReviewContext(`[Anywhere Pre-Turn Context]\n${block}\n[/Anywhere Pre-Turn Context]`), '')
+  assert.equal(stripRedundantClientFallbackReviewContext('普通消息 [File Review Comments]'), '普通消息 [File Review Comments]')
 })
 
 test('end-to-end POST /api/v1/sessions/:id/messages accepts reviewComments + quoteRefs (including empty text), injects context, and enriches legacy node echoes', async () => {
@@ -179,6 +186,112 @@ test('end-to-end POST /api/v1/sessions/:id/messages accepts reviewComments + quo
       assert.ok(userEv, 'expected persisted user_message event')
       assert.equal((userEv!.reviewComments as unknown[])?.length, 2)
       assert.equal((userEv!.quoteRefs as unknown[])?.length, 1)
+
+      // Durable Postgres deliveries fallback: even if pendingReviewAnnotations in-memory cache is cleared
+      // (simulating Hub restart or >10m queued delivery), enrichDeviceEvents recovers reviewComments & quoteRefs!
+      const verRes = await env.http('GET', '/api/v1/server/version')
+      assert.equal(verRes.status, 200)
+      assert.equal(verRes.body.capabilities?.reviewAnnotations, true)
+
+      const inputId2 = randomUUID()
+      const msgRes2 = await env.http('POST', `/api/v1/sessions/${sessionId}/messages`, {
+        body: {
+          text: '第二轮带评论消息',
+          inputId: inputId2,
+          reviewComments: [
+            { id: 'rc_pg_1', path: 'docs/plan.md', fileName: 'plan.md', lineStart: 7, quote: '关键方案', comment: '需要补充对比表' },
+          ],
+          quoteRefs: [
+            { id: 'qr_pg_1', path: 'docs/plan.md', fileName: 'plan.md', lineStart: 3, quote: '背景说明' },
+          ],
+        },
+      })
+      assert.equal(msgRes2.status, 202, JSON.stringify(msgRes2.body))
+      // Clear in-memory cache to simulate Hub restart / 10-min TTL expiration before echo arrives
+      ;(env.hub as unknown as { pendingReviewAnnotations: Map<string, unknown> }).pendingReviewAnnotations.clear()
+
+      await dev.rpc('core.events.append', {
+        sessionId,
+        events: [{
+          sessionId,
+          receivedAt: Date.now(),
+          agentPath: [],
+          kind: 'user_message',
+          input: '第二轮带评论消息',
+          inputId: inputId2,
+          evidence: 'acknowledged',
+          source: { streamId: 'legacy-node', seq: 2, index: 0 },
+        }],
+      })
+
+      const snap2 = await env.http('GET', `/api/v1/sessions/${sessionId}/snapshot`)
+      assert.equal(snap2.status, 200)
+      const userEv2 = (snap2.body.events as Array<Record<string, unknown>>).find(
+        (e) => e.kind === 'user_message' && e.inputId === inputId2,
+      )
+      assert.ok(userEv2, 'expected second persisted user_message event')
+      assert.equal((userEv2!.reviewComments as Array<{ comment: string }>)?.[0]?.comment, '需要补充对比表')
+      assert.equal((userEv2!.quoteRefs as Array<{ quote: string }>)?.[0]?.quote, '背景说明')
+
+      // Adversarial regression (P1-3): stale legacy client sending BOTH fallback prefix in text AND structured
+      // reviewComments to an upgraded 0.2.0-dev.5+ Hub must NOT produce double pre-turn context injection!
+      const inputId3 = randomUUID()
+      const staleFallbackText = [
+        '[Anywhere Pre-Turn Context]',
+        '[File Review Comments]',
+        'The user attached 1 review comment(s) anchored to specific file passages:',
+        '1. File: docs/plan.md (L9)',
+        '   Comment:',
+        '   补上消融实验',
+        '[/File Review Comments]',
+        '[/Anywhere Pre-Turn Context]',
+        '',
+        '请只改表格部分',
+      ].join('\n')
+      const msgRes3 = await env.http('POST', `/api/v1/sessions/${sessionId}/messages`, {
+        body: {
+          text: staleFallbackText,
+          inputId: inputId3,
+          reviewComments: [
+            { id: 'rc_upgrade_1', path: 'docs/plan.md', fileName: 'plan.md', lineStart: 9, quote: '实验表格', comment: '补上消融实验' },
+          ],
+        },
+      })
+      assert.equal(msgRes3.status, 202, JSON.stringify(msgRes3.body))
+      const wireText3 = String(sends[sends.length - 1]!.text ?? '')
+      assert.equal(wireText3.match(/\[Anywhere Pre-Turn Context\]/g)?.length, 1, 'must inject envelope exactly once')
+      assert.equal(wireText3.match(/\[File Review Comments\]/g)?.length, 1, 'must inject review comments section exactly once')
+      assert.ok(wireText3.endsWith('\n\n请只改表格部分'))
+
+      // Adversarial regression (P1-1): another device attempting core.events.append on a session it does NOT own
+      // must be rejected BEFORE enrichDeviceEvents can consume pendingReviewAnnotations cache entries!
+      const pairedOther = await env.pairDevice('mac-other-device')
+      const otherDev = new TestDevice(env, pairedOther.token, 'mac-other-device')
+      otherDev.agents = [claudeDecl]
+      await otherDev.connect()
+      try {
+        await assert.rejects(
+          () => otherDev.rpc('core.events.append', {
+            sessionId,
+            events: [{
+              sessionId,
+              receivedAt: Date.now(),
+              agentPath: [],
+              kind: 'user_message',
+              input: 'forged',
+              inputId: inputId3,
+              evidence: 'acknowledged',
+              source: { streamId: 'rogue', seq: 1, index: 0 },
+            }],
+          }),
+          /E_FORBIDDEN|not owned|forbidden|session not found/i,
+        )
+        const stillCached = (env.hub as unknown as { pendingReviewAnnotations: Map<string, unknown> })
+          .pendingReviewAnnotations.has(`${sessionId}\0${inputId3}`)
+        assert.equal(stillCached, true, 'unauthorized device must not evict owner session pendingReviewAnnotations cache')
+      } finally {
+        await otherDev.close()
+      }
     } finally {
       await dev.close()
     }

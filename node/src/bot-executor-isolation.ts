@@ -16,7 +16,7 @@ import { randomBytes } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep, win32 } from 'node:path'
-import { nativeModeForTier, type BotExecutionStance, type BotKind, type ParamsOf } from '@anywhereai/protocol'
+import { nativeModeForTier, resolveTierForNativeMode, type BotExecutionStance, type BotKind, type ParamsOf } from '@anywhereai/protocol'
 
 /**
  * Authoritative DeviceNode ADR-1 + `bot.templates.v1` fail-closed read-only check:
@@ -35,6 +35,60 @@ export function isBotRuntimeReadOnlyClamped(
   if (rt.codeWritePolicy === 'vault_only' && rt.docsEnabled !== true) return true
   if (rt.nativeToolPolicy === 'deny_all' || rt.nativeToolPolicy === 'readonly_sandbox') return true
   return false
+}
+
+/**
+ * Full monotonic read-only lock predicate shared across `materializeBotExecutorSandbox` and all CLI/ACP adapters
+ * (`codex`, `claude`, `claude-sdk`, `acp`): covers ADR-1 `read_only`/`vault_only`, restricted stances
+ * (`delegate_only`/`readonly_mcp`/`vault_mcp_only`/`scoped_mcp_only`), `deny_all`/`readonly_sandbox`,
+ * headless default workers (not `project_scoped`/`full`), and legacy `monitor`/`reporter` worker kinds.
+ */
+export function isBotRuntimeReadOnlyLocked(
+  rt: {
+    botKind?: string | undefined
+    codeWritePolicy?: string | undefined
+    docsEnabled?: boolean | undefined
+    nativeToolPolicy?: string | undefined
+    executionStance?: string | undefined
+    headless?: boolean | undefined
+    permissionMode?: string | undefined
+  } | null | undefined,
+): boolean {
+  if (!rt) return false
+  if (isBotRuntimeReadOnlyClamped(rt)) return true
+  if (rt.codeWritePolicy === 'vault_only') return true
+  if (
+    rt.executionStance === 'delegate_only'
+    || rt.executionStance === 'readonly_mcp'
+    || rt.executionStance === 'vault_mcp_only'
+    || rt.executionStance === 'scoped_mcp_only'
+  ) {
+    return true
+  }
+  if (rt.headless === true && rt.nativeToolPolicy !== 'project_scoped' && rt.nativeToolPolicy !== 'full') {
+    return true
+  }
+  if (rt.botKind === 'monitor' || rt.botKind === 'reporter') return true
+  return false
+}
+
+/**
+ * True when a Bot runs headlessly and must NEVER surface interactive approval/question popups.
+ * Interactive Bots explicitly marked `headless: false` (e.g. a Project Keeper on a `read_only` project or a
+ * sidebar plugin companion) are permitted to ask clarifying questions while still keeping all write/exec tools denied.
+ */
+export function isHeadlessBotRuntime(
+  rt: {
+    botKind?: string | undefined
+    headless?: boolean | undefined
+    nativeToolPolicy?: string | undefined
+  } | null | undefined,
+): boolean {
+  if (!rt) return false
+  if (rt.headless === true) return true
+  if (rt.botKind === 'monitor' || rt.botKind === 'reporter') return true
+  if (rt.headless === false) return false
+  return rt.nativeToolPolicy === 'deny_all' || rt.nativeToolPolicy === 'readonly_sandbox'
 }
 
 /** Native Claude Code tools physically hidden via `disallowedTools` when a Bot runs in `delegate_only` steward stance. */
@@ -102,6 +156,7 @@ export interface ResolvedBotRuntime {
 
 const SAFE_ENV_ALLOWLIST = [
   'PATH',
+  'PATHEXT',
   'LANG',
   'LC_ALL',
   'LC_CTYPE',
@@ -149,15 +204,46 @@ function ensureSymlink(target: string, linkPath: string): void {
 }
 
 /** Build a strictly scrubbed base environment that NEVER inherits personal LLM/agent credentials or Hub secrets. */
-export function buildScrubbedBotEnv(homeDir: string, parentEnv: NodeJS.ProcessEnv = process.env): Record<string, string> {
+export function buildScrubbedBotEnv(
+  homeDir: string,
+  parentEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): Record<string, string> {
   const out: Record<string, string> = {}
-  for (const key of SAFE_ENV_ALLOWLIST) {
-    const val = parentEnv[key]
-    if (typeof val === 'string' && val.length > 0 && !val.startsWith('()') && !val.includes('\0')) {
-      out[key] = val
+  const isWin = platform === 'win32'
+  if (isWin) {
+    const allowByUpper = new Map<string, string>(SAFE_ENV_ALLOWLIST.map((k) => [k.toUpperCase(), k]))
+    for (const [rawKey, val] of Object.entries(parentEnv)) {
+      const canonical = allowByUpper.get(rawKey.toUpperCase())
+      if (!canonical) continue
+      if (typeof val !== 'string' || val.length === 0 || val.startsWith('()') || val.includes('\0')) continue
+      if (canonical === 'PATH' && out['PATH']) {
+        const seen = new Set<string>()
+        const merged: string[] = []
+        for (const seg of [...out['PATH'].split(';'), ...val.split(';')]) {
+          const trimmed = seg.trim()
+          const norm = trimmed.toLowerCase()
+          if (!trimmed || seen.has(norm)) continue
+          seen.add(norm)
+          merged.push(trimmed)
+        }
+        out['PATH'] = merged.join(';')
+      } else {
+        out[canonical] = val
+      }
+    }
+  } else {
+    for (const key of SAFE_ENV_ALLOWLIST) {
+      const val = parentEnv[key]
+      if (typeof val === 'string' && val.length > 0 && !val.startsWith('()') && !val.includes('\0')) {
+        out[key] = val
+      }
     }
   }
   out['HOME'] = homeDir
+  if (isWin) {
+    out['USERPROFILE'] = homeDir
+  }
   return out
 }
 
@@ -1080,6 +1166,44 @@ const BOT_FILE_WRITE_NATIVE_TOOLS = new Set([
   'apply_patch',
 ])
 
+/** Known mutating / shell-execution native tool names that MUST NEVER be auto-approved via a spoofed `acpToolKind: 'read'`. */
+const BOT_MUTATING_OR_EXEC_NATIVE_TOOLS = new Set([
+  ...BOT_FILE_WRITE_NATIVE_TOOLS,
+  'bash',
+  'sh',
+  'shell',
+  'run_command',
+  'commandexecution',
+  'command_execution',
+  'execute',
+  'execute_command',
+  'exec',
+  'terminal',
+  'send_command_input',
+  'delete_file',
+  'remove_file',
+  'move_file',
+  'rename_file',
+  'create_file',
+  'mkdir',
+  'patch',
+  'permissions',
+])
+
+function isKnownMutatingOrExecNativeTool(lowerToolName: string): boolean {
+  return BOT_MUTATING_OR_EXEC_NATIVE_TOOLS.has(lowerToolName)
+}
+
+function isTrustworthyReadOnlyAcpKind(
+  acpToolKind: string | undefined,
+  lowerToolName: string,
+  commandCount: number,
+): boolean {
+  if (commandCount > 0) return false
+  if (isKnownMutatingOrExecNativeTool(lowerToolName)) return false
+  return acpToolKind === 'read' || acpToolKind === 'search' || acpToolKind === 'think'
+}
+
 function isBotPathWithinWorkspace(rawPath: string, opts: BotSensitivePathCheckOptions): boolean {
   const trimmed = rawPath.trim()
   if (!trimmed || trimmed.includes('\0') || /[\r\n]/.test(trimmed)) return false
@@ -1117,7 +1241,14 @@ function isMcpPrefixedOrDispatcherTool(toolName: string): boolean {
   if (clean.startsWith('mcp__') || clean.startsWith('mcp_')) return true
   if (ACP_LAZY_MCP_CALL_TOOLS.has(clean) || ACP_LAZY_MCP_RESOURCE_TOOLS.has(clean)) return true
   const lower = clean.toLowerCase()
-  return lower === 'listmcpresourcestool' || lower === 'readmcpresourcetool' || lower === 'list_mcp_resources' || lower === 'read_mcp_resource'
+  return (
+    lower === 'listmcpresourcestool'
+    || lower === 'readmcpresourcetool'
+    || lower === 'readmcpresourcedirtool'
+    || lower === 'list_mcp_resources'
+    || lower === 'read_mcp_resource'
+    || lower === 'read_mcp_resource_dir'
+  )
 }
 
 /** Filter a runtime-reported tool list down to unique non-MCP native executor tool names. */
@@ -1233,15 +1364,17 @@ export function evaluateBotToolPermission(
     || opts.botKind === 'reporter'
   ) {
     const lowerWorkerTool = clean.toLowerCase()
-    const isInteractiveAsk = lowerWorkerTool === 'askuserquestion' || lowerWorkerTool === 'ask_question'
+    const isInteractiveAsk =
+      lowerWorkerTool === 'askuserquestion'
+      || lowerWorkerTool === 'ask_question'
+      || lowerWorkerTool === 'ask_user'
+      || lowerWorkerTool === 'exitplanmode'
     const isWebTool = lowerWorkerTool === 'websearch' || lowerWorkerTool === 'webfetch' || lowerWorkerTool === 'search_web' || lowerWorkerTool === 'web_search'
     const isReadOnlyFileTool =
       !isWebTool
       && (
         BOT_READ_ONLY_NATIVE_TOOLS.has(lowerWorkerTool)
-        || opts.acpToolKind === 'read'
-        || opts.acpToolKind === 'search'
-        || opts.acpToolKind === 'think'
+        || isTrustworthyReadOnlyAcpKind(opts.acpToolKind, lowerWorkerTool, commands.length)
       )
     if (
       !isInteractiveAsk
@@ -1258,16 +1391,24 @@ export function evaluateBotToolPermission(
       reason: `Bot sandbox (${effectivePolicy ?? opts.executionStance ?? opts.botKind ?? 'headless'}) blocked native tool "${clean}". Use authorized MCP tools instead.`,
     }
   }
-  if (effectivePolicy === 'project_scoped') {
-    const lowerTool = clean.toLowerCase()
-    if (opts.headless === true && (lowerTool === 'askuserquestion' || lowerTool === 'ask_question')) {
+  if (opts.headless === true) {
+    const lowerHeadlessTool = clean.toLowerCase()
+    if (
+      lowerHeadlessTool === 'askuserquestion'
+      || lowerHeadlessTool === 'ask_question'
+      || lowerHeadlessTool === 'ask_user'
+      || lowerHeadlessTool === 'exitplanmode'
+    ) {
       return {
         allowed: false,
         action: 'deny',
         category: 'permission_mode_blocked',
-        reason: `Headless project_scoped worker blocked interactive tool "${clean}".`,
+        reason: `Headless worker blocked interactive tool "${clean}".`,
       }
     }
+  }
+  if (effectivePolicy === 'project_scoped') {
+    const lowerTool = clean.toLowerCase()
     if (opts.headless === true && (lowerTool === 'websearch' || lowerTool === 'webfetch' || lowerTool === 'search_web' || lowerTool === 'web_search')) {
       return {
         allowed: false,
@@ -1331,10 +1472,12 @@ export function evaluateBotToolPermission(
     }
   }
 
-  // 3. Configured Bot permission mode: honor exact engine-native modeId first, then coarse tier ('full' default | 'write' | 'read').
+  // 3. Configured Bot permission mode: enforce coarse `permissionMode` as a monotonic ceiling so a stale or
+  //    user-supplied native `permissionModeId` (e.g. `danger-full-access` / `turbo`) can NEVER escalate past
+  //    `permissionMode: 'read'` or `'write'`.
   const modeId = opts.permissionModeId?.trim() || undefined
   const mode = opts.permissionMode ?? 'full'
-  const isFullNative = modeId === 'turbo'
+  const isNativeFullModeId = modeId === 'turbo'
     || modeId === 'bypassPermissions'
     || modeId === 'bypass'
     || modeId === 'danger-full-access'
@@ -1343,26 +1486,24 @@ export function evaluateBotToolPermission(
     || modeId === 'full_access'
     || modeId === 'auto-high'
     || modeId === 'session'
-    || (!modeId && mode === 'full')
+  const isFullNative = mode === 'full' && (isNativeFullModeId || !modeId)
   if (isFullNative) {
     return { allowed: true, action: 'allow', category: 'native_tool' }
   }
 
   const lower = clean.toLowerCase()
   const isReadOnly =
-    BOT_READ_ONLY_NATIVE_TOOLS.has(lower)
-    || opts.acpToolKind === 'read'
-    || opts.acpToolKind === 'search'
-    || opts.acpToolKind === 'think'
+    (BOT_READ_ONLY_NATIVE_TOOLS.has(lower) && commands.length === 0)
+    || isTrustworthyReadOnlyAcpKind(opts.acpToolKind, lower, commands.length)
   if (isReadOnly) {
     return { allowed: true, action: 'allow', category: 'native_tool' }
   }
 
-  const isReadOnlyMode = modeId === 'read-only'
+  const isReadOnlyMode = mode === 'read'
+    || modeId === 'read-only'
     || modeId === 'readonly'
     || modeId === 'plan'
     || modeId === 'ask'
-    || (!modeId && mode === 'read')
   if (isReadOnlyMode) {
     return {
       allowed: false,
@@ -1372,8 +1513,17 @@ export function evaluateBotToolPermission(
     }
   }
 
-  // Interactive ask-before-everything native modes ('default' / 'normal' / 'approve'): ask user for edits AND commands.
+  // Interactive ask-before-everything native modes ('default' / 'normal' / 'approve'): ask user for edits AND commands
+  // (or deny immediately for headless background workers, which can never wait on interactive prompts).
   if (modeId === 'default' || modeId === 'normal' || modeId === 'approve') {
+    if (opts.headless === true) {
+      return {
+        allowed: false,
+        action: 'deny',
+        category: 'permission_mode_blocked',
+        reason: `Headless Bot in "${modeId}" mode cannot prompt interactively; "${clean}" is denied.`,
+      }
+    }
     return {
       allowed: false,
       action: 'ask',
@@ -1383,11 +1533,20 @@ export function evaluateBotToolPermission(
   }
 
   // Antigravity/ACP native 'auto' / 'smart' modes: the wire engine already handles edits & safe commands natively
-  // and only escalates irreversible/risky actions via session/request_permission — preserve that native prompt!
+  // and only escalates irreversible/risky actions via session/request_permission — preserve that native prompt
+  // (or fail closed to deny for headless workers)!
   if (
     opts.engine === 'antigravity'
     && (modeId === 'auto' || modeId === 'smart' || modeId === 'smart_approve' || modeId === 'auto-medium')
   ) {
+    if (opts.headless === true) {
+      return {
+        allowed: false,
+        action: 'deny',
+        category: 'permission_mode_blocked',
+        reason: `Headless Antigravity Bot in "${modeId}" mode cannot prompt interactively; "${clean}" is denied.`,
+      }
+    }
     return {
       allowed: false,
       action: 'ask',
@@ -1397,17 +1556,19 @@ export function evaluateBotToolPermission(
   }
 
   // Edit-auto / workspace-write / Claude auto|dontAsk: auto-approve pure file writes strictly inside workspace/cwd;
-  // shell commands or out-of-workspace writes either deny ('dontAsk') or prompt ('acceptEdits' / 'accept-edits' / 'workspace-write').
+  // shell commands or out-of-workspace writes either deny ('dontAsk' or headless) or prompt ('acceptEdits' / 'accept-edits' / 'workspace-write').
   const isFileWrite = BOT_FILE_WRITE_NATIVE_TOOLS.has(lower) || opts.acpToolKind === 'edit'
   if (isFileWrite && commands.length === 0 && paths.length > 0 && paths.every((p) => isBotPathWithinWorkspace(p, opts))) {
     return { allowed: true, action: 'allow', category: 'native_tool' }
   }
-  if (modeId === 'dontAsk') {
+  if (modeId === 'dontAsk' || opts.headless === true) {
     return {
       allowed: false,
       action: 'deny',
       category: 'permission_mode_blocked',
-      reason: `Bot is in Claude "dontAsk" mode; unapproved tool "${clean}" is denied without prompting.`,
+      reason: opts.headless === true
+        ? `Headless Bot cannot prompt interactively for "${clean}" beyond workspace-write mode; denied.`
+        : `Bot is in Claude "dontAsk" mode; unapproved tool "${clean}" is denied without prompting.`,
     }
   }
   return {
@@ -1710,6 +1871,44 @@ export function materializeBotExecutorSandbox(opts: {
   const isolatedEnv = buildScrubbedBotEnv(homeDir, opts.parentEnv)
   const auth = runtime.providerAuth
 
+  const effectiveCodeWritePolicy =
+    runtime.codeWritePolicy === 'vault_only' && runtime.docsEnabled !== true
+      ? 'read_only'
+      : runtime.codeWritePolicy
+  const vaultOnlyClamped = effectiveCodeWritePolicy === 'read_only' || runtime.codeWritePolicy === 'vault_only'
+  const effectiveNativeToolPolicy = vaultOnlyClamped
+    ? (runtime.nativeToolPolicy === 'deny_all' ? 'deny_all' : 'readonly_sandbox')
+    : runtime.nativeToolPolicy
+  const isDelegateOnly = runtime.executionStance === 'delegate_only'
+  const readOnlyLocked = isBotRuntimeReadOnlyLocked({
+    ...runtime,
+    codeWritePolicy: effectiveCodeWritePolicy ?? runtime.codeWritePolicy,
+    nativeToolPolicy: effectiveNativeToolPolicy,
+  })
+  const effectivePermissionMode: 'read' | 'write' | 'full' = readOnlyLocked ? 'read' : (runtime.permissionMode ?? 'full')
+  const PERM_RANK: Record<'read' | 'write' | 'full', number> = { read: 0, write: 1, full: 2 }
+  let effectivePermissionModeId: string | undefined
+  if (readOnlyLocked || effectivePermissionMode === 'read') {
+    effectivePermissionModeId = nativeModeForTier(runtime.executorEngine, 'read') ?? 'plan'
+  } else {
+    const rawModeId = runtime.permissionModeId?.trim() || undefined
+    if (rawModeId) {
+      const resolvedTier = resolveTierForNativeMode(runtime.executorEngine, rawModeId)
+      if (resolvedTier && PERM_RANK[resolvedTier] > PERM_RANK[effectivePermissionMode]) {
+        effectivePermissionModeId = nativeModeForTier(runtime.executorEngine, effectivePermissionMode)
+      } else {
+        effectivePermissionModeId = rawModeId
+      }
+    }
+    if (
+      runtime.executorEngine === 'codex'
+      && effectiveNativeToolPolicy === 'project_scoped'
+      && effectivePermissionModeId === 'danger-full-access'
+    ) {
+      effectivePermissionModeId = 'workspace-write'
+    }
+  }
+
   let mcpConfigPath: string
   let authMode: 'api_key' | 'host_oauth' | undefined
   let acpAppDataDir: string | undefined
@@ -1873,27 +2072,39 @@ export function materializeBotExecutorSandbox(opts: {
       }
     }
 
-    const isDelegateOnly = runtime.executionStance === 'delegate_only'
-    const botPermissionMode: 'read' | 'write' | 'full' = runtime.permissionMode ?? 'full'
-    const rawCodexModeId = runtime.permissionModeId?.trim()
-    const codexSandboxMode = isDelegateOnly
-      ? 'read-only'
-      : rawCodexModeId === 'read-only' || rawCodexModeId === 'plan'
+    const botPermissionMode: 'read' | 'write' | 'full' = effectivePermissionMode
+    const rawCodexModeId = effectivePermissionModeId?.trim()
+    const SANDBOX_RANK: Record<'read-only' | 'workspace-write' | 'danger-full-access', number> = {
+      'read-only': 0,
+      'workspace-write': 1,
+      'danger-full-access': 2,
+    }
+    const minCodexSandbox = (
+      a: 'read-only' | 'workspace-write' | 'danger-full-access',
+      b: 'read-only' | 'workspace-write' | 'danger-full-access',
+    ): 'read-only' | 'workspace-write' | 'danger-full-access' => (SANDBOX_RANK[a] <= SANDBOX_RANK[b] ? a : b)
+    const ceilingFromMode: 'read-only' | 'workspace-write' | 'danger-full-access' =
+      readOnlyLocked || botPermissionMode === 'read'
+        ? 'read-only'
+        : botPermissionMode === 'write'
+          ? 'workspace-write'
+          : 'danger-full-access'
+    const requestedFromModeId: 'read-only' | 'workspace-write' | 'danger-full-access' =
+      rawCodexModeId === 'read-only' || rawCodexModeId === 'plan'
         ? 'read-only'
         : rawCodexModeId === 'workspace-write' || rawCodexModeId === 'default'
           ? 'workspace-write'
           : rawCodexModeId === 'danger-full-access'
             ? 'danger-full-access'
-            : botPermissionMode === 'read'
-              ? 'read-only'
-              : botPermissionMode === 'write'
-                ? 'workspace-write'
-                : 'danger-full-access'
+            : ceilingFromMode
+    const policyCeiling: 'read-only' | 'workspace-write' | 'danger-full-access' =
+      effectiveNativeToolPolicy === 'project_scoped' ? 'workspace-write' : 'danger-full-access'
+    const codexSandboxMode = minCodexSandbox(minCodexSandbox(ceilingFromMode, requestedFromModeId), policyCeiling)
     const tomlLines: string[] = [
       '# Isolated AnywhereAI Bot Codex runtime configuration (auto-generated).',
       `sandbox_mode = ${tomlString(codexSandboxMode)}`,
       'approval_policy = "on-request"',
-      `web_search = ${isDelegateOnly ? '"disabled"' : '"live"'}`,
+      `web_search = ${isDelegateOnly || readOnlyLocked || runtime.headless === true ? '"disabled"' : '"live"'}`,
     ]
     if (auth?.model) {
       tomlLines.push(`model = ${tomlString(auth.model)}`)
@@ -1913,9 +2124,6 @@ export function materializeBotExecutorSandbox(opts: {
       '[shell_environment_policy]',
       'inherit = "core"',
       'exclude = ["AA_*", "ANYWHERE_*", "*TOKEN*", "*KEY*", "*SECRET*"]',
-      '',
-      '[features]',
-      'default_mode_request_user_input = true',
       '',
       '[mcp_servers.anywhere]',
       `url = ${tomlString(mcpUrl)}`,
@@ -1964,23 +2172,6 @@ export function materializeBotExecutorSandbox(opts: {
       // Best-effort workspace rule file materialization; systemContract & pre-turn envelope remain active.
     }
   }
-
-  const effectiveCodeWritePolicy =
-    runtime.codeWritePolicy === 'vault_only' && runtime.docsEnabled !== true
-      ? 'read_only'
-      : runtime.codeWritePolicy
-  const vaultOnlyClamped = effectiveCodeWritePolicy === 'read_only' || runtime.codeWritePolicy === 'vault_only'
-  const effectiveNativeToolPolicy = vaultOnlyClamped
-    ? (runtime.nativeToolPolicy === 'deny_all' ? 'deny_all' : 'readonly_sandbox')
-    : runtime.nativeToolPolicy
-  const readOnlyLocked =
-    vaultOnlyClamped
-    || effectiveNativeToolPolicy === 'deny_all'
-    || effectiveNativeToolPolicy === 'readonly_sandbox'
-  const effectivePermissionMode = readOnlyLocked ? 'read' : (runtime.permissionMode ?? 'full')
-  const effectivePermissionModeId = readOnlyLocked
-    ? (nativeModeForTier(runtime.executorEngine, 'read') ?? 'plan')
-    : runtime.permissionModeId
 
   const workingDir = resolveBotWorkingDir(
     {

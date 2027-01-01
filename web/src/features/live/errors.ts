@@ -114,6 +114,64 @@ export function errText(t: TFn, code: string, details?: unknown, message?: strin
       ? t('live.err.effortUnsupported.withEffort', { effort })
       : t('live.err.E_EFFORT_UNSUPPORTED')
   }
+  if (code === 'E_CLI_VERSION_UNSUPPORTED') {
+    const installedVersion = typeof d?.installedVersion === 'string' && d.installedVersion.trim() ? d.installedVersion.trim() : undefined
+    const minimumVersion = typeof d?.minimumVersion === 'string' && d.minimumVersion.trim() ? d.minimumVersion.trim() : undefined
+    const upgradeHint = typeof d?.upgradeHint === 'string' && d.upgradeHint.trim() ? d.upgradeHint.trim() : undefined
+    const model = typeof d?.model === 'string' && d.model.trim() ? d.model.trim() : undefined
+    let base: string
+    if (model && installedVersion) {
+      base = t('live.err.cliVersion.forModelWithInstalled', { model, installed: installedVersion })
+    } else if (model) {
+      base = t('live.err.cliVersion.forModel', { model })
+    } else if (installedVersion && minimumVersion) {
+      base = t('live.err.cliVersion.withVersions', { installed: installedVersion, minimum: minimumVersion })
+    } else if (minimumVersion) {
+      base = t('live.err.cliVersion.withMin', { minimum: minimumVersion })
+    } else if (installedVersion) {
+      base = t('live.err.cliVersion.withInstalled', { installed: installedVersion })
+    } else if (rawMsg && rawMsg !== code) {
+      base = rawMsg
+    } else {
+      base = t('live.err.E_CLI_VERSION_UNSUPPORTED')
+    }
+    return upgradeHint && !base.includes(upgradeHint)
+      ? `${base}${t('live.err.cliVersion.upgradeSuffix', { hint: upgradeHint })}`
+      : base
+  }
+  if (code === 'E_CLI_FLAG_UNSUPPORTED') {
+    const flag = typeof d?.flag === 'string' && d.flag.trim() ? d.flag.trim() : undefined
+    const upgradeHint = typeof d?.upgradeHint === 'string' && d.upgradeHint.trim() ? d.upgradeHint.trim() : undefined
+    const base = flag
+      ? t('live.err.cliFlag.withFlag', { flag })
+      : (rawMsg && rawMsg !== code ? rawMsg : t('live.err.E_CLI_FLAG_UNSUPPORTED'))
+    return upgradeHint && !base.includes(upgradeHint)
+      ? `${base}${t('live.err.cliVersion.upgradeSuffix', { hint: upgradeHint })}`
+      : base
+  }
+  if (code === 'E_CLI_PROTOCOL_INCOMPATIBLE') {
+    const protocolVersion =
+      typeof d?.protocolVersion === 'string' && d.protocolVersion.trim()
+        ? d.protocolVersion.trim()
+        : (typeof d?.protocolVersion === 'number' && Number.isFinite(d.protocolVersion) ? String(d.protocolVersion) : undefined)
+    const minimumVersion = typeof d?.minimumVersion === 'string' && d.minimumVersion.trim() ? d.minimumVersion.trim() : undefined
+    const upgradeHint = typeof d?.upgradeHint === 'string' && d.upgradeHint.trim() ? d.upgradeHint.trim() : undefined
+    let base: string
+    if (protocolVersion && minimumVersion) {
+      base = t('live.err.cliProtocol.withVersions', { protocol: protocolVersion, minimum: minimumVersion })
+    } else if (protocolVersion) {
+      base = t('live.err.cliProtocol.withProtocol', { protocol: protocolVersion })
+    } else if (minimumVersion) {
+      base = t('live.err.cliProtocol.withMin', { minimum: minimumVersion })
+    } else if (rawMsg && rawMsg !== code) {
+      base = rawMsg
+    } else {
+      base = t('live.err.E_CLI_PROTOCOL_INCOMPATIBLE')
+    }
+    return upgradeHint && !base.includes(upgradeHint)
+      ? `${base}${t('live.err.cliVersion.upgradeSuffix', { hint: upgradeHint })}`
+      : base
+  }
   if (code === 'E_UNSUPPORTED_MEDIA') {
     if (reason === 'mime_mismatch') {
       return t('live.err.attachment.mimeMismatch', {
@@ -268,6 +326,13 @@ export function errText(t: TFn, code: string, details?: unknown, message?: strin
       ? parity!.rejectedReasons.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
       : []
     const hasPrefix = (p: string) => reasons.some((r) => r.startsWith(p))
+    if (hasPrefix('cli_version_too_old')) {
+      const matched = reasons.find((r) => r.startsWith('cli_version_too_old')) ?? ''
+      const detail = matched.replace(/^cli_version_too_old\s*[:：]?\s*/i, '').trim()
+      return detail
+        ? t('live.err.cap.cliVersionTooOldWithDetail', { detail })
+        : t('live.err.cap.cliVersionTooOld')
+    }
     if (hasPrefix('ssh_relay_unsupported')) return t('live.err.cap.sshRelay')
     if (hasPrefix('dsh_awaiting_model')) return t('live.err.cap.dshAwaitingModel')
     if (hasPrefix('executor_not_authenticated')) return t('live.err.cap.notAuthenticated')

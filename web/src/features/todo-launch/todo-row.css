@@ -128,6 +128,7 @@
   overflow-wrap: anywhere;
   word-break: break-word;
   cursor: pointer;
+  transition: color 140ms var(--ease), opacity 140ms var(--ease);
 }
 
 .tr-title.is-single {
@@ -148,6 +149,11 @@
   text-decoration: line-through;
   color: var(--text-3);
   opacity: .85;
+}
+
+.tr-row.is-done .tr-sub,
+.tr-row.is-done .tr-meta-line {
+  opacity: .68;
 }
 
 .tr-sub {
@@ -216,22 +222,20 @@ button.tr-meta-proj:hover {
   flex: none;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+  font-weight: var(--fw-ui);
   color: var(--text-3);
 }
 
 .tr-meta-due.is-today {
   color: var(--text);
-  font-weight: var(--fw-semi);
 }
 
 .tr-meta-due.is-soon {
   color: var(--warn);
-  font-weight: var(--fw-semi);
 }
 
 .tr-meta-due.is-overdue {
   color: var(--danger);
-  font-weight: var(--fw-semi);
 }
 
 /* Desktop right cluster: max 1 status chip + hover-only ⋯ (stable min-width prevents horizontal reflow when ▶ Start hides on done) */

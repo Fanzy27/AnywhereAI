@@ -27,6 +27,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { isIP } from 'node:net'
 import { z } from 'zod'
 import { CHIEF_BOT_ID } from '@anywhereai/protocol'
+import { resolveEffectiveBotPolicy } from './policy.ts'
 import {
   EXTERNAL_BOT_LIFECYCLE_TOOLS,
   PROJECT_BOT_TOOLS,
@@ -66,7 +67,7 @@ import {
 import { newId } from '../util/ids.ts'
 import type { BotRegistryService } from './registry.ts'
 import type { BotInjectionService } from './injection.ts'
-import { BotMemoryMcpServer, expectedMemoryToolsForKind } from './memory-mcp.ts'
+import { BotMemoryMcpServer } from './memory-mcp.ts'
 
 const FORBIDDEN_HEADER_NAMES = new Set([
   'host',
@@ -1083,7 +1084,7 @@ export class ExternalBotService {
     )).rows
     for (const r of rows) {
       if (r.wake_id !== null && this.hub.wakes) {
-        await this.hub.wakes.ack(Number(r.wake_id), false, reason).catch(() => undefined)
+        await this.hub.wakes.ack(Number(r.wake_id), false, reason, { terminal: true }).catch(() => undefined)
       }
     }
   }
@@ -1242,10 +1243,27 @@ export class ExternalBotService {
     const conn = await this.getConnectorRow(botId)
     if (!conn || !conn.mcp_token_id || conn.mcp_token_revoked_at !== null) return null
     const existing = (await this.db.query<JobRow>(
-      `SELECT ${JOB_COLS} FROM bot_external_jobs WHERE wake_id = $1 AND status <> 'cancelled' LIMIT 1`,
+      `SELECT ${JOB_COLS} FROM bot_external_jobs WHERE wake_id = $1 AND status <> 'cancelled' ORDER BY created_at DESC, id DESC LIMIT 1`,
       [wake.id],
     )).rows[0]
-    if (existing) return this.rowToJobView(existing)
+    if (existing) {
+      // Already completed job: recover from crash between completion and wake ack so wake doesn't loop 5x.
+      if (existing.status === 'completed') {
+        await this.hub.wakes?.ack(wake.id, true).catch(() => undefined)
+        return this.rowToJobView(existing)
+      }
+      // Active in-flight job: idempotent return.
+      if (existing.finished_at === null) {
+        return this.rowToJobView(existing)
+      }
+      // Finished failed job: only spawn a fresh job if the user explicitly retried the wake AFTER the job finished;
+      // otherwise break the zombie loop immediately by marking the wake terminally failed!
+      const retriedAt = typeof wake.payload?.['retriedAt'] === 'number' ? Number(wake.payload['retriedAt']) : 0
+      if (retriedAt <= Number(existing.finished_at)) {
+        await this.hub.wakes?.ack(wake.id, false, existing.last_error ?? `external_job_${existing.status}`, { terminal: true }).catch(() => undefined)
+        return null
+      }
+    }
 
     const job = await this.enqueueJob({
       botId,
@@ -1258,6 +1276,7 @@ export class ExternalBotService {
         wakeKind: wake.kind,
         priority: wake.priority,
         hidden: wake.hidden,
+        ...(wake.taintLevel ? { taintLevel: wake.taintLevel } : {}),
         payload: wake.payload,
       },
     })
@@ -1415,7 +1434,7 @@ export class ExternalBotService {
       }]).catch(() => undefined)
     }
     if (row.wake_id !== null && this.hub.wakes) {
-      await this.hub.wakes.ack(Number(row.wake_id), false, reason).catch(() => undefined)
+      await this.hub.wakes.ack(Number(row.wake_id), false, reason, { terminal: true }).catch(() => undefined)
     }
     this.hub.fanout.publishGlobal({ type: 'bot_registry_updated', botId, at: now })
     return this.rowToJobView(row)
@@ -1512,10 +1531,14 @@ export class ExternalBotService {
           WHERE bot_id = $1`,
         [job.bot_id, msg, now],
       )
-      if (!canRetry) {
+      if (canRetry) {
+        if (job.wake_id !== null && this.hub.wakes) {
+          await this.hub.wakes.extendLease(Number(job.wake_id), now + backoffMs + 60_000).catch(() => undefined)
+        }
+      } else {
         await this.emitSessionNotice(job.session_id, 'E_EXTERNAL_WAKE_TIMEOUT', `外部 Bot 回连失败：${msg}`)
         if (job.wake_id !== null && this.hub.wakes) {
-          await this.hub.wakes.ack(Number(job.wake_id), false, msg).catch(() => undefined)
+          await this.hub.wakes.ack(Number(job.wake_id), false, msg, { terminal: true }).catch(() => undefined)
         }
       }
       this.hub.fanout.publishGlobal({ type: 'bot_registry_updated', botId: job.bot_id, at: now })
@@ -1562,7 +1585,7 @@ export class ExternalBotService {
       )
       await this.emitSessionNotice(job.session_id, 'E_EXTERNAL_WAKE_TIMEOUT', `外部 Bot 执行中断：${msg}`, { endTurnOutcome: 'failed' })
       if (job.wake_id !== null && this.hub.wakes) {
-        await this.hub.wakes.ack(Number(job.wake_id), false, msg).catch(() => undefined)
+        await this.hub.wakes.ack(Number(job.wake_id), false, msg, { terminal: true }).catch(() => undefined)
       }
       this.hub.fanout.publishGlobal({ type: 'bot_registry_updated', botId: job.bot_id, at: now })
     }
@@ -1635,6 +1658,30 @@ export class ExternalBotService {
       return true
     }
 
+    // Security (ADR-4): check session privacy fail-closed BEFORE sending outbound Routine Webhook!
+    let sessionPrivacy: 'normal' | 'private' | 'sensitive' = claimed.session_id ? 'sensitive' : 'normal'
+    if (claimed.session_id) {
+      try {
+        const sRow = await this.hub.store.getRow(claimed.session_id)
+        if (sRow) sessionPrivacy = sRow.privacy
+      } catch {
+        sessionPrivacy = 'sensitive'
+      }
+    }
+    if (sessionPrivacy === 'sensitive') {
+      await this.finishJobFailure(claimed, {
+        status: 'wake_failed',
+        errorCode: 'E_FORBIDDEN',
+        error: '敏感会话禁止向外部 Bot Routine Webhook 投递。',
+        retryable: false,
+        baseBackoffMs: conn.base_backoff_ms,
+      })
+      return true
+    }
+    const safePromptPreview = sessionPrivacy === 'private'
+      ? '[private turn]'
+      : claimed.prompt_text.replace(/\s+/g, ' ').trim().slice(0, 240)
+
     await this.db.query(
       `UPDATE bot_external_connectors SET last_wake_state = 'waking', last_wake_at = $2, updated_at = $2 WHERE bot_id = $1`,
       [bot.id, now],
@@ -1656,7 +1703,7 @@ export class ExternalBotService {
         botId: bot.id,
         sessionId: claimed.session_id,
         mcpEndpoint: endpoints.externalMcpUrl,
-        promptPreview: claimed.prompt_text.slice(0, 240),
+        promptPreview: safePromptPreview,
       }
     } else {
       bodyObj = {
@@ -1670,7 +1717,7 @@ export class ExternalBotService {
         sourceKind: claimed.source_kind,
         attempt: Number(claimed.attempts),
         maxAttempts: Number(claimed.max_attempts),
-        promptPreview: claimed.prompt_text.replace(/\s+/g, ' ').trim().slice(0, 240),
+        promptPreview: safePromptPreview,
         mcpEndpoint: endpoints.externalMcpUrl,
         instructions: `Call external_task_claim(job_id="${claimed.id}") via Remote MCP (${endpoints.externalMcpUrl}) using this Bot's independent Bearer token, execute the task with your role-scoped tools, and finish with external_task_complete.`,
         issuedAt: now,
@@ -1725,7 +1772,7 @@ export class ExternalBotService {
 
       if (res.status >= 200 && res.status < 300) {
         const cbDeadline = doneAt + Number(conn.callback_timeout_ms)
-        await this.db.query(
+        const upd = await this.db.query(
           `UPDATE bot_external_jobs
               SET status = 'accepted_awaiting_callback',
                   last_http_status = $2,
@@ -1734,9 +1781,11 @@ export class ExternalBotService {
                   webhook_accepted_at = $3,
                   callback_deadline_at = $4,
                   updated_at = $3
-            WHERE id = $1 AND status = 'waking'`,
+            WHERE id = $1 AND status = 'waking' AND finished_at IS NULL`,
           [claimed.id, res.status, doneAt, cbDeadline],
         )
+        // Wake P1-B: if job was cancelled/revoked while webhook was in flight, never overwrite connector state or extend wake lease!
+        if ((upd.rowCount ?? 0) === 0) return true
         await this.db.query(
           `UPDATE bot_external_connectors
               SET last_wake_state = 'accepted_awaiting_callback',
@@ -1746,6 +1795,9 @@ export class ExternalBotService {
             WHERE bot_id = $1`,
           [bot.id, doneAt],
         )
+        if (claimed.wake_id !== null && this.hub.wakes) {
+          await this.hub.wakes.extendLease(Number(claimed.wake_id), cbDeadline + 60_000).catch(() => undefined)
+        }
         this.hub.fanout.publishGlobal({ type: 'bot_registry_updated', botId: bot.id, at: doneAt })
         return true
       }
@@ -1854,7 +1906,7 @@ export class ExternalBotService {
         ? `${info.error}；已达重试上限（${String(attempts)}/${String(maxAttempts)} 次），停止自动重试。`
         : info.error
 
-    await this.db.query(
+    const upd = await this.db.query(
       `UPDATE bot_external_jobs
           SET status = $2,
               last_http_status = COALESCE($3, last_http_status),
@@ -1863,7 +1915,7 @@ export class ExternalBotService {
               next_retry_at = $6,
               finished_at = $7,
               updated_at = $8
-        WHERE id = $1`,
+        WHERE id = $1 AND status = 'waking' AND finished_at IS NULL`,
       [
         job.id,
         info.status,
@@ -1875,6 +1927,8 @@ export class ExternalBotService {
         now,
       ],
     )
+    // Wake P1-B: if job was cancelled/revoked while in flight, never resurrect it or overwrite connector state!
+    if ((upd.rowCount ?? 0) === 0) return
     await this.db.query(
       `UPDATE bot_external_connectors
           SET last_wake_state = $2,
@@ -1885,10 +1939,14 @@ export class ExternalBotService {
       [job.bot_id, info.status, fullError, now],
     )
 
-    if (!willRetry) {
+    if (willRetry) {
+      if (job.wake_id !== null && this.hub.wakes) {
+        await this.hub.wakes.extendLease(Number(job.wake_id), now + delayMs + 60_000).catch(() => undefined)
+      }
+    } else {
       await this.emitSessionNotice(job.session_id, info.errorCode, `外部 Bot 唤醒失败：${fullError}`)
       if (job.wake_id !== null && this.hub.wakes) {
-        await this.hub.wakes.ack(Number(job.wake_id), false, fullError).catch(() => undefined)
+        await this.hub.wakes.ack(Number(job.wake_id), false, fullError, { terminal: true }).catch(() => undefined)
       }
     }
     this.hub.fanout.publishGlobal({ type: 'bot_registry_updated', botId: job.bot_id, at: now })
@@ -2040,7 +2098,15 @@ export class ExternalBotService {
       [bot.id, now],
     )
 
+    if (claimedRow.wake_id !== null && this.hub.wakes) {
+      await this.hub.wakes.extendLease(Number(claimedRow.wake_id), execDeadline + 60_000).catch(() => undefined)
+    }
+
     if (sessionId) {
+      const metaObj = (claimedRow.metadata ?? {}) as Record<string, unknown>
+      if (metaObj['taintLevel'] === 'external_untrusted') {
+        await this.hub.sessionTaint.markUntrusted(sessionId, `external_wake:${String(metaObj['wakeKind'] ?? 'wake')}`, { sticky: false }).catch(() => undefined)
+      }
       await this.hub.store.append(null, sessionId, [{
         sessionId,
         agentPath: [],
@@ -2099,16 +2165,22 @@ export class ExternalBotService {
     const execMs = Number(conn?.execution_timeout_ms ?? 300_000)
     const hardCap = Number(row.claimed_at ?? now) + execMs * 3
     const nextDeadline = Math.min(now + execMs, hardCap)
-    await this.db.query(
+    const hbUpd = await this.db.query(
       `UPDATE bot_external_jobs
           SET heartbeat_at = $2,
               execution_deadline_at = $3,
               result_summary = COALESCE($4, result_summary),
               updated_at = $2
-        WHERE id = $1`,
-      [row.id, now, nextDeadline, parsed.data.progress ?? null],
+        WHERE id = $1 AND status = 'claimed_running' AND claim_token = $5 AND finished_at IS NULL`,
+      [row.id, now, nextDeadline, parsed.data.progress ?? null, parsed.data.claim_token],
     )
+    if ((hbUpd.rowCount ?? 0) === 0) {
+      return toExternalToolResult({ ok: false, code: 'E_CONFLICT', message: 'job is no longer claimed_running', retryable: false }, true)
+    }
     await this.markCallbackVerified(bot.id)
+    if (row.wake_id !== null && this.hub.wakes) {
+      await this.hub.wakes.extendLease(Number(row.wake_id), nextDeadline + 60_000).catch(() => undefined)
+    }
     return toExternalToolResult({ ok: true, jobId: row.id, heartbeatAt: now, executionDeadlineAt: nextDeadline })
   }
 
@@ -2170,7 +2242,7 @@ export class ExternalBotService {
     const summary = silent ? '[NO_REPLY]' : trimmedReply.slice(0, 1_500)
     const finalCardId = a.acceptance_card_id ?? row.acceptance_card_id ?? null
 
-    await this.db.query(
+    const compUpd = await this.db.query(
       `UPDATE bot_external_jobs
           SET status = 'completed',
               result_summary = $2,
@@ -2179,9 +2251,21 @@ export class ExternalBotService {
               last_error = NULL,
               updated_at = $4,
               finished_at = $4
-        WHERE id = $1`,
-      [row.id, summary, finalCardId, now],
+        WHERE id = $1
+          AND bot_id = $5
+          AND status = 'claimed_running'
+          AND claim_token = $6
+          AND finished_at IS NULL`,
+      [row.id, summary, finalCardId, now, bot.id, a.claim_token],
     )
+    if ((compUpd.rowCount ?? 0) === 0) {
+      return toExternalToolResult({
+        ok: false,
+        code: 'E_CONFLICT',
+        message: 'job is no longer in claimed_running state (already completed, cancelled, or timed out)',
+        retryable: false,
+      }, true)
+    }
     await this.db.query(
       `UPDATE bot_external_connectors
           SET last_wake_state = 'completed',
@@ -2285,7 +2369,7 @@ export class ExternalBotService {
       }, true)
     }
     const errCode = a.code ?? 'E_EXECUTION_INTERRUPTED'
-    await this.db.query(
+    const failUpd = await this.db.query(
       `UPDATE bot_external_jobs
           SET status = 'execution_interrupted',
               last_error_code = $2,
@@ -2293,9 +2377,21 @@ export class ExternalBotService {
               next_retry_at = NULL,
               updated_at = $4,
               finished_at = $4
-        WHERE id = $1`,
-      [row.id, errCode, a.error, now],
+        WHERE id = $1
+          AND bot_id = $5
+          AND status = 'claimed_running'
+          AND claim_token = $6
+          AND finished_at IS NULL`,
+      [row.id, errCode, a.error, now, bot.id, a.claim_token],
     )
+    if ((failUpd.rowCount ?? 0) === 0) {
+      return toExternalToolResult({
+        ok: false,
+        code: 'E_CONFLICT',
+        message: 'job is no longer in claimed_running state (already completed, cancelled, or timed out)',
+        retryable: false,
+      }, true)
+    }
     await this.db.query(
       `UPDATE bot_external_connectors
           SET last_wake_state = 'execution_interrupted',
@@ -2308,7 +2404,7 @@ export class ExternalBotService {
     )
     await this.emitSessionNotice(row.session_id, errCode, `外部 Bot 执行中断：${a.error}`, { endTurnOutcome: 'failed' })
     if (row.wake_id !== null && this.hub.wakes) {
-      await this.hub.wakes.ack(Number(row.wake_id), false, a.error).catch(() => undefined)
+      await this.hub.wakes.ack(Number(row.wake_id), false, a.error, { terminal: true }).catch(() => undefined)
     }
     this.hub.fanout.publishGlobal({ type: 'bot_registry_updated', botId: bot.id, at: now })
     return toExternalToolResult({ ok: true, jobId: row.id, status: 'execution_interrupted' })
@@ -2339,7 +2435,23 @@ export class ExternalBotService {
     if (!p.success) return mcpErr(null, -32600, 'Invalid Request')
     const { id, method, params } = p.data
     const isNotification = id === undefined
-    const memoryToolSet = new Set(expectedMemoryToolsForKind(bot.kind))
+    const docsEnabled = this.hub.plugins?.isActiveOrUnbootstrapped('anywhere.docs') ?? true
+    let botProject: { id: string; codeWritePolicy?: string | null } | null = null
+    if (bot.projectId) {
+      const pRow = (await this.db.query<{ id: string; code_write_policy: string | null }>(
+        `SELECT id, code_write_policy FROM projects WHERE id = $1 LIMIT 1`,
+        [bot.projectId],
+      ).catch(() => ({ rows: [] as Array<{ id: string; code_write_policy: string | null }> }))).rows[0]
+      if (pRow) botProject = { id: pRow.id, codeWritePolicy: pRow.code_write_policy }
+    }
+    const effPolicyForMem = resolveEffectiveBotPolicy({
+      bot,
+      project: botProject,
+      docsEnabled,
+      plugins: this.hub.plugins,
+      capabilities: this.hub.plugins?.capabilities,
+    })
+    const memoryToolSet = new Set<string>(effPolicyForMem.allowedMemoryTools)
 
     try {
       switch (method) {

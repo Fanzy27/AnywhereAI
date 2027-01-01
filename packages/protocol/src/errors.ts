@@ -106,6 +106,9 @@ export const ERROR_REGISTRY = {
   E_OWNERSHIP_CHANGED: spec(403, false, 'own', 'Plugin GitHub repository ID, owner ID, or maintainer identity changed unexpectedly.'),
   E_PLUGIN_REVOKED: spec(403, false, 'own', 'Plugin version is revoked by the security kill-switch and cannot be installed or enabled.'),
   E_UNSUPPORTED_MEDIA: spec(422, false, 'own', 'Attachment or image format is unsupported, corrupted, or rejected by the target runtime.'),
+  E_CLI_VERSION_UNSUPPORTED: spec(422, false, 'own', 'Installed agent CLI version is older than the minimum supported version or lacks required model/protocol support.'),
+  E_CLI_FLAG_UNSUPPORTED: spec(422, false, 'own', 'Installed agent CLI rejected a launch flag or subcommand.'),
+  E_CLI_PROTOCOL_INCOMPATIBLE: spec(422, false, 'own', 'Installed agent CLI speaks an incompatible protocol version or lacks mandatory handshake capabilities.'),
 } as const satisfies Record<string, ErrorSpec>
 
 export type ErrorCode = keyof typeof ERROR_REGISTRY

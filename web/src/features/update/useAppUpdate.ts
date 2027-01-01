@@ -12,6 +12,8 @@ import { useEffect, useSyncExternalStore } from 'react'
 import { getAppVersion, subscribeAppVersion } from '../../lib/appVersion'
 import { kind, nativePlatform, onNativeAppState, onSystemResume, openExternal } from '../../lib/native'
 import { getHub, hubClient, onHubChange } from '../../lib/api'
+import { stableHubKey } from '../../lib/api/hub'
+import { setHubReviewAnnotationsSupport } from '../chat/reviewComments'
 import { clientStream, type ClientStreamState } from '../../lib/api/clientStream'
 import {
   DEFAULT_GH_API_URL,
@@ -431,16 +433,31 @@ function setServerAutoState(nextAuto: ServerAutoUpgradeState) {
 async function fetchLiveServerInfo(
   opts?: { timeoutMs?: number },
 ): Promise<{ version: string | null; selfUpgrade: ServerSelfUpgradeInfo | null }> {
-  if (!getHub()?.url) return { version: null, selfUpgrade: null }
+  const activeHub = getHub()
+  if (!activeHub?.url) return { version: null, selfUpgrade: null }
+  const hubScope = stableHubKey(activeHub)
   const versionTimeoutMs = opts?.timeoutMs ?? LIVE_SERVER_VERSION_TIMEOUT_MS
   const healthTimeoutMs = Math.min(versionTimeoutMs, LIVE_SERVER_HEALTHZ_TIMEOUT_MS)
   try {
-    const res = await hubClient.get<{ version?: string; selfUpgrade?: ServerSelfUpgradeInfo | null }>(
+    const res = await hubClient.get<{
+      version?: string
+      capabilities?: { reviewAnnotations?: boolean }
+      selfUpgrade?: ServerSelfUpgradeInfo | null
+    }>(
       '/api/v1/server/version',
       { retries: 0, timeoutMs: versionTimeoutMs },
     )
     const ver = typeof res?.version === 'string' && parseSemver(res.version.trim()) ? res.version.trim() : null
     const selfUpgrade = res?.selfUpgrade && typeof res.selfUpgrade === 'object' ? res.selfUpgrade : null
+    const capFlag = typeof res?.capabilities?.reviewAnnotations === 'boolean'
+      ? res.capabilities.reviewAnnotations
+      : undefined
+    if (capFlag !== undefined || ver) {
+      setHubReviewAnnotationsSupport(hubScope, {
+        ...(capFlag !== undefined ? { capabilityFlag: capFlag } : {}),
+        ...(ver ? { version: ver } : {}),
+      })
+    }
     if (ver || selfUpgrade) return { version: ver, selfUpgrade }
   } catch { /* fallback to /api/v1/healthz below */ }
   try {
@@ -449,6 +466,7 @@ async function fetchLiveServerInfo(
       { retries: 0, timeoutMs: healthTimeoutMs, auth: false },
     )
     const ver = typeof res?.version === 'string' && parseSemver(res.version.trim()) ? res.version.trim() : null
+    if (ver) setHubReviewAnnotationsSupport(hubScope, { version: ver })
     return { version: ver, selfUpgrade: null }
   } catch { /* ignore */ }
   return { version: null, selfUpgrade: null }

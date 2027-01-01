@@ -90,7 +90,7 @@ test('claude adapter: idle reclaim ends the process; blocked while a request is 
 
 test('claude adapter: detect on a missing binary is found:false', async () => {
   const a = createClaudeAdapter({ command: '/nonexistent/claude' })
-  assert.deepEqual(await a.detect(), { found: false, signedIn: 'unknown' })
+  assert.deepEqual(await a.detect(), { found: false, signedIn: 'unknown', probeStatus: 'missing' })
 })
 
 test('claude adapter: static catalogue fallback (aliases + effort levels) and real tool arguments (never an empty {})', async () => {

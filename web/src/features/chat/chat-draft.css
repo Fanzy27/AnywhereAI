@@ -3,7 +3,8 @@
 .chat-draft-body { flex: 1; display: flex; flex-direction: column; justify-content: center; align-items: stretch; width: 100%; max-width: 720px; margin: 0 auto; padding: 0 var(--s4) 9vh; gap: var(--s5); }
 .chat-draft-hero { display: flex; flex-direction: column; align-items: center; gap: 14px; text-align: center; }
 .chat-draft-hero h1 { margin: 0; font-size: var(--fs-2xl, 22px); font-weight: var(--fw-strong, 600); color: var(--text); letter-spacing: -.022em; line-height: 1.25; }
-.chat-draft .chat-composer { position: static; padding: 0; background: transparent; border: 0; }
+.chat-draft .chat-composer { position: relative; padding: 0; background: transparent; border: 0; }
+.chat-draft .cx-composer > .cx-slash { width: min(780px, 100%); }
 @media (max-width: 600px) {
   .chat-draft-body { padding: 0 var(--s3) 5vh; gap: var(--s4); }
   .chat-draft-hero h1 { font-size: var(--fs-xl, 18px); }

@@ -208,6 +208,7 @@ const manifest = {
     },
     scheduledJobs: [{ id: 'tick', intervalMs: 60000, method: 'onTick', respectQuietHours: false }],
     prompts: [{ id: 'dyn', channel: 'static_system', priority: 100, tokenBudget: { maxTokens: 120, overflow: 'truncate' }, recommendedTargets: { scopes: ['workspace_sessions'] }, builderMethod: 'buildDyn' }],
+    contextProviders: [{ id: 'status', mode: 'push_snapshot', cacheStrategy: 'hash_delta', minTaint: 'user_local', tokenBudget: { minTokens: 20, maxTokens: 200, truncationMode: 'tail_lines' }, recommendedTargets: { scopes: ['workspace_sessions'] } }],
     tools: [
       {
         name: 'run_all',
@@ -353,6 +354,7 @@ runStdioSidecar(plugin)
         ui: { mobileWidgets: [{ widgetId: 'sdkfull.summary', title: { zh: '摘要', en: 'Summary' }, refreshIntervalMin: 15, summaryMethod: 'getCards' }] },
         scheduledJobs: [{ id: 'tick', intervalMs: 60_000, method: 'onTick', respectQuietHours: false }],
         prompts: [{ id: 'dyn', channel: 'static_system', priority: 100, tokenBudget: { maxTokens: 120, overflow: 'truncate' }, recommendedTargets: { scopes: ['workspace_sessions'] }, builderMethod: 'buildDyn' }],
+        contextProviders: [{ id: 'status', mode: 'push_snapshot', cacheStrategy: 'hash_delta', minTaint: 'user_local', tokenBudget: { minTokens: 20, maxTokens: 200, truncationMode: 'tail_lines' }, recommendedTargets: { scopes: ['workspace_sessions'] } }],
         tools: [{ name: 'run_all', description: 'Run all', inputSchema: { type: 'object', properties: { n: { type: 'number' } }, required: ['n'] }, tier: 'read', recommendedTargets: { scopes: ['workspace_sessions'] } }],
       },
     }
@@ -511,7 +513,8 @@ runStdioSidecar(plugin)
           allocate: async () => ({ allocation: { id: 'alloc_new', status: 'ready' } }),
           release: async () => ({ ok: true, released: true }),
           callDeviceVerb: async (_pid, _dev, params) => {
-            if (params['verb'] === 'git.inspect') return { branch: 'feat/unified', changedFiles: ['a.ts', 'b.ts'], ahead: 2, behind: 1 }
+            assert.equal(typeof params['repoPath'], 'string', 'git verbs must pass canonical repoPath')
+            if (params['verb'] === 'git.status') return { branch: 'feat/unified', files: [{ path: 'a.ts', status: 'M' }, { path: 'b.ts', status: 'M' }], ahead: 2, behind: 1 }
             if (params['verb'] === 'git.diff') return { diff: '+console.log("real-diff")' }
             return { ok: true }
           },

@@ -5,7 +5,7 @@
  *   - Retired widgets (`agents`, `weekly_digest`, `calendar`) are always omitted on Home so existing
  *     user `system/home` docs stay clean without surfacing validation errors.
  */
-import type { Lang } from '../../data/types.ts'
+import type { Lang, TodoItem } from '../../data/types.ts'
 import { HOME_LIMITS, widgetSpec, type CardBlock, type HomeCard, type WidgetId, type WorkbenchLayout } from '../../lib/workbench.ts'
 import { soleWidget } from '../../lib/workbenchDoc.ts'
 import { stripTemplatePlaceholderLines } from '../../lib/templates.ts'
@@ -370,5 +370,61 @@ export function formatCompactTodoDue(
     label: shortDate,
     tone: diffDays <= 7 ? 'soon' : 'normal',
     daysLate: 0,
+  }
+}
+
+const TODO_PRIO_ORDER = { high: 0, medium: 1, low: 2 } as const
+
+export interface StableTodayTodosResult {
+  /** Real count of open (`!done`) todos across the whole store (drives header badge). */
+  openCount: number
+  /** Visible slice (keeps recently checked-off `heldDoneIds` stationary in place to prevent layout jump). */
+  visible: TodoItem[]
+  /** Remaining open todos outside `visible` (stays stable when an item is checked in place). */
+  remaining: number
+}
+
+/**
+ * Resolve the Today Focus todo slice with calm in-place completion hold:
+ *   - Checking off a todo adds its id to `heldDoneIds` so it stays checked & struck-through in its exact slot
+ *     with 0px layout shift (allowing effortless instant undo and rapid multi-check without moving targets).
+ *   - Unchecking removes the id and keeps the item in the exact same slot.
+ *   - Switching filter or leaving Today clears `heldDoneIds`, naturally archiving completed items.
+ */
+export function resolveStableTodayTodos(input: {
+  todos: readonly TodoItem[]
+  showWeekFilter: boolean
+  filter: 'all' | 'week'
+  weekEnd: string
+  limit: number
+  heldDoneIds?: ReadonlySet<string>
+}): StableTodayTodosResult {
+  const { todos, showWeekFilter, filter, weekEnd, limit, heldDoneIds } = input
+  let openCount = 0
+  const pool: TodoItem[] = []
+  for (const item of todos) {
+    if (!item.done) {
+      openCount += 1
+      pool.push(item)
+    } else if (heldDoneIds?.has(item.id)) {
+      pool.push(item)
+    }
+  }
+  pool.sort((a, b) => {
+    const ad = a.due ?? '9999-99-99'
+    const bd = b.due ?? '9999-99-99'
+    if (ad !== bd) return ad < bd ? -1 : 1
+    return TODO_PRIO_ORDER[a.priority ?? 'low'] - TODO_PRIO_ORDER[b.priority ?? 'low']
+  })
+  const filteredPool = showWeekFilter && filter === 'week'
+    ? pool.filter((x) => Boolean(x.due && x.due <= weekEnd))
+    : pool
+  const visible = filteredPool.slice(0, limit)
+  const filteredOpenCount = filteredPool.reduce((n, x) => (x.done ? n : n + 1), 0)
+  const visibleOpenCount = visible.reduce((n, x) => (x.done ? n : n + 1), 0)
+  return {
+    openCount,
+    visible,
+    remaining: Math.max(0, filteredOpenCount - visibleOpenCount),
   }
 }

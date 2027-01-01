@@ -20,6 +20,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { makeEnv, stopShared, TestDevice, ADMIN } from './helpers.ts'
+import { requestBoundToolConfirmation } from '../src/chief/confirmations.ts'
 import { validatePluginManifest, type PluginManifest } from '../src/kernel/plugins/index.ts'
 
 after(async () => { await stopShared() })
@@ -126,7 +127,7 @@ rl.on('line', (raw) => {
           key: 'before_open_' + params.sessionId,
           value: { sessionId: params.sessionId, options: params.options },
         })
-        return { ok: true }
+        return {}
       case 'tools/call': {
         const name = String(params.name || '')
         const args = params.arguments || {}
@@ -204,7 +205,7 @@ describe('Unified Plugin Framework (0.2.0) — Third-Party Full Parity E2E', () 
     }
     assert.throws(
       () => validatePluginManifest(badManifest, 'community_local'),
-      /cannot combine requiresHumanApproval/i,
+      /requiresHumanApproval.*strict_confirm|cannot combine/i,
     )
   })
 
@@ -295,6 +296,13 @@ describe('Unified Plugin Framework (0.2.0) — Third-Party Full Parity E2E', () 
               recommendedTargets: { scopes: ['workspace_sessions', 'all_user_sessions'] },
               pullMethod: 'pullTurn',
             },
+            {
+              id: 'live_status',
+              mode: 'push_snapshot',
+              cacheStrategy: 'always',
+              tokenBudget: { minTokens: 10, maxTokens: 100, truncationMode: 'tail_lines' },
+              recommendedTargets: { scopes: ['workspace_sessions', 'all_user_sessions'] },
+            },
           ],
           tools: [
             {
@@ -371,7 +379,29 @@ describe('Unified Plugin Framework (0.2.0) — Third-Party Full Parity E2E', () 
       )).rows[0]
       assert.equal(Number(notifCount?.c), 1)
 
-      // 2. Third-party provided capability invoked directly from Core CapabilityRegistry
+      // 2. Third-party provided capability invoked from Core CapabilityRegistry:
+      //    undeclared plugin caller must be rejected (E_FORBIDDEN); declared `capability:consume` caller succeeds!
+      await assert.rejects(
+        () => env.core.plugins.capabilities.forPlugin('community.other').invoke('e2e.math', 'add', { a: 7, b: 8 }),
+        (err: { code?: string }) => err?.code === 'E_FORBIDDEN',
+      )
+      await env.core.plugins.installPlugin({
+        manifest: {
+          id: 'community.other',
+          slug: 'other',
+          version: '1.0.0',
+          pluginApiVersion: '1.0',
+          displayName: { zh: '消费插件', en: 'Consumer Plugin' },
+          description: { zh: '声明消费 e2e.math', en: 'Declares e2e.math consume permission' },
+          author: { name: 'E2E' },
+          license: 'Apache-2.0',
+          runtime: { web: { tier: 'sdui' } },
+          permissions: [{ kind: 'capability:consume', capability: 'e2e.math' }],
+          contributes: {},
+        },
+        trustTier: 'community_local',
+        enabled: true,
+      })
       const directCap = await env.core.plugins.capabilities.forPlugin('community.other').invoke<{ a: number; b: number }, { sum: number; caller: string }>(
         'e2e.math',
         'add',
@@ -529,13 +559,64 @@ describe('Unified Plugin Framework (0.2.0) — Third-Party Full Parity E2E', () 
         const blockedParsed = JSON.parse((blockedMcp.json() as { result: { content: Array<{ text: string }> } }).result.content[0]!.text) as { code?: string }
         assert.equal(blockedParsed.code, 'E_APPROVAL_REQUIRED')
 
-        // Insert approved `session_action_confirmations` row bound to `sid`
+        // Unrelated `agent_stop` confirmation MUST NOT unlock an `mcp_tool_call` gate!
         const now = Date.now()
         await env.db.query(
           `INSERT INTO session_action_confirmations (id, session_id, action, reason, drop_queue, requested_by, status, created_at, decided_at, decided_by)
-           VALUES ($1, $2, 'agent_stop', 'deploy confirm', false, 'user', 'approved', $3, $3, 'admin')`,
-          ['sac_e2e_ok', sid, now],
+           VALUES ($1, $2, 'agent_stop', 'unrelated stop', false, 'user', 'approved', $3, $3, 'admin')`,
+          ['sac_e2e_wrong_action', sid, now],
         )
+        const wrongActionMcp = await env.app.inject({
+          method: 'POST',
+          url: '/api/v1/mcp/gateway',
+          headers: { authorization: `Bearer ${gwTok.token}` },
+          payload: {
+            jsonrpc: '2.0',
+            id: 11,
+            method: 'tools/call',
+            params: { name: 'unife2e_dangerous_deploy', arguments: { env: 'prod', humanDecisionId: 'sac_e2e_wrong_action' } },
+          },
+        })
+        assert.equal(wrongActionMcp.statusCode, 200)
+        const wrongActionParsed = JSON.parse((wrongActionMcp.json() as { result: { content: Array<{ text: string }> } }).result.content[0]!.text) as { code?: string }
+        assert.equal(wrongActionParsed.code, 'E_APPROVAL_REQUIRED')
+
+        // Create & approve a real production bound `session_action_confirmations` row via `requestBoundToolConfirmation`
+        // + `POST /api/v1/session-confirmations/:id/decide` (same writer & approval path as production!).
+        const pendingConf = await requestBoundToolConfirmation(env.db, {
+          sessionId: sid,
+          action: 'mcp_tool_call',
+          actorId: `bot:session:${sid}`,
+          pluginId: manifest.id,
+          toolName: 'dangerous_deploy',
+          args: { env: 'prod' },
+          reason: 'deploy confirm',
+          requestedBy: 'user',
+        })
+        const decideRes = await env.app.inject({
+          method: 'POST',
+          url: `/api/v1/session-confirmations/${pendingConf.id}/decide`,
+          headers: { authorization: `Bearer ${ADMIN}` },
+          payload: { action: 'approve', reason: 'verified prod deploy' },
+        })
+        assert.equal(decideRes.statusCode, 200, JSON.stringify(decideRes.json()))
+
+        // Tampered args (`env: 'staging'` != approved `env: 'prod'`) MUST be rejected without consuming the approval!
+        const tamperedMcp = await env.app.inject({
+          method: 'POST',
+          url: '/api/v1/mcp/gateway',
+          headers: { authorization: `Bearer ${gwTok.token}` },
+          payload: {
+            jsonrpc: '2.0',
+            id: 12,
+            method: 'tools/call',
+            params: { name: 'unife2e_dangerous_deploy', arguments: { env: 'staging', humanDecisionId: pendingConf.id } },
+          },
+        })
+        assert.equal(tamperedMcp.statusCode, 200)
+        const tamperedParsed = JSON.parse((tamperedMcp.json() as { result: { content: Array<{ text: string }> } }).result.content[0]!.text) as { code?: string }
+        assert.equal(tamperedParsed.code, 'E_APPROVAL_REQUIRED')
+
         const approvedMcp = await env.app.inject({
           method: 'POST',
           url: '/api/v1/mcp/gateway',
@@ -544,7 +625,7 @@ describe('Unified Plugin Framework (0.2.0) — Third-Party Full Parity E2E', () 
             jsonrpc: '2.0',
             id: 2,
             method: 'tools/call',
-            params: { name: 'unife2e_dangerous_deploy', arguments: { env: 'prod', humanDecisionId: 'sac_e2e_ok' } },
+            params: { name: 'unife2e_dangerous_deploy', arguments: { env: 'prod', humanDecisionId: pendingConf.id } },
           },
         })
         assert.equal(approvedMcp.statusCode, 200)
@@ -555,7 +636,7 @@ describe('Unified Plugin Framework (0.2.0) — Third-Party Full Parity E2E', () 
         }
         assert.equal(approvedParsed.ok, true)
         assert.equal(approvedParsed.deployed, true)
-        assert.equal(approvedParsed.ctx?.humanDecisionId, 'sac_e2e_ok')
+        assert.equal(approvedParsed.ctx?.humanDecisionId, pendingConf.id)
         assert.equal(approvedParsed.ctx?.sessionId, sid)
         assert.equal(approvedParsed.ctx?.callerActor, `bot:session:${sid}`)
 
@@ -568,7 +649,7 @@ describe('Unified Plugin Framework (0.2.0) — Third-Party Full Parity E2E', () 
             jsonrpc: '2.0',
             id: 3,
             method: 'tools/call',
-            params: { name: 'unife2e_dangerous_deploy', arguments: { env: 'prod', humanDecisionId: 'sac_e2e_ok' } },
+            params: { name: 'unife2e_dangerous_deploy', arguments: { env: 'prod', humanDecisionId: pendingConf.id } },
           },
         })
         const replayParsed = JSON.parse((replayMcp.json() as { result: { content: Array<{ text: string }> } }).result.content[0]!.text) as { code?: string }
@@ -606,6 +687,14 @@ describe('Unified Plugin Framework (0.2.0) — Third-Party Full Parity E2E', () 
       }
       await env.core.plugins.installPlugin({ manifest: litManifest, trustTier: 'community_local', enabled: true })
       await env.core.sidecars.configurePlacement(litManifest.id, { stateScope: 'hub_singleton', placementMode: 'server-unit' })
+
+      // Fresh sidecar must start cleanly with 0 papers (no auto-seeded fake papers!)
+      const initialLib = (await env.core.sidecars.callMethod(litManifest.id, 'http.handle', {
+        method: 'GET',
+        path: 'library',
+      })) as { paperCount?: string; papers?: unknown[] }
+      assert.equal(initialLib.paperCount, '0')
+      assert.deepEqual(initialLib.papers, [])
 
       // Create a custom paper through the sidecar HTTP handler
       const addRes = (await env.core.sidecars.callMethod(litManifest.id, 'http.handle', {

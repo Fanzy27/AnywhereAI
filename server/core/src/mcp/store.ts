@@ -47,6 +47,7 @@ import {
   wipeCredentials,
 } from './credentials.ts'
 import type { McpRevocationSnapshot } from './oauth.ts'
+import { resolveEffectiveBotPolicy } from '../bots/policy.ts'
 
 interface McpServerRow {
   id: string
@@ -276,6 +277,31 @@ export class McpRegistryService {
       })
     }
 
+    // Policy-compiler check: block ANY `plugin_worker`, `headless`, `scoped_mcp_only`, or `external-mcp` Bot
+    // (also matching runtime `host_agent_id` aliases so DSH alias IDs can never bypass the floor).
+    let regBot = await this.hub.botRegistry?.getBot(trimmed).catch(() => undefined)
+    if (!regBot) {
+      const aliasRow = (await this.db.query<{ id: string }>(
+        `SELECT id FROM bots WHERE host_agent_id = $1 AND status <> 'deleted' LIMIT 1`,
+        [trimmed],
+      ).catch(() => ({ rows: [] as Array<{ id: string }> }))).rows[0]
+      if (aliasRow) regBot = await this.hub.botRegistry?.getBot(aliasRow.id).catch(() => undefined)
+    }
+    if (regBot && regBot.status !== 'deleted') {
+      const policy = resolveEffectiveBotPolicy({
+        bot: regBot,
+        plugins: this.hub.plugins,
+        capabilities: this.hub.plugins?.capabilities,
+      })
+      if (!policy.allowExternalMcpRelay) {
+        throw new ProtocolError('E_FORBIDDEN', `bot "${trimmed}" (${policy.botTier}) is not allowed to access external MCP relay`, {
+          agentId: trimmed,
+          botTier: policy.botTier,
+          lockedReasons: [...policy.lockedReasons],
+        })
+      }
+    }
+
     const devices = (
       await this.db.query<{ id: string; node_hello: NodeHello | null }>(
         `SELECT id, node_hello FROM devices WHERE revoked_at IS NULL`,
@@ -322,6 +348,23 @@ export class McpRegistryService {
       isBuiltinWorkerBotName(trimmed)
     ) {
       return false
+    }
+
+    let regBot = await this.hub.botRegistry?.getBot(trimmed).catch(() => undefined)
+    if (!regBot) {
+      const aliasRow = (await this.db.query<{ id: string }>(
+        `SELECT id FROM bots WHERE host_agent_id = $1 AND status <> 'deleted' LIMIT 1`,
+        [trimmed],
+      ).catch(() => ({ rows: [] as Array<{ id: string }> }))).rows[0]
+      if (aliasRow) regBot = await this.hub.botRegistry?.getBot(aliasRow.id).catch(() => undefined)
+    }
+    if (regBot && regBot.status !== 'deleted') {
+      const policy = resolveEffectiveBotPolicy({
+        bot: regBot,
+        plugins: this.hub.plugins,
+        capabilities: this.hub.plugins?.capabilities,
+      })
+      if (!policy.allowExternalMcpRelay) return false
     }
 
     const devices = (

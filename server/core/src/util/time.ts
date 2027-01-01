@@ -63,6 +63,28 @@ export function localDayStart(date: string, timeZone: string): number {
   return guess
 }
 
+/** Epoch ms of a local wall-clock `YYYY-MM-DD HH:mm` in an IANA timezone (DST-safe). */
+export function localDateTimeMs(date: string, hour: number, minute: number, timeZone: string): number {
+  const { y, m, d } = dateFromKey(date)
+  const base = Date.UTC(y, m - 1, d, hour, minute, 0)
+  let guess = base
+  const fmt = cachedDateTimeFormat('second', timeZone)
+  let prevDelta = 0
+  for (let i = 0; i < 6; i++) {
+    const p = fmt.formatToParts(new Date(guess))
+    const get = (type: string): number => Number(p.find((x) => x.type === type)?.value ?? 0)
+    const reconstructed = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour') % 24, get('minute'), get('second'))
+    const delta = base - reconstructed
+    if (delta === 0) return guess
+    if (i > 0 && Math.sign(delta) !== Math.sign(prevDelta) && Math.abs(delta) === Math.abs(prevDelta)) {
+      return delta < 0 ? guess : guess + delta
+    }
+    prevDelta = delta
+    guess += delta
+  }
+  return guess
+}
+
 export function nextDate(date: string): string {
   const { y, m, d } = dateFromKey(date)
   const n = new Date(Date.UTC(y, m - 1, d + 1))

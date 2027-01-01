@@ -10,6 +10,27 @@ import { uiAgentId, wireAgentId } from '../../lib/api/mappers'
 
 const BOT_KINDS: ReadonlySet<string> = new Set(['super', 'server-bot'])
 
+type ValidBotTier = NonNullable<Agent['botTier']>
+type ValidUiVisibility = NonNullable<Agent['uiVisibility']>
+
+function normalizeBotTier(raw: unknown): ValidBotTier | undefined {
+  return raw === 'chief' || raw === 'project_keeper' || raw === 'plugin_worker' || raw === 'custom_specialist'
+    ? raw
+    : undefined
+}
+
+function normalizeUiVisibility(raw: unknown): ValidUiVisibility | undefined {
+  return raw === 'sidebar' || raw === 'project_drawer' || raw === 'worker_drawer'
+    ? raw
+    : undefined
+}
+
+function normalizeTemplateId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const clean = raw.trim()
+  return clean !== '' ? clean : undefined
+}
+
 /**
  * `true` for the built-in monitor bot (`信息源Bot`, legacy `监控员`), whether matched by `/api/v1/monitor`'s raw `agentId`
  * (against both UI-prefixed `dev:bot` and raw `bot` ids) or by its reserved `server-bot` name before `/monitor` resolves.
@@ -18,9 +39,14 @@ const MONITOR_BOT_NAMES = new Set(['信息源bot', '监控员'])
 const REPORTER_BOT_NAMES = new Set(['简报bot', '报告员'])
 
 export function isMonitorAgent(
-  agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 'name'>,
+  agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 'name'> & Partial<Pick<Agent, 'botTier' | 'templateId'>>,
   monitorAgentId?: string | null,
 ): boolean {
+  const tpl = normalizeTemplateId(agent.templateId)
+  if (tpl === 'anywhere.sources:monitor') return true
+  if (tpl !== undefined) return false
+  const tier = normalizeBotTier(agent.botTier)
+  if (tier !== undefined && tier !== 'plugin_worker') return false
   if (monitorAgentId) {
     const raw = agent.deviceId ? wireAgentId(agent.deviceId, agent.id) : agent.id
     if (agent.id === monitorAgentId || raw === monitorAgentId) return true
@@ -31,7 +57,14 @@ export function isMonitorAgent(
 }
 
 /** `true` for the built-in periodic report worker bot (`简报Bot`, legacy `报告员`), never shown as a main-chat agent or deletable. */
-export function isReporterAgent(agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 'name'>): boolean {
+export function isReporterAgent(
+  agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 'name'> & Partial<Pick<Agent, 'botTier' | 'templateId'>>,
+): boolean {
+  const tpl = normalizeTemplateId(agent.templateId)
+  if (tpl === 'anywhere.reports:reporter') return true
+  if (tpl !== undefined) return false
+  const tier = normalizeBotTier(agent.botTier)
+  if (tier !== undefined && tier !== 'plugin_worker') return false
   const raw = agent.deviceId ? wireAgentId(agent.deviceId, agent.id) : agent.id
   if (agent.id === 'ag_reporter' || raw === 'ag_reporter') return true
   return agent.kind === 'server-bot' && REPORTER_BOT_NAMES.has((agent.name ?? '').trim().toLowerCase())
@@ -39,10 +72,32 @@ export function isReporterAgent(agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 
 
 /** `true` for any built-in background worker bot (`信息源Bot` / `简报Bot`) excluded from main chat & deletion. */
 export function isBuiltinWorkerBot(
-  agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 'name'>,
+  agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 'name'> & Partial<Pick<Agent, 'botTier' | 'templateId'>>,
   monitorAgentId?: string | null,
 ): boolean {
   return isMonitorAgent(agent, monitorAgentId) || isReporterAgent(agent)
+}
+
+/** `true` when an agent is a plugin template worker (`botTier === 'plugin_worker'` or explicit `templateId`). */
+export function isPluginWorkerAgent(
+  agent: Partial<Pick<Agent, 'botTier' | 'templateId'>>,
+): boolean {
+  return normalizeBotTier(agent.botTier) === 'plugin_worker' || normalizeTemplateId(agent.templateId) !== undefined
+}
+
+/** `true` when an agent belongs in the background Worker Drawer rather than the main sidebar or Project Drawer. */
+export function isWorkerDrawerAgent(
+  agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 'name'> & Partial<Pick<Agent, 'botTier' | 'uiVisibility' | 'templateId'>>,
+  monitorAgentId?: string | null,
+): boolean {
+  const vis = normalizeUiVisibility(agent.uiVisibility)
+  if (vis === 'worker_drawer') return true
+  if (vis === 'sidebar' || vis === 'project_drawer') return false
+  const tier = normalizeBotTier(agent.botTier)
+  if (tier === 'plugin_worker') return true
+  if (tier === 'chief' || tier === 'project_keeper' || tier === 'custom_specialist') return false
+  if (normalizeTemplateId(agent.templateId) !== undefined) return true
+  return isBuiltinWorkerBot(agent, monitorAgentId)
 }
 
 export function isProjectBotRole(role?: string | null): boolean {
@@ -65,9 +120,21 @@ export function collectProjectBotIds(
 }
 
 export function isProjectBotAgent(
-  agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 'role' | 'projectId'>,
+  agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 'role' | 'projectId'> & Partial<Pick<Agent, 'botTier' | 'templateId'>>,
   projectBotIds?: ReadonlySet<string>,
 ): boolean {
+  // Authoritative BotTier classification: only `project_keeper` is a Managed Project Keeper;
+  // `plugin_worker` (even when `per_project` with `projectId`), `chief`, and `custom_specialist` never are.
+  const tier = normalizeBotTier(agent.botTier)
+  if (tier === 'project_keeper') return true
+  if (
+    tier === 'plugin_worker'
+    || tier === 'chief'
+    || tier === 'custom_specialist'
+    || normalizeTemplateId(agent.templateId) !== undefined
+  ) {
+    return false
+  }
   if (agent.projectId && agent.projectId.length > 0) return true
   if (isProjectBotRole(agent.role)) return true
   if (!projectBotIds || projectBotIds.size === 0) return false
@@ -76,20 +143,29 @@ export function isProjectBotAgent(
 }
 
 export function isHiddenSidebarAgent(
-  agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 'name' | 'role' | 'projectId'>,
+  agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 'name' | 'role' | 'projectId'> & Partial<Pick<Agent, 'botTier' | 'uiVisibility' | 'templateId'>>,
   monitorAgentId?: string | null,
   projectBotIds?: ReadonlySet<string>,
 ): boolean {
+  // Explicit `uiVisibility` takes precedence (non-headless plugin workers explicitly placed in `sidebar` stay visible!).
+  const vis = normalizeUiVisibility(agent.uiVisibility)
+  if (vis === 'sidebar') return false
+  if (vis === 'worker_drawer' || vis === 'project_drawer') return true
+  // Next authoritative `botTier` (avoiding name/role heuristics whenever the server supplied `botTier`).
+  const tier = normalizeBotTier(agent.botTier)
+  if (tier === 'plugin_worker' || tier === 'project_keeper') return true
+  if (tier === 'chief' || tier === 'custom_specialist') return false
+  if (normalizeTemplateId(agent.templateId) !== undefined) return true
   return isBuiltinWorkerBot(agent, monitorAgentId) || isProjectBotAgent(agent, projectBotIds)
 }
 
 /** `true` when an agent is an execution CLI/device agent belonging to `deviceId` (excludes all Bots & Project Bots). */
 export function isDeviceExecutionAgent(
-  agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 'role' | 'projectId'>,
+  agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 'role' | 'projectId'> & Partial<Pick<Agent, 'botTier' | 'templateId' | 'uiVisibility'>>,
   deviceId: string,
   projectBotIds?: ReadonlySet<string>,
 ): boolean {
-  if (!deviceId || isBotKind(agent.kind) || isProjectBotAgent(agent, projectBotIds)) return false
+  if (!deviceId || normalizeBotTier(agent.botTier) !== undefined || isBotKind(agent.kind) || isProjectBotAgent(agent, projectBotIds)) return false
   return agent.deviceId === deviceId || agent.id.startsWith(deviceId + ':')
 }
 
@@ -99,12 +175,14 @@ export function isBotKind(kind: string | null | undefined): boolean {
 }
 
 /** Bot check for a mapped UI agent; an absent agent (a session whose agent is gone) is not a Bot. */
-export const isBot = (agent: Pick<Agent, 'kind'> | null | undefined): boolean => isBotKind(agent?.kind)
+export const isBot = (
+  agent: (Pick<Agent, 'kind'> & Partial<Pick<Agent, 'botTier'>>) | null | undefined,
+): boolean => isBotKind(agent?.kind) || normalizeBotTier(agent?.botTier) !== undefined
 
 /** Ids of the Bot agents in a list, so a session list can drop their single conversations in one pass. */
-export function botAgentIds(agents: readonly Pick<Agent, 'id' | 'kind'>[]): Set<string> {
+export function botAgentIds(agents: readonly (Pick<Agent, 'id' | 'kind'> & Partial<Pick<Agent, 'botTier'>>)[]): Set<string> {
   const ids = new Set<string>()
-  for (const agent of agents) if (isBotKind(agent.kind)) ids.add(agent.id)
+  for (const agent of agents) if (isBot(agent)) ids.add(agent.id)
   return ids
 }
 
@@ -132,7 +210,7 @@ export function chatListSessions<T extends Pick<Session, 'agentId'> & Partial<Pi
  * before falling back to `agentId`.
  */
 export function findLatestAgentSession<T extends Pick<Session, 'id' | 'agentId' | 'state' | 'lastAt'> & Partial<Pick<Session, 'botId'>>>(
-  agent: Pick<Agent, 'id' | 'kind' | 'deviceId'> & Partial<Pick<Agent, 'botId' | 'primarySessionId'>>,
+  agent: Pick<Agent, 'id' | 'kind' | 'deviceId'> & Partial<Pick<Agent, 'botId' | 'primarySessionId' | 'botTier'>>,
   sessions: readonly T[],
 ): T | undefined {
   if (agent.primarySessionId) {
@@ -142,7 +220,7 @@ export function findLatestAgentSession<T extends Pick<Session, 'id' | 'agentId' 
   const botWireId = isBot(agent)
     ? (agent.botId ?? (agent.deviceId ? wireAgentId(agent.deviceId, agent.id) : agent.id))
     : null
-  const isSuper = agent.kind === 'super'
+  const isSuper = agent.botTier === 'chief' || agent.kind === 'super'
   let best: T | undefined
   for (const s of sessions) {
     if (s.state === 'archived') continue
@@ -164,7 +242,7 @@ export function findLatestAgentSession<T extends Pick<Session, 'id' | 'agentId' 
  * When a Bot has switched to a local CLI executor (`claude` / `codex`), `session.agentId` points at the
  * underlying host CLI while `session.botId` preserves Bot ownership — match by `botId`/`primarySessionId` first.
  */
-export function resolveSessionAgent<A extends Pick<Agent, 'id' | 'kind' | 'deviceId'> & Partial<Pick<Agent, 'botId' | 'primarySessionId'>>>(
+export function resolveSessionAgent<A extends Pick<Agent, 'id' | 'kind' | 'deviceId'> & Partial<Pick<Agent, 'botId' | 'primarySessionId' | 'botTier'>>>(
   session: (Pick<Session, 'id' | 'agentId'> & Partial<Pick<Session, 'botId'>>) | null | undefined,
   agents: readonly A[],
 ): A | undefined {
@@ -173,7 +251,7 @@ export function resolveSessionAgent<A extends Pick<Agent, 'id' | 'kind' | 'devic
     const byBot = agents.find((a) => {
       if (a.primarySessionId && a.primarySessionId === session.id) return true
       if (a.botId && a.botId === session.botId) return true
-      if (session.botId === 'chief' && a.kind === 'super') return true
+      if (session.botId === 'chief' && (a.botTier === 'chief' || a.kind === 'super')) return true
       if (isBot(a)) {
         const raw = a.deviceId ? wireAgentId(a.deviceId, a.id) : a.id
         if (raw === session.botId) return true

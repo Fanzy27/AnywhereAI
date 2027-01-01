@@ -21,9 +21,12 @@ import {
   BOT_MEMORY_KV_READ_TOOLS,
   BOT_MEMORY_READ_TOOLS,
   ProtocolError,
+  resolveBotTier,
   type BotKind,
   type BotRegistryRecord,
 } from '@anywhereai/protocol'
+import { evaluateBotWritePrivacyAndTaint, isBotVaultPathReadable, resolveEffectiveBotPolicy } from './policy.ts'
+import { evaluateCoreToolUnderTaint } from '../kernel/taint.ts'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { Hub } from '../hub/hub.ts'
@@ -266,6 +269,24 @@ export class BotMemoryMcpServer {
     return this.d.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')
   }
 
+  private async resolvePolicyForBot(bot: BotRegistryRecord, docsOn: boolean) {
+    let project: { id: string; codeWritePolicy?: string | null } | null = null
+    if (bot.projectId) {
+      const pRow = (await this.d.db.query<{ id: string; code_write_policy: string | null }>(
+        `SELECT id, code_write_policy FROM projects WHERE id = $1 LIMIT 1`,
+        [bot.projectId],
+      ).catch(() => ({ rows: [] as Array<{ id: string; code_write_policy: string | null }> }))).rows[0]
+      if (pRow) project = { id: pRow.id, codeWritePolicy: pRow.code_write_policy }
+    }
+    return resolveEffectiveBotPolicy({
+      bot,
+      project,
+      docsEnabled: docsOn,
+      plugins: this.d.hub.plugins,
+      capabilities: this.d.hub.plugins?.capabilities,
+    })
+  }
+
   private async callTool(bot: BotRegistryRecord, name: string, rawArgs: Record<string, unknown>) {
     const docsOn = this.docsEnabled()
     if (!docsOn && (name === 'doc_list' || name === 'doc_read' || name === 'doc_write')) {
@@ -278,12 +299,12 @@ export class BotMemoryMcpServer {
         retryable: false,
       }, true)
     }
-    const allowed = new Set(expectedMemoryToolsForKind(bot.kind, { docsEnabled: docsOn }))
-    if (!allowed.has(name)) {
+    const policy = await this.resolvePolicyForBot(bot, docsOn)
+    if (!policy.allowedMemoryTools.includes(name as never)) {
       return toToolResult({
         ok: false,
         code: 'E_FORBIDDEN',
-        message: `tool "${name}" is not permitted for ${bot.kind} bot`,
+        message: `tool "${name}" is blocked for bot "${bot.id}" (${policy.lockedReasons.join(', ') || policy.nativeToolPolicy})`,
         retryable: false,
       }, true)
     }
@@ -402,21 +423,24 @@ export class BotMemoryMcpServer {
         }
         const a = parsed.data
         const mode = a.mode ?? (a.entry !== undefined && a.body === undefined ? 'append' : 'replace')
+        // Security (S3/S4/S5): check ALL active/primary sessions for sensitive privacy + durable & snapshot taint.
+        const writeGate = await evaluateBotWritePrivacyAndTaint({
+          db: this.d.db,
+          sessionTaint: this.d.hub.sessionTaint,
+          plugins: this.d.hub.plugins,
+          bot,
+          toolName: 'memory_write',
+          writes: [{ scope: a.target, path: a.target === 'shared' ? 'memory' : bot.memoryPath }],
+        })
+        if (!writeGate.ok) {
+          return toToolResult({
+            ok: false,
+            code: writeGate.code,
+            message: writeGate.message,
+            retryable: false,
+          }, true)
+        }
         if (!docsOn) {
-          if (bot.primarySessionId) {
-            const sRow = (await this.d.db.query<{ privacy: string }>(
-              'SELECT privacy FROM sessions WHERE id = $1 LIMIT 1',
-              [bot.primarySessionId],
-            )).rows[0]
-            if (sRow?.privacy === 'sensitive') {
-              return toToolResult({
-                ok: false,
-                code: 'E_FORBIDDEN',
-                message: 'persistent bot_kv_memory writes are blocked in sensitive sessions',
-                retryable: false,
-              }, true)
-            }
-          }
           if (a.target === 'shared' && bot.id !== CHIEF_BOT_ID) {
             return toToolResult({
               ok: false,
@@ -480,7 +504,7 @@ export class BotMemoryMcpServer {
           return toToolResult({ ok: false, code: 'E_VALIDATION', message: 'mode="delete" is only supported in bot_kv_memory fallback mode', retryable: false }, true)
         }
         const targetPath = a.target === 'shared' ? 'memory' : bot.memoryPath
-        const writer = await this.d.registry.resolveDocWriter(bot.id)
+        const writer = await this.d.registry.resolveDocWriter(bot.id, { operation: 'memory_write' })
         if (!writer) {
           return toToolResult({ ok: false, code: 'E_FORBIDDEN', message: 'cannot resolve bot document writer scope', retryable: false }, true)
         }
@@ -549,16 +573,30 @@ export class BotMemoryMcpServer {
           return toToolResult({ ok: false, code: 'E_VALIDATION', message: 'invalid doc_list arguments', retryable: false }, true)
         }
         const q = parsed.data
+        const aclCtx = { botId: bot.id, botTier: resolveBotTier(bot), ownMemoryPath: bot.memoryPath }
         const data = q.q
           ? await searchDocs(this.d.db, q.q, { ...(q.prefix ? { prefix: q.prefix } : {}), limit: q.limit, tokenize: this.d.tokenize, excludeSealed: true })
           : await listDocs(this.d.db, { ...(q.prefix ? { prefix: q.prefix } : {}), limit: q.limit, excludeSealed: true })
-        return toToolResult({ ok: true, ...(data as unknown as Record<string, unknown>) })
+        const rawObj = data as unknown as Record<string, unknown>
+        const filtered: Record<string, unknown> = { ...rawObj }
+        for (const listKey of ['docs', 'hits', 'items'] as const) {
+          if (Array.isArray(filtered[listKey])) {
+            filtered[listKey] = (filtered[listKey] as Array<{ path?: string }>).filter(
+              (item) => typeof item?.path !== 'string' || isBotVaultPathReadable(aclCtx, item.path),
+            )
+          }
+        }
+        return toToolResult({ ok: true, ...filtered })
       }
 
       case 'doc_read': {
         const parsed = DocReadArgs.safeParse(rawArgs)
         if (!parsed.success) {
           return toToolResult({ ok: false, code: 'E_VALIDATION', message: 'invalid doc_read path', retryable: false }, true)
+        }
+        const aclCtx = { botId: bot.id, botTier: resolveBotTier(bot), ownMemoryPath: bot.memoryPath }
+        if (!isBotVaultPathReadable(aclCtx, parsed.data.path)) {
+          return toToolResult({ ok: false, code: 'E_DOC_NOT_FOUND', message: 'document not found', retryable: false }, true)
         }
         const doc = await this.getVisibleDoc(parsed.data.path)
         if (!doc) {
@@ -589,6 +627,22 @@ export class BotMemoryMcpServer {
             code: 'E_VALIDATION',
             message: 'invalid doc_write arguments',
             issues: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`),
+            retryable: false,
+          }, true)
+        }
+        const docWriteGate = await evaluateBotWritePrivacyAndTaint({
+          db: this.d.db,
+          sessionTaint: this.d.hub.sessionTaint,
+          plugins: this.d.hub.plugins,
+          bot,
+          toolName: 'doc_write',
+          writes: parsed.data.writes.map((w) => ({ path: w.path })),
+        })
+        if (!docWriteGate.ok) {
+          return toToolResult({
+            ok: false,
+            code: docWriteGate.code,
+            message: docWriteGate.message,
             retryable: false,
           }, true)
         }
@@ -653,7 +707,8 @@ export class BotMemoryMcpServer {
           if (isNotification) return undefined
           const docsOn = this.docsEnabled()
           const defs = docsOn ? TOOL_DEFINITIONS : KV_TOOL_DEFINITIONS
-          const tools = expectedMemoryToolsForKind(bot.kind, { docsEnabled: docsOn }).map((name) => defs[name]!)
+          const policy = await this.resolvePolicyForBot(bot, docsOn)
+          const tools = policy.allowedMemoryTools.map((name) => defs[name]).filter(Boolean)
           return { jsonrpc: '2.0', id, result: { tools } }
         }
         case 'tools/call': {

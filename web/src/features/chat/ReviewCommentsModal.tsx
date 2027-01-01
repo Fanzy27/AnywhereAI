@@ -123,6 +123,7 @@ export function ReviewCommentsModal({
                             ...(cm.page !== undefined ? { page: cm.page } : {}),
                             ...(cm.quote ? { quote: cm.quote } : {}),
                             ...(cm.deviceId ? { deviceId: cm.deviceId } : {}),
+                            anchorId: cm.id,
                           })
                         }}
                       >

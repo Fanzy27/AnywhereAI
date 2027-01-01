@@ -1,7 +1,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { ERROR_REGISTRY, ERROR_CODES, isKnownErrorCode, httpStatusOf, isRetryable, errorI18nKey, ErrorObjectSchema, makeError, ProtocolError } from '../src/errors.ts'
-import { FAILURE_CLASSES, FAILURE_INFO, failureInfoOf } from '../src/failure.ts'
+import { FAILURE_CLASSES, FAILURE_INFO, classifyFailure, failureInfoOf } from '../src/failure.ts'
+import { AgentEventSchema } from '../src/agent-event.ts'
+import { fromAgentEvent, toAgentEvents } from '../src/web-bridge.ts'
+import { tierForNativeMode } from '../src/permission-modes.ts'
+import { AgentCapabilitiesSchema } from '../src/node-hello.ts'
 
 const REQUIRED = {
   E_WRITE_LEASE_TAKEN: [409, false], E_DEVICE_OFFLINE: [503, true], E_DEVICE_AMBIGUOUS: [409, false], E_FORK_UNSUPPORTED: [422, false],
@@ -67,4 +71,51 @@ test('failure classes: every class has info; unknown degrades to unknown', () =>
   for (const c of FAILURE_CLASSES) assert.ok(FAILURE_INFO[c].i18nKey === `failure.${c}`)
   assert.equal(failureInfoOf('from_the_future').i18nKey, 'failure.unknown')
   assert.equal(FAILURE_INFO.auth.userAction, 'login'); assert.equal(FAILURE_INFO.rate_limited.retryable, true); assert.equal(FAILURE_INFO.quota.retryable, false)
+})
+
+test('classifyFailure prioritizes CLI version/compat errors over model patterns and requires model context for does not exist', () => {
+  assert.equal(classifyFailure('E_CLI_VERSION_UNSUPPORTED: model requires a newer version of codex'), 'cli_version')
+  assert.equal(classifyFailure('E_CLI_FLAG_UNSUPPORTED: unknown flag for model'), 'cli_version')
+  assert.equal(classifyFailure('E_CLI_PROTOCOL_INCOMPATIBLE: unsupported model negotiation'), 'cli_version')
+  assert.equal(classifyFailure('The "gpt-5.4" model requires a newer version of Codex'), 'cli_version')
+  assert.equal(classifyFailure('Claude Code 2.1.10 does not support this model; version 2.1.30 or newer is required'), 'cli_version')
+  assert.equal(FAILURE_INFO.cli_version.userAction, 'upgrade_cli')
+
+  assert.equal(classifyFailure('directory /foo does not exist'), 'unknown')
+  assert.equal(classifyFailure('ENOENT: file /tmp/worktree does not exist'), 'unknown')
+
+  assert.equal(classifyFailure('The model `gpt-99` does not exist'), 'model_unavailable')
+  assert.equal(classifyFailure('gpt-99 does not exist (model error)'), 'model_unavailable')
+  assert.equal(classifyFailure('model not exist'), 'model_unavailable')
+  assert.equal(classifyFailure('model not exist.'), 'model_unavailable')
+})
+
+test('web-bridge round-trips notice.details symmetrically, AgentEventSchema degrades future failure classes, and Claude auto/dontAsk map to write tier', () => {
+  const projected = toAgentEvents([
+    { sessionId: 's1', seq: 1, kind: 'notice', tone: 'warn', code: 'E_CLI_VERSION_UNSUPPORTED', text: 'old cli', details: { installedVersion: '1.0.0', minimumVersion: '2.0.0', upgradeHint: 'npm i -g claude' }, agentPath: [], receivedAt: 100 },
+  ])
+  assert.equal(projected.length, 1)
+  assert.equal(projected[0]?.t, 'notice')
+  assert.deepEqual((projected[0] as { details?: unknown }).details, { installedVersion: '1.0.0', minimumVersion: '2.0.0', upgradeHint: 'npm i -g claude' })
+
+  const back = fromAgentEvent(projected[0]!, { sessionId: 's1' })
+  assert.equal(back.length, 1)
+  assert.equal(back[0]?.kind, 'notice')
+  assert.deepEqual((back[0] as { details?: unknown }).details, { installedVersion: '1.0.0', minimumVersion: '2.0.0', upgradeHint: 'npm i -g claude' })
+
+  const turnEnd = AgentEventSchema.parse({ t: 'turn.end', at: 100, turn: 1, reason: 'error', failure: { class: 'future_class_v9' } })
+  assert.equal(turnEnd.t === 'turn.end' ? turnEnd.failure?.class : undefined, 'unknown')
+  const inputDropped = AgentEventSchema.parse({ t: 'input.state', at: 100, state: 'dropped', failure: 'future_class_v9' })
+  assert.equal(inputDropped.t === 'input.state' ? inputDropped.failure : undefined, 'unknown')
+
+  assert.equal(tierForNativeMode('claude', 'auto'), 'write')
+  assert.equal(tierForNativeMode('claude', 'dontAsk'), 'write')
+
+  // Forward-compatible open transport string in AgentCapabilitiesSchema
+  for (const t of ['sdk', 'app-server', 'acp', 'rpc', 'cli', 'future-rpc-v2']) {
+    const parsed = AgentCapabilitiesSchema.parse({ fork: 'none', ask: [], steer: false, queue: { supported: false, durable: false }, withdraw: false, discover: false, transport: t })
+    assert.equal(parsed.transport, t)
+  }
+  assert.throws(() => AgentCapabilitiesSchema.parse({ fork: 'none', ask: [], steer: false, queue: { supported: false, durable: false }, withdraw: false, discover: false, transport: '' }))
+  assert.throws(() => AgentCapabilitiesSchema.parse({ fork: 'none', ask: [], steer: false, queue: { supported: false, durable: false }, withdraw: false, discover: false, transport: 'x'.repeat(65) }))
 })

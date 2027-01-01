@@ -432,7 +432,7 @@ describe('Work-Order Collaboration v4 (P0 + P1 + P2) Backend Suite', () => {
       const retryTodo = await mcpCall(env, botTok, 'agent_send', {
         todo_id: todo2Id,
         agent: 'claude',
-        mode: 'new',
+        open_mode: 'new',
         message: '重跑该待办',
         request_id: 'req-halt-3',
       })

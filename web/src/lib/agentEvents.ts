@@ -59,7 +59,7 @@ export type AgentEvent = { at: number; seq?: number; /** sub-agent lineage; abse
   | { t: 'question.resolve'; requestId: string; answers: Record<string, string>; declined?: boolean }
   | { t: 'usage'; used?: number; window?: number; tokens?: { input: number; output: number } }
   | { t: 'compaction'; status: 'started' | 'done' | 'failed' | 'cancelled' }
-  | { t: 'notice'; tone: 'info' | 'warn' | 'error' | 'stopped' | 'overflow'; text?: string; code?: string }
+  | { t: 'notice'; tone: 'info' | 'warn' | 'error' | 'stopped' | 'overflow'; text?: string; code?: string; details?: Record<string, unknown> }
   | { t: 'retry'; attempt: number; maxAttempts?: number; delayMs?: number; reason?: string }
   | { t: 'info'; model?: string; effort?: string; serviceTier?: string; goal?: Record<string, unknown> | null }
   | { t: 'input.state'; inputId?: string; requestId?: string; state: 'queued' | 'handled' | 'dropped' | 'withdrawn'; reason?: string }
@@ -89,7 +89,7 @@ export type TNode =
   | { k: 'approval'; id: string; callId?: string; action: string; detail?: string; options: ApprovalOption[]; requestKind?: string; state: 'pending' | ApprovalDecision | 'expired'; at: number; turn: number; reply?: string }
   | { k: 'question'; id: string; questions: AgentQuestion[]; answers?: Record<string, string>; declined?: boolean; expired?: boolean; persistent?: boolean; at: number; turn: number }
   | { k: 'compaction'; id: string; status: 'started' | 'done' | 'failed' | 'cancelled'; at: number }
-  | { k: 'notice'; id: string; tone: 'info' | 'warn' | 'stopped' | 'error' | 'overflow'; code?: string; text?: string; at: number }
+  | { k: 'notice'; id: string; tone: 'info' | 'warn' | 'stopped' | 'error' | 'overflow'; code?: string; text?: string; details?: Record<string, unknown>; at: number }
   | { k: 'retry'; id: string; attempt: number; maxAttempts?: number; delayMs?: number; reason?: string; at: number }
   | { k: 'info'; id: string; model?: string; effort?: string; serviceTier?: string; goal?: Record<string, unknown> | null; at: number }
   /** A queued input was handled/dropped: a light status line, never a silent drop. */
@@ -859,10 +859,22 @@ class FlatFolder {
       case 'compaction':
         this.put({ k: 'compaction', id: `c_${ev.status}_${this.stableSuffix(ev)}`, status: ev.status, at: ev.at })
         break
-      case 'notice':
+      case 'notice': {
         if (ev.code !== undefined && QUIET_RUNTIME_NOTICE_CODES.has(ev.code)) break
-        this.put({ k: 'notice', id: `notice_${ev.seq ?? `a${ev.at}_${this.nodes.length}`}`, tone: ev.tone, ...(ev.code ? { code: ev.code } : {}), text: ev.text ?? ev.code, at: ev.at })
+        const detailObj = ev.details !== null && typeof ev.details === 'object' && !Array.isArray(ev.details)
+          ? (ev.details as Record<string, unknown>)
+          : undefined
+        this.put({
+          k: 'notice',
+          id: `notice_${ev.seq ?? `a${ev.at}_${this.nodes.length}`}`,
+          tone: ev.tone,
+          ...(ev.code ? { code: ev.code } : {}),
+          text: ev.text ?? ev.code,
+          ...(detailObj !== undefined ? { details: detailObj } : {}),
+          at: ev.at,
+        })
         break
+      }
       case 'retry':
         this.put({ k: 'retry', id: `retry_${ev.seq ?? `a${ev.at}_${this.nodes.length}`}`, attempt: ev.attempt, maxAttempts: ev.maxAttempts, delayMs: ev.delayMs, reason: ev.reason, at: ev.at })
         break

@@ -5,7 +5,7 @@ import { normalizeHubUrl, type HubConfig } from './api/hub'
 import { type PackId } from './presets'
 import { setupDocuments, initializeSetupDocs, isSystemBootstrapDoc } from './setupDocs'
 export { isSystemBootstrapDoc }
-import type { Lang } from '../data/types'
+import type { CliCompatStatus, CliDiagnostic, CliProbeStatus, Lang } from '../data/types'
 
 export interface AcpInteropInfo {
   exportToDesktop: 'native' | 'mirror' | 'cli_only'
@@ -40,6 +40,12 @@ export interface RemoteProbedAgent {
   installed: boolean
   path?: string
   version?: string
+  compatStatus?: CliCompatStatus
+  minimumVersion?: string
+  compatWarning?: string
+  upgradeHint?: string
+  probeStatus?: CliProbeStatus
+  diagnostics?: CliDiagnostic[]
   custom?: boolean
 }
 export interface RemoteHostProbeResult {
@@ -85,6 +91,12 @@ export interface ScanAgent {
   installed: boolean
   path?: string
   version?: string
+  compatStatus?: CliCompatStatus
+  minimumVersion?: string
+  compatWarning?: string
+  upgradeHint?: string
+  probeStatus?: CliProbeStatus
+  diagnostics?: CliDiagnostic[]
   error?: string
   selected?: boolean
   configured?: boolean

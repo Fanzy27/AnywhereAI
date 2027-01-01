@@ -149,7 +149,7 @@ Copyright (c) 2026 Lovecast Inc. (MIT License). Licence text: LICENSES/MIT-Orca.
 
 Used in:   packages/protocol/src/{provider-timeline,bounded}.ts
            node/src/runtime/{supervisor,ownership-journal,timeline-assembler,transcript-cache}.ts
-           node/src/adapters/{claude-sdk,codex-pool,acp-peer,acp-dialects,acp-registry}.ts
+           node/src/adapters/{cli-version,claude-capabilities,claude,claude-sdk,codex-pool,codex,acp-peer,acp-dialects,acp,agent-profiles,acp-registry}.ts
            web/src/features/chat/engine/{toolPairs,lineIdentity,editCards,taskHistory,streamedRows,autoscroll,revealScheduler}.ts
            web/src/features/chat/{VirtualTranscript,BlockMarkdown,WorkerDockFrame}.tsx
 What:      ADAPTED from stablyai/orca (MIT):
@@ -158,6 +158,11 @@ What:      ADAPTED from stablyai/orca (MIT):
            - Claude Agent SDK structured transport, control request policy, and worker-thread fork (src/main/claude/)
            - Shared refcounted Codex app-server pool & collab agent translation (src/main/codex/)
            - Generalized ACP JSON-RPC 2.0 peer, launch registry, and multi-agent dialects (src/main/acp/)
+           - Multi-version Agent CLI adaptation patterns: BigInt executable fingerprinting & wrapper inspection,
+             dynamic shim/namesake handling, budgeted 3-valued Claude CLI feature floors & enterprise policy
+             degradation, Codex binary-drift pool draining & RPC fallback ladders (`initialize`, `thread/resume`,
+             `thread/start`, `model/list`), and ACP dialect pre-spawn `versionRules`, `fallbackArgs`, warm-host
+             draining rotation, and protocol/capability probing (src/main/{claude,codex,acp,preflight}/).
            - Pure frontend chat engine modules: O(1) tool-call pairing, line identity, WeakMap-cached edit cards,
              incremental task history, structural row memoization base, autoscroll state machine, reveal scheduler,
              Flow-Spacer virtualization pattern, block-split streaming Markdown, and anti-misclick dock freeze

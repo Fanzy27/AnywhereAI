@@ -11,7 +11,10 @@
  *  - Clean `stop()` clears every timer with zero dangling handles.
  */
 import { ProtocolError } from '@anywhereai/protocol'
+import type { Db } from '../../db/pool.ts'
 import type { Log } from '../../util/logger.ts'
+import { localCronClock, matchesCronInTimezone, minCronIntervalMinutes, parseCronExpression } from '../../util/cron.ts'
+import { wrapUntrustedData } from '../taint.ts'
 import type { PluginManager } from './manager.ts'
 
 export interface PluginScheduledJobStatus {
@@ -46,73 +49,62 @@ interface ActiveJobEntry {
 
 export interface PluginSchedulerDeps {
   plugins: PluginManager
+  db?: Db | undefined
   log?: Log | undefined
   now?: () => number
   isQuietHours?: () => boolean | Promise<boolean>
+  /** Authoritative IANA timezone resolver (wired to `proactivity.timezone`; defaults to `'Asia/Shanghai'`). */
+  getTimezone?: () => string | Promise<string>
+  /** Wake sink for `botTemplates[].triggers[kind='schedule']` (routes through `ChiefWakes`). */
+  wakeTemplateBot?: (input: {
+    pluginId: string
+    targetBotId: string
+    dedupeKey: string
+    text: string
+    priority?: number
+    payload?: Record<string, unknown>
+    taintLevel: 'trusted_metadata' | 'user_local' | 'external_untrusted'
+    cascadeDepth: number
+  }) => Promise<unknown>
   /** Minimum interval floor in ms (defaults to 5_000 in prod; can be lowered in unit tests). */
   minIntervalMs?: number
   /** Cron poll cadence in ms (defaults to 30_000). */
   cronTickMs?: number
 }
 
-function matchCronField(expr: string, value: number, min: number, max: number): boolean {
-  const clean = expr.trim()
-  if (clean === '*') return true
-  for (const part of clean.split(',')) {
-    const p = part.trim()
-    if (!p) continue
-    const [base, stepRaw] = p.split('/')
-    const step = stepRaw !== undefined ? Number(stepRaw) : 1
-    if (!Number.isInteger(step) || step <= 0) continue
-    if (base === '*') {
-      if ((value - min) % step === 0) return true
-      continue
-    }
-    if (base && base.includes('-')) {
-      const [loRaw, hiRaw] = base.split('-')
-      const lo = Number(loRaw)
-      const hi = Number(hiRaw)
-      if (Number.isInteger(lo) && Number.isInteger(hi) && value >= Math.max(min, lo) && value <= Math.min(max, hi)) {
-        if ((value - lo) % step === 0) return true
-      }
-      continue
-    }
-    const single = Number(base)
-    if (Number.isInteger(single) && single === value) return true
-  }
-  return false
+export function matchesCronExpression(cron: string, date: Date, timeZone?: string): boolean {
+  const spec = parseCronExpression(cron)
+  if (!spec) return false
+  const tz = timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+  return matchesCronInTimezone(spec, date.getTime(), tz)
 }
 
-export function matchesCronExpression(cron: string, date: Date): boolean {
-  const fields = cron.trim().split(/\s+/)
-  if (fields.length !== 5) return false
-  const [minF, hourF, domF, monF, dowF] = fields as [string, string, string, string, string]
-  return (
-    matchCronField(minF, date.getMinutes(), 0, 59)
-    && matchCronField(hourF, date.getHours(), 0, 23)
-    && matchCronField(domF, date.getDate(), 1, 31)
-    && matchCronField(monF, date.getMonth() + 1, 1, 12)
-    && matchCronField(dowF, date.getDay(), 0, 6)
-  )
-}
+const THIRD_PARTY_CRON_MIN_INTERVAL_MIN = 5
 
 export class PluginSchedulerService {
   private readonly plugins: PluginManager
+  private readonly db: Db | undefined
   private readonly log: Log | undefined
   private readonly now: () => number
   private readonly isQuietHours: () => boolean | Promise<boolean>
+  private readonly getTimezone: () => string | Promise<string>
+  private readonly wakeTemplateBot: PluginSchedulerDeps['wakeTemplateBot']
   private readonly minIntervalMs: number
   private readonly cronTickMs: number
   private readonly jobs = new Map<string, ActiveJobEntry>()
+  private readonly lastTemplateCronMinute = new Map<string, string>()
   private cronTimer: ReturnType<typeof setInterval> | undefined
   private unsubLifecycle: (() => void) | undefined
   private started = false
 
   constructor(deps: PluginSchedulerDeps) {
     this.plugins = deps.plugins
+    this.db = deps.db
     this.log = deps.log
     this.now = deps.now ?? Date.now
     this.isQuietHours = deps.isQuietHours ?? (() => false)
+    this.getTimezone = deps.getTimezone ?? (() => 'Asia/Shanghai')
+    this.wakeTemplateBot = deps.wakeTemplateBot
     this.minIntervalMs = Math.max(50, deps.minIntervalMs ?? 5_000)
     this.cronTickMs = Math.max(250, deps.cronTickMs ?? 30_000)
   }
@@ -125,7 +117,7 @@ export class PluginSchedulerService {
       if (this.started) this.sync()
     })
     this.cronTimer = setInterval(() => {
-      this.tickCronJobs()
+      void this.tickCronJobs().catch(() => undefined)
     }, this.cronTickMs)
     this.cronTimer.unref?.()
   }
@@ -144,16 +136,21 @@ export class PluginSchedulerService {
     this.jobs.clear()
   }
 
-  /** Reconcile active job timers against currently enabled plugins. */
+  /** Reconcile active job timers against currently enabled plugins (both out-of-proc sidecars & in-process handlers). */
   sync(): void {
     const desiredKeys = new Set<string>()
     for (const rec of this.plugins.listPlugins({ includeUninstalled: false })) {
       if (!rec.enabled) continue
-      if (rec.runtimeKind !== 'out-of-proc-sidecar') continue
+      const isSidecar = rec.runtimeKind === 'out-of-proc-sidecar'
       const perms = rec.manifest.permissions ?? []
       if (!perms.some((p) => p === 'scheduler:jobs')) continue
       for (const decl of rec.manifest.contributes?.scheduledJobs ?? []) {
         if (!decl || typeof decl.id !== 'string' || typeof decl.method !== 'string') continue
+        const hasInProc = !isSidecar && typeof this.plugins.getScheduledJobHandler === 'function' && (
+          this.plugins.getScheduledJobHandler(rec.pluginId, decl.method) !== undefined
+          || this.plugins.getScheduledJobHandler(rec.pluginId, decl.id) !== undefined
+        )
+        if (!isSidecar && !hasInProc) continue
         const key = `${rec.pluginId}:${decl.id}`
         desiredKeys.add(key)
         const existing = this.jobs.get(key)
@@ -203,16 +200,109 @@ export class PluginSchedulerService {
     }
   }
 
-  private tickCronJobs(): void {
-    const nowDate = new Date(this.now())
-    const minuteKey = `${nowDate.getFullYear()}-${nowDate.getMonth()}-${nowDate.getDate()}-${nowDate.getHours()}-${nowDate.getMinutes()}`
+  /** Evaluate timezone-aware cron jobs + `botTemplates[].triggers[kind='schedule']` once (deterministic hook for tests & timer). */
+  async tickCronJobs(overrideNowMs?: number): Promise<{ jobsTriggered: number; templateTriggersFired: number }> {
+    const nowMs = overrideNowMs ?? this.now()
+    let tz = 'Asia/Shanghai'
+    try {
+      const resolved = await Promise.resolve(this.getTimezone())
+      if (typeof resolved === 'string' && resolved.trim() !== '') tz = resolved.trim()
+    } catch { /* fallback to Asia/Shanghai */ }
+    const clk = localCronClock(nowMs, tz)
+    const minuteKey = `${clk.minuteKey}@${tz}`
+
+    let jobsTriggered = 0
     for (const entry of this.jobs.values()) {
       if (!entry.cron || entry.intervalMs !== undefined) continue
       if (entry.lastCronMinuteKey === minuteKey) continue
-      if (!matchesCronExpression(entry.cron, nowDate)) continue
+      const spec = parseCronExpression(entry.cron)
+      if (!spec || !matchesCronInTimezone(spec, nowMs, tz)) continue
       entry.lastCronMinuteKey = minuteKey
+      jobsTriggered++
       void this.executeEntry(entry)
     }
+
+    const templateTriggersFired = await this.tickBotTemplateScheduleTriggers(nowMs, tz, minuteKey)
+    return { jobsTriggered, templateTriggersFired }
+  }
+
+  private async tickBotTemplateScheduleTriggers(nowMs: number, tz: string, minuteKey: string): Promise<number> {
+    if (!this.db || !this.wakeTemplateBot) return 0
+    let fired = 0
+    for (const rec of this.plugins.listPlugins({ includeUninstalled: false })) {
+      if (!rec.enabled) continue
+      const templates = rec.manifest.contributes?.botTemplates ?? []
+      if (templates.length === 0) continue
+      const isOfficial = rec.trustTier === 'official'
+      for (const tpl of templates) {
+        const triggers = (tpl.triggers ?? []).filter(
+          (tr): tr is { kind: 'schedule'; defaultCron: string; configurable: boolean } =>
+            tr.kind === 'schedule' && typeof tr.defaultCron === 'string' && tr.defaultCron.trim() !== '',
+        )
+        if (triggers.length === 0) continue
+        const templateId = `${rec.pluginId}:${tpl.key}`
+        for (let idx = 0; idx < triggers.length; idx++) {
+          const tr = triggers[idx]!
+          const cron = tr.defaultCron.trim()
+          const spec = parseCronExpression(cron)
+          if (!spec) continue
+          // Enforce >= 5 min floor on third-party template schedule triggers to prevent wake spam.
+          if (!isOfficial) {
+            const minGap = minCronIntervalMinutes(spec)
+            if (minGap < THIRD_PARTY_CRON_MIN_INTERVAL_MIN) continue
+          }
+          const trigKey = `${templateId}:sched:${String(idx)}:${cron}`
+          if (this.lastTemplateCronMinute.get(trigKey) === minuteKey) continue
+          if (!matchesCronInTimezone(spec, nowMs, tz)) continue
+          if (await Promise.resolve(this.isQuietHours()).catch(() => false)) continue
+
+          // Exclude legacy built-in system workers (`monitor` / `reporter`) whose schedules are owned by
+          // `ExtractionWorker` and `PeriodicReportRunner` so they never double-wake on generic template ticks.
+          const activeBots = (await this.db.query<{ id: string }>(
+            `SELECT id FROM bots WHERE template_id = $1 AND status = 'active' AND kind NOT IN ('monitor', 'reporter') ORDER BY created_at ASC LIMIT 20`,
+            [templateId],
+          ).catch(() => ({ rows: [] as Array<{ id: string }> }))).rows
+          if (activeBots.length === 0) continue
+
+          this.lastTemplateCronMinute.set(trigKey, minuteKey)
+          while (this.lastTemplateCronMinute.size > 512) {
+            const oldest = this.lastTemplateCronMinute.keys().next().value
+            if (oldest === undefined) break
+            this.lastTemplateCronMinute.delete(oldest)
+          }
+
+          const taintLevel = isOfficial ? 'user_local' as const : 'external_untrusted' as const
+          const rawPrompt = `Scheduled trigger (${cron}) for template ${templateId}`
+          const text = taintLevel === 'external_untrusted'
+            ? `[Plugin Schedule Trigger: ${rec.pluginId}]\n${wrapUntrustedData(rawPrompt, { source: `plugin_schedule:${rec.pluginId}`, id: minuteKey })}`
+            : `[Plugin Schedule Trigger: ${rec.pluginId}]\n${rawPrompt}`
+
+          for (const bot of activeBots) {
+            await this.wakeTemplateBot({
+              pluginId: rec.pluginId,
+              targetBotId: bot.id,
+              dedupeKey: `tplsched:${bot.id}:${String(idx)}:${minuteKey}`.slice(0, 180),
+              text: text.slice(0, 11_500),
+              priority: isOfficial ? 65 : 60,
+              payload: {
+                templateId,
+                triggerKind: 'schedule',
+                cron,
+                timezone: tz,
+                sourcePluginId: rec.pluginId,
+                taintLevel,
+              },
+              taintLevel,
+              cascadeDepth: 1,
+            }).catch((err: unknown) => {
+              this.log?.warn({ pluginId: rec.pluginId, botId: bot.id, err: err instanceof Error ? err.message : String(err) }, 'template schedule wake failed')
+            })
+            fired++
+          }
+        }
+      }
+    }
+    return fired
   }
 
   private async executeEntry(entry: ActiveJobEntry, opts: { force?: boolean } = {}): Promise<unknown> {
@@ -221,14 +311,20 @@ export class PluginSchedulerService {
       return { skipped: 'quiet_hours' }
     }
     if (entry.running) return { skipped: 'already_running' }
+    const inProcHandler = typeof this.plugins.getScheduledJobHandler === 'function'
+      ? (this.plugins.getScheduledJobHandler(entry.pluginId, entry.method)
+        ?? this.plugins.getScheduledJobHandler(entry.pluginId, entry.jobId))
+      : undefined
     const sidecars = this.plugins.sidecars
-    if (!sidecars) return { skipped: 'no_sidecars' }
+    if (!inProcHandler && !sidecars) return { skipped: 'no_runner' }
     entry.running = true
     try {
-      const res = await sidecars.callMethod(entry.pluginId, 'scheduler.run', {
-        jobId: entry.jobId,
-        method: entry.method,
-      })
+      const res = inProcHandler
+        ? await inProcHandler({ jobId: entry.jobId, method: entry.method })
+        : await sidecars!.callMethod(entry.pluginId, 'scheduler.run', {
+            jobId: entry.jobId,
+            method: entry.method,
+          })
       entry.lastRunAt = this.now()
       entry.lastError = null
       entry.runCount++

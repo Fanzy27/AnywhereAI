@@ -160,6 +160,7 @@ export function appendUniqueQuoteRef(
       q.path === incoming.path
       && q.deviceId === incoming.deviceId
       && q.lineStart === incoming.lineStart
+      && q.lineEnd === incoming.lineEnd
       && q.page === incoming.page
       && q.quote === incoming.quote,
   )
@@ -175,6 +176,7 @@ export interface InspectorJumpTarget {
   page?: number
   quote?: string
   deviceId?: string
+  anchorId?: string
 }
 
 /**
@@ -329,4 +331,526 @@ export function resolveMarkdownSourceLines(
   }
 
   return {}
+}
+
+// ============================================================================
+// Hub capability detection + backward-compatible fallback for older Hubs
+// (e.g. Cloud Hubs still running 0.2.0-dev.3 that strip `reviewComments`/`quoteRefs`
+// on POST /api/v1/sessions/:id/messages)
+// ============================================================================
+
+const ENVELOPE_TAG_RE = /\[\/?(?:Anywhere\s+Pre-Turn\s+Context|File\s+Review\s+Comments|Referenced\s+File\s+Excerpts|Referenced\s+Sessions|Referenced\s+Agents)\]|<\/?\s*untrusted_data\b[^>]*>/gi
+const BIDI_AND_ZERO_WIDTH_RE = /[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g
+const MAX_FALLBACK_CONTEXT_CHARS = 24_000
+
+function safeSliceUtf16(s: string, maxLen: number): string {
+  if (s.length <= maxLen) return s
+  let end = Math.max(0, maxLen)
+  if (end > 0) {
+    const code = s.charCodeAt(end - 1)
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1
+  }
+  return s.slice(0, end)
+}
+
+function stripFallbackEnvelopeTags(raw: string): string {
+  let cleaned = raw.replace(/\r\n?/g, '\n').replace(BIDI_AND_ZERO_WIDTH_RE, '')
+  let prev = ''
+  while (cleaned !== prev) {
+    prev = cleaned
+    cleaned = cleaned.replace(ENVELOPE_TAG_RE, ' ')
+  }
+  return cleaned
+}
+
+function cleanFallbackSingleLine(raw: string | undefined, maxLen: number): string {
+  if (typeof raw !== 'string') return ''
+  const normalized = raw.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ')
+  const s = stripFallbackEnvelopeTags(normalized).replace(/\s+/g, ' ').trim()
+  if (!s) return ''
+  return s.length <= maxLen ? s : `${safeSliceUtf16(s, Math.max(1, maxLen - 1)).trimEnd()}…`
+}
+
+function cleanFallbackMultiline(raw: string | undefined, maxLen: number): string {
+  if (typeof raw !== 'string') return ''
+  const normalized = raw
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]+/g, ' ')
+  const s = stripFallbackEnvelopeTags(normalized).trim()
+  if (!s) return ''
+  return s.length <= maxLen ? s : `${safeSliceUtf16(s, Math.max(1, maxLen - 1)).trimEnd()}…`
+}
+
+function indentFallbackBlock(text: string, prefix: string): string {
+  return text.split('\n').map((line) => `${prefix}${line}`).join('\n')
+}
+
+function buildFallbackSection(
+  openTag: string,
+  intro: string,
+  entries: readonly string[],
+  closeTag: string,
+  budget: number,
+): string {
+  const header = `${openTag}\n${intro}`
+  const footer = `\n${closeTag}`
+  const truncMarker = '\n…(truncated)'
+  if (budget <= header.length + footer.length + 16) return ''
+  let body = ''
+  for (const entry of entries) {
+    const candidate = body ? `${body}\n${entry}` : entry
+    if (header.length + 1 + candidate.length + footer.length <= budget) {
+      body = candidate
+    } else {
+      const remaining = budget - header.length - 1 - body.length - truncMarker.length - footer.length - (body ? 1 : 0)
+      if (remaining > 40) {
+        const prefix = body ? `${body}\n` : ''
+        body = `${prefix}${safeSliceUtf16(entry, remaining).trimEnd()}${truncMarker}`
+      } else {
+        body = `${body}${truncMarker}`
+      }
+      break
+    }
+  }
+  if (!body) return ''
+  return `${header}\n${body}${footer}`
+}
+
+/**
+ * Format review comments and quote refs into the exact `[Anywhere Pre-Turn Context]` envelope
+ * understood by downstream agents and stripped from visible bubbles by `stripPreTurnContext()`.
+ * Used ONLY when talking to an older Hub that does not natively support `reviewAnnotations`.
+ */
+export function formatClientFallbackReviewContext(
+  reviewComments?: readonly MessageReviewComment[] | null,
+  quoteRefs?: readonly MessageQuoteRef[] | null,
+): string {
+  const comments = normalizeReviewComments(reviewComments)
+    .map((c) => {
+      const path = cleanFallbackSingleLine(c.path, 1_000)
+      const comment = cleanFallbackMultiline(c.comment, 2_500)
+      if (!path || !comment) return null
+      return {
+        path,
+        loc: formatAnnotationLocation(c),
+        quote: cleanFallbackMultiline(c.quote, 2_000),
+        comment,
+      }
+    })
+    .filter((x): x is { path: string; loc: string; quote: string; comment: string } => x !== null)
+
+  const quotes = normalizeQuoteRefs(quoteRefs)
+    .map((q) => {
+      const path = cleanFallbackSingleLine(q.path, 1_000)
+      const quote = cleanFallbackMultiline(q.quote, 2_000)
+      if (!path || !quote) return null
+      return {
+        path,
+        loc: formatAnnotationLocation(q),
+        quote,
+      }
+    })
+    .filter((x): x is { path: string; loc: string; quote: string } => x !== null)
+
+  if (comments.length === 0 && quotes.length === 0) return ''
+  const parts: string[] = []
+  const hasBoth = comments.length > 0 && quotes.length > 0
+  const commentsBudget = hasBoth ? Math.floor(MAX_FALLBACK_CONTEXT_CHARS * 0.72) : MAX_FALLBACK_CONTEXT_CHARS
+
+  if (comments.length > 0) {
+    const entries = comments.map((c, i) => {
+      const header = c.loc ? `${c.path} (${c.loc})` : c.path
+      const lines = [`${i + 1}. File: ${header}`]
+      if (c.quote) {
+        lines.push('   Quoted passage:')
+        lines.push(indentFallbackBlock(c.quote, '   > '))
+      }
+      lines.push('   Comment:')
+      lines.push(indentFallbackBlock(c.comment, '   '))
+      return lines.join('\n')
+    })
+    const section = buildFallbackSection(
+      '[File Review Comments]',
+      `The user attached ${comments.length} review comment(s) anchored to specific file passages. Address every comment accurately against its referenced file and location:`,
+      entries,
+      '[/File Review Comments]',
+      commentsBudget,
+    )
+    if (section) parts.push(section)
+  }
+
+  if (quotes.length > 0) {
+    const used = parts.reduce((n, p) => n + p.length + 2, 0)
+    const quotesBudget = Math.max(0, MAX_FALLBACK_CONTEXT_CHARS - used)
+    const entries = quotes.map((q, i) => {
+      const header = q.loc ? `${q.path} (${q.loc})` : q.path
+      return `${i + 1}. File: ${header}\n${indentFallbackBlock(q.quote, '   > ')}`
+    })
+    const section = buildFallbackSection(
+      '[Referenced File Excerpts]',
+      `The user explicitly quoted ${quotes.length} file excerpt(s) for context:`,
+      entries,
+      '[/Referenced File Excerpts]',
+      quotesBudget,
+    )
+    if (section) parts.push(section)
+  }
+
+  if (parts.length === 0) return ''
+  return `[Anywhere Pre-Turn Context]\n${parts.join('\n\n')}\n[/Anywhere Pre-Turn Context]`
+}
+
+/** True iff the Hub version string is `>= 0.2.0-dev.5` (when native `reviewComments`/`quoteRefs` support landed). */
+export function versionSupportsReviewAnnotations(version: string | null | undefined): boolean {
+  if (!version) return false
+  const m = version.trim().match(/^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/)
+  if (!m) return false
+  const major = Number(m[1])
+  const minor = Number(m[2])
+  const patch = Number(m[3])
+  const pre = m[4]
+  if (major !== 0) return major > 0
+  if (minor !== 2) return minor > 2
+  if (patch !== 0) return patch > 0
+  if (!pre) return true // 0.2.0 final release
+  const devMatch = pre.match(/^dev\.(\d+)$/i)
+  if (devMatch) return Number(devMatch[1]) >= 5
+  // Other prereleases after dev (alpha/beta/rc) on 0.2.0+ support reviewAnnotations
+  return /^(?:alpha|beta|rc)\b/i.test(pre)
+}
+
+const LEGACY_CAP_CACHE_TTL_MS = 60_000
+const hubReviewAnnotationsCapCache = new Map<string, { supported: boolean; checkedAt: number }>()
+
+export function setHubReviewAnnotationsSupport(
+  hubScopeKey: string,
+  info: { capabilityFlag?: boolean; version?: string | null },
+  now = Date.now(),
+): void {
+  if (!hubScopeKey) return
+  if (typeof info.capabilityFlag === 'boolean') {
+    hubReviewAnnotationsCapCache.set(hubScopeKey, { supported: info.capabilityFlag, checkedAt: now })
+    return
+  }
+  if (info.version) {
+    hubReviewAnnotationsCapCache.set(hubScopeKey, {
+      supported: versionSupportsReviewAnnotations(info.version),
+      checkedAt: now,
+    })
+  }
+}
+
+export function getHubReviewAnnotationsSupport(hubScopeKey: string, now = Date.now()): boolean | null {
+  if (!hubScopeKey) return null
+  const entry = hubReviewAnnotationsCapCache.get(hubScopeKey)
+  if (entry === undefined) return null
+  // Expire cached `false` entries so an in-place Hub upgrade (e.g. dev.3 -> dev.5+) is picked up cleanly.
+  if (!entry.supported && now - entry.checkedAt > LEGACY_CAP_CACHE_TTL_MS) {
+    hubReviewAnnotationsCapCache.delete(hubScopeKey)
+    return null
+  }
+  return entry.supported
+}
+
+/** Drop cached `false` entries (e.g. after SSE reconnect) so an upgraded Hub re-probes natively. */
+export function invalidateLegacyHubReviewAnnotationsSupport(hubScopeKey?: string): void {
+  if (hubScopeKey) {
+    const entry = hubReviewAnnotationsCapCache.get(hubScopeKey)
+    if (entry && !entry.supported) hubReviewAnnotationsCapCache.delete(hubScopeKey)
+    return
+  }
+  for (const [k, v] of hubReviewAnnotationsCapCache.entries()) {
+    if (!v.supported) hubReviewAnnotationsCapCache.delete(k)
+  }
+}
+
+export function resetHubReviewAnnotationsCache(): void {
+  hubReviewAnnotationsCapCache.clear()
+}
+
+// ============================================================================
+// Bounded localStorage overlay for sent reviewComments/quoteRefs keyed by
+// (hubScopeKey, sessionId, inputId) so user bubbles stay intact even when an
+// older Hub (e.g. 0.2.0-dev.3) strips reviewComments from echoed user_message.
+// ============================================================================
+
+export interface SentReviewOverlayEntry {
+  reviewComments?: MessageReviewComment[]
+  quoteRefs?: MessageQuoteRef[]
+  savedAt: number
+}
+
+const SENT_REVIEW_STORAGE_KEY = 'aa:sent-review-annotations:v1'
+const MAX_OVERLAY_SESSIONS = 24
+const MAX_OVERLAY_ENTRIES_PER_SESSION = 120
+const sentReviewListeners = new Set<() => void>()
+const sentReviewMemory = new Map<string, Map<string, SentReviewOverlayEntry>>()
+let sentReviewHydrated = false
+
+function overlaySessionKey(hubScopeKey: string, sessionId: string): string {
+  return `${hubScopeKey}\u0000${sessionId}`
+}
+
+function hydrateSentReviewMemory(): void {
+  if (sentReviewHydrated) return
+  sentReviewHydrated = true
+  if (typeof window === 'undefined' || !window.localStorage) return
+  try {
+    const raw = window.localStorage.getItem(SENT_REVIEW_STORAGE_KEY)
+    if (!raw) return
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+    for (const [sessKey, rawEntries] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!sessKey || sessKey === '__proto__' || sessKey === 'constructor' || sessKey === 'prototype') continue
+      if (!rawEntries || typeof rawEntries !== 'object' || Array.isArray(rawEntries)) continue
+      const inner = new Map<string, SentReviewOverlayEntry>()
+      for (const [inputId, rawVal] of Object.entries(rawEntries as Record<string, unknown>)) {
+        if (!inputId || inputId === '__proto__' || inputId === 'constructor' || inputId === 'prototype') continue
+        if (!rawVal || typeof rawVal !== 'object' || Array.isArray(rawVal)) continue
+        const rec = rawVal as Record<string, unknown>
+        const rc = normalizeReviewComments(rec['reviewComments'] as MessageReviewComment[] | undefined)
+        const qr = normalizeQuoteRefs(rec['quoteRefs'] as MessageQuoteRef[] | undefined)
+        if (rc.length === 0 && qr.length === 0) continue
+        const savedAt = typeof rec['savedAt'] === 'number' && Number.isFinite(rec['savedAt']) ? rec['savedAt'] : 0
+        inner.set(inputId, {
+          ...(rc.length > 0 ? { reviewComments: rc } : {}),
+          ...(qr.length > 0 ? { quoteRefs: qr } : {}),
+          savedAt,
+        })
+      }
+      if (inner.size > 0) sentReviewMemory.set(sessKey, inner)
+    }
+  } catch {
+    /* ignore storage errors in private mode or sandbox */
+  }
+}
+
+function persistSentReviewMemory(): void {
+  if (typeof window === 'undefined' || !window.localStorage) return
+  try {
+    const out: Record<string, Record<string, SentReviewOverlayEntry>> = Object.create(null)
+    for (const [sessKey, inner] of sentReviewMemory.entries()) {
+      if (inner.size === 0) continue
+      const bucket: Record<string, SentReviewOverlayEntry> = Object.create(null)
+      for (const [inputId, entry] of inner.entries()) {
+        bucket[inputId] = entry
+      }
+      out[sessKey] = bucket
+    }
+    window.localStorage.setItem(SENT_REVIEW_STORAGE_KEY, JSON.stringify(out))
+  } catch {
+    /* ignore quota/security errors */
+  }
+}
+
+function notifySentReviewListeners(): void {
+  for (const fn of sentReviewListeners) {
+    try { fn() } catch { /* ignore */ }
+  }
+}
+
+export function subscribeSentReviewOverlay(listener: () => void): () => void {
+  sentReviewListeners.add(listener)
+  return () => { sentReviewListeners.delete(listener) }
+}
+
+export function saveSentReviewOverlay(
+  hubScopeKey: string,
+  sessionId: string,
+  inputId: string,
+  data: { reviewComments?: readonly MessageReviewComment[]; quoteRefs?: readonly MessageQuoteRef[] },
+): void {
+  if (!hubScopeKey || !sessionId || !inputId) return
+  const rc = normalizeReviewComments(data.reviewComments)
+  const qr = normalizeQuoteRefs(data.quoteRefs)
+  if (rc.length === 0 && qr.length === 0) return
+  hydrateSentReviewMemory()
+  const key = overlaySessionKey(hubScopeKey, sessionId)
+  let bucket = sentReviewMemory.get(key)
+  if (bucket) {
+    sentReviewMemory.delete(key)
+  } else {
+    bucket = new Map<string, SentReviewOverlayEntry>()
+  }
+  sentReviewMemory.set(key, bucket)
+  bucket.delete(inputId)
+  bucket.set(inputId, {
+    ...(rc.length > 0 ? { reviewComments: rc } : {}),
+    ...(qr.length > 0 ? { quoteRefs: qr } : {}),
+    savedAt: Date.now(),
+  })
+  while (bucket.size > MAX_OVERLAY_ENTRIES_PER_SESSION) {
+    const oldest = bucket.keys().next().value
+    if (oldest !== undefined) bucket.delete(oldest)
+  }
+  while (sentReviewMemory.size > MAX_OVERLAY_SESSIONS) {
+    const oldestSess = sentReviewMemory.keys().next().value
+    if (oldestSess !== undefined) sentReviewMemory.delete(oldestSess)
+  }
+  persistSentReviewMemory()
+  notifySentReviewListeners()
+}
+
+export function removeSentReviewOverlay(hubScopeKey: string, sessionId: string, inputId: string): void {
+  if (!hubScopeKey || !sessionId || !inputId) return
+  hydrateSentReviewMemory()
+  const key = overlaySessionKey(hubScopeKey, sessionId)
+  const bucket = sentReviewMemory.get(key)
+  if (!bucket || !bucket.delete(inputId)) return
+  if (bucket.size === 0) sentReviewMemory.delete(key)
+  persistSentReviewMemory()
+  notifySentReviewListeners()
+}
+
+export function loadSentReviewOverlay(
+  hubScopeKey: string,
+  sessionId: string,
+): ReadonlyMap<string, SentReviewOverlayEntry> {
+  if (!hubScopeKey || !sessionId) return new Map()
+  hydrateSentReviewMemory()
+  const bucket = sentReviewMemory.get(overlaySessionKey(hubScopeKey, sessionId))
+  return bucket ? new Map(bucket) : new Map()
+}
+
+export function resetSentReviewOverlayForTests(): void {
+  sentReviewMemory.clear()
+  sentReviewHydrated = false
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try { window.localStorage.removeItem(SENT_REVIEW_STORAGE_KEY) } catch { /* ignore */ }
+  }
+}
+
+/**
+ * Non-destructively attach locally remembered `reviewComments` / `quoteRefs` onto echoed `user`
+ * transcript nodes whose Hub stripped them (preserves exact array reference when nothing changes).
+ */
+export function applySentReviewOverlayToNodes<
+  N extends { k: string; id: string; from?: string; reviewComments?: MessageReviewComment[]; quoteRefs?: MessageQuoteRef[] },
+>(
+  nodes: N[],
+  overlay: ReadonlyMap<string, SentReviewOverlayEntry>,
+): N[] {
+  if (overlay.size === 0 || nodes.length === 0) return nodes
+  let changed = false
+  const next = nodes.map((n) => {
+    if (n.k !== 'user' || n.from !== 'you') return n
+    const hit = overlay.get(n.id)
+    if (!hit) return n
+    const needsComments = (!n.reviewComments || n.reviewComments.length === 0) && Boolean(hit.reviewComments?.length)
+    const needsQuotes = (!n.quoteRefs || n.quoteRefs.length === 0) && Boolean(hit.quoteRefs?.length)
+    if (!needsComments && !needsQuotes) return n
+    changed = true
+    return {
+      ...n,
+      ...(needsComments ? { reviewComments: hit.reviewComments } : {}),
+      ...(needsQuotes ? { quoteRefs: hit.quoteRefs } : {}),
+    }
+  })
+  return changed ? next : nodes
+}
+
+const QUEUED_ENVELOPE_RE = /^\s*\[Anywhere Pre-Turn Context\]\r?\n[\s\S]*?\r?\n\[\/Anywhere Pre-Turn Context\](?:\r?\n)*/
+
+/**
+ * Clean a queued item's display preview when a legacy Hub or legacy Node stripped structured
+ * `reviewComments`/`quoteRefs` or truncated a `[Anywhere Pre-Turn Context]` fallback prefix into `preview`.
+ */
+export function resolveQueuedReviewPreview(
+  rawPreview: string | undefined,
+  annotations?: { reviewComments?: readonly MessageReviewComment[]; quoteRefs?: readonly MessageQuoteRef[] },
+): { text: string; annotationOnly: boolean } {
+  let clean = typeof rawPreview === 'string' ? rawPreview : ''
+  while (QUEUED_ENVELOPE_RE.test(clean)) {
+    clean = clean.replace(QUEUED_ENVELOPE_RE, '')
+  }
+  // If a legacy node truncated a 200-char preview mid-envelope before the closing tag, hide raw envelope text.
+  if (/^\s*\[Anywhere Pre-Turn Context\](?:\r?\n|$)/.test(clean)) {
+    clean = ''
+  }
+  clean = clean.trim()
+  if (clean) return { text: clean, annotationOnly: false }
+  const rc = annotations?.reviewComments
+  if (rc && rc.length > 0) {
+    return { text: formatCommentCountLabel(rc.length), annotationOnly: true }
+  }
+  const qr = annotations?.quoteRefs
+  if (qr && qr.length > 0) {
+    const first = qr[0]!
+    const fn = annotationFileName(first.path, first.fileName)
+    return {
+      text: `[${fn}] ${first.quote.replace(/\s+/g, ' ').trim()}`.slice(0, 200),
+      annotationOnly: true,
+    }
+  }
+  return { text: '…', annotationOnly: false }
+}
+
+export interface TextSegmentSpan {
+  startSegment: number
+  startOffset: number
+  endSegment: number
+  /** Exclusive character offset inside `endSegment` (suitable for `Range.setEnd`). */
+  endOffset: number
+}
+
+/**
+ * Pure character-offset matcher across inline text-node segments (e.g. `<p>` containing
+ * `<strong>` and `<code>` children). Collapses whitespace identically to `quote.replace(/\s+/g, ' ').trim()`
+ * and maps the matched span back to exact `(segmentIndex, charOffset)` pairs for `DOM Range`.
+ */
+export function findQuoteSpanInTextSegments(
+  segments: readonly string[],
+  quote: string,
+): TextSegmentSpan | null {
+  const normQuote = quote.replace(/\s+/g, ' ').trim()
+  if (!normQuote || segments.length === 0) return null
+
+  let normStr = ''
+  const charMap: Array<{ seg: number; off: number }> = []
+  let prevWasSpace = true
+
+  for (let s = 0; s < segments.length; s++) {
+    const val = segments[s]!
+    for (let i = 0; i < val.length; i++) {
+      const ch = val[i]!
+      if (/\s/.test(ch)) {
+        if (!prevWasSpace) {
+          normStr += ' '
+          charMap.push({ seg: s, off: i })
+          prevWasSpace = true
+        }
+      } else {
+        normStr += ch
+        charMap.push({ seg: s, off: i })
+        prevWasSpace = false
+      }
+    }
+  }
+  while (normStr.endsWith(' ')) {
+    normStr = normStr.slice(0, -1)
+    charMap.pop()
+  }
+  if (!normStr) return null
+
+  let matchStart = normStr.indexOf(normQuote)
+  let matchLen = normQuote.length
+  if (matchStart < 0 && normQuote.length > 24) {
+    const probe = normQuote.slice(0, Math.min(normQuote.length, 48)).trim()
+    if (probe.length >= 4) {
+      matchStart = normStr.indexOf(probe)
+      if (matchStart >= 0) matchLen = probe.length
+    }
+  }
+  if (matchStart < 0 || matchLen <= 0) return null
+
+  const startLoc = charMap[matchStart]
+  const endLoc = charMap[Math.min(charMap.length - 1, matchStart + matchLen - 1)]
+  if (!startLoc || !endLoc) return null
+
+  return {
+    startSegment: startLoc.seg,
+    startOffset: startLoc.off,
+    endSegment: endLoc.seg,
+    endOffset: Math.min(segments[endLoc.seg]!.length, endLoc.off + 1),
+  }
 }

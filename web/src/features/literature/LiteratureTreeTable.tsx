@@ -40,6 +40,8 @@ import {
 
 export interface LiteratureTreeTableProps {
   papers: readonly LiteraturePaper[]
+  /** Total unfiltered paper count in the library (used to distinguish an empty library from an empty filter result). */
+  totalPaperCount?: number
   docsByPaper: ReadonlyMap<string, readonly DedicatedPaperDoc[]>
   folders: readonly string[]
   selectedPaperId: string | null
@@ -67,6 +69,7 @@ export interface LiteratureTreeTableProps {
 
 export function LiteratureTreeTable({
   papers,
+  totalPaperCount,
   docsByPaper,
   folders,
   selectedPaperId,
@@ -363,7 +366,11 @@ export function LiteratureTreeTable({
           </div>
         ) : rows.length === 0 ? (
           <div className="lit-empty">
-            <span>{lang === 'zh' ? '当前筛选下没有匹配的论文' : 'No matching papers in this view'}</span>
+            <span>
+              {totalPaperCount === 0
+                ? (lang === 'zh' ? '文献库为空，导入 PDF / arXiv / DOI / BibTeX 开始整理' : 'Your library is empty — import a PDF, arXiv ID, DOI, or BibTeX to get started')
+                : (lang === 'zh' ? '当前筛选下没有匹配的论文' : 'No matching papers in this view')}
+            </span>
             <button type="button" className="lit-btn lit-btn-sm lit-btn-primary" onClick={onOpenImportModal}>
               <Plus size={14} />
               <span>{t('lit.importBtn')}</span>

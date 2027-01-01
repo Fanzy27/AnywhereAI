@@ -19,7 +19,7 @@ import { TaskService } from './tasks.ts'
 import { ChiefEvents } from './events.ts'
 import { sessionNotChiefSql } from '../bots/session-identity.ts'
 import { ChiefWakes, wakeForEvent } from './wakes.ts'
-import { WakeDispatcher } from './wake-dispatcher.ts'
+import { WakeDispatcher, notifyForAckedWakeBatch } from './wake-dispatcher.ts'
 import { ProactivitySettings } from './proactivity.ts'
 import { Rules } from './rules.ts'
 import { ToolRouter } from './tools.ts'
@@ -70,6 +70,9 @@ export class ChiefService {
     this.wakes = new ChiefWakes(o.hub.db, o.log, this.now, this.proactivity)
     this.wakeDispatcher = new WakeDispatcher({ hub: o.hub, wakes: this.wakes, log: o.log })
     this.wakes.setOnEnqueued(() => this.wakeDispatcher.kick())
+    o.hub.onQueuedWakesAcked = async (ackedList) => {
+      await notifyForAckedWakeBatch(this.hub, ackedList).catch(() => undefined)
+    }
     this.proactivity.onChange(async (next) => {
       await this.wakes.reconcileQuietQueue(next)
     })

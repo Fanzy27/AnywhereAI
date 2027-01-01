@@ -66,20 +66,32 @@ export function formatContextEnvelope(envelope: ContextEnvelopeLike | PreTurnInj
 
 const PRE_TURN_CONTEXT_RE = /^\[Anywhere Pre-Turn Context\]\r?\n[\s\S]*?\r?\n\[\/Anywhere Pre-Turn Context\](?:\r?\n)*/
 
-/** Strip any leading `[Anywhere Pre-Turn Context]...[/Anywhere Pre-Turn Context]` envelope from display/digest text. */
+/** Strip all leading `[Anywhere Pre-Turn Context]...[/Anywhere Pre-Turn Context]` envelopes from display/digest text. */
 export function stripContextEnvelopePrefix(text: string): string {
-  if (!text.startsWith('[Anywhere Pre-Turn Context]')) return text
-  return text.replace(PRE_TURN_CONTEXT_RE, '')
+  let out = text
+  while (out.startsWith('[Anywhere Pre-Turn Context]')) {
+    const next = out.replace(PRE_TURN_CONTEXT_RE, '')
+    if (next === out) break
+    out = next
+  }
+  return out
 }
 
-/** Split leading `[Anywhere Pre-Turn Context]...[/Anywhere Pre-Turn Context]` prefix from clean user body text. */
+/** Split leading `[Anywhere Pre-Turn Context]...[/Anywhere Pre-Turn Context]` prefix(es) from clean user body text. */
 export function splitContextEnvelopePrefix(text: string): { prefix: string; body: string } {
   if (!text.startsWith('[Anywhere Pre-Turn Context]')) return { prefix: '', body: text }
-  const match = PRE_TURN_CONTEXT_RE.exec(text)
-  if (!match) return { prefix: '', body: text }
+  const prefixes: string[] = []
+  let rest = text
+  while (rest.startsWith('[Anywhere Pre-Turn Context]')) {
+    const match = PRE_TURN_CONTEXT_RE.exec(rest)
+    if (!match) break
+    prefixes.push(match[0].trimEnd())
+    rest = rest.slice(match[0].length)
+  }
+  if (prefixes.length === 0) return { prefix: '', body: text }
   return {
-    prefix: match[0].trimEnd(),
-    body: text.slice(match[0].length),
+    prefix: prefixes.join('\n\n'),
+    body: rest,
   }
 }
 

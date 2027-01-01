@@ -6,6 +6,7 @@
  */
 
 import { splitTextUrls } from './urlLinks.ts'
+import { errText } from '../live/errors.ts'
 import {
   isRawInvalidArgumentError,
   parseNoticeMediaError,
@@ -435,6 +436,17 @@ export function friendlyNoticeKey(code?: string, text?: string): string | undefi
   if (code === 'E_DEVICE_OFFLINE') return 'cx.notice.deviceOffline'
   if (code === 'E_ACP_RESUME_FALLBACK' || code === 'E_CODEX_RESUME_FALLBACK') return 'cx.notice.acpResumeFallback'
   if (code === 'E_MEDIA_FALLBACK_TEXT') return 'cx.notice.mediaFallbackText'
+  if (code === 'E_CLI_VERSION_UNSUPPORTED') return 'live.notice.cliVersionUnsupported'
+  if (code === 'E_CLI_FLAG_UNSUPPORTED') return 'live.notice.cliFlagUnsupported'
+  if (code === 'E_CLI_PROTOCOL_INCOMPATIBLE') return 'live.notice.cliProtocolIncompatible'
+  if (code === 'E_CLAUDE_SDK_FALLBACK') return 'live.notice.claudeSdkFallback'
+  if (code === 'E_CLAUDE_ROOT_BYPASS_DEGRADED') return 'live.notice.claudeRootBypassDegraded'
+  if (code === 'E_CLAUDE_MODE_REJECTED') return 'live.notice.claudeModeRejected'
+  if (code === 'E_CLAUDE_CONTROL_REJECTED') return 'live.notice.claudeControlRejected'
+  if (code === 'E_ACP_FULL_MODE_UNSUPPORTED') return 'live.notice.acpFullModeUnsupported'
+  if (code === 'E_ACP_MODE_UNSUPPORTED') return 'live.notice.acpModeUnsupported'
+  if (code === 'W_CODEX_THREAD_MCP_FALLBACK') return 'live.notice.codexThreadMcpFallback'
+  if (code === 'W_CLI_DEGRADED') return 'live.notice.cliDegraded'
   if (typeof text === 'string' && text.startsWith('Vault 同步失败')) return 'cx.notice.vaultSync'
   if (typeof text === 'string' && /^(?:Could not resume ACP session|ACP agent does not advertise session resume\/load|Could not resume thread)\b/.test(text)) {
     return 'cx.notice.acpResumeFallback'
@@ -442,15 +454,32 @@ export function friendlyNoticeKey(code?: string, text?: string): string | undefi
   return undefined
 }
 
+const CLI_HARD_ERROR_NOTICE_CODES = new Set([
+  'E_CLI_VERSION_UNSUPPORTED',
+  'E_CLI_FLAG_UNSUPPORTED',
+  'E_CLI_PROTOCOL_INCOMPATIBLE',
+])
+
 /**
- * Format structured media-rejection errors and raw upstream HTTP 400 / INVALID_ARGUMENT notices into clear,
- * localized user-facing guidance (naming file, format, reason, and supported formats; never leaking raw 400s).
+ * Format structured media-rejection errors, CLI compatibility notices, and raw upstream HTTP 400 / INVALID_ARGUMENT
+ * notices into clear, localized user-facing guidance (never leaking raw protocol errors).
  */
 export function formatFriendlyNotice(
   t: TFn,
   code?: string,
   text?: string,
+  details?: Record<string, unknown> | null,
 ): { text: string; isFriendly: boolean } | undefined {
+  if (code && CLI_HARD_ERROR_NOTICE_CODES.has(code)) {
+    const detailObj = details !== null && typeof details === 'object' && !Array.isArray(details)
+      ? (details as Record<string, unknown>)
+      : undefined
+    const hasDetails = detailObj !== undefined && Object.keys(detailObj).length > 0
+    return {
+      text: hasDetails ? errText(t, code, detailObj, text) : t(friendlyNoticeKey(code, text)!),
+      isFriendly: false,
+    }
+  }
   const key = friendlyNoticeKey(code, text)
   if (key) return { text: t(key), isFriendly: true }
 

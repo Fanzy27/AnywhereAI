@@ -135,6 +135,7 @@ button.today-pill-plain:hover { color: var(--text); text-decoration: underline; 
   min-height: 0;
   overflow-x: hidden;
   overflow-y: auto;
+  overflow-anchor: none;
   overscroll-behavior: contain;
   padding: var(--s6) var(--s6) var(--s10);
 }

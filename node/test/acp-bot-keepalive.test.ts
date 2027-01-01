@@ -115,8 +115,8 @@ test('ACP adapter keeps interactive project Bot session alive past short worker 
     const projRt = makeStubBotRuntime('session-proj-keepalive', 'project', d)
     const chiefRt = makeStubBotRuntime('chief', 'chief', d)
 
-    const monSess = await adapter.open({ sessionId: 'ses-mon', cwd: d, botRuntime: monRt })
     const projSess = await adapter.open({ sessionId: 'ses-proj', cwd: d, botRuntime: projRt })
+    const monSess = await adapter.open({ sessionId: 'ses-mon', cwd: d, botRuntime: monRt })
     assert.equal(monSess.state(), 'idle')
     assert.equal(projSess.state(), 'idle')
 

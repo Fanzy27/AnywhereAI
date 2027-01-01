@@ -14,6 +14,7 @@ import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import { newId } from '../util/ids.ts'
 import { localParts, localDayStart, nextDate } from '../util/time.ts'
+import { parseCronExpression } from '../util/cron.ts'
 
 export const TRIGGER_KINDS = ['schedule', 'doc_change', 'event'] as const
 export type TriggerKind = (typeof TRIGGER_KINDS)[number]
@@ -228,43 +229,44 @@ export interface CronSpec {
   dowRestricted: boolean
 }
 
-/** Expand one cron field (star, `a`, `a-b`, `a,b`, step forms) into a sorted unique list. */
-function parseCronField(raw: string, min: number, max: number, field: string): number[] {
-  const out = new Set<number>()
-  for (const part of raw.split(',')) {
-    const m = /^(\*|\d{1,2})(?:-(\d{1,2}))?(?:\/(\d{1,2}))?$/.exec(part)
-    if (m === null) validation(`invalid cron ${field} field: ${raw}`)
-    const head = m[1]!
-    const rangeEnd = m[2]
-    const stepRaw = m[3]
-    const step = stepRaw === undefined ? 1 : Number(stepRaw)
-    if (!Number.isInteger(step) || step <= 0) validation(`invalid cron step in ${field}: ${raw}`)
-    let lo: number, hi: number
-    if (head === '*') { lo = min; hi = max }
-    else if (rangeEnd !== undefined) { lo = Number(head); hi = Number(rangeEnd) }
-    else if (stepRaw !== undefined) { lo = Number(head); hi = max }
-    else { lo = Number(head); hi = Number(head) }
-    if (!Number.isInteger(lo) || !Number.isInteger(hi) || lo < min || hi > max || lo > hi) validation(`cron ${field} out of range: ${raw}`)
-    for (let v = lo; v <= hi; v += step) out.add(v)
-  }
-  if (out.size === 0) validation(`empty cron ${field} field: ${raw}`)
-  return [...out].sort((a, b) => a - b)
-}
-
-/** Parse a 5-field cron expression; throws ProtocolError(E_VALIDATION). Day-of-week 7 is normalized to Sunday (0). */
+/** Parse a 5-field cron expression via shared `util/cron.ts`; throws ProtocolError(E_VALIDATION). Day-of-week 7 is normalized to Sunday (0). */
 export function parseCron(expr: string): CronSpec {
-  const parts = expr.trim().split(/\s+/)
+  const parts = typeof expr === 'string' ? expr.trim().split(/\s+/).filter(Boolean) : []
   if (parts.length !== 5) validation(`cron must have 5 fields: ${expr}`)
-  const [minuteRaw, hourRaw, domRaw, monthRaw, dowRaw] = parts as [string, string, string, string, string]
-  const dow = parseCronField(dowRaw, 0, 7, 'day-of-week').map((d) => (d === 7 ? 0 : d))
+  const parsed = parseCronExpression(expr)
+  if (!parsed) {
+    // Provide specific range diagnostic when a numeric field exceeds standard bounds.
+    const bounds: ReadonlyArray<[string, number, number]> = [
+      ['minute', 0, 59],
+      ['hour', 0, 23],
+      ['day-of-month', 1, 31],
+      ['month', 1, 12],
+      ['day-of-week', 0, 7],
+    ]
+    for (let i = 0; i < 5; i++) {
+      const [label, min, max] = bounds[i]!
+      const field = parts[i]!
+      for (const tok of field.split(',')) {
+        const range = tok.split('/')[0]!
+        if (range === '*') continue
+        for (const numStr of range.split('-')) {
+          if (/^-?\d+$/.test(numStr)) {
+            const n = Number(numStr)
+            if (n < min || n > max) validation(`cron ${label} value ${numStr} out of range (${min}-${max}): ${expr}`)
+          }
+        }
+      }
+    }
+    validation(`invalid cron expression: ${expr}`)
+  }
   return {
-    minute: parseCronField(minuteRaw, 0, 59, 'minute'),
-    hour: parseCronField(hourRaw, 0, 23, 'hour'),
-    dom: parseCronField(domRaw, 1, 31, 'day-of-month'),
-    month: parseCronField(monthRaw, 1, 12, 'month'),
-    dow: [...new Set(dow)].sort((a, b) => a - b),
-    domRestricted: domRaw !== '*' && !domRaw.startsWith('*/'),
-    dowRestricted: dowRaw !== '*' && !dowRaw.startsWith('*/'),
+    minute: [...parsed.minutes].sort((a, b) => a - b),
+    hour: [...parsed.hours].sort((a, b) => a - b),
+    dom: [...parsed.daysOfMonth].sort((a, b) => a - b),
+    month: [...parsed.months].sort((a, b) => a - b),
+    dow: [...parsed.daysOfWeek].sort((a, b) => a - b),
+    domRestricted: parsed.domRestricted,
+    dowRestricted: parsed.dowRestricted,
   }
 }
 

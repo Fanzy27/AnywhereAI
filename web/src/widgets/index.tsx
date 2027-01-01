@@ -3,7 +3,8 @@
  * Each widget answers one question and links out — none embeds raw markdown or auto-navigates.
  */
 import { useBreakpoint } from '../lib/router'
-import { useCallback, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react'
+import { useActivePage } from '../lib/active'
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react'
 import { Bookmark, CalendarX2, Check, Circle, ExternalLink, Loader2, Plus, RotateCcw, Square, StopCircle } from 'lucide-react'
 import { ChevronLeft, ChevronRight as ChevronRightIc, AiMark, FileText, CalendarDays } from '../ui/icons'
 import type { PageProps } from '../App'
@@ -34,7 +35,7 @@ import { ymd, NOW, currentTime } from '../lib/clock'
 import type { CalEvent, Task, TodoItem } from '../data/types'
 import { AutoGrowTextarea, Button, ConfirmDialog, ContextMenu, IconButton, Pill, Progress, SectionHeader, Skeleton, StatusLabel, cx, useListLongPress, type ContextMenuAnchor, type ContextMenuEntry } from '../ui'
 import { createImeGuard, isImeEvent } from '../ui/ime'
-import { clampHomeLimit, computeLocalWeekBounds } from '../pages/today/todayModel'
+import { clampHomeLimit, computeLocalWeekBounds, resolveStableTodayTodos } from '../pages/today/todayModel'
 
 // ---- shared helpers --------------------------------------------------------
 
@@ -334,25 +335,64 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
   const [draft, setDraft] = useState('')
   const draftImeRef = useRef(createImeGuard())
 
-  const allOpen = useMemo(() => {
-    const prio = { high: 0, medium: 1, low: 2 } as const
-    return todos
-      .filter((x) => !x.done)
-      .sort((a, b) => {
-        // Dated/open work first (overdue earliest), unscheduled work after it; priority breaks ties.
-        const ad = a.due ?? '9999-99-99', bd = b.due ?? '9999-99-99'
-        if (ad !== bd) return ad < bd ? -1 : 1
-        return prio[a.priority ?? 'low'] - prio[b.priority ?? 'low']
-      })
-  }, [todos, today])
+  const onActive = useActivePage()
+  const [heldDoneIds, setHeldDoneIds] = useState<Set<string>>(() => new Set())
+  useEffect(() => {
+    setHeldDoneIds((prev) => (prev.size === 0 ? prev : new Set()))
+  }, [filter])
+  const prevActiveRef = useRef(onActive)
+  useEffect(() => {
+    if (prevActiveRef.current && !onActive) {
+      setHeldDoneIds((prev) => (prev.size === 0 ? prev : new Set()))
+    }
+    prevActiveRef.current = onActive
+  }, [onActive])
+  // Prune any held id whose todo was deleted or reopened elsewhere.
+  useEffect(() => {
+    setHeldDoneIds((prev) => {
+      if (prev.size === 0) return prev
+      const doneSet = new Set(todos.filter((x) => x.done).map((x) => x.id))
+      let changed = false
+      const next = new Set<string>()
+      for (const id of prev) {
+        if (doneSet.has(id)) next.add(id)
+        else changed = true
+      }
+      return changed ? next : prev
+    })
+  }, [todos])
 
-  const filteredOpen = useMemo(
-    () => (showWeekFilter && filter === 'week' ? allOpen.filter((x) => Boolean(x.due && x.due <= weekEnd)) : allOpen),
-    [allOpen, filter, showWeekFilter, weekEnd],
+  const { openCount, visible, remaining } = useMemo(
+    () => resolveStableTodayTodos({
+      todos,
+      showWeekFilter: Boolean(showWeekFilter),
+      filter,
+      weekEnd,
+      limit,
+      heldDoneIds,
+    }),
+    [todos, showWeekFilter, filter, weekEnd, limit, heldDoneIds],
   )
 
-  const visible = useMemo(() => filteredOpen.slice(0, limit), [filteredOpen, limit])
-  const remaining = Math.max(0, filteredOpen.length - visible.length)
+  const handleToggleTodo = useCallback((todo: TodoItem) => {
+    setHeldDoneIds((prev) => {
+      const next = new Set(prev)
+      if (prev.has(todo.id)) next.delete(todo.id)
+      else if (!todo.done) next.add(todo.id)
+      return next
+    })
+    toggleTodo(todo.id)
+  }, [toggleTodo])
+
+  const handleDeleteTodo = useCallback((todoId: string) => {
+    setHeldDoneIds((prev) => {
+      if (!prev.has(todoId)) return prev
+      const next = new Set(prev)
+      next.delete(todoId)
+      return next
+    })
+    deleteTodo(todoId)
+  }, [deleteTodo])
 
   const submitQuickTodo = () => {
     const text = draft.trim()
@@ -391,7 +431,7 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
     <WidgetShell
       id="todos"
       title={t('home.widget.todos')}
-      sub={!phone ? <span className="wb-sec-count">{allOpen.length}</span> : undefined}
+      sub={!phone ? <span className="wb-sec-count">{openCount}</span> : undefined}
       hideHeader={hideHeader}
       action={
         <div className="wb-head-actions">
@@ -440,8 +480,8 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
               variant="workbench"
               splitSubtitle
               swipeEnabled={phone}
-              onToggle={() => toggleTodo(todo.id)}
-              onDelete={() => deleteTodo(todo.id)}
+              onToggle={() => handleToggleTodo(todo)}
+              onDelete={() => handleDeleteTodo(todo.id)}
               onStart={() => setLaunching(todo.id)}
               onOpenDetail={() => setDetail(todo.id)}
               onOpenSession={(id) => go('chat', id)}
@@ -463,7 +503,7 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
         ariaLabel={todoCtx?.todo.text}
         items={todoCtx ? buildTodoContextMenu(todoCtx.todo, {
           t,
-          onToggle: (item) => toggleTodo(item.id),
+          onToggle: (item) => handleToggleTodo(item),
           onEditDetail: (item) => setDetail(item.id),
           onLaunch: (item) => setLaunching(item.id),
           onOpenSession: (sid) => go('chat', sid),
@@ -472,7 +512,7 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
             toast(t(due ? 'todo.toast.dueUpdated' : 'todo.toast.dueCleared'), { tone: 'ok' })
           },
           onOpenDoc: (path) => go('docs', path),
-          onDelete: (item) => deleteTodo(item.id),
+          onDelete: (item) => handleDeleteTodo(item.id),
           onToast: toast,
         }) : []}
         onClose={() => setTodoCtx(null)}

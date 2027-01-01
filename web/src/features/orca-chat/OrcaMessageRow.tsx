@@ -729,6 +729,7 @@ export const UserMsg = memo(function UserMsg({
                     ...(qt.page !== undefined ? { page: qt.page } : {}),
                     quote: qt.quote,
                     ...(qt.deviceId ? { deviceId: qt.deviceId } : {}),
+                    anchorId: qt.id,
                   })}
                 >
                   <AnnotationFileIcon fileName={name} size={13} />

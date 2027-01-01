@@ -370,8 +370,21 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
   scrollbar-color: var(--line-strong) transparent;
 }
 .cx-composer > .cx-slash {
-  margin: 0 auto 8px !important;
-  max-width: 740px;
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 4px);
+  transform: translateX(-50%);
+  width: min(780px, calc(100% - 2 * var(--s5, 20px)));
+  max-width: 780px;
+  margin: 0 !important;
+  z-index: 40;
+}
+.cx-composer > .cx-slash.is-below {
+  bottom: auto;
+  top: calc(100% + 4px);
+}
+.app-phone .ph-composer > .cx-slash {
+  width: calc(100% - 20px);
 }
 :root[data-theme="dark"] .cx-slash {
   background: var(--surface-float);
@@ -732,8 +745,8 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
   .cx-select, .cx-toggle, .cx-icon, .cx-act, .cx-queue-btn, .cx-fold-btn { min-height: 44px; min-width: 44px; }
   .cx-select { max-width: 110px; }
   .cx-select-model { max-width: 68vw; }
-  .cx-slash { max-height: min(44vh, 260px); padding: 5px; }
-  .cx-mention-list { max-height: min(48vh, 300px); }
+  .cx-slash { max-height: min(44vh, calc(var(--ph-vvh, 100dvh) * 0.44), 260px); padding: 5px; }
+  .cx-mention-list { max-height: min(48vh, calc(var(--ph-vvh, 100dvh) * 0.48), 300px); }
   .cx-slash button, .cx-slash-item { min-height: 44px; padding: 8px 10px; gap: 8px; }
   .cx-slash button.cx-mention-expand-btn { min-height: 32px; padding: 4px 10px; }
   .cx-mention-meta { max-width: 112px; font-size: 10.5px; }
@@ -935,7 +948,7 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
   max-width:740px;
   width:100%;
   position:relative;
-  z-index:4;
+  z-index:45;
   overflow:visible;
   container-type:inline-size;
   container-name:composer;
@@ -1875,6 +1888,7 @@ body.is-pane-resizing object { pointer-events: none !important; }
 /* Narrow non-phone fallback composer compaction (phone uses .ph-composer in phone-chat.css). */
 @media (max-width: 719px) {
   .cx-composer.chat-composer:not(.ph-composer) { padding: 4px 8px 6px !important; }
+  .cx-composer.chat-composer:not(.ph-composer) > .cx-slash { width: calc(100% - 16px); }
   .cx-composer:not(.ph-composer) .chat-box { border-radius: 20px !important; }
   .cx-composer:not(.ph-composer) .chat-input {
     min-height: 40px !important;

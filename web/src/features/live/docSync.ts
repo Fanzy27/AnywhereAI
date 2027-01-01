@@ -413,7 +413,8 @@ export const docSync = {
         } catch { /* malformed or unavailable cache */ }
         const caughtUp = await docSync.catchUp(ctl.signal).catch(() => false)
         if (stopped || epoch !== libraryEpoch || myGen !== attemptGen || ctl.signal.aborted || !isPluginEnabled('anywhere.docs')) return
-        if (!caughtUp) {
+        const hasLeftoverDrafts = state.unsynced.some((p) => !chains.has(p))
+        if (!caughtUp || hasLeftoverDrafts) {
           const snapshot = await hubClient.get<LibrarySnapshot>('/api/v1/docs/sync', { signal: ctl.signal })
           if (stopped || epoch !== libraryEpoch || myGen !== attemptGen || ctl.signal.aborted || !host || snapshot.feature_disabled === true) return
           await docSync.hydrate(snapshot)
@@ -450,7 +451,12 @@ export const docSync = {
       } catch (err) {
         // Stop cleanly without retry storm when `anywhere.docs` plugin is disabled/uninstalled.
         if (isApiError(err) && err.code === 'E_PLUGIN_DISABLED') return
-        if (!stopped && epoch === libraryEpoch && myGen === attemptGen) retry = setTimeout(() => { retry = undefined; void start() }, 1000)
+        if (!stopped && epoch === libraryEpoch && myGen === attemptGen) {
+          // If reloading offline with persisted unsent drafts from a previous session, surface them in UnsyncedBanner.
+          const leftover = state.unsynced.filter((p) => !chains.has(p) && !state.unsyncedConflicts.includes(p))
+          if (leftover.length > 0) set({ unsyncedConflicts: [...state.unsyncedConflicts, ...leftover] })
+          retry = setTimeout(() => { retry = undefined; void start() }, 1000)
+        }
       } finally {
         if (attemptCtl === ctl) attemptCtl = undefined
       }
@@ -607,7 +613,7 @@ export const docSync = {
     if (docBackend().kind !== 'http' || !h) return
     drafts[path] = localBody
     h.putLocal(path, localBody)
-    markUnsynced(path)
+    markUnsynced(path, true)
     persistUnsynced(state.unsynced)
     const conflict: ConflictEntry = {
       path,
@@ -897,18 +903,22 @@ async function settle(b: DocBackend, path: string, body: string | null, lang: La
     } catch {
       // Fallback to stale reload prompt if remote fetch is unreachable.
     }
+    markUnsynced(path, true)
     set({ stale: { path } })
     return
   }
+  markUnsynced(path, true)
   set({ issues: { path, list: mine, code: r.code } })
 }
 
-function markUnsynced(path: string): void {
+function markUnsynced(path: string, isConflict = false): void {
   if (!state.unsynced.includes(path)) set({ unsynced: [...state.unsynced, path] })
-  if (!state.unsyncedConflicts.includes(path)) set({ unsyncedConflicts: [...state.unsyncedConflicts, path] })
+  if (isConflict && !state.unsyncedConflicts.includes(path)) {
+    set({ unsyncedConflicts: [...state.unsyncedConflicts, path] })
+  }
 }
 function fail(path: string, e: unknown): void {
-  markUnsynced(path)
+  markUnsynced(path, true)
   const h = host
   if (!h) return
   const code = isApiError(e) ? e.code : 'E_INTERNAL'

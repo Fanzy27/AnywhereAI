@@ -191,6 +191,15 @@ describe('Phase 1 Plugin Runtime & Microkernel Architecture', () => {
           return { ok: true }
         },
       })
+      await env.core.plugins.installPlugin({
+        manifest: makeThirdPartyManifest({
+          id: 'community.evil',
+          slug: 'evilcap',
+          permissions: [{ kind: 'capability:consume', capability: 'test.cap' }],
+        }),
+        trustTier: 'community_local',
+        enabled: true,
+      })
       const pluginClient = env.core.plugins.capabilities.forPlugin('community.evil', {
         sessionId: 'ses_spoof',
         sessionPrivacy: 'normal',
@@ -938,6 +947,15 @@ describe('Phase 1 Plugin Runtime & Microkernel Architecture', () => {
         async undeclared() {
           return { ok: true }
         },
+      })
+      await env.core.plugins.installPlugin({
+        manifest: makeThirdPartyManifest({
+          id: 'community.evil',
+          slug: 'eviladv',
+          permissions: [{ kind: 'capability:consume', capability: 'adv.cap' }],
+        }),
+        trustTier: 'community_local',
+        enabled: true,
       })
       const advClient = env.core.plugins.capabilities.forPlugin('community.evil')
       await advClient.invoke('adv.cap', 'declared', {

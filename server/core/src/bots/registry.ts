@@ -19,6 +19,9 @@ import {
   CUSTOM_BOT_DEFAULT_TOOL_NAMES,
   DEFAULT_BOT_EXECUTION_MODE,
   DEFAULT_BOT_PERMISSION_MODE,
+  OFFICIAL_MONITOR_TEMPLATE_ID,
+  OFFICIAL_REPORTER_TEMPLATE_ID,
+  allowedExecutionStancesForBot,
   defaultExecutionStanceForKind,
   ENABLED_ACP_BOT_EXECUTORS,
   EXTERNAL_BOT_ALLOWED_ROLES,
@@ -29,6 +32,9 @@ import {
   isEnabledAcpBotExecutor,
   isExternalBotRoleAllowed,
   nativeModeForTier,
+  resolveBotSessionMode,
+  resolveBotTier,
+  resolveBotUiVisibility,
   resolveTierForNativeMode,
   type AgentDecl,
   type BotCircuitBreakerState,
@@ -43,15 +49,20 @@ import {
   type BotPermissionProfile,
   type BotRegistryRecord,
   type BotRuntimeHealthStatus,
+  type BotSessionMode,
   type BotStatus,
+  type BotTier,
+  type BotUiVisibility,
   type BotUserPromptMode,
   type BotVaultWriteScope,
+  type BotWakePolicy,
   type CapabilityParityReport,
   type CapabilityParityStatus,
   type ExecutorCapabilityDeclaration,
   type PendingBotTemplateApproval,
   type NodeHello,
 } from '@anywhereai/protocol'
+import { assertBotUpdateWithinPolicyFloor, resolveEffectiveBotPolicy } from './policy.ts'
 import type { Db, Tx } from '../db/pool.ts'
 import type { Config } from '../config.ts'
 import type { Log } from '../util/logger.ts'
@@ -149,6 +160,10 @@ interface BotRow {
   template_id: string | null
   native_tool_policy: 'deny_all' | 'readonly_sandbox' | 'project_scoped' | 'full' | null
   headless: boolean | null
+  bot_tier: BotTier | null
+  ui_visibility: BotUiVisibility | null
+  session_mode: BotSessionMode | null
+  wake_policy_json: BotWakePolicy | null
   template_base_prompt: string | null
   template_base_snapshot: string | null
   user_prompt_mode: BotUserPromptMode | null
@@ -193,6 +208,11 @@ export interface UpsertBotInput {
   permissionMode?: BotPermissionMode | undefined
   permissionModeId?: string | null | undefined
   executionStance?: BotExecutionStance | undefined
+  templateId?: string | null | undefined
+  botTier?: BotTier | undefined
+  uiVisibility?: BotUiVisibility | undefined
+  sessionMode?: BotSessionMode | undefined
+  wakePolicy?: BotWakePolicy | undefined
   declaredCapabilities?: Partial<ExecutorCapabilityDeclaration> | undefined
   legacyMirrorSource?: string | null | undefined
 }
@@ -208,6 +228,7 @@ export interface UpdateBotPatch {
   permissionMode?: BotPermissionMode | undefined
   permissionModeId?: string | null | undefined
   executionStance?: BotExecutionStance | undefined
+  wakePolicy?: BotWakePolicy | undefined
   reportsTo?: string | null | undefined
   status?: Exclude<BotStatus, 'deleted'> | undefined
 }
@@ -215,6 +236,13 @@ export interface UpdateBotPatch {
 export interface HostBotExportItem {
   id: string
   kind: BotKind
+  botTier?: BotTier
+  uiVisibility?: BotUiVisibility
+  sessionMode?: BotSessionMode
+  templateId?: string | null
+  nativeToolPolicy?: 'deny_all' | 'readonly_sandbox' | 'project_scoped' | 'full' | null
+  headless?: boolean
+  allowExternalMcpRelay?: boolean
   name: string
   role: string | null
   instructions: string | null
@@ -253,6 +281,7 @@ export interface HostBotRegistryExport {
 const BOT_COLS = `id, kind, name, role, instructions, color, status, permission_profile, memory_path, profile_path, memory_scope,
   reports_to, project_id, execution_mode, executor_kind, executor_engine, host_device_id, host_agent_id, primary_session_id,
   model, effort, follow_chief_config, permission_mode, permission_mode_id, execution_stance, template_id, native_tool_policy, headless,
+  bot_tier, ui_visibility, session_mode, wake_policy_json,
   template_base_prompt, template_base_snapshot, user_prompt_mode, user_rules_text, user_forked_prompt, user_tool_overrides, approved_template_version, pending_tool_approvals_json,
   declared_capabilities, capability_status, capability_report, runtime_health, circuit_breaker, executor_auth_meta,
   legacy_mirror_source, legacy_mirror_at, version, created_at, updated_at, deleted_at`
@@ -356,18 +385,34 @@ function rowToRecord(r: BotRow): BotRegistryRecord {
     ownPrefix: `bots/${seg}/`,
     canEditOrg: r.kind === 'chief',
   }
+  const botTier: BotTier = r.bot_tier ?? resolveBotTier({ id: r.id, kind: r.kind, templateId: r.template_id })
+  const uiVisibility: BotUiVisibility = r.ui_visibility ?? resolveBotUiVisibility({ botTier, headless: r.headless === true, kind: r.kind })
+  const sessionMode: BotSessionMode = r.session_mode ?? resolveBotSessionMode({ botTier, headless: r.headless === true, kind: r.kind })
+  const allowedStances = allowedExecutionStancesForBot({ botTier, kind: r.kind, templateId: r.template_id, headless: r.headless === true })
+  const canAccessMcpRelay =
+    r.kind !== 'monitor'
+    && r.kind !== 'reporter'
+    && botTier !== 'plugin_worker'
+    && r.executor_kind !== 'external-mcp'
+    && r.headless !== true
+    && r.execution_stance !== 'scoped_mcp_only'
   const permissionProfile: BotPermissionProfile = {
     role: rawPerm.role ?? r.kind,
     allowedTools: Array.isArray(rawPerm.allowedTools) ? rawPerm.allowedTools : [],
     ...(Array.isArray(rawPerm.dynamicTools) ? { dynamicTools: rawPerm.dynamicTools } : {}),
     vaultWriteScope: rawPerm.vaultWriteScope ?? fallbackScope,
     canEditOrg: r.kind === 'chief',
-    canAccessMcpRelay: r.kind !== 'monitor' && r.kind !== 'reporter',
-    readOnly: r.kind === 'monitor',
+    canAccessMcpRelay,
+    readOnly: r.kind === 'monitor' || r.native_tool_policy === 'deny_all' || r.native_tool_policy === 'readonly_sandbox',
   }
   return {
     id: r.id,
     kind: r.kind,
+    botTier,
+    uiVisibility,
+    sessionMode,
+    ...(r.wake_policy_json && Object.keys(r.wake_policy_json).length > 0 ? { wakePolicy: r.wake_policy_json } : {}),
+    allowedStances: [...allowedStances],
     name: r.name,
     role: r.role,
     instructions: r.instructions,
@@ -387,7 +432,7 @@ function rowToRecord(r: BotRow): BotRegistryRecord {
     primarySessionId: r.primary_session_id,
     model: r.model,
     effort: r.effort,
-    ...(r.kind === 'monitor' || r.kind === 'reporter' ? { followChiefConfig: Boolean(r.follow_chief_config) } : {}),
+    ...(r.kind === 'monitor' || r.kind === 'reporter' || botTier === 'plugin_worker' ? { followChiefConfig: Boolean(r.follow_chief_config) } : {}),
     permissionMode: r.kind === 'monitor'
       ? 'read'
       : r.kind === 'reporter'
@@ -602,6 +647,10 @@ export class BotRegistryService {
     id: string
     kind: BotKind
     projectId?: string | null | undefined
+    templateId?: string | null | undefined
+    botTier?: BotTier | undefined
+    executionStance?: BotExecutionStance | undefined
+    headless?: boolean | undefined
   }): Promise<BotPermissionProfile> {
     const seg = botDirSegment(opts.id)
     const ownPrefix = `bots/${seg}/`
@@ -624,6 +673,8 @@ export class BotRegistryService {
     let allowedTools: string[] = []
     let dynamicTools: string[] = []
     let mode: BotVaultWriteScope['mode'] = 'self_only'
+    let canAccessMcpRelay = opts.kind !== 'monitor' && opts.kind !== 'reporter'
+    let readOnly = opts.kind === 'monitor'
 
     switch (opts.kind) {
       case 'chief':
@@ -644,6 +695,29 @@ export class BotRegistryService {
         break
       case 'custom':
       case 'external': {
+        const effectiveTier = opts.botTier ?? resolveBotTier({ id: opts.id, kind: opts.kind, templateId: opts.templateId })
+        if (effectiveTier === 'plugin_worker') {
+          const eff = resolveEffectiveBotPolicy({
+            bot: {
+              id: opts.id,
+              kind: opts.kind,
+              name: opts.id,
+              executorKind: opts.kind === 'external' ? 'external-mcp' : 'dsh-builtin',
+              botTier: effectiveTier,
+              templateId: opts.templateId ?? null,
+              projectId: opts.projectId ?? null,
+              executionStance: opts.executionStance,
+              headless: opts.headless,
+            },
+            plugins: this.hub.plugins,
+            docsEnabled: this.hub.plugins?.isActiveOrUnbootstrapped('anywhere.docs') ?? true,
+          })
+          allowedTools = [...eff.allowedCoreTools]
+          mode = eff.effectiveReadOnly ? 'none' : 'self_only'
+          canAccessMcpRelay = eff.allowExternalMcpRelay
+          readOnly = eff.effectiveReadOnly
+          break
+        }
         allowedTools = [...CUSTOM_BOT_DEFAULT_TOOL_NAMES]
         const supervised = await this.hub.botOrg?.supervisedProjectBotIds(opts.id).catch(() => []) ?? []
         if (supervised.length > 0) {
@@ -668,18 +742,40 @@ export class BotRegistryService {
         canEditOrg: opts.kind === 'chief',
       },
       canEditOrg: opts.kind === 'chief',
-      canAccessMcpRelay: opts.kind !== 'monitor' && opts.kind !== 'reporter',
-      readOnly: opts.kind === 'monitor',
+      canAccessMcpRelay,
+      readOnly,
     }
   }
 
   /** Build exact `DocWriter` for Core's single `commit()` pipeline (Batch 1 Gate 2b compliant). */
-  async resolveDocWriter(botId: string): Promise<DocWriter | undefined> {
+  async resolveDocWriter(
+    botId: string,
+    opts?: { operation?: 'doc_write' | 'memory_write' | undefined },
+  ): Promise<DocWriter | undefined> {
     if (this.hub.plugins && !this.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')) {
       return undefined
     }
     const bot = await this.getBot(botId)
     if (!bot || bot.status === 'deleted') return undefined
+    let project: { id: string; codeWritePolicy?: string | null } | null = null
+    if (bot.projectId) {
+      const pRow = (await this.db.query<{ id: string; code_write_policy: string | null }>(
+        `SELECT id, code_write_policy FROM projects WHERE id = $1 LIMIT 1`,
+        [bot.projectId],
+      ).catch(() => ({ rows: [] as Array<{ id: string; code_write_policy: string | null }> }))).rows[0]
+      if (pRow) project = { id: pRow.id, codeWritePolicy: pRow.code_write_policy }
+    }
+    const effPolicy = resolveEffectiveBotPolicy({
+      bot,
+      project,
+      docsEnabled: true,
+      plugins: this.hub.plugins,
+      capabilities: this.hub.plugins?.capabilities,
+    })
+    const requiredOp = opts?.operation ?? 'doc_write'
+    if (!effPolicy.allowedMemoryTools.includes(requiredOp) && bot.kind !== 'monitor') {
+      return undefined
+    }
     switch (bot.kind) {
       case 'chief':
         return { role: 'chief', agentId: bot.id }
@@ -752,9 +848,10 @@ export class BotRegistryService {
     return rowToRecord(res.rows[0]!)
   }
 
-  /** Resolve effective executor & model/effort for built-in worker bots (`monitor` / `reporter`) following Chief. */
+  /** Resolve effective executor & model/effort for worker bots (`monitor` / `reporter` / any `plugin_worker`) following Chief. */
   private resolveEffectiveRecord(rec: BotRegistryRecord, chief?: BotRegistryRecord): BotRegistryRecord {
-    if (rec.kind !== 'monitor' && rec.kind !== 'reporter') return rec
+    const isWorker = rec.kind === 'monitor' || rec.kind === 'reporter' || rec.botTier === 'plugin_worker'
+    if (!isWorker) return rec
     const followChief = rec.followChiefConfig === true
     if (!followChief) {
       return { ...rec, followChiefConfig: false, inheritedFromChief: false }
@@ -835,9 +932,9 @@ export class BotRegistryService {
 
   /** Ensure canonical `monitor` (信息源Bot) and `reporter` (简报Bot) rows exist and follow Chief by default. */
   async ensureBuiltinWorkerBots(): Promise<void> {
-    const specs: Array<{ id: string; kind: 'monitor' | 'reporter'; name: string; role: string }> = [
-      { id: 'ag_monitor', kind: 'monitor', name: MONITOR_BOT_NAME, role: '信息源整理 Bot' },
-      { id: 'ag_reporter', kind: 'reporter', name: REPORTER_BOT_NAME, role: '定期简报 Bot' },
+    const specs: Array<{ id: string; kind: 'monitor' | 'reporter'; name: string; role: string; templateId: string }> = [
+      { id: 'ag_monitor', kind: 'monitor', name: MONITOR_BOT_NAME, role: '信息源整理 Bot', templateId: OFFICIAL_MONITOR_TEMPLATE_ID },
+      { id: 'ag_reporter', kind: 'reporter', name: REPORTER_BOT_NAME, role: '定期简报 Bot', templateId: OFFICIAL_REPORTER_TEMPLATE_ID },
     ]
     for (const spec of specs) {
       let existing = await this.findRawBuiltinWorkerBot(spec.kind)
@@ -849,9 +946,15 @@ export class BotRegistryService {
           kind: spec.kind,
           name: spec.name,
           role: spec.role,
+          templateId: spec.templateId,
           followChiefConfig: true,
           legacyMirrorSource: 'builtin_seed',
         })
+      } else if (!existing.templateId) {
+        await this.db.query(
+          `UPDATE bots SET template_id = COALESCE(template_id, $2) WHERE id = $1`,
+          [existing.id, spec.templateId],
+        ).catch(() => undefined)
       }
       if (existing) {
         await this.ensureBuiltinWorkerToolPolicies(existing.id, spec.kind).catch(() => undefined)
@@ -896,7 +999,7 @@ export class BotRegistryService {
   async notifyChiefFollowers(opts: { revokeStaleTokens?: boolean; retireReporterWorkers?: boolean } = {}): Promise<void> {
     const rows = (await this.db.query<BotRow>(
       `SELECT ${BOT_COLS} FROM bots
-        WHERE kind IN ('monitor', 'reporter')
+        WHERE (kind IN ('monitor', 'reporter') OR bot_tier = 'plugin_worker')
           AND status <> 'deleted'
           AND follow_chief_config = TRUE`,
     )).rows
@@ -943,7 +1046,7 @@ export class BotRegistryService {
   async getBot(id: string, q?: Tx): Promise<BotRegistryRecord | undefined> {
     const raw = await this.getRawBot(id, q)
     if (!raw) return undefined
-    const chief = (raw.kind === 'monitor' || raw.kind === 'reporter') && raw.followChiefConfig
+    const chief = (raw.kind === 'monitor' || raw.kind === 'reporter' || raw.botTier === 'plugin_worker') && raw.followChiefConfig
       ? await this.getRawBot(CHIEF_BOT_ID, q)
       : undefined
     const rec = this.resolveEffectiveRecord(raw, chief)
@@ -974,7 +1077,7 @@ export class BotRegistryService {
     const owners = new Map(await Promise.all(mirroredDevices.map(async deviceId => [deviceId, await this.dshOwners(deviceId)] as const)))
     const mirrorIds = new Set(possibleMirrors.map(r => r.id))
     const rawRecords = rows.filter(r => !mirrorIds.has(r.id) || !owners.get(r.host_device_id!)?.has(r.id)).map(rowToRecord)
-    const needsChief = rawRecords.some((r) => (r.kind === 'monitor' || r.kind === 'reporter') && r.followChiefConfig)
+    const needsChief = rawRecords.some((r) => (r.kind === 'monitor' || r.kind === 'reporter' || r.botTier === 'plugin_worker') && r.followChiefConfig)
     const chief = needsChief
       ? (rawRecords.find((r) => r.id === CHIEF_BOT_ID) ?? await this.getRawBot(CHIEF_BOT_ID))
       : undefined
@@ -1146,20 +1249,36 @@ export class BotRegistryService {
     const defaultMode = await this.getDefaultExecutionMode()
     const executionMode = input.executionMode ?? existing?.executionMode ?? defaultMode
     const executorKind = input.executorKind ?? existing?.executorKind ?? (input.kind === 'external' ? 'external-mcp' : 'dsh-builtin')
-    const followChiefConfig = isSystemWorker
+    const resolvedTemplateId: string | null = input.templateId !== undefined
+      ? input.templateId
+      : (existing?.templateId ?? (input.kind === 'monitor' ? OFFICIAL_MONITOR_TEMPLATE_ID : input.kind === 'reporter' ? OFFICIAL_REPORTER_TEMPLATE_ID : null))
+    const resolvedBotTier: BotTier = input.botTier
+      ?? existing?.botTier
+      ?? resolveBotTier({ id, kind: input.kind, templateId: resolvedTemplateId })
+    const isFollowWorker = isSystemWorker || resolvedBotTier === 'plugin_worker'
+    const followChiefConfig = isFollowWorker
       ? (input.followChiefConfig !== undefined
           ? input.followChiefConfig
-          : (existing ? Boolean(existing.followChiefConfig) : executorKind === 'dsh-builtin'))
+          : (existing ? Boolean(existing.followChiefConfig) : (isSystemWorker && executorKind === 'dsh-builtin')))
       : false
     const projectId = input.projectId !== undefined ? input.projectId : (existing?.projectId ?? null)
-    const perm = await this.computePermissionProfile({ id, kind: input.kind, projectId })
+    const perm = await this.computePermissionProfile({
+      id,
+      kind: input.kind,
+      projectId,
+      templateId: resolvedTemplateId,
+      botTier: resolvedBotTier,
+      executionStance: input.executionStance ?? existing?.executionStance,
+      headless: existing?.headless,
+    })
     const memoryPath = id === CHIEF_BOT_ID ? CHIEF_MEMORY_PATH : botMemoryPath(id)
     const profilePath = id === CHIEF_BOT_ID ? null : (botProfilePath(id) ?? `bots/${botDirSegment(id)}/profile`)
     const memoryScope = defaultMemoryScopeForKind(input.kind)
 
+    // Arch P1-1: preserve existing `reportsTo === null` on independent `plugin_worker` bots during `mirrorFromNodeHello()`!
     let reportsTo: string | null = id === CHIEF_BOT_ID
       ? null
-      : (input.reportsTo !== undefined ? input.reportsTo : (existing?.reportsTo ?? CHIEF_BOT_ID))
+      : (input.reportsTo !== undefined ? input.reportsTo : (existing !== undefined ? existing.reportsTo : CHIEF_BOT_ID))
     if (reportsTo !== null) {
       if (reportsTo === id) reportsTo = CHIEF_BOT_ID
       const sup = await this.getBot(reportsTo)
@@ -1206,6 +1325,7 @@ export class BotRegistryService {
       executionMode,
       executorKind,
       declared,
+      agentDecl,
       allowedTools: filterAdaptivePlatformTools(
         perm.allowedTools.filter((t) => !this.hub.plugins.isOfficialToolDisabled(t)),
         declared,
@@ -1243,17 +1363,28 @@ export class BotRegistryService {
         : (input.executionStance
           ?? existing?.executionStance
           ?? defaultExecutionStanceForKind(input.kind))
+    const resolvedUiVisibility: BotUiVisibility = input.uiVisibility
+      ?? existing?.uiVisibility
+      ?? resolveBotUiVisibility({ botTier: resolvedBotTier, headless: existing?.headless === true, kind: input.kind })
+    const resolvedSessionMode: BotSessionMode = input.sessionMode
+      ?? existing?.sessionMode
+      ?? resolveBotSessionMode({ botTier: resolvedBotTier, headless: existing?.headless === true, kind: input.kind })
+    const resolvedWakePolicy: BotWakePolicy = input.wakePolicy ?? existing?.wakePolicy ?? {}
 
     const res = await this.db.query<BotRow>(
       `INSERT INTO bots(
          id, kind, name, role, instructions, color, status, permission_profile, memory_path, profile_path, memory_scope,
          reports_to, project_id, execution_mode, executor_kind, executor_engine, host_device_id, host_agent_id, primary_session_id,
-         model, effort, follow_chief_config, permission_mode, permission_mode_id, execution_stance, declared_capabilities, capability_status, capability_report,
+         model, effort, follow_chief_config, permission_mode, permission_mode_id, execution_stance,
+         bot_tier, ui_visibility, session_mode, wake_policy_json, template_id,
+         declared_capabilities, capability_status, capability_report,
          legacy_mirror_source, legacy_mirror_at, version, created_at, updated_at, deleted_at
        ) VALUES (
          $1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,
          $12,$13,$14,$15,$16,$17,$18,$19,
-         $20,$21,$30,$28,$29,$31,$22::jsonb,$23,$24::jsonb,
+         $20,$21,$30,$28,$29,$31,
+         $32,$33,$34,$35::jsonb,$36,
+         $22::jsonb,$23,$24::jsonb,
          $25,$26,1,$27,$27,NULL
        )
        ON CONFLICT (id) DO UPDATE SET
@@ -1261,6 +1392,23 @@ export class BotRegistryService {
            WHEN EXCLUDED.legacy_mirror_source = 'node_hello' AND bots.kind = 'project' AND EXCLUDED.kind = 'custom'
              THEN bots.kind
            ELSE EXCLUDED.kind
+         END,
+         template_id = COALESCE(EXCLUDED.template_id, bots.template_id),
+         bot_tier = CASE
+           WHEN EXCLUDED.legacy_mirror_source = 'node_hello' AND bots.bot_tier IS NOT NULL THEN bots.bot_tier
+           ELSE EXCLUDED.bot_tier
+         END,
+         ui_visibility = CASE
+           WHEN EXCLUDED.legacy_mirror_source = 'node_hello' AND bots.ui_visibility IS NOT NULL THEN bots.ui_visibility
+           ELSE EXCLUDED.ui_visibility
+         END,
+         session_mode = CASE
+           WHEN EXCLUDED.legacy_mirror_source = 'node_hello' AND bots.session_mode IS NOT NULL THEN bots.session_mode
+           ELSE EXCLUDED.session_mode
+         END,
+         wake_policy_json = CASE
+           WHEN EXCLUDED.legacy_mirror_source = 'node_hello' THEN bots.wake_policy_json
+           ELSE COALESCE(EXCLUDED.wake_policy_json, bots.wake_policy_json)
          END,
          name = EXCLUDED.name,
          role = COALESCE(EXCLUDED.role, bots.role),
@@ -1279,7 +1427,10 @@ export class BotRegistryService {
              THEN bots.memory_scope
            ELSE EXCLUDED.memory_scope
          END,
-         reports_to = EXCLUDED.reports_to,
+         reports_to = CASE
+           WHEN EXCLUDED.legacy_mirror_source = 'node_hello' THEN bots.reports_to
+           ELSE EXCLUDED.reports_to
+         END,
          project_id = CASE
            WHEN EXCLUDED.legacy_mirror_source = 'node_hello' AND bots.project_id IS NOT NULL AND EXCLUDED.project_id IS NULL
              THEN bots.project_id
@@ -1370,6 +1521,11 @@ export class BotRegistryService {
         permissionModeId,
         followChiefConfig,
         executionStance,
+        resolvedBotTier,
+        resolvedUiVisibility,
+        resolvedSessionMode,
+        JSON.stringify(resolvedWakePolicy),
+        resolvedTemplateId,
       ],
     )
     const rawSaved = rowToRecord(res.rows[0]!)
@@ -1378,7 +1534,7 @@ export class BotRegistryService {
     }
     const saved = this.resolveEffectiveRecord(
       rawSaved,
-      isSystemWorker && rawSaved.followChiefConfig ? await this.getRawBot(CHIEF_BOT_ID) : undefined,
+      isFollowWorker && rawSaved.followChiefConfig ? await this.getRawBot(CHIEF_BOT_ID) : undefined,
     )
     if (saved.primarySessionId) {
       await this.db.query(
@@ -1428,35 +1584,89 @@ export class BotRegistryService {
       throw new ProtocolError('E_CONFLICT', 'the built-in chief cannot be disabled')
     }
     const isSystemWorker = existing.kind === 'monitor' || existing.kind === 'reporter'
-    if (patch.followChiefConfig !== undefined && !isSystemWorker) {
-      throw new ProtocolError('E_VALIDATION', 'followChiefConfig is only supported for built-in system worker bots', { botId: targetId, kind: existing.kind })
+    const docsEnabledForPatch = this.hub.plugins?.isActiveOrUnbootstrapped('anywhere.docs') ?? true
+    let existingProjectForPolicy: { id: string; codeWritePolicy?: string | null } | null = null
+    if (existing.projectId) {
+      const pRow = (await this.db.query<{ id: string; code_write_policy: string | null }>(
+        `SELECT id, code_write_policy FROM projects WHERE id = $1 LIMIT 1`,
+        [existing.projectId],
+      ).catch(() => ({ rows: [] as Array<{ id: string; code_write_policy: string | null }> }))).rows[0]
+      if (pRow) existingProjectForPolicy = { id: pRow.id, codeWritePolicy: pRow.code_write_policy }
+    }
+    const currentPolicy = resolveEffectiveBotPolicy({
+      bot: existing,
+      project: existingProjectForPolicy,
+      docsEnabled: docsEnabledForPatch,
+      plugins: this.hub.plugins,
+      capabilities: this.hub.plugins?.capabilities,
+    })
+    const isFollowEligibleWorker = isSystemWorker || currentPolicy.botTier === 'plugin_worker'
+    if (patch.followChiefConfig !== undefined && !isFollowEligibleWorker) {
+      throw new ProtocolError('E_VALIDATION', 'followChiefConfig is only supported for system or plugin worker bots', { botId: targetId, kind: existing.kind, botTier: currentPolicy.botTier })
     }
     if ((patch.permissionMode !== undefined || patch.permissionModeId !== undefined || patch.executionStance !== undefined) && isSystemWorker) {
       throw new ProtocolError('E_FORBIDDEN', 'built-in worker bot permission mode or execution stance is locked', { botId: targetId, kind: existing.kind })
     }
-    if (patch.executionStance !== undefined && !isSystemWorker && patch.executionStance !== 'delegate_only' && patch.executionStance !== 'hands_on') {
-      throw new ProtocolError('E_VALIDATION', 'interactive bots only support executionStance delegate_only or hands_on', { botId: targetId, executionStance: patch.executionStance })
+    const permEnginePre = existing.executorKind === 'dsh-builtin' ? 'dsh' : (existing.executorEngine ?? 'dsh')
+    const rawPatchModeIdPre = patch.permissionModeId === undefined
+      ? undefined
+      : (patch.permissionModeId === null ? null : (patch.permissionModeId.trim() || null))
+    const modeIdTierPre = rawPatchModeIdPre ? resolveTierForNativeMode(permEnginePre, rawPatchModeIdPre) : undefined
+    const permRank = (m: BotPermissionMode): number => (m === 'read' ? 0 : m === 'write' ? 1 : 2)
+    // Security (R2 P1-4): evaluate the MORE permissive of `patch.permissionMode` and `patch.permissionModeId`
+    // so co-submitting `{ permissionMode: 'read', permissionModeId: 'bypassPermissions' }` NEVER bypasses floor checks!
+    const widestRequestedPermPre: BotPermissionMode | undefined =
+      patch.permissionMode && modeIdTierPre
+        ? (permRank(modeIdTierPre) > permRank(patch.permissionMode) ? modeIdTierPre : patch.permissionMode)
+        : (patch.permissionMode ?? modeIdTierPre)
+    if (!isSystemWorker && (patch.executionStance !== undefined || widestRequestedPermPre !== undefined || rawPatchModeIdPre)) {
+      const floorCheck = assertBotUpdateWithinPolicyFloor(currentPolicy, {
+        ...(patch.executionStance !== undefined ? { executionStance: patch.executionStance } : {}),
+        ...(widestRequestedPermPre !== undefined ? { permissionMode: widestRequestedPermPre } : {}),
+      })
+      if (!floorCheck.ok) {
+        const isStanceInvalid = patch.executionStance !== undefined && !currentPolicy.allowedStances.includes(patch.executionStance)
+        throw new ProtocolError(
+          isStanceInvalid && currentPolicy.botTier !== 'plugin_worker' ? 'E_VALIDATION' : 'E_FORBIDDEN',
+          floorCheck.reason,
+          { botId: targetId, botTier: currentPolicy.botTier, allowedStances: [...currentPolicy.allowedStances] },
+        )
+      }
+      if (
+        rawPatchModeIdPre
+        && modeIdTierPre === undefined
+        && (currentPolicy.nativeToolPolicy === 'deny_all' || currentPolicy.nativeToolPolicy === 'readonly_sandbox' || currentPolicy.vaultOnlyClamped)
+      ) {
+        throw new ProtocolError('E_FORBIDDEN', `unrecognized permissionModeId "${rawPatchModeIdPre}" rejected on read-only bot`, { botId: targetId })
+      }
+      if (rawPatchModeIdPre && patch.permissionMode !== undefined && modeIdTierPre && permRank(modeIdTierPre) > permRank(patch.permissionMode)) {
+        throw new ProtocolError('E_FORBIDDEN', `permissionModeId "${rawPatchModeIdPre}" (${modeIdTierPre}) exceeds requested permissionMode "${patch.permissionMode}"`, { botId: targetId })
+      }
     }
     let nextReportsTo = existing.reportsTo
     if (patch.reportsTo !== undefined && targetId !== CHIEF_BOT_ID) {
-      const targetSup = patch.reportsTo === null || patch.reportsTo.trim() === '' ? CHIEF_BOT_ID : patch.reportsTo.trim()
-      if (targetSup === targetId) throw new ProtocolError('E_VALIDATION', 'bot cannot report to itself')
-      const supRow = await this.getBot(targetSup)
-      if (!supRow || supRow.status === 'deleted') {
-        throw new ProtocolError('E_NOT_FOUND', 'supervisor bot not found', { reportsTo: targetSup })
-      }
-      // Prevent org hierarchy cycles
-      let cursor: string | null = supRow.reportsTo
-      const seen = new Set<string>([targetId, targetSup])
-      while (cursor && cursor !== CHIEF_BOT_ID) {
-        if (seen.has(cursor)) {
-          throw new ProtocolError('E_VALIDATION', 'org reporting hierarchy cycle detected', { botId: targetId, reportsTo: targetSup })
+      if (patch.reportsTo === null && currentPolicy.botTier === 'plugin_worker') {
+        nextReportsTo = null
+      } else {
+        const targetSup = patch.reportsTo === null || patch.reportsTo.trim() === '' ? CHIEF_BOT_ID : patch.reportsTo.trim()
+        if (targetSup === targetId) throw new ProtocolError('E_VALIDATION', 'bot cannot report to itself')
+        const supRow = await this.getBot(targetSup)
+        if (!supRow || supRow.status === 'deleted') {
+          throw new ProtocolError('E_NOT_FOUND', 'supervisor bot not found', { reportsTo: targetSup })
         }
-        seen.add(cursor)
-        const cur = await this.getBot(cursor)
-        cursor = cur?.reportsTo ?? null
+        // Prevent org hierarchy cycles
+        let cursor: string | null = supRow.reportsTo
+        const seen = new Set<string>([targetId, targetSup])
+        while (cursor && cursor !== CHIEF_BOT_ID) {
+          if (seen.has(cursor)) {
+            throw new ProtocolError('E_VALIDATION', 'org reporting hierarchy cycle detected', { botId: targetId, reportsTo: targetSup })
+          }
+          seen.add(cursor)
+          const cur = await this.getBot(cursor)
+          cursor = cur?.reportsTo ?? null
+        }
+        nextReportsTo = targetSup
       }
-      nextReportsTo = targetSup
     }
 
     const nextName = patch.name !== undefined ? (patch.name.trim() || existing.name) : existing.name
@@ -1464,17 +1674,8 @@ export class BotRegistryService {
     const rawPatchModeId = patch.permissionModeId === undefined
       ? undefined
       : (patch.permissionModeId === null ? null : (patch.permissionModeId.trim() || null))
-    let vaultOnlyClamped = false
     const existingProjectId = existing.projectId ?? null
-    if (existing.kind === 'project' && existingProjectId && !this.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')) {
-      const pRow = (await this.db.query<{ code_write_policy: string | null }>(
-        `SELECT code_write_policy FROM projects WHERE id = $1 LIMIT 1`,
-        [existingProjectId],
-      ).catch(() => ({ rows: [] as Array<{ code_write_policy: string | null }> }))).rows[0]
-      if (pRow?.code_write_policy && resolveEffectiveCodeWritePolicy(pRow.code_write_policy, false) === 'read_only') {
-        vaultOnlyClamped = true
-      }
-    }
+    const vaultOnlyClamped = currentPolicy.vaultOnlyClamped
     const requestedModeTier = rawPatchModeId ? resolveTierForNativeMode(permEngine, rawPatchModeId) : undefined
     if (vaultOnlyClamped) {
       if ((patch.permissionMode !== undefined && patch.permissionMode !== 'read') || (rawPatchModeId && requestedModeTier !== 'read')) {
@@ -1492,7 +1693,7 @@ export class BotRegistryService {
           ?? requestedModeTier
           ?? existing.permissionMode
           ?? defaultPermissionModeForKind(existing.kind))
-    const nextPermissionModeId: string | null = isSystemWorker
+    const rawNextPermissionModeId: string | null = isSystemWorker
       ? null
       : vaultOnlyClamped
         ? (nativeModeForTier(permEngine, 'read') ?? 'plan')
@@ -1501,18 +1702,25 @@ export class BotRegistryService {
           : (patch.permissionMode !== undefined
             ? (nativeModeForTier(permEngine, nextPermissionMode) ?? null)
             : (existing.permissionModeId ?? null))
+    const nextPermissionModeId: string | null = (() => {
+      if (!rawNextPermissionModeId) return null
+      const tier = resolveTierForNativeMode(permEngine, rawNextPermissionModeId)
+      if (nextPermissionMode === 'read' && tier !== 'read') return nativeModeForTier(permEngine, 'read') ?? 'plan'
+      if (nextPermissionMode === 'write' && tier === 'full') return nativeModeForTier(permEngine, 'write') ?? null
+      return rawNextPermissionModeId
+    })()
     const nextExecutionStance: BotExecutionStance = existing.kind === 'monitor'
       ? 'readonly_mcp'
       : existing.kind === 'reporter'
         ? 'vault_mcp_only'
         : (patch.executionStance ?? existing.executionStance ?? defaultExecutionStanceForKind(existing.kind))
 
-    // Built-in system worker bots (`monitor` / `reporter`): handle follow-Chief toggle & model/effort override cleanly.
-    const explicitModelOrEffortOverride = isSystemWorker && (
+    // Worker bots (`monitor` / `reporter` / any `plugin_worker`): handle follow-Chief toggle & model/effort override cleanly.
+    const explicitModelOrEffortOverride = isFollowEligibleWorker && (
       (patch.model !== undefined && patch.model !== null && patch.model.trim() !== '')
       || (patch.effort !== undefined && patch.effort !== null && patch.effort.trim() !== '')
     )
-    let nextFollowChief = isSystemWorker ? Boolean(rawExisting.followChiefConfig) : false
+    let nextFollowChief = isFollowEligibleWorker ? Boolean(rawExisting.followChiefConfig) : false
     let nextExecutionMode = rawExisting.executionMode
     let nextExecutorKind = rawExisting.executorKind
     let nextExecutorEngine = rawExisting.executorEngine ?? null
@@ -1522,15 +1730,13 @@ export class BotRegistryService {
     let nextEffort = patch.effort !== undefined ? patch.effort : (rawExisting.effort ?? null)
     let clearBreakerOnFollowReset = false
 
-    if (isSystemWorker) {
+    if (isFollowEligibleWorker) {
       if (patch.followChiefConfig === true) {
         nextFollowChief = true
         nextModel = null
         nextEffort = null
         clearBreakerOnFollowReset = rawExisting.followChiefConfig !== true
       } else if (patch.followChiefConfig === false || (rawExisting.followChiefConfig === true && explicitModelOrEffortOverride)) {
-        // Leaving follow-Chief mode snapshots Chief's current effective executor into this bot row
-        // so explicit model/effort overrides stay paired with the matching engine/device.
         nextFollowChief = false
         nextExecutionMode = existing.executionMode
         nextExecutorKind = existing.executorKind
@@ -1542,6 +1748,9 @@ export class BotRegistryService {
       }
     }
 
+    const nextWakePolicy = patch.wakePolicy !== undefined
+      ? { ...(rawExisting.wakePolicy ?? {}), ...patch.wakePolicy }
+      : (rawExisting.wakePolicy ?? {})
     const t = this.now()
     const res = await this.db.query<BotRow>(
       `UPDATE bots
@@ -1549,8 +1758,8 @@ export class BotRegistryService {
               role = $3,
               instructions = $4,
               color = $5,
-              model = CASE WHEN kind IN ('monitor', 'reporter') THEN $6 ELSE model END,
-              effort = CASE WHEN kind IN ('monitor', 'reporter') THEN $7 ELSE effort END,
+              model = CASE WHEN kind IN ('monitor', 'reporter') OR bot_tier = 'plugin_worker' THEN $6 ELSE model END,
+              effort = CASE WHEN kind IN ('monitor', 'reporter') OR bot_tier = 'plugin_worker' THEN $7 ELSE effort END,
               follow_chief_config = $13,
               execution_mode = $14,
               executor_kind = $15,
@@ -1562,6 +1771,7 @@ export class BotRegistryService {
               permission_mode = $11,
               permission_mode_id = $12,
               execution_stance = $20,
+              wake_policy_json = $21::jsonb,
               reports_to = $8,
               status = $9,
               legacy_mirror_source = 'server_api',
@@ -1590,14 +1800,15 @@ export class BotRegistryService {
         nextHostAgentId,
         clearBreakerOnFollowReset,
         nextExecutionStance,
+        JSON.stringify(nextWakePolicy),
       ],
     )
     const rawUpdated = rowToRecord(res.rows[0]!)
     let updated = this.resolveEffectiveRecord(
       rawUpdated,
-      isSystemWorker && rawUpdated.followChiefConfig ? await this.getRawBot(CHIEF_BOT_ID) : undefined,
+      isFollowEligibleWorker && rawUpdated.followChiefConfig ? await this.getRawBot(CHIEF_BOT_ID) : undefined,
     )
-    if (isSystemWorker) {
+    if (isFollowEligibleWorker) {
       if (clearBreakerOnFollowReset) {
         await this.hub.revokeExecutorBotToken(updated.id, 'follow_chief_reset').catch(() => undefined)
       } else if (patch.model !== undefined || patch.effort !== undefined || patch.followChiefConfig !== undefined) {
@@ -1633,7 +1844,13 @@ export class BotRegistryService {
       if (changesModel && !pendingConfig && modelSyncErr === undefined) updated = (await this.getBot(targetId)) ?? updated
     }
     // Mirror name / role / reporting relationship into Vault `bots/org.md` when updated via server API
-    if ((patch.name !== undefined || patch.role !== undefined || patch.reportsTo !== undefined) && this.hub.botOrg && targetId !== CHIEF_BOT_ID) {
+    // (skip independent `plugin_worker` bots with `reportsTo: null` so `defaultReportsTo: 'none'` is never overwritten to Chief!).
+    if (
+      (patch.name !== undefined || patch.role !== undefined || patch.reportsTo !== undefined)
+      && this.hub.botOrg
+      && targetId !== CHIEF_BOT_ID
+      && !(currentPolicy.botTier === 'plugin_worker' && nextReportsTo === null)
+    ) {
       const orgKind = botKindToOrgKind(updated.kind)
       if (orgKind) {
         let projectSlug: string | undefined
@@ -1868,7 +2085,15 @@ export class BotRegistryService {
       if (existing.reportsTo !== targetSup && targetSup !== m.id) {
         const supExists = await this.getBot(targetSup)
         if (supExists && supExists.status !== 'deleted') {
-          const perm = await this.computePermissionProfile({ id: existing.id, kind: existing.kind, projectId: existing.projectId })
+          const perm = await this.computePermissionProfile({
+            id: existing.id,
+            kind: existing.kind,
+            projectId: existing.projectId,
+            templateId: existing.templateId,
+            botTier: existing.botTier,
+            executionStance: existing.executionStance,
+            headless: existing.headless,
+          })
           await this.db.query(
             `UPDATE bots SET reports_to = $2, permission_profile = $3::jsonb, version = version + 1, updated_at = $4 WHERE id = $1`,
             [existing.id, targetSup, JSON.stringify(perm), t],
@@ -1879,7 +2104,15 @@ export class BotRegistryService {
     // Refresh dynamic `project_dispatch` permission on any custom bots whose subordinates changed
     const customs = await this.listBots({ kind: 'custom' })
     for (const b of customs) {
-      const perm = await this.computePermissionProfile({ id: b.id, kind: b.kind, projectId: b.projectId })
+      const perm = await this.computePermissionProfile({
+        id: b.id,
+        kind: b.kind,
+        projectId: b.projectId,
+        templateId: b.templateId,
+        botTier: b.botTier,
+        executionStance: b.executionStance,
+        headless: b.headless,
+      })
       if (JSON.stringify(perm.allowedTools) !== JSON.stringify(b.permissionProfile.allowedTools)) {
         await this.db.query(
           `UPDATE bots SET permission_profile = $2::jsonb, version = version + 1, updated_at = $3 WHERE id = $1`,
@@ -1942,15 +2175,40 @@ export class BotRegistryService {
       list.push({ id: b.id, name: b.name, kind: b.kind, profilePath: b.profilePath })
       subsBySupervisor.set(b.reportsTo, list)
     }
+    const docsEnabled = this.hub.plugins?.isActiveOrUnbootstrapped('anywhere.docs') ?? true
+    const projectIds = [...new Set(bots.map((b) => b.projectId).filter((id): id is string => Boolean(id)))]
+    const projectById = new Map<string, { id: string; codeWritePolicy: string | null }>()
+    if (projectIds.length > 0) {
+      const pRows = (await this.db.query<{ id: string; code_write_policy: string | null }>(
+        `SELECT id, code_write_policy FROM projects WHERE id = ANY($1::text[])`,
+        [projectIds],
+      ).catch(() => ({ rows: [] as Array<{ id: string; code_write_policy: string | null }> }))).rows
+      for (const p of pRows) projectById.set(p.id, { id: p.id, codeWritePolicy: p.code_write_policy })
+    }
     return {
       defaultExecutionMode,
       generatedAt: this.now(),
-      bots: bots.map((b) => ({
+      bots: bots.map((b) => {
+        const effPolicy = resolveEffectiveBotPolicy({
+          bot: b,
+          project: b.projectId ? (projectById.get(b.projectId) ?? null) : null,
+          docsEnabled,
+          plugins: this.hub.plugins,
+          capabilities: this.hub.plugins?.capabilities,
+        })
+        return {
         id: b.id,
         kind: b.kind,
+        botTier: effPolicy.botTier,
+        uiVisibility: effPolicy.uiVisibility,
+        sessionMode: effPolicy.sessionMode,
+        templateId: b.templateId ?? null,
+        nativeToolPolicy: effPolicy.nativeToolPolicy,
+        headless: effPolicy.headless,
+        allowExternalMcpRelay: effPolicy.allowExternalMcpRelay,
         name: b.name,
         role: b.role ?? null,
-        instructions: b.instructions ?? null,
+        instructions: effPolicy.effectiveInstructions || b.instructions || null,
         color: b.color ?? null,
         status: b.status,
         memoryPath: b.memoryPath,
@@ -1969,13 +2227,20 @@ export class BotRegistryService {
         effort: b.effort ?? null,
         ...(b.followChiefConfig !== undefined ? { followChiefConfig: b.followChiefConfig } : {}),
         ...(b.inheritedFromChief !== undefined ? { inheritedFromChief: b.inheritedFromChief } : {}),
-        permissionMode: b.permissionMode ?? defaultPermissionModeForKind(b.kind),
-        permissionModeId: b.permissionModeId ?? null,
-        executionStance: b.executionStance ?? defaultExecutionStanceForKind(b.kind),
+        permissionMode: effPolicy.permissionMode,
+        permissionModeId: (() => {
+          const eng = b.executorKind === 'dsh-builtin' ? 'dsh' : (b.executorEngine ?? 'dsh')
+          if (!b.permissionModeId) return null
+          const tier = resolveTierForNativeMode(eng, b.permissionModeId)
+          if (effPolicy.permissionMode === 'read' && tier !== 'read') return nativeModeForTier(eng, 'read') ?? null
+          if (effPolicy.permissionMode === 'write' && tier === 'full') return nativeModeForTier(eng, 'write') ?? null
+          return b.permissionModeId
+        })(),
+        executionStance: effPolicy.executionStance,
         permissionProfile: b.permissionProfile,
         capabilityStatus: b.capabilityStatus,
         version: b.version,
-      })),
+      }}),
     }
   }
 
@@ -2118,13 +2383,13 @@ export class BotRegistryService {
 
   /** Internal Hub-only decryption of a Bot's isolated provider credentials (for `node.session.open.botRuntime`). */
   async getDecryptedExecutorAuth(botId: string): Promise<DecryptedBotExecutorAuth | undefined> {
-    const row = (await this.db.query<{ executor_auth_enc: string | null; kind: BotKind; follow_chief_config: boolean | null }>(
-      `SELECT executor_auth_enc, kind, follow_chief_config FROM bots WHERE id = $1 AND status <> 'deleted'`,
+    const row = (await this.db.query<{ executor_auth_enc: string | null; kind: BotKind; bot_tier: BotTier | null; follow_chief_config: boolean | null }>(
+      `SELECT executor_auth_enc, kind, bot_tier, follow_chief_config FROM bots WHERE id = $1 AND status <> 'deleted'`,
       [botId],
     )).rows[0]
     if (!row) return undefined
     if (!row.executor_auth_enc) {
-      if ((row.kind === 'monitor' || row.kind === 'reporter') && row.follow_chief_config === true && botId !== CHIEF_BOT_ID) {
+      if ((row.kind === 'monitor' || row.kind === 'reporter' || row.bot_tier === 'plugin_worker') && row.follow_chief_config === true && botId !== CHIEF_BOT_ID) {
         return this.getDecryptedExecutorAuth(CHIEF_BOT_ID)
       }
       return undefined
@@ -2249,7 +2514,7 @@ export class BotRegistryService {
       this.db.query<{ id: string; name: string; platform: string; node_hello: NodeHello | null }>(
         `SELECT id, name, platform, node_hello FROM devices WHERE revoked_at IS NULL ORDER BY created_at ASC, id ASC`,
       ),
-      bot.kind === 'monitor' || bot.kind === 'reporter' ? this.getRawBot(CHIEF_BOT_ID) : Promise.resolve(undefined),
+      bot.kind === 'monitor' || bot.kind === 'reporter' || bot.botTier === 'plugin_worker' ? this.getRawBot(CHIEF_BOT_ID) : Promise.resolve(undefined),
     ])
 
     const bindings = await this.dshBindings(bot.id)
@@ -2295,6 +2560,7 @@ export class BotRegistryService {
           executionMode: mode,
           executorKind: 'dsh-builtin',
           declared,
+          agentDecl: dshAgent,
           allowedTools: filterAdaptivePlatformTools(
         bot.permissionProfile.allowedTools.filter((t) => !this.hub.plugins.isOfficialToolDisabled(t)),
         declared,
@@ -2355,6 +2621,7 @@ export class BotRegistryService {
           executionMode: mode,
           executorKind: execKind,
           declared,
+          agentDecl: ag,
           ...(dialectId ? { dialectId } : {}),
           allowedTools: filterAdaptivePlatformTools(
         bot.permissionProfile.allowedTools.filter((t) => !this.hub.plugins.isOfficialToolDisabled(t)),

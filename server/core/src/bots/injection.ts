@@ -17,6 +17,7 @@
  */
 import { createHash } from 'node:crypto'
 import { CHIEF_BOT_ID, CHIEF_BOT_NAME, projectConfigDocPath } from '@anywhereai/protocol'
+import { resolveEffectiveBotPolicy } from './policy.ts'
 import {
   AGENT_TOOL_NAMES,
   BOT_MEMORY_ALL_TOOLS,
@@ -66,7 +67,6 @@ import {
   type ProjectContractMeta,
 } from './contract.ts'
 import { buildPostRebindHandoffSnapshot } from './handoff.ts'
-import { expectedMemoryToolsForKind } from './memory-mcp.ts'
 import type { BotRegistryService } from './registry.ts'
 
 export const UNIFIED_INJECTION_CONTRACT_VERSION = UNIFIED_CONTRACT_VERSION
@@ -435,6 +435,7 @@ export class BotInjectionService {
     }
     rules.push(
       '- 会话复用铁律：派单前必先 `session_list(query=..., include_archived=true)` 检索历史；命中可续会话优先传 `session="ses_xxx"` 或省略 `session` 触发自动热复用；仅确认无合适会话时传 `session="new"`（同任务有空闲热会话须提供 `new_session_reason`），新开必继承历史探索摘要。',
+      `- 精确参数名约束（未知参数会被 \`E_VALIDATION\` 拒绝）：\`agent_send\` 必用 \`message\`（禁 \`prompt\`/\`text\`/\`body\`）+ \`todo_id\` + \`attachments\`（\`["att_xxx"]\` 或 \`{ attachment_id, media_type?, name? }\` / \`{ path, device? }\`）；${inboxEnabled ? '`review_request` 完工摘要必用 `result`、更新必用 `card`+`reply`、绑待办用 `todo`；' : ''}${dailyEnabled ? '`todo_add` 用 `text`/`notes`/`acceptance`；' : ''}\`agent_ask\` 必用 \`question\`。`,
     )
     if (docsEnabled) {
       rules.push(
@@ -499,15 +500,24 @@ export class BotInjectionService {
     ])
 
     const hasIsolatedBotAuth = Boolean(bot.executorAuth?.configured && bot.executorAuth.engine === bot.executorEngine)
-    if (
-      bot.hostDeviceId
-      && agentDecl
+    const needsTooOldRecheck = agentDecl?.engine?.compatStatus === 'too_old'
+    const needsAuthRecheck =
+      agentDecl !== undefined
       && !hasIsolatedBotAuth
       && rawReq.declaredCapabilities?.authReady !== false
       && (agentDecl.state === 'needs_login' || agentDecl.state === 'unavailable')
+    if (
+      bot.hostDeviceId
+      && agentDecl
+      && (needsTooOldRecheck || needsAuthRecheck)
       && this.hub.isOnline(bot.hostDeviceId)
     ) {
-      const refreshed = await this.hub.callDevice(bot.hostDeviceId, 'node.agent.recheck', { agentId: agentDecl.id }, 8_000).catch(() => undefined)
+      const refreshed = await this.hub.callDevice(
+        bot.hostDeviceId,
+        'node.agent.recheck',
+        { agentId: agentDecl.id, ...(needsTooOldRecheck ? { force: true } : {}) },
+        8_000,
+      ).catch(() => undefined)
       const updated = refreshed?.agents?.find((a) => a.id === agentDecl!.id)
         ?? ((await this.hub.auth.getDevice(bot.hostDeviceId))?.node_hello as NodeHello | null | undefined)?.agents?.find((a) => a.id === agentDecl!.id)
       if (updated) agentDecl = updated
@@ -560,6 +570,7 @@ export class BotInjectionService {
       executionMode,
       executorKind,
       declared,
+      agentDecl,
       ...(executorKind === 'acp' ? { dialectId: resolveAcpDialectId(agentDecl, bot.hostAgentId ?? bot.id) } : {}),
       allowedTools,
       vaultWriteScope: bot.permissionProfile.vaultWriteScope,
@@ -581,7 +592,22 @@ export class BotInjectionService {
       })
     }
 
-    const expectedMemoryTools = [...expectedMemoryToolsForKind(bot.kind, { docsEnabled })]
+    let botProject: { id: string; codeWritePolicy?: string | null } | null = null
+    if (bot.projectId) {
+      const pRow = (await this.db.query<{ id: string; code_write_policy: string | null }>(
+        `SELECT id, code_write_policy FROM projects WHERE id = $1 LIMIT 1`,
+        [bot.projectId],
+      ).catch(() => ({ rows: [] as Array<{ id: string; code_write_policy: string | null }> }))).rows[0]
+      if (pRow) botProject = { id: pRow.id, codeWritePolicy: pRow.code_write_policy }
+    }
+    const effPolicyForMem = resolveEffectiveBotPolicy({
+      bot,
+      project: botProject,
+      docsEnabled,
+      plugins: this.hub.plugins,
+      capabilities: this.hub.plugins?.capabilities,
+    })
+    const expectedMemoryTools = [...effPolicyForMem.allowedMemoryTools]
     const kernelTools = allowedTools.filter((t) => !this.hub.plugins?.isPluginOwnedOfficialTool(t))
     const botScopes = injectionScopesForBotKind(bot.kind)
     const botTemplateId = bot.templateId
@@ -590,10 +616,22 @@ export class BotInjectionService {
         : bot.kind === 'monitor'
           ? 'anywhere.sources:monitor'
           : null)
+    // Security (ADR-4): resolve authoritative `sessions.privacy` from DB (fail-closed to 'sensitive' on DB error).
+    const targetSessionId = sessionId ?? bot.primarySessionId ?? undefined
+    let sessionPrivacy: 'normal' | 'private' | 'sensitive' = 'normal'
+    if (targetSessionId) {
+      try {
+        const sRow = await this.hub.store.getRow(targetSessionId)
+        if (sRow) sessionPrivacy = sRow.privacy
+      } catch {
+        sessionPrivacy = 'sensitive'
+      }
+    }
     let activeEpoch: SessionToolEpoch | null = null
     if (sessionId && this.hub.toolEpochs) {
       activeEpoch = await this.hub.toolEpochs.ensureActiveEpoch({
         sessionId,
+        sessionPrivacy,
         kernelTools,
         scopes: botScopes,
         botId: bot.id,
@@ -646,7 +684,8 @@ export class BotInjectionService {
     const compiled = this.hub.plugins?.isBootstrapped
       ? await compilePromptAsync({
           lang: 'zh',
-          sessionId: rawReq.sessionId ?? bot.primarySessionId ?? undefined,
+          sessionId: targetSessionId,
+          sessionPrivacy,
           botIdentityText: rawRoleContract,
           epoch: activeEpoch,
           officialAllowedTools: allowedTools,

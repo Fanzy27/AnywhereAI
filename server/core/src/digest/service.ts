@@ -100,7 +100,7 @@ export interface EntryView {
   snippet?: string; rank?: number
 }
 export interface HeadView {
-  sessionId: string; agentId: string; deviceId: string | null; engineRef: string | null; cwd: string | null; title: string | null; startedBy: string | null; taskId: string | null; projectId: string | null
+  sessionId: string; agentId: string; botId?: string | null; deviceId: string | null; engineRef: string | null; cwd: string | null; title: string | null; startedBy: string | null; taskId: string | null; projectId: string | null
   privacy: 'normal' | 'private' | 'sensitive'; state: string | null; turnCount: number; briefSummary?: string | null; rollingSummary: string | null; summaryModel?: string | null; topics: string[] | null
   /** Present when the session exceeded 100 turns and its earliest 80-turn batch(es) were compressed into one paragraph at the front. */
   compressedPrefix?: CompressedPrefixView
@@ -146,7 +146,7 @@ export interface DigestDeps {
 }
 
 interface HeadRow {
-  session_id: string; agent_id: string; device_id: string | null; engine_ref: string | null; cwd: string | null; title: string | null; started_by: string | null; task_id: string | null; project_id: string | null
+  session_id: string; agent_id: string; s_bot_id?: string | null; device_id: string | null; engine_ref: string | null; cwd: string | null; title: string | null; started_by: string | null; task_id: string | null; project_id: string | null
   privacy: 'normal' | 'private' | 'sensitive'; state: string | null; turn_count: number; brief_summary: string | null; rolling_summary: string | null; summary_model: string | null; topics: string[] | null; last_turn_at: number | null
   last_event_seq: number; digest_state: 'fresh' | 'stale' | 'degraded'; live_query: string | null; live_since: number | null; s_state: string; turn_active: boolean; s_last_at: number
 }
@@ -1499,7 +1499,7 @@ export class DigestService {
   private headView(h: HeadRow, compressedPrefix?: CompressedPrefixView): HeadView {
     const priv = h.privacy !== 'normal'
     return {
-      sessionId: h.session_id, agentId: h.agent_id, deviceId: h.device_id, engineRef: h.engine_ref, cwd: h.cwd, title: h.title, startedBy: h.started_by, taskId: h.task_id, projectId: h.project_id,
+      sessionId: h.session_id, agentId: h.agent_id, ...(h.s_bot_id !== undefined ? { botId: h.s_bot_id } : {}), deviceId: h.device_id, engineRef: h.engine_ref, cwd: h.cwd, title: h.title, startedBy: h.started_by, taskId: h.task_id, projectId: h.project_id,
       privacy: h.privacy, state: h.s_state, turnCount: h.turn_count,
       briefSummary: priv ? null : h.brief_summary,
       rollingSummary: priv ? null : h.rolling_summary,
@@ -1545,7 +1545,7 @@ export class DigestService {
     else if (!q.session && q.includeArchived !== true) w.push(`s.state <> 'archived'`)
     return w.join(' AND ')
   }
-  private static readonly HEAD_COLS = `h.session_id, h.agent_id, h.device_id, h.engine_ref, h.cwd, h.title, h.started_by, h.task_id, h.project_id, h.privacy, h.state, h.turn_count, h.brief_summary, h.rolling_summary, h.summary_model, h.topics,
+  private static readonly HEAD_COLS = `h.session_id, h.agent_id, s.bot_id AS s_bot_id, h.device_id, h.engine_ref, h.cwd, h.title, h.started_by, h.task_id, h.project_id, h.privacy, h.state, h.turn_count, h.brief_summary, h.rolling_summary, h.summary_model, h.topics,
     h.last_turn_at, h.last_event_seq, h.digest_state, h.live_query, h.live_since, s.state AS s_state, s.turn_active, s.last_at AS s_last_at`
 
   /** Heads (+ entries) by filters; with `q` it runs FTS or hybrid (FTS + vector RRF) search over entries (private sessions never match). */

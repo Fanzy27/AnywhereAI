@@ -33,6 +33,8 @@ import type {
   DataSensitivity,
   DefinedPlugin,
   PluginAiHostApi,
+  PluginBotsHostApi,
+  PluginEventsHostApi,
   PluginNotificationHostApi,
   PluginRouteHandler,
   PluginRuntimeContext,
@@ -357,6 +359,9 @@ function createHostBridgedWorkspaces(rpc: SidecarHostRpcClient): PluginWorkspace
         deviceId,
         params,
         ...(opts?.projectId !== undefined ? { projectId: opts.projectId } : {}),
+        ...(opts?.allocationId !== undefined ? { allocationId: opts.allocationId } : {}),
+        ...(opts?.humanDecisionId !== undefined ? { humanDecisionId: opts.humanDecisionId } : {}),
+        ...(opts?.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
       }, 60_000)
     },
   }
@@ -379,6 +384,28 @@ function createHostBridgedNotifications(rpc: SidecarHostRpcClient): PluginNotifi
     send(input) {
       return rpc.call<{ ok: true; id?: number }>(
         'host.notifications.send',
+        input as unknown as Record<string, unknown>,
+      )
+    },
+  }
+}
+
+function createHostBridgedEvents(rpc: SidecarHostRpcClient): PluginEventsHostApi {
+  return {
+    emit(input) {
+      return rpc.call<{ ok: true; eventId: number; eventType: string }>(
+        'host.events.emit',
+        input as unknown as Record<string, unknown>,
+      )
+    },
+  }
+}
+
+function createHostBridgedBots(rpc: SidecarHostRpcClient): PluginBotsHostApi {
+  return {
+    wake(input) {
+      return rpc.call<{ ok: boolean; wakeId?: number; skippedReason?: string }>(
+        'host.bots.wake',
         input as unknown as Record<string, unknown>,
       )
     },
@@ -467,6 +494,8 @@ export function runStdioSidecar(
   const workspaces = hostBridgeEnabled ? createHostBridgedWorkspaces(hostRpc) : undefined
   const ai = hostBridgeEnabled ? createHostBridgedAi(hostRpc) : undefined
   const notifications = hostBridgeEnabled ? createHostBridgedNotifications(hostRpc) : undefined
+  const events = hostBridgeEnabled ? createHostBridgedEvents(hostRpc) : undefined
+  const bots = hostBridgeEnabled ? createHostBridgedBots(hostRpc) : undefined
 
   const makeCtx = (verified?: Partial<VerifiedCallContext>): PluginRuntimeContext => ({
     pluginId: plugin.manifest.id,
@@ -509,6 +538,8 @@ export function runStdioSidecar(
     ...(workspaces ? { workspaces } : {}),
     ...(ai ? { ai } : {}),
     ...(notifications ? { notifications } : {}),
+    ...(events ? { events } : {}),
+    ...(bots ? { bots } : {}),
   })
 
   const writeResponse = (id: unknown, result?: unknown, error?: { code: number; message: string }) => {
@@ -766,7 +797,19 @@ export function runStdioSidecar(
             },
             makeCtx(rawVerified),
           )
-          writeResponse(id, out ?? { ok: true })
+          writeResponse(id, out ?? {})
+          return
+        }
+        if (method === 'events.onEvent') {
+          if (plugin.onEvent) {
+            const eventType = String(params['eventType'] ?? '')
+            const payload = (params['payload'] && typeof params['payload'] === 'object' && !Array.isArray(params['payload']))
+              ? (params['payload'] as Record<string, unknown>)
+              : {}
+            const createdAt = typeof params['createdAt'] === 'number' ? params['createdAt'] : undefined
+            await plugin.onEvent({ eventType, payload, ...(createdAt !== undefined ? { createdAt } : {}) }, makeCtx(rawVerified))
+          }
+          writeResponse(id, { ok: true })
           return
         }
         if (method === 'migration.export' && plugin.migration?.export) {

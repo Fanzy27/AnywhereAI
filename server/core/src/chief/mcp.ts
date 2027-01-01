@@ -48,6 +48,13 @@ export class McpServer {
             ? 'Vault Markdown docs and Bot memory are accessed via anywhere-memory MCP (memory_read/memory_write/doc_list/doc_read/doc_write) on isolated/diskless executors, or via local Vault on built-in DSH.'
             : 'Bot persistent KV memory is accessed via anywhere-memory MCP (memory_read/memory_write).'
           const todoDesc = flags.daily ? ' Creating/backfilling todos uses MCP todo_add directly when authorized.' : ''
+          const paramDesc = [
+            'Use exact schema parameter names (unknown keys are rejected with E_VALIDATION):',
+            'agent_send uses `message` (NOT prompt/text/body), `todo_id`, `attachments` (["att_xxx"] or {attachment_id, media_type?, name?} / {path, device?});',
+            ...(flags.inbox ? ['review_request uses `result` (NOT body/report), `card`+`reply` (updates), `todo`;'] : []),
+            ...(flags.daily ? ['todo_add uses `text`, `notes`, `acceptance`;'] : []),
+            'agent_ask uses `question`; session_list uses `query`/`keywords`.',
+          ].join(' ')
           return {
             jsonrpc: '2.0',
             id: id ?? null,
@@ -55,7 +62,7 @@ export class McpServer {
               protocolVersion: v,
               capabilities: { tools: { listChanged: false } },
               serverInfo: this.info,
-              instructions: `AnywhereAI Hub MCP control-plane tools (strict per-role whitelists). Stewards (Chief / Project Bots in delegate_only stance) orchestrate via ${orchTools.join('/')} and MUST delegate project code reading, research, edits, and shell commands to execution sessions instead of running them directly. ${memDesc}${todoDesc} Errors are {ok:false, code, retryable, hint}.`,
+              instructions: `AnywhereAI Hub MCP control-plane tools (strict per-role whitelists). Stewards (Chief / Project Bots in delegate_only stance) orchestrate via ${orchTools.join('/')} and MUST delegate project code reading, research, edits, and shell commands to execution sessions instead of running them directly. ${memDesc}${todoDesc} ${paramDesc} Errors are {ok:false, code, retryable, hint}.`,
             },
           }
         }

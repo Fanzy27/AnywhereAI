@@ -75,6 +75,8 @@ export async function installLiteraturePlugin(
     config?: Record<string, unknown>
     manifest?: PluginManifest
     seedPdfBytes?: Buffer
+    /** Explicit opt-in for test fixtures needing pre-populated sample papers (defaults to clean empty library). */
+    seedSamplePapers?: boolean
   } = {},
 ): Promise<{ record: InstalledPluginRecord; state: LiteratureBridgeState; sampleBlobId: string | null }> {
   const pluginDir = resolveLiteraturePluginDir()
@@ -83,45 +85,48 @@ export async function installLiteraturePlugin(
     throw new ProtocolError('E_FORBIDDEN', 'community.literature must remain a non-builtin community plugin')
   }
 
+  const shouldSeedSamples = opts.seedSamplePapers === true || Boolean(opts.seedPdfBytes)
   const state: LiteratureBridgeState = {
-    papers: new Map<string, LiteraturePaperRecord>([
-      [
-        'chord-2025',
-        {
-          id: 'chord-2025',
-          title: 'On-Policy RL Meets Off-Policy Experts: Harmonizing Supervised Fine-Tuning and Reinforcement Learning via Dynamic Weighting',
-          authors: 'Wenhao Zhang, Yuexiang Xie, Yuchang Sun, Yanxi Chen, Guoyin Wang, Yaliang Li, Bolin Ding, Jingren Zhou',
-          year: '2025',
-          venue: 'arXiv 2025',
-          pageCount: 4,
-          abstract: 'We propose CHORD (Controlling Harmonization of Off-policy and On-policy RL via Dynamic Weighting), unifying off-policy SFT and on-policy RL via holistic step-level weighting (CHORD-μ) and granular token-level weighting (CHORD-φ = p_t(1 - p_t)).',
-          blobId: null,
-          pages: {
-            1: 'Post-training of Large Language Models typically relies on Supervised Fine-Tuning (SFT) over off-policy expert demonstrations and on-policy RL such as PPO or GRPO.',
-            2: 'Rather than executing SFT and RL as disjoint sequential phases, CHORD embeds off-policy SFT directly inside the on-policy RL loop via a dynamic coefficient μ.',
-            3: 'At the token level, CHORD-φ modulates each off-policy expert token gradient by φ(y_t*, π_θ) = p_t · (1 - p_t).',
-            4: 'Across mathematical reasoning and complex alignment benchmarks, CHORD consistently outperforms sequential SFT -> RL pipelines.',
-          },
-        },
-      ],
-      [
-        'attention-is-all-you-need',
-        {
-          id: 'attention-is-all-you-need',
-          title: 'Attention Is All You Need',
-          authors: 'Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit et al.',
-          year: '2017',
-          venue: 'NeurIPS 2017',
-          pageCount: 15,
-          abstract: 'We propose a new simple network architecture, the Transformer, based solely on attention mechanisms, dispensing with recurrence and convolutions entirely.',
-          blobId: null,
-          pages: {
-            1: 'The dominant sequence transduction models are based on complex recurrent or convolutional neural networks.',
-            3: 'Scaled Dot-Product Attention computes dot products of the query with all keys, divides each by sqrt(d_k), and applies a softmax function.',
-          },
-        },
-      ],
-    ]),
+    papers: shouldSeedSamples
+      ? new Map<string, LiteraturePaperRecord>([
+          [
+            'chord-2025',
+            {
+              id: 'chord-2025',
+              title: 'On-Policy RL Meets Off-Policy Experts: Harmonizing Supervised Fine-Tuning and Reinforcement Learning via Dynamic Weighting',
+              authors: 'Wenhao Zhang, Yuexiang Xie, Yuchang Sun, Yanxi Chen, Guoyin Wang, Yaliang Li, Bolin Ding, Jingren Zhou',
+              year: '2025',
+              venue: 'arXiv 2025',
+              pageCount: 4,
+              abstract: 'We propose CHORD (Controlling Harmonization of Off-policy and On-policy RL via Dynamic Weighting), unifying off-policy SFT and on-policy RL via holistic step-level weighting (CHORD-μ) and granular token-level weighting (CHORD-φ = p_t(1 - p_t)).',
+              blobId: null,
+              pages: {
+                1: 'Post-training of Large Language Models typically relies on Supervised Fine-Tuning (SFT) over off-policy expert demonstrations and on-policy RL such as PPO or GRPO.',
+                2: 'Rather than executing SFT and RL as disjoint sequential phases, CHORD embeds off-policy SFT directly inside the on-policy RL loop via a dynamic coefficient μ.',
+                3: 'At the token level, CHORD-φ modulates each off-policy expert token gradient by φ(y_t*, π_θ) = p_t · (1 - p_t).',
+                4: 'Across mathematical reasoning and complex alignment benchmarks, CHORD consistently outperforms sequential SFT -> RL pipelines.',
+              },
+            },
+          ],
+          [
+            'attention-is-all-you-need',
+            {
+              id: 'attention-is-all-you-need',
+              title: 'Attention Is All You Need',
+              authors: 'Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit et al.',
+              year: '2017',
+              venue: 'NeurIPS 2017',
+              pageCount: 15,
+              abstract: 'We propose a new simple network architecture, the Transformer, based solely on attention mechanisms, dispensing with recurrence and convolutions entirely.',
+              blobId: null,
+              pages: {
+                1: 'The dominant sequence transduction models are based on complex recurrent or convolutional neural networks.',
+                3: 'Scaled Dot-Product Attention computes dot products of the query with all keys, divides each by sqrt(d_k), and applies a softmax function.',
+              },
+            },
+          ],
+        ])
+      : new Map<string, LiteraturePaperRecord>(),
     annotations: [],
   }
 

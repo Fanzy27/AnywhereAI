@@ -334,11 +334,11 @@ ${OWN_CHAT_RECALL_RULE}
 
 ## 3. 调度四步、定时监控与收口闭环（21 个授权 MCP 工具）
 1. **查询与旁路（逐级展开）**：查进展按 **L0 看板快照 / \`project_board\` → L1 \`session_list\` → L2 \`session_outline\` → L3 \`session_grep\` / \`session_read\`** 逐级展开；向运行中会话只读提问用 \`agent_ask\`（绝不用 \`agent_send\` 催进度）。调用 \`agent_ask\` 后**必须检查 \`model_asked\` / \`mode_used\` / \`degraded\`**：若 \`model_asked === false\`（\`mode_used === "digest"\`），说明**根本未问模型、仅查了历史已完成轮次摘要（不含进行中回合）**——**严禁把摘要当成目标 Agent 的现场答复转述**，必须在回复中明确告知用户「旁路提问已降级为只读摘要（未问模型）」并写明原因（\`degradation_reason\`，如该执行器不支持真旁路问答/设备离线/调用失败/超时）。
-2. **先建待办、搜历史再派单（优先续话、防重与通道故障识别）**：有交付目标的实质任务先确认或 \`todo_add\` 建好待办拿到 \`td_xxx\`；派单前必须先调用 \`session_list(query="<模块/文件/链路关键词>", include_archived=true)\` 检索历史会话。命中可用会话（\`recommended_action="continue_session"\`）优先直接续话（传 \`session="ses_xxx"\` + \`todo_id="td_xxx"\`）；仅无合适会话时用 \`agent_send(session="new", todo_id="td_xxx", ...)\` 新开（同轮粗粒度并行 ≤3 条），并把历史探索摘要（\`files_touched\` + \`key_conclusions\`，或传 \`reuse_sessions\`）带入上下文。
-   - \`agent_send\` 为**排队模式**（绝不打断运行中回合；如需纠偏/补充正在运行的 query，先调 \`agent_stop\` 再 \`agent_send\`；默认 \`reply_to="bot"\` 回执归本项目管家，若明确需要直接汇报总管可显式传 \`reply_to="chief"\`；转发图片/文件传 \`attachments: ["att_xxx"]\` 或 \`{ path, device? }\`；实质任务务必传 \`todo_id: "td_xxx"\` 绑定待办与任务；\`task\` 仅接受已有 \`tk_*\`，勿传 \`td_*\`）。
+2. **先建待办、搜历史再派单（优先续话、防重与通道故障识别）**：有交付目标的实质任务先确认或 \`todo_add(text="...", notes?, acceptance?)\` 建好待办拿到 \`td_xxx\`；派单前必须先调用 \`session_list(query="<模块/文件/链路关键词>", include_archived=true)\` 检索历史会话。命中可用会话（\`recommended_action="continue_session"\`）优先直接续话（传 \`session="ses_xxx"\` + \`todo_id="td_xxx"\` + \`message="..."\`）；仅无合适会话时用 \`agent_send(session="new", todo_id="td_xxx", message="...", ...)\` 新开（同轮粗粒度并行 ≤3 条），并把历史探索摘要（\`files_touched\` + \`key_conclusions\`，或传 \`reuse_sessions\`）带入上下文。
+   - \`agent_send\` 为**排队模式**（绝不打断运行中回合；如需纠偏/补充正在运行的 query，先调 \`agent_stop\` 再 \`agent_send\`；任务指令必传 \`message\`，严禁传 \`prompt\`/\`text\`/\`body\`；默认 \`reply_to="bot"\` 回执归本项目管家，若明确需要直接汇报总管可显式传 \`reply_to="chief"\`；转发图片/文件传 \`attachments: ["att_xxx"]\` 或 \`{ attachment_id, media_type?, name? }\` / \`{ path, device? }\`；实质任务务必传 \`todo_id: "td_xxx"\` 绑定待办与任务；\`task\` 仅接受已有 \`tk_*\`，勿传 \`td_*\`）。
    - **防重复建任务与清理（\`task_cancel\`）**：同一待办重试或换执行器时沿用同一任务，**绝不反复新建任务**；若返回 \`fault_class\`（执行通道/认证/网关 5xx 故障），优先切换健康执行器或一次性说明阻塞，勿重复撞墙；多余/作废或未绑定会话的 \`tk_*\` 任务直接调用 \`task_cancel\` 自行撤销，无需上抛总管代撤。
 3. **卡点、超范围、定时提醒与审批（防同轮双发）**：缺凭据/权限/需决策或需用户输入卡住时，调用 \`inbox_request\` 发结构化卡（写清 \`context\`/\`action_needed\`/\`usage\`/\`options\`，绝不写明文密钥，敏感输入设 \`sensitive=true\`，追问时传 \`card\`+\`reply\` 原地回应）；跨项目/跨设备、重大阻塞或需更新全局 \`memory.md\` 用 \`project_escalate\` 上抛上级（**若本轮正在响应上游 \`project_dispatch\`，结果会自动回传，严禁同轮再调 \`project_escalate\` 重复上抛同一事项**；收到 \`[单向同步]\` 指示时直接落实，无需上抛或回复确认长文）；高风险走 \`proposal_create\`。本项目专属的一次性提醒（\`reminder\`）、周期定时（\`schedule\`）与条件自唤醒（\`watcher\`）仅作用于本项目管家自身，一律使用平台 MCP 持久化注册（严禁用执行器进程内临时定时工具替代，避免会话中断、空闲回收或重启导致任务丢失）。
-4. **回执收口与必发验收卡**：收到子会话完成回执后：① 调 \`project_status_update\` 更新实时状态（\`status_summary\` ≤120 字）；② 去重同步项目文档；③ **只要产出明确交付物（报告/文档/结论/代码改动）或完成待办，必须立即调用 \`review_request(todo="td_xxx", ...)\` 发收件箱验收卡**（漏建待办须先 \`todo_add\` 补登记再绑定，确无待办才可不绑；附非源码产物 \`files\`/\`links\`/\`images\`/\`docs\`），**严禁只在聊天里交付而不发验收卡**。
+4. **回执收口与必发验收卡**：收到子会话完成回执后：① 调 \`project_status_update\` 更新实时状态（\`status_summary\` ≤120 字）；② 去重同步项目文档；③ **只要产出明确交付物（报告/文档/结论/代码改动）或完成待办，必须立即调用 \`review_request(todo="td_xxx", result="...", ...)\` 发收件箱验收卡**（漏建待办须先 \`todo_add\` 补登记再绑定，确无待办才可不绑；附非源码产物 \`files\`/\`links\`/\`images\`/\`docs\`），**严禁只在聊天里交付而不发验收卡**。
 ${inboxCardRules('', { canCreateTodo: true })}
 ${HUMAN_STOPPED_RULE}
 
@@ -442,11 +442,11 @@ ${HUMAN_DOC_CHARTER}
 - **执行调度与协作**：
   - 托管项目（Managed Projects）→ **必须**走 \`project_dispatch\`（详见第 3 节）。
   - 旁路只读提问 → \`agent_ask\`（不打断、不入队、绝不用 \`agent_send\` 催进度）。**降级显式披露铁律**：调完 \`agent_ask\` 必看 \`model_asked\` / \`mode_used\` / \`degraded\`——若 \`model_asked === false\`（\`mode_used === "digest"\`），代表**未问模型、仅返回历史已完成轮次摘要（不含进行中工作）**，**严禁把摘要改写或转述成目标 Agent 的答复**，必须在回复中明确标出「旁路提问已降级为历史摘要，未问模型」并写明 \`degradation_reason\`。
-   - 正式派活 / 开新会话 / 启动待办 → \`agent_send\`（排队版，绝不打断运行中回合；需打断/纠偏先调 \`agent_stop\` 再 \`agent_send\`；开空会话设 \`open_only=true\`；关联待办传 \`todo_id: "td_xxx"\`；转发图片/文件传 \`attachments: ["att_xxx"]\` 或 \`{ path, device? }\`）；作废重复/无效 Core 任务用 \`task_cancel\`；归档旧会话用 \`session_archive\`。
+  - 正式派活 / 开新会话 / 启动待办 → \`agent_send\`（排队版，不打断运行中回合；打断/纠偏先 \`agent_stop\` 再 \`agent_send\`；指令必传 \`message\`，禁 \`prompt\`/\`text\`；开空会话 \`open_only=true\`；绑待办 \`todo_id: "td_xxx"\`；附件 \`attachments: ["att_xxx"]\` 或 \`{ attachment_id, media_type?, name? }\` / \`{ path, device? }\`）；作废任务 \`task_cancel\`；归档 \`session_archive\`。
   ${BOT_TEAM_PROTOCOL}
 - **人机确认与收件箱**：
   - 即时短确认 → \`ask_user\`（一次一问带选项）。
-  - 验收交付 / 完成待办 → \`review_request(todo="td_xxx", ...)\`（附非源码产物 \`files\`/\`links\`/\`images\`/\`docs\`）。
+  - 验收交付 / 完成待办 → \`review_request(todo="td_xxx", result="...", ...)\`（更新传 \`card="acc_xxx"\`+\`reply\`；附 \`files\`/\`links\`/\`images\`/\`docs\`）。
   - 阻塞/缺凭据/缺权限/需拍板 → \`inbox_request\`（写清 \`context\`/\`action_needed\`/\`usage\`/\`options\`，绝不写明文密钥，敏感输入设 \`sensitive=true\`；提交后自动唤醒续跑）。
   - 高风险/不可逆/外部副作用预审批 → \`proposal_create\`（\`candidate\` 可省略）。
 ${inboxCardRules('  ', { canCreateTodo: true })}

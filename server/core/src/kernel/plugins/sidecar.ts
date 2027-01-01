@@ -22,7 +22,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { MAX_PLUGIN_MIGRATION_BYTES, ProtocolError } from '@anywhereai/protocol'
+import { MAX_PLUGIN_MIGRATION_BYTES, PluginBotWakeInputSchema, PluginEventEmitInputSchema, ProtocolError } from '@anywhereai/protocol'
 import type { Db } from '../../db/pool.ts'
 import type { Log } from '../../util/logger.ts'
 import {
@@ -191,7 +191,12 @@ export interface SidecarHostBridge {
       pluginId: string,
       deviceId: string,
       params: Record<string, unknown>,
-      opts?: { projectId?: string | null },
+      opts?: {
+        projectId?: string | null
+        allocationId?: string | undefined
+        sessionId?: string | undefined
+        humanDecisionId?: string | undefined
+      },
     ): Promise<unknown>
   }
   aiAssist?: (
@@ -202,6 +207,23 @@ export interface SidecarHostBridge {
     pluginId: string,
     input: { title: string; body?: string; severity?: 'info' | 'warn' | 'alert'; deepLink?: string; category?: string },
   ) => Promise<{ ok: true; id?: number }>
+  emitEvent?: (
+    pluginId: string,
+    input: { eventName: string; payload?: Record<string, unknown>; dedupeKey?: string; correlationId?: string },
+  ) => Promise<{ ok: true; eventId: number; eventType: string }>
+  wakeBot?: (
+    pluginId: string,
+    input: {
+      botId: string
+      dedupeKey: string
+      title?: string
+      text: string
+      priority?: number
+      payload?: Record<string, unknown>
+      correlationId?: string
+      cascadeDepth?: number
+    },
+  ) => Promise<{ ok: boolean; wakeId?: number; skippedReason?: string }>
 }
 
 export interface SidecarHostDeps {
@@ -1288,7 +1310,50 @@ export class SidecarHostManager {
     const perms = plugin.manifest.permissions ?? []
     const hasPerm = (p: string): boolean => perms.some((perm) => perm === p)
 
+    // Declarative fail-closed Host-RPC permission table (ADR-4).
+    const checkHostRpcPermission = (): void => {
+      if (plugin.trustTier === 'official') return
+      if (method.startsWith('host.storage.kv.') || method.startsWith('host.storage.collections.')) {
+        if (!hasPerm('storage:kv')) {
+          throw new ProtocolError('E_FORBIDDEN', `plugin "${entry.pluginId}" lacks permission "storage:kv" for ${method}`)
+        }
+      } else if (method.startsWith('host.storage.blobs.')) {
+        if (!hasPerm('storage:blobs')) {
+          throw new ProtocolError('E_FORBIDDEN', `plugin "${entry.pluginId}" lacks permission "storage:blobs" for ${method}`)
+        }
+      } else if (method === 'host.workspaces.getSessionBinding') {
+        if (!hasPerm('session:read') && !hasPerm('workspace:allocate')) {
+          throw new ProtocolError('E_FORBIDDEN', `plugin "${entry.pluginId}" lacks permission "session:read" for ${method}`)
+        }
+      } else if (method === 'host.workspaces.listAllocations') {
+        if (!hasPerm('workspace:allocate') && !hasPerm('session:read')) {
+          throw new ProtocolError('E_FORBIDDEN', `plugin "${entry.pluginId}" lacks permission "workspace:allocate" for ${method}`)
+        }
+      } else if (method === 'host.workspaces.allocate' || method === 'host.workspaces.release') {
+        if (!hasPerm('workspace:allocate')) {
+          throw new ProtocolError('E_FORBIDDEN', `plugin "${entry.pluginId}" lacks permission "workspace:allocate" for ${method}`)
+        }
+      } else if (method === 'host.notifications.send') {
+        if (!hasPerm('notifications:send')) {
+          throw new ProtocolError('E_FORBIDDEN', `plugin "${entry.pluginId}" lacks permission "notifications:send" for ${method}`)
+        }
+      } else if (method === 'host.ai.assist') {
+        if (!hasPerm('ai:assist') && !hasPerm('ai:inject:bots') && !hasPerm('ai:inject:user-sessions')) {
+          throw new ProtocolError('E_FORBIDDEN', `plugin "${entry.pluginId}" lacks permission "ai:assist" for ${method}`)
+        }
+      } else if (method === 'host.events.emit') {
+        if (!hasPerm('events:emit')) {
+          throw new ProtocolError('E_FORBIDDEN', `plugin "${entry.pluginId}" lacks permission "events:emit" for ${method}`)
+        }
+      } else if (method === 'host.bots.wake') {
+        if (!hasPerm('bots:wake')) {
+          throw new ProtocolError('E_FORBIDDEN', `plugin "${entry.pluginId}" lacks permission "bots:wake" for ${method}`)
+        }
+      }
+    }
+
     try {
+      checkHostRpcPermission()
       switch (method) {
         case 'host.storage.kv.get': {
           const key = String(params['key'] ?? '')
@@ -1431,11 +1496,14 @@ export class SidecarHostManager {
           const rawCtx = params['_verifiedContext'] && typeof params['_verifiedContext'] === 'object' && !Array.isArray(params['_verifiedContext'])
             ? (params['_verifiedContext'] as Partial<VerifiedCapabilityCallContext>)
             : undefined
-          // Never allow a sidecar to spoof callerActor — always stamp `plugin:<pluginId>`.
+          // Security (ADR-4): NEVER trust sidecar-supplied `callerActor` OR `sessionPrivacy`!
+          // Always stamp `plugin:<pluginId>` and let Core look up `sessions.privacy` from DB (fail-closed).
+          const sessionId = typeof rawCtx?.sessionId === 'string' && rawCtx.sessionId.trim()
+            ? rawCtx.sessionId.trim()
+            : undefined
           const res = await this.hostBridge.invokeCapability(entry.pluginId, capabilityId, capMethod, params['payload'], {
             callerActor: `plugin:${entry.pluginId}`,
-            ...(rawCtx?.sessionId ? { sessionId: rawCtx.sessionId } : {}),
-            ...(rawCtx?.sessionPrivacy ? { sessionPrivacy: rawCtx.sessionPrivacy } : {}),
+            ...(sessionId ? { sessionId } : {}),
           })
           reply(res)
           return
@@ -1449,6 +1517,23 @@ export class SidecarHostManager {
           const contentText = typeof params['contentText'] === 'string' ? params['contentText'] : ''
           if (!providerId || !scopeKey) {
             throw new ProtocolError('E_VALIDATION', 'providerId and scopeKey are required')
+          }
+          if (plugin.trustTier !== 'official') {
+            const isBotScope = scopeKey.startsWith('bot:')
+            const requiredAiPerm = isBotScope ? 'ai:inject:bots' : 'ai:inject:user-sessions'
+            if (!hasPerm(requiredAiPerm)) {
+              throw new ProtocolError(
+                'E_FORBIDDEN',
+                `plugin "${entry.pluginId}" lacks permission "${requiredAiPerm}" for snapshot scope "${scopeKey}"`,
+              )
+            }
+            const declaredProviders = plugin.manifest.contributes?.contextProviders ?? []
+            if (!declaredProviders.some((cp) => cp.id === providerId)) {
+              throw new ProtocolError(
+                'E_FORBIDDEN',
+                `plugin "${entry.pluginId}" did not declare contextProvider "${providerId}" in manifest`,
+              )
+            }
           }
           const taintLevel = params['taintLevel'] === 'external_untrusted' ? 'external_untrusted' : 'user_local'
           const res = await this.hostBridge.pushSnapshot({
@@ -1513,7 +1598,15 @@ export class SidecarHostManager {
             throw new ProtocolError('E_VALIDATION', 'deviceId and params.verb are required')
           }
           const projectId = typeof params['projectId'] === 'string' ? params['projectId'] : null
-          const out = await this.hostBridge.workspaces.callDeviceVerb(entry.pluginId, deviceId, verbParams, { projectId })
+          const allocationId = typeof params['allocationId'] === 'string' ? params['allocationId'] : undefined
+          const sessionId = typeof params['sessionId'] === 'string' ? params['sessionId'] : undefined
+          const humanDecisionId = typeof params['humanDecisionId'] === 'string' ? params['humanDecisionId'] : undefined
+          const out = await this.hostBridge.workspaces.callDeviceVerb(entry.pluginId, deviceId, verbParams, {
+            projectId,
+            ...(allocationId ? { allocationId } : {}),
+            ...(sessionId ? { sessionId } : {}),
+            ...(humanDecisionId ? { humanDecisionId } : {}),
+          })
           reply(out)
           return
         }
@@ -1535,9 +1628,6 @@ export class SidecarHostManager {
           return
         }
         case 'host.notifications.send': {
-          if (!hasPerm('notifications:send')) {
-            throw new ProtocolError('E_FORBIDDEN', `plugin "${entry.pluginId}" lacks permission "notifications:send"`)
-          }
           if (!this.hostBridge?.sendNotification) {
             throw new ProtocolError('E_UNSUPPORTED_METHOD', 'notification bridge is not wired on this Hub')
           }
@@ -1551,6 +1641,30 @@ export class SidecarHostManager {
             ...(typeof params['deepLink'] === 'string' ? { deepLink: params['deepLink'].slice(0, 300) } : {}),
             ...(typeof params['category'] === 'string' ? { category: params['category'].slice(0, 64) } : {}),
           })
+          reply(out)
+          return
+        }
+        case 'host.events.emit': {
+          if (!this.hostBridge?.emitEvent) {
+            throw new ProtocolError('E_UNSUPPORTED_METHOD', 'event bridge is not wired on this Hub')
+          }
+          const parsedEvt = PluginEventEmitInputSchema.safeParse(params)
+          if (!parsedEvt.success) {
+            throw new ProtocolError('E_VALIDATION', `invalid host.events.emit input: ${parsedEvt.error.issues.map((i) => i.message).join('; ')}`)
+          }
+          const out = await this.hostBridge.emitEvent(entry.pluginId, parsedEvt.data)
+          reply(out)
+          return
+        }
+        case 'host.bots.wake': {
+          if (!this.hostBridge?.wakeBot) {
+            throw new ProtocolError('E_UNSUPPORTED_METHOD', 'bot wake bridge is not wired on this Hub')
+          }
+          const parsedWake = PluginBotWakeInputSchema.safeParse(params)
+          if (!parsedWake.success) {
+            throw new ProtocolError('E_VALIDATION', `invalid host.bots.wake input: ${parsedWake.error.issues.map((i) => i.message).join('; ')}`)
+          }
+          const out = await this.hostBridge.wakeBot(entry.pluginId, parsedWake.data)
           reply(out)
           return
         }

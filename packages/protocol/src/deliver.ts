@@ -183,6 +183,10 @@ export const QueueItemSchema = looseObject({
   text: z.string().max(40_000).optional(),
   /** True when full user text exceeds the inline `text` cap (>40,000 chars) so UI never silently overwrites it with a 200-char preview. */
   textTruncated: z.boolean().optional(),
+  /** Optional structured file review comments attached to this queued user message. */
+  reviewComments: z.array(MessageReviewCommentSchema).max(MESSAGE_REVIEW_COMMENT_LIMIT).optional(),
+  /** Optional inline file quote chips attached to this queued user message. */
+  quoteRefs: z.array(MessageQuoteRefSchema).max(MESSAGE_QUOTE_REF_LIMIT).optional(),
   enqueuedAt: EpochMs.optional(),
   /** `queue_dispatch_unknown`: crashed while sending; never auto-resent (dev-standards §4.7). */
   failure: z.string().max(100).optional(),

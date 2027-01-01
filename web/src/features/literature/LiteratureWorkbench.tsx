@@ -26,7 +26,7 @@ import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
 import { useBreakpoint } from '../../lib/router'
 import { usePluginEnabled } from '../../kernel/uiRegistry'
-import { getHub, useHub } from '../../lib/api/hub'
+import { getHub, isDemoMode, useHub } from '../../lib/api/hub'
 import { deleteVaultDocAsset, uploadVaultPdfAsset } from '../../lib/api/docAssets'
 import { copyText } from '../../lib/clipboard'
 import { docSync } from '../live/docSync'
@@ -137,13 +137,13 @@ export function LiteratureWorkbench({ go, initialPaperId, initialPage }: Literat
   // Derive papers, folders, and dedicated paper docs directly from the Vault `documentBodies`
   const vaultState = useMemo(() => readLiteratureVaultState(documentBodies), [documentBodies])
 
-  // P0-2: Gate initial seeding on `docsHydrated` when connected to a live Hub, keyed per Hub namespace,
-  // so we NEVER overwrite or resurrect deleted/modified papers before `docSync.startLibrary()` finishes hydrating!
+  // Only auto-seed starter demo papers in explicit offline `?aa-demo` mode.
+  // Real Hub / production users always start with a clean empty library (never auto-populating fake papers or notes).
   const seededNamespaceRef = useRef<string | null>(null)
   const hubNamespace = hub ? `${hub.url}\0${hub.token}` : 'demo'
   useEffect(() => {
     if (!docsEnabled) return
-    if (hub && !docsHydrated) return
+    if (hub || !isDemoMode()) return
     if (vaultState.seeded) {
       seededNamespaceRef.current = hubNamespace
       return
@@ -154,9 +154,10 @@ export function LiteratureWorkbench({ go, initialPaperId, initialPage }: Literat
     for (const d of seedDocs) {
       putDocumentBody(d.path, d.body)
     }
-  }, [docsEnabled, hub, docsHydrated, hubNamespace, vaultState.seeded, lang, putDocumentBody])
+  }, [docsEnabled, hub, hubNamespace, vaultState.seeded, lang, putDocumentBody])
 
   const { papers, folders, paperDocs } = vaultState
+  const defaultFallbackFolder = lang === 'en' ? 'General' : '未分类'
 
   const [litView, setLitView] = useState<LiteratureViewMode>('library')
   const [phonePane, setPhonePane] = useState<'list' | 'sidebar' | 'reader'>('list')
@@ -166,9 +167,11 @@ export function LiteratureWorkbench({ go, initialPaperId, initialPage }: Literat
   })
   const [search, setSearch] = useState('')
   const [sortState, setSortState] = useState<LiteratureSortState>(DEFAULT_LITERATURE_SORT)
-  const [selectedId, setSelectedId] = useState<string>('chord-2025')
-  const [selectedRowKey, setSelectedRowKey] = useState<string>(paperRowKey('chord-2025'))
-  const [expandedPapers, setExpandedPapers] = useState<Record<string, boolean>>({ 'chord-2025': true })
+  const [selectedId, setSelectedId] = useState<string>(() => vaultState.papers[0]?.id ?? '')
+  const [selectedRowKey, setSelectedRowKey] = useState<string>(() => (vaultState.papers[0] ? paperRowKey(vaultState.papers[0].id) : ''))
+  const [expandedPapers, setExpandedPapers] = useState<Record<string, boolean>>(() => (
+    vaultState.papers[0] ? { [vaultState.papers[0].id]: true } : {}
+  ))
   const [checkedIds, setCheckedIds] = useState<string[]>([])
   const [activePaperDocPath, setActivePaperDocPath] = useState<string | null>(null)
   const [focusNoteEditorSeq, setFocusNoteEditorSeq] = useState(0)
@@ -469,6 +472,7 @@ export function LiteratureWorkbench({ go, initialPaperId, initialPage }: Literat
           authors: updated.authors,
           year: String(updated.year),
           venue: updated.venue,
+          folder: updated.folder,
           abstract: updated.tldr.join(' '),
           pageCount: updated.pages.length,
           pages: Object.fromEntries(updated.pages.map((pg) => [pg.page, pg.blocks.map((b) => b.text).join(' ')])),
@@ -497,7 +501,8 @@ export function LiteratureWorkbench({ go, initialPaperId, initialPage }: Literat
       lastDeepLinkRef.current = undefined
       return
     }
-    const readyToResolve = (!hub || docsHydrated) && (vaultState.seeded || !docsEnabled || papers.length > 0)
+    const demoAutoSeedPending = !hub && isDemoMode() && !vaultState.seeded && docsEnabled && papers.length === 0
+    const readyToResolve = (!hub || docsHydrated) && !demoAutoSeedPending
     const rawTargetPage = initialPage && Number.isInteger(initialPage) && initialPage >= 1 ? initialPage : 1
     const deepLinkKey = `${initialPaperId}#p=${rawTargetPage}`
     if (deepLinkKey === lastDeepLinkRef.current) return
@@ -774,7 +779,7 @@ export function LiteratureWorkbench({ go, initialPaperId, initialPage }: Literat
         year: c.year,
         ...(c.arxiv ? { arxiv: c.arxiv } : {}),
         ...(c.doi ? { doi: c.doi } : {}),
-        folder: c.folder || folders[0] || 'RL & Post-Training',
+        folder: c.folder || folders[0] || defaultFallbackFolder,
         unread: true,
         starred: false,
         tldr: c.tldr,
@@ -1294,6 +1299,7 @@ export function LiteratureWorkbench({ go, initialPaperId, initialPage }: Literat
 
             <LiteratureTreeTable
               papers={filteredPapers}
+              totalPaperCount={papers.length}
               docsByPaper={docsByPaper}
               folders={folders}
               selectedPaperId={activePaper?.id ?? null}
@@ -1423,7 +1429,7 @@ export function LiteratureWorkbench({ go, initialPaperId, initialPage }: Literat
       {modal === 'import' ? (
         <LiteratureImportModal
           folders={folders}
-          defaultFolder={filter.kind === 'folder' ? filter.value : (folders[0] ?? 'RL & Post-Training')}
+          defaultFolder={filter.kind === 'folder' ? filter.value : (folders[0] ?? defaultFallbackFolder)}
           lang={lang}
           onClose={() => setModal(null)}
           onConfirmImport={handleConfirmImport}

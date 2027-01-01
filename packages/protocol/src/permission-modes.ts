@@ -288,7 +288,13 @@ export function tierForNativeMode(engine: string | undefined, modeId: string | u
   const cat = permissionCatalogFor(engine)
   if (!cat || !modeId) return undefined
   for (const tier of SESSION_PERMISSION_TIERS) if (cat.tierMode[tier] === modeId) return tier
-  return cat.modes.find((m) => m.id === modeId)?.tier
+  const direct = cat.modes.find((m) => m.id === modeId)?.tier
+  if (direct) return direct
+  // Claude Code supports `auto` and `dontAsk` native modes (write-capable, not listed in the minimal UI picker).
+  if (cat.engine === 'claude' && (modeId === 'auto' || modeId === 'dontAsk')) return 'write'
+  // CodeBuddy >= 2.121.0 renamed `bypassPermissions` to `fullAccess`.
+  if (cat.engine === 'codebuddy' && modeId === 'fullAccess') return 'full'
+  return undefined
 }
 
 /**

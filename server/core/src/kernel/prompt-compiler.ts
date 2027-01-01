@@ -133,11 +133,11 @@ export interface CompiledPromptResult {
 
 const sha256 = (s: string): string => createHash('sha256').update(s).digest('hex')
 
-/** Escape closing `</plugin_instructions>` and `</untrusted_data>` tags (including attribute-bearing variants) inside third-party plugin prompts. */
+/** Escape closing `</plugin_instructions>` and `</untrusted_data>` tags (including malformed whitespace/attribute variants) inside third-party plugin prompts. */
 export function escapePluginInstructionTags(text: string): string {
   return text
-    .replace(/<\/\s*plugin_instructions\b[^>]*>/gi, '&lt;/plugin_instructions&gt;')
-    .replace(/<\/\s*untrusted_data\b[^>]*>/gi, '&lt;/untrusted_data&gt;')
+    .replace(/<\s*\/\s*plugin_instructions\b[^>]*>/gi, '&lt;/plugin_instructions&gt;')
+    .replace(/<\s*\/\s*untrusted_data\b[^>]*>/gi, '&lt;/untrusted_data&gt;')
 }
 
 export function wrapThirdPartyPrompt(pluginId: string, slug: string, text: string): string {

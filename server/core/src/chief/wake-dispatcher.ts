@@ -251,9 +251,36 @@ export async function notifyForAckedWake(hub: Hub, wake: WakeRow): Promise<void>
   }).catch(() => undefined)
 }
 
+/** Emit consolidated notifications for one or more acked wakes (avoids notification storms on coalesced batches). */
+export async function notifyForAckedWakeBatch(hub: Hub, ackedList: readonly WakeRow[]): Promise<void> {
+  if (!hub.notifications || ackedList.length === 0) return
+  if (ackedList.length === 1) {
+    await notifyForAckedWake(hub, ackedList[0]!)
+    return
+  }
+  const notifiable = ackedList
+    .filter((w) => w.targetAgentId === null && NOTIFY_KINDS.has(w.kind))
+    .sort((a, b) => b.priority - a.priority || b.id - a.id)
+  if (notifiable.length === 1) {
+    await notifyForAckedWake(hub, notifiable[0]!)
+  } else if (notifiable.length > 1) {
+    const top = notifiable[0]!
+    const summaryBody = notifiable.slice(0, 3).map((w) => formatWakeQueuePreview(w)).join('；')
+    await hub.notifications.create({
+      kind: top.kind,
+      title: `后台协作汇总（${String(notifiable.length)} 条）`,
+      body: summaryBody.slice(0, 240),
+      ref: 'se_chief',
+      priority: top.priority,
+      agentId: 'chief',
+    }).catch(() => undefined)
+  }
+}
+
 interface OnlineTargets {
   superTarget?: { deviceId: string; agentId: string; sessionId: string }
   botTargets: Array<{ deviceId: string; agentId: string; sessionId: string }>
+  managedSessionlessBotIds: string[]
 }
 
 export class WakeDispatcher {
@@ -321,14 +348,20 @@ export class WakeDispatcher {
   /** Targets currently managed by direct Hub->DeviceNode delivery or Routine Webhook External Bot wakeup (excluded from legacy `/wakes/next` polls). */
   async managedTargets(): Promise<{ excludeGlobal: boolean; excludeAgentIds: string[] }> {
     const [targets, externalTargets] = await Promise.all([
-      this.resolveOnlineTargets(),
+      this.resolveOnlineTargets({ allowAutoCreate: false }),
       this.hub.externalBots ? this.hub.externalBots.listRoutineWebhookTargets().catch(() => []) : Promise.resolve([]),
     ])
     const externalChief = externalTargets.some((t) => t.botId === 'chief')
     const externalBotIds = externalTargets.filter((t) => t.botId !== 'chief').map((t) => t.botId)
     return {
       excludeGlobal: targets.superTarget !== undefined || externalChief,
-      excludeAgentIds: [...new Set([...targets.botTargets.map((b) => b.agentId), ...externalBotIds])],
+      excludeAgentIds: [
+        ...new Set([
+          ...targets.botTargets.map((b) => b.agentId),
+          ...targets.managedSessionlessBotIds,
+          ...externalBotIds,
+        ]),
+      ],
     }
   }
 
@@ -338,7 +371,7 @@ export class WakeDispatcher {
    * Returns `true` when Super Agent is managed by Hub queue (caller should skip direct bridge followup).
    */
   async enqueueDueDailyDigestIfManaged(): Promise<boolean> {
-    const targets = await this.resolveOnlineTargets()
+    const targets = await this.resolveOnlineTargets({ allowAutoCreate: false })
     if (!targets.superTarget) return false
     if (!this.hub.dailyDigest) return true
     if (this.hub.reports?.enabled && await this.hub.reports.isAvailable()) return true
@@ -358,12 +391,12 @@ export class WakeDispatcher {
     return true
   }
 
-  private async resolveOnlineTargets(): Promise<OnlineTargets> {
+  private async resolveOnlineTargets(opts: { allowAutoCreate?: boolean } = {}): Promise<OnlineTargets> {
     const devs = (await this.hub.db.query<{ id: string; node_hello: NodeHello | null }>(
       `SELECT id, node_hello FROM devices WHERE revoked_at IS NULL ORDER BY created_at, id`,
     )).rows
     const onlineDevs = devs.filter((d) => this.hub.isOnline(d.id))
-    if (onlineDevs.length === 0) return { botTargets: [] }
+    if (onlineDevs.length === 0) return { botTargets: [], managedSessionlessBotIds: [] }
 
     const superCandidates: Array<{ deviceId: string; agentId: string; requireBotId?: boolean }> = []
     const botCandidates: Array<{ deviceId: string; agentId: string; sessionId?: string; requireBotId?: boolean }> = []
@@ -428,7 +461,7 @@ export class WakeDispatcher {
         else if (ag.kind === 'server-bot') botCandidates.push({ deviceId: dev.id, agentId: ag.id })
       }
     }
-    if (!registrySuperTarget && superCandidates.length === 0 && botCandidates.length === 0) return { botTargets: [] }
+    if (!registrySuperTarget && superCandidates.length === 0 && botCandidates.length === 0) return { botTargets: [], managedSessionlessBotIds: [] }
 
     const onlineDeviceIds = [...new Set(onlineDevs.map((d) => d.id))]
     const [sessionsRes, botSessionsRes, projectBotsRes] = await Promise.all([
@@ -495,6 +528,7 @@ export class WakeDispatcher {
 
     const botTargets: Array<{ deviceId: string; agentId: string; sessionId: string }> = []
     const seenBotAgents = new Set<string>()
+    const sessionlessAutoCreateBots: Array<{ deviceId: string; botId: string; hostAgentId: string; sessionMode?: string }> = []
     for (const cand of botCandidates) {
       if (seenBotAgents.has(cand.agentId)) continue
       const k = `${cand.deviceId}\u0000${cand.agentId}`
@@ -505,10 +539,59 @@ export class WakeDispatcher {
       if (sid !== undefined) {
         seenBotAgents.add(cand.agentId)
         botTargets.push({ deviceId: cand.deviceId, agentId: cand.agentId, sessionId: sid })
+      } else if (this.hub.botRegistry) {
+        const reg = await this.hub.botRegistry.getBot(cand.agentId).catch(() => undefined)
+        if (reg && reg.status === 'active' && reg.hostDeviceId === cand.deviceId && reg.wakePolicy?.autoCreateSession !== false) {
+          sessionlessAutoCreateBots.push({
+            deviceId: cand.deviceId,
+            botId: reg.id,
+            hostAgentId: reg.hostAgentId ?? reg.id,
+            ...(reg.sessionMode ? { sessionMode: reg.sessionMode } : {}),
+          })
+        }
       }
     }
 
-    return { ...(superTarget ? { superTarget } : {}), botTargets }
+    // Lazy session materialization for online registered Bots that have due wakes but no session yet
+    // (ONLY during `drainOnce()` — never on read-only `managedTargets()` / `enqueueDueDailyDigestIfManaged()` polls!).
+    const managedSessionlessBotIds = sessionlessAutoCreateBots.map((b) => b.botId)
+    if (opts.allowAutoCreate === true && sessionlessAutoCreateBots.length > 0) {
+      const botIds = sessionlessAutoCreateBots.map((b) => b.botId)
+      const now = this.wakes.nowMs()
+      const pendingTargets = new Set(
+        (await this.hub.db.query<{ target_agent_id: string }>(
+          `SELECT DISTINCT target_agent_id FROM chief_wakes
+            WHERE (status = 'pending' OR (status = 'delivered' AND lease_until IS NOT NULL AND lease_until < $1))
+              AND available_at <= $1
+              AND (expires_at IS NULL OR expires_at > $1)
+              AND target_agent_id = ANY($2::text[])`,
+          [now, botIds],
+        ).catch(() => ({ rows: [] as Array<{ target_agent_id: string }> }))).rows.map((r) => r.target_agent_id),
+      )
+      for (const b of sessionlessAutoCreateBots) {
+        if (!pendingTargets.has(b.botId) || seenBotAgents.has(b.botId)) continue
+        try {
+          const opened = await this.hub.openSession({
+            deviceId: b.deviceId,
+            agentId: b.hostAgentId,
+            botId: b.botId,
+            startedBy: 'chief',
+            mode: 'new',
+            ...(b.sessionMode === 'ephemeral_worker' ? { worker: true } : {}),
+          })
+          const openedId = opened.session.id
+          if (b.sessionMode !== 'ephemeral_worker') {
+            await this.hub.botRegistry?.bindPrimarySession(b.botId, openedId, b.deviceId, b.hostAgentId).catch(() => undefined)
+          }
+          seenBotAgents.add(b.botId)
+          botTargets.push({ deviceId: b.deviceId, agentId: b.botId, sessionId: openedId })
+        } catch (err) {
+          this.log.warn({ botId: b.botId, deviceId: b.deviceId, err: err instanceof Error ? err.message : String(err) }, 'failed to lazily open session for due bot wake')
+        }
+      }
+    }
+
+    return { ...(superTarget ? { superTarget } : {}), botTargets, managedSessionlessBotIds }
   }
 
   private async drainOnce(): Promise<void> {
@@ -517,7 +600,7 @@ export class WakeDispatcher {
     // when nothing is due. Enqueues still kick the dispatcher directly.
     if (!(await this.wakes.hasDue())) return
     const [targets, externalTargets] = await Promise.all([
-      this.resolveOnlineTargets(),
+      this.resolveOnlineTargets({ allowAutoCreate: true }),
       this.hub.externalBots ? this.hub.externalBots.listRoutineWebhookTargets().catch(() => []) : Promise.resolve([]),
     ])
     if (!targets.superTarget && targets.botTargets.length === 0 && externalTargets.length === 0) return
@@ -603,7 +686,21 @@ export class WakeDispatcher {
     const text = shouldAppendSilentHint
       ? `${wake.text}${CHIEF_SILENT_ABSORB_HINT}`.slice(0, 24_000)
       : wake.text
+    const isUntrustedWake = wake.taintLevel === 'external_untrusted' || wake.payload['taintLevel'] === 'external_untrusted'
+    const wakeTaintSource = `wake:${wake.kind}:${String(wake.id)}`
+    let speculativeTaintApplied = false
     try {
+      const preRow = await this.hub.store.getRow(sessionId).catch(() => undefined)
+      const sticky = Boolean(preRow?.worker === true)
+      if (isUntrustedWake) this.hub.markTaintedInput(sessionId, inputId)
+      // Security & UX (R3 P0-5): only stamp `session_taint_state` BEFORE `deliver()` when the session is
+      // currently idle (about to run this wake immediately), so an active human turn is NEVER poisoned by
+      // an untrusted wake landing in the queue! Queued untrusted wakes stamp taint in Phase 2 upon start.
+      if (isUntrustedWake && (!preRow || preRow.state === 'idle')) {
+        const prevTaint = await this.hub.sessionTaint.getEffectiveTaint(sessionId).catch(() => 'external_untrusted' as const)
+        await this.hub.sessionTaint.markUntrusted(sessionId, wakeTaintSource, { sticky })
+        speculativeTaintApplied = prevTaint !== 'external_untrusted' && !sticky
+      }
       const res = await this.hub.deliver(sessionId, {
         text,
         when: 'after_turn',
@@ -613,10 +710,34 @@ export class WakeDispatcher {
         preview,
         ...(wake.hidden ? { hidden: true } : {}),
       })
-      if (res.landed === 'prompt' || res.landed === 'queue') {
+      if (res.landed === 'prompt') {
+        if (isUntrustedWake && !speculativeTaintApplied) {
+          await this.hub.sessionTaint.markUntrusted(sessionId, wakeTaintSource, { sticky }).catch(() => undefined)
+        }
         const acked = await this.wakes.ack(wake.id, true)
         if (acked) await notifyForAckedWake(this.hub, acked)
         return
+      }
+      if (res.landed === 'queue') {
+        const sessRow = preRow ?? await this.hub.store.getRow(sessionId).catch(() => undefined)
+        const { alreadyStartedAcked } = await this.wakes.markQueued([wake.id], {
+          sessionId,
+          deviceId: sessRow?.device_id ?? null,
+          inputId,
+          clientMessageId,
+        })
+        if (alreadyStartedAcked.length > 0) {
+          if (isUntrustedWake) {
+            await this.hub.sessionTaint.markUntrusted(sessionId, wakeTaintSource, { sticky }).catch(() => undefined)
+          }
+          await notifyForAckedWakeBatch(this.hub, alreadyStartedAcked)
+        } else if (speculativeTaintApplied) {
+          await this.hub.sessionTaint.removeSourceIfOnly(sessionId, wakeTaintSource).catch(() => undefined)
+        }
+        return
+      }
+      if (speculativeTaintApplied) {
+        await this.hub.sessionTaint.removeSourceIfOnly(sessionId, wakeTaintSource).catch(() => undefined)
       }
       if (res.code === 'queue_full' || res.code === 'busy') {
         await this.wakes.deferBusy(wake.id, 5_000)
@@ -624,6 +745,9 @@ export class WakeDispatcher {
       }
       await this.wakes.ack(wake.id, false, res.reason ?? res.code ?? 'delivery_rejected')
     } catch (err) {
+      if (speculativeTaintApplied) {
+        await this.hub.sessionTaint.removeSourceIfOnly(sessionId, wakeTaintSource).catch(() => undefined)
+      }
       const code = err instanceof ProtocolError ? err.code : undefined
       const detailsCode = err instanceof ProtocolError && err.details && typeof err.details === 'object'
         ? (err.details as Record<string, unknown>)['code']
@@ -669,7 +793,18 @@ export class WakeDispatcher {
     const preview = `后台协作汇总（${String(batch.length)} 条）：${previews.slice(0, 2).join('；')}`.slice(0, 180)
     const allHidden = batch.every((w) => w.hidden === true)
 
+    const hasUntrustedInBatch = batch.some((w) => w.taintLevel === 'external_untrusted' || w.payload['taintLevel'] === 'external_untrusted')
+    const batchTaintSource = `wake_batch:${ids.join(',')}`
+    let speculativeBatchTaint = false
     try {
+      const preRow = await this.hub.store.getRow(sessionId).catch(() => undefined)
+      const sticky = Boolean(preRow?.worker === true)
+      if (hasUntrustedInBatch) this.hub.markTaintedInput(sessionId, inputId)
+      if (hasUntrustedInBatch && (!preRow || preRow.state === 'idle')) {
+        const prevTaint = await this.hub.sessionTaint.getEffectiveTaint(sessionId).catch(() => 'external_untrusted' as const)
+        await this.hub.sessionTaint.markUntrusted(sessionId, batchTaintSource, { sticky })
+        speculativeBatchTaint = prevTaint !== 'external_untrusted' && !sticky
+      }
       const res = await this.hub.deliver(sessionId, {
         text,
         when: 'after_turn',
@@ -679,31 +814,38 @@ export class WakeDispatcher {
         preview,
         ...(allHidden ? { hidden: true } : {}),
       })
-      if (res.landed === 'prompt' || res.landed === 'queue') {
+      if (res.landed === 'prompt') {
+        if (hasUntrustedInBatch && !speculativeBatchTaint) {
+          await this.hub.sessionTaint.markUntrusted(sessionId, batchTaintSource, { sticky }).catch(() => undefined)
+        }
         const ackedList: WakeRow[] = []
         for (const w of batch) {
           const acked = await this.wakes.ack(w.id, true)
           if (acked) ackedList.push(acked)
         }
-        // Emit at most ONE consolidated notification for the whole coalesced batch (highest priority first).
-        const notifiable = ackedList
-          .filter((w) => w.targetAgentId === null && NOTIFY_KINDS.has(w.kind))
-          .sort((a, b) => b.priority - a.priority || b.id - a.id)
-        if (notifiable.length === 1) {
-          await notifyForAckedWake(this.hub, notifiable[0]!)
-        } else if (notifiable.length > 1 && this.hub.notifications) {
-          const top = notifiable[0]!
-          const summaryBody = notifiable.slice(0, 3).map((w) => formatWakeQueuePreview(w)).join('；')
-          await this.hub.notifications.create({
-            kind: top.kind,
-            title: `后台协作汇总（${String(notifiable.length)} 条）`,
-            body: summaryBody.slice(0, 240),
-            ref: 'se_chief',
-            priority: top.priority,
-            agentId: 'chief',
-          }).catch(() => undefined)
+        await notifyForAckedWakeBatch(this.hub, ackedList)
+        return
+      }
+      if (res.landed === 'queue') {
+        const sessRow = preRow ?? await this.hub.store.getRow(sessionId).catch(() => undefined)
+        const { alreadyStartedAcked } = await this.wakes.markQueued(ids, {
+          sessionId,
+          deviceId: sessRow?.device_id ?? null,
+          inputId,
+          clientMessageId,
+        })
+        if (alreadyStartedAcked.length > 0) {
+          if (hasUntrustedInBatch) {
+            await this.hub.sessionTaint.markUntrusted(sessionId, batchTaintSource, { sticky }).catch(() => undefined)
+          }
+          await notifyForAckedWakeBatch(this.hub, alreadyStartedAcked)
+        } else if (speculativeBatchTaint) {
+          await this.hub.sessionTaint.removeSourceIfOnly(sessionId, batchTaintSource).catch(() => undefined)
         }
         return
+      }
+      if (speculativeBatchTaint) {
+        await this.hub.sessionTaint.removeSourceIfOnly(sessionId, batchTaintSource).catch(() => undefined)
       }
       if (res.code === 'queue_full' || res.code === 'busy') {
         for (const w of batch) await this.wakes.deferBusy(w.id, 5_000)
@@ -711,6 +853,9 @@ export class WakeDispatcher {
       }
       for (const w of batch) await this.wakes.ack(w.id, false, res.reason ?? res.code ?? 'delivery_rejected')
     } catch (err) {
+      if (speculativeBatchTaint) {
+        await this.hub.sessionTaint.removeSourceIfOnly(sessionId, batchTaintSource).catch(() => undefined)
+      }
       const code = err instanceof ProtocolError ? err.code : undefined
       const detailsCode = err instanceof ProtocolError && err.details && typeof err.details === 'object'
         ? (err.details as Record<string, unknown>)['code']

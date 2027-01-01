@@ -72,6 +72,8 @@ export interface OpenFile {
   viewerKind?: ViewerKind
   mimeType?: string
   byteSize?: number
+  mtimeMs?: number
+  etag?: string
   blobUrl?: string
   pdfBytes?: Uint8Array
   pdfRange?: PdfRangeSource
@@ -157,6 +159,8 @@ export interface InspectorStore {
   prefetchFile?: (target: { path: string; byteSize?: number; mtimeMs?: number; kind?: DirEntry['kind']; deviceId?: string }) => void
   openPresented: (path: string, opts?: { inCurrentTab?: boolean; forceNewTab?: boolean }) => void
   reloadFile: (path: string) => void
+  /** Focus/re-open an already-loaded file tab via `fileReq` without re-fetching its bytes/content. */
+  focusOpenFile: (keyOrPath: string, opts?: { line?: number }) => boolean
   downloadFile: (path: string, opts?: { onProgress?: (p: DownloadProgress) => void }) => Promise<DownloadResult>
   setActiveFile: (path: string | null) => void
   closeFile: (path: string) => void
@@ -834,6 +838,8 @@ export function useInspector(options: {
           viewerKind: cached?.viewerKind ?? prev?.viewerKind ?? initialClass.kind,
           mimeType: cached?.mimeType ?? opts?.mimeType ?? prev?.mimeType ?? initialClass.mimeType,
           byteSize: cached?.byteSize ?? opts?.byteSize ?? prev?.byteSize,
+          mtimeMs: cached?.mtimeMs ?? prev?.mtimeMs,
+          etag: cached?.etag ?? prev?.etag,
           blobUrl: prev?.blobUrl,
           pdfBytes: prev?.pdfBytes,
           pdfRange: prev?.pdfRange,
@@ -1111,6 +1117,8 @@ export function useInspector(options: {
               viewerKind: 'pdf',
               mimeType,
               byteSize: st.size,
+              mtimeMs: st.mtimeMs,
+              etag: undefined,
               pdfBytes: undefined,
               pdfRange: rangeTarget,
               loading: false,
@@ -1127,6 +1135,8 @@ export function useInspector(options: {
               viewerKind: 'pdf',
               mimeType,
               byteSize: raw.size,
+              mtimeMs: raw.mtimeMs ?? st.mtimeMs,
+              etag: raw.etag,
               pdfBytes: raw.bytes,
               pdfRange: undefined,
               loading: false,
@@ -1537,6 +1547,33 @@ export function useInspector(options: {
     if (keyOrPath !== null) commitPanelState((cur) => ({ ...cur, tab: 'files' }))
   }, [commitActivePath, commitPanelState])
 
+  const focusOpenFile = useCallback((keyOrPath: string, opts?: { line?: number }): boolean => {
+    const existing = filesRef.current.find((f) => openFileKey(f) === keyOrPath || f.path === keyOrPath)
+    if (!existing || !existing.eof || existing.error) return false
+    const key = openFileKey(existing)
+    if (opts?.line !== undefined && existing.line !== opts.line) {
+      commitFiles(
+        (current) => current.map((file) => (openFileKey(file) === key ? { ...file, line: opts.line } : file)),
+        key,
+      )
+    } else {
+      commitActivePath(key)
+    }
+    setFileReqBox({
+      id: ++fileReqSeq.current,
+      key,
+      path: existing.path,
+      scope: fileCacheKeyRef.current,
+      ...(existing.title ? { title: existing.title } : {}),
+    })
+    if (drawerModeRef.current) {
+      setDrawerOpen(true)
+    } else {
+      commitPanelState((cur) => ({ ...cur, hidden: false, manual: false, tab: 'files' }))
+    }
+    return true
+  }, [commitFiles, commitActivePath, commitPanelState])
+
   const closeFile = useCallback((keyOrPath: string) => {
     const existing = filesRef.current.find((f) => openFileKey(f) === keyOrPath || f.path === keyOrPath)
     const key = existing ? openFileKey(existing) : keyOrPath
@@ -1637,6 +1674,7 @@ export function useInspector(options: {
     prefetchFile,
     openPresented,
     reloadFile,
+    focusOpenFile,
     downloadFile,
     setActiveFile,
     closeFile,
@@ -1644,6 +1682,6 @@ export function useInspector(options: {
     resolveFileTarget,
     refresh,
   }), [
-    fileCacheKey, visible, wide, drawerMode, hidden, expanded, tab, selectedId, activeDiffPath, activeAcceptanceId, pendingUrl, pendingDir, fileReq, diffReq, subagentReq, acceptanceReq, infoReq, closedFileReq, terminalReq, files, activePath, presented, changes, subagents, supported, loading, error, openPanel, closePanel, togglePanel, setExpanded, toggleExpanded, setTab, selectSubagent, openSubagent, selectAcceptance, openAcceptance, openInfo, toggleInfo, openDiff, openTerminal, openUrl, openDirectory, openFile, prefetchFile, openPresented, reloadFile, downloadFile, setActiveFile, closeFile, listDirectory, resolveFileTarget, refresh,
+    fileCacheKey, visible, wide, drawerMode, hidden, expanded, tab, selectedId, activeDiffPath, activeAcceptanceId, pendingUrl, pendingDir, fileReq, diffReq, subagentReq, acceptanceReq, infoReq, closedFileReq, terminalReq, files, activePath, presented, changes, subagents, supported, loading, error, openPanel, closePanel, togglePanel, setExpanded, toggleExpanded, setTab, selectSubagent, openSubagent, selectAcceptance, openAcceptance, openInfo, toggleInfo, openDiff, openTerminal, openUrl, openDirectory, openFile, prefetchFile, openPresented, reloadFile, focusOpenFile, downloadFile, setActiveFile, closeFile, listDirectory, resolveFileTarget, refresh,
   ])
 }

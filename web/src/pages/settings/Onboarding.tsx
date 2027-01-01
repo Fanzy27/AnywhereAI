@@ -43,6 +43,8 @@ import { useStore } from '../../lib/store'
 import { PACKS, packFolders } from '../../lib/presets'
 import { getPrefs, setPrefs, usePrefs } from './prefs'
 import { getHub, setHub, HubClient, isApiError, type HubConfig } from '../../lib/api'
+import { CliCompatNoticeText, CliDiagnosticsToggle } from '../../features/live/CliCompatBadges'
+import { formatCliCompatTooltip, resolveCliCompatNotice } from '../../features/live/cliCompatUi'
 import {
   checkServer,
   initializeDocuments,
@@ -403,7 +405,7 @@ export default function Onboarding({
       const list = await setupValue(force ? setupExt.scanAgents({ force: true }) : bridge.scanAgents())
       setAgents(list)
       if (!getPrefs().setup.selectedAgents.length) {
-        patch({ selectedAgents: list.filter((a) => a.installed).map((a) => a.id) })
+        patch({ selectedAgents: list.filter((a) => a.installed && a.compatStatus !== 'too_old').map((a) => a.id) })
       }
     } catch (e) {
       setError(errorCode(e))
@@ -1072,8 +1074,11 @@ export default function Onboarding({
                     <div className="onb-min-brain-wrap">
                       <div className="onb-min-brain-list" role="radiogroup" aria-label={t('first.minimal.chiefTitle')}>
                         {chiefCandidates.map((a) => {
-                          const isReady = a.readiness === 'ready'
+                          const isTooOld = a.compatStatus === 'too_old'
+                          const isOutdated = a.compatStatus === 'outdated'
+                          const isReady = a.readiness === 'ready' && !isTooOld
                           const isNeedsLogin = a.readiness === 'needs_login'
+                          const canSignIn = isNeedsLogin && !isTooOld
                           const selected = chiefChoice.kind === 'local' && chiefChoice.agentId === a.id.toLowerCase() && !chiefDeferred
                           const brand = brandOfAgent(a)
                           return (
@@ -1104,15 +1109,48 @@ export default function Onboarding({
                                   <div className="onb-min-brain-head">
                                     <span className="onb-min-agent-name">{a.name}</span>
                                     {a.version && <span className="onb-min-agent-ver">{a.version}</span>}
-                                    {isReady ? (
+                                    {isTooOld && (
+                                      <span title={formatCliCompatTooltip(a.compatStatus, a.compatWarning, a.upgradeHint)}>
+                                        <Pill tone="danger">{t('live.cliCompat.tooOld')}</Pill>
+                                      </span>
+                                    )}
+                                    {!isTooOld && isReady && (
                                       <span className="onb-min-brain-tag is-ok">{t('first.minimal.localReadyTag')}</span>
-                                    ) : isNeedsLogin ? (
+                                    )}
+                                    {isOutdated && (
+                                      <span title={formatCliCompatTooltip(a.compatStatus, a.compatWarning, a.upgradeHint)}>
+                                        <Pill tone="warn">{t('live.cliCompat.outdated')}</Pill>
+                                      </span>
+                                    )}
+                                    {isNeedsLogin && (
                                       <span className="onb-min-brain-tag is-warn">{t('first.minimal.localNeedsLoginTag')}</span>
-                                    ) : null}
+                                    )}
+                                    {a.diagnostics && a.diagnostics.length > 0 && (
+                                      <CliDiagnosticsToggle
+                                        diagnostics={a.diagnostics}
+                                        label={t('live.cliCompat.diagnosticsCount', { n: a.diagnostics.length })}
+                                        variant="sub"
+                                      />
+                                    )}
                                   </div>
-                                  <span className="onb-min-brain-sub">{t('first.minimal.localChiefSub')}</span>
+                                  <span className="onb-min-brain-sub">
+                                    {(() => {
+                                      const notice = resolveCliCompatNotice({
+                                        compatStatus: a.compatStatus,
+                                        compatWarning: a.compatWarning,
+                                        upgradeHint: a.upgradeHint,
+                                      })
+                                      return notice ? (
+                                        <>
+                                          {notice.warningText}
+                                          {notice.warningText && notice.upgradeHint ? ' · ' : ''}
+                                          {notice.upgradeHint ? <code>{notice.upgradeHint}</code> : null}
+                                        </>
+                                      ) : t('first.minimal.localChiefSub')
+                                    })()}
+                                  </span>
                                 </div>
-                                {isNeedsLogin && (
+                                {canSignIn && (
                                   <Button
                                     type="button"
                                     size="sm"
@@ -1316,8 +1354,33 @@ export default function Onboarding({
                                   {brand ? <BrandIcon brand={brand} variant="mono" size={16} /> : <Terminal size={15} />}
                                 </span>
                                 <div className="onb-min-agent-meta">
-                                  <span className="onb-min-agent-name">{a.name}</span>
-                                  {a.version && <span className="onb-min-agent-ver">{a.version}</span>}
+                                  <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                                    <span className="onb-min-agent-name">{a.name}</span>
+                                    {a.version && <span className="onb-min-agent-ver">{a.version}</span>}
+                                    {a.compatStatus === 'too_old' && (
+                                      <span title={formatCliCompatTooltip(a.compatStatus, a.compatWarning, a.upgradeHint)}>
+                                        <Pill tone="danger">{t('live.cliCompat.tooOld')}</Pill>
+                                      </span>
+                                    )}
+                                    {a.compatStatus === 'outdated' && (
+                                      <span title={formatCliCompatTooltip(a.compatStatus, a.compatWarning, a.upgradeHint)}>
+                                        <Pill tone="warn">{t('live.cliCompat.outdated')}</Pill>
+                                      </span>
+                                    )}
+                                    {a.diagnostics && a.diagnostics.length > 0 && (
+                                      <CliDiagnosticsToggle
+                                        diagnostics={a.diagnostics}
+                                        label={t('live.cliCompat.diagnosticsCount', { n: a.diagnostics.length })}
+                                        variant="sub"
+                                      />
+                                    )}
+                                  </div>
+                                  <CliCompatNoticeText
+                                    compatStatus={a.compatStatus}
+                                    compatWarning={a.compatWarning}
+                                    upgradeHint={a.upgradeHint}
+                                    className="onb-min-brain-sub"
+                                  />
                                 </div>
                               </div>
                               <Switch

@@ -35,7 +35,7 @@ import {
   scanGitConfigText,
   scrubSecrets,
 } from '../git-verbs.ts'
-import { buildSshBaseArgs, buildRemoteTerminalCommand, shellQuote, sshDestination, type SshTransport } from './ssh-transport.ts'
+import { buildSshBaseArgs, buildRemoteTerminalCommand, shellQuote, sshDestination, wrapPosixScriptForAnyRemoteShell, type SshTransport } from './ssh-transport.ts'
 import {
   importAntigravityTranscript,
   importClaudeTranscript,
@@ -3128,7 +3128,7 @@ export class RemoteTerminalRegistry implements TerminalController {
     }
     const { spawn } = require('node-pty') as typeof import('node-pty')
     const sshBin = this.transport.target.sshBinary ?? 'ssh'
-    const remoteCmd = buildRemoteTerminalCommand(cleanCwd, this.transport.learnedRemoteDirs())
+    const remoteCmd = wrapPosixScriptForAnyRemoteShell(buildRemoteTerminalCommand(cleanCwd, this.transport.learnedRemoteDirs()))
     const sshArgs = [...buildSshBaseArgs(this.transport.target, { tty: true }), sshDestination(this.transport.target), remoteCmd]
     const env: Record<string, string> = { TERM: 'xterm-256color', COLORTERM: 'truecolor' }
     for (const k of ['PATH', 'HOME', 'USER', 'SSH_AUTH_SOCK', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR']) {

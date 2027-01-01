@@ -136,7 +136,6 @@ test('node.session.queue_edit preserves >200-char text and withdraw removes with
     await s.node.stop(); await s.hub.close(); rmSync(s.root, { recursive: true, force: true })
   }
 })
-
 test('node.session.queue_steer handles steer success, steer_rejected, unsupported, and idle prompt fallback', async () => {
   const canSteerStub = makeStubAdapter({ canSteer: true, steerResult: true })
   const rejectStub = makeStubAdapter({ canSteer: true, steerResult: false })
@@ -200,7 +199,6 @@ test('node.session.queue_steer handles steer success, steer_rejected, unsupporte
     await s.node.stop(); await s.hub.close(); rmSync(s.root, { recursive: true, force: true })
   }
 })
-
 test('queue_edit clears stale preview & preserves Pre-Turn Context; queue_steer applies atomic text; send returns inline queue', async () => {
   const steerStub = makeStubAdapter({ canSteer: true, steerResult: true })
   const noSteerStub = makeStubAdapter({ canSteer: false })
@@ -289,7 +287,6 @@ test('queue_edit clears stale preview & preserves Pre-Turn Context; queue_steer 
     await s.node.stop(); await s.hub.close(); rmSync(s.root, { recursive: true, force: true })
   }
 })
-
 test('stopAndSend rejects queue_full BEFORE cancelling active turn', async () => {
   let cancelCalls = 0
   const base = makeStubAdapter({ canSteer: false })
@@ -326,7 +323,6 @@ test('stopAndSend rejects queue_full BEFORE cancelling active turn', async () =>
     await s.node.stop(); await s.hub.close(); rmSync(s.root, { recursive: true, force: true })
   }
 })
-
 test('lazy session open skips adapter.open, forkOffline avoids opening source, and stop releases lease inline', async () => {
   let openCalls = 0
   let offlineForkCalls = 0
@@ -376,6 +372,151 @@ test('lazy session open skips adapter.open, forkOffline avoids opening source, a
     // Lease is now free and can be acquired immediately by another session without a second node.lease.release RPC
     const reacquire = await s.hub.call('node.lease.acquire', { cwd: s.work, sessionId: 'W2' })
     assert.ok(reacquire.lease?.leaseId)
+  } finally {
+    await s.node.stop(); await s.hub.close(); rmSync(s.root, { recursive: true, force: true })
+  }
+})
+test('hidden wake input suppresses visible user_message and emits belt-and-suspenders input_handled with inputId', async () => {
+  const stub = makeStubAdapter({ canSteer: false })
+  const s = await setup([{ id: 'stub-hidden', adapter: stub.adapter }])
+  try {
+    await s.hub.call('node.session.open', { agentId: 'stub-hidden', mode: 'new', cwd: s.work, writes: false, sessionId: 'HID1' })
+    // Start a visible turn first so the hidden wake lands in SessionQueue, then drains when turn 1 ends
+    await s.hub.call('node.session.send', { sessionId: 'HID1', inputId: U(70), text: 'visible turn 1', when: 'now' })
+    const qRes = await s.hub.call('node.session.send', {
+      sessionId: 'HID1',
+      inputId: U(71),
+      text: '[hidden daily digest wake]',
+      when: 'after_turn',
+      hidden: true,
+      origin: { kind: 'automation', source: 'wake:daily_digest' },
+    })
+    assert.equal(qRes.landed, 'queue')
+
+    stub.finishTurn()
+    await waitFor(() => stub.prompts.length === 2, 4000, 'flushed hidden wake prompt')
+    assert.equal(stub.prompts[1], '[hidden daily digest wake]')
+
+    await waitFor(() => {
+      const evs = s.hub.events.get('HID1') ?? []
+      return evs.some((e) => e.draft.kind === 'input_handled' && (e.draft as { inputId?: string }).inputId === U(71))
+    }, 4000, 'input_handled for hidden wake')
+
+    const drafts = (s.hub.events.get('HID1') ?? []).map((e) => e.draft)
+    const handled = drafts.find((d) => d.kind === 'input_handled' && (d as { inputId?: string }).inputId === U(71)) as { requestId?: string; inputId?: string } | undefined
+    assert.ok(handled, 'expected belt-and-suspenders input_handled event')
+    assert.equal(handled?.requestId, U(71))
+    assert.equal(handled?.inputId, U(71))
+    assert.equal(
+      drafts.some((d) => d.kind === 'user_message' && typeof (d as { input?: string }).input === 'string' && (d as { input?: string }).input!.includes('[hidden daily digest wake]')),
+      false,
+      'hidden wake text must never leak into visible user_message events',
+    )
+    assert.equal(
+      drafts.filter((d) => d.kind === 'input_handled' && (d as { inputId?: string }).inputId === U(71)).length,
+      1,
+      'input_handled must be emitted exactly once per hidden wake (no double emission)',
+    )
+  } finally {
+    await s.node.stop(); await s.hub.close(); rmSync(s.root, { recursive: true, force: true })
+  }
+})
+test('adapter-emitted input_handled cleans displayInputs so a later visible user_message with identical text is never suppressed', async () => {
+  let state: 'idle' | 'running' | 'closed' = 'idle'
+  let emit: ((d: SessionEventDraft) => void) | undefined
+  let seq = 0
+  let sid = 'HID2'
+  const session: AdapterSession = {
+    sessionId: 'HID2',
+    engineRef: () => 'eng-dsh-sim',
+    whenEngineRef: () => Promise.resolve('eng-dsh-sim'),
+    state: () => state,
+    canSteer: () => false,
+    activeTasks: () => (state === 'running' ? 1 : 0),
+    pendingRequests: () => 0,
+    onEvent: (fn) => { emit = fn; return () => { emit = undefined } },
+    prompt: async (inputId, text, _origin, _atts, promptOpts) => {
+      state = 'running'
+      if (promptOpts?.hidden === true) {
+        // DSH-style adapter: suppresses user_message directly and emits input_handled with inputId
+        emit?.({ sessionId: sid, agentPath: [], kind: 'input_handled', requestId: inputId, inputId, receivedAt: Date.now(), source: { streamId: 'st', seq: ++seq, index: 0 } })
+      } else {
+        // Subsequent visible message without inputId (relying on fallback matching if stale displayInputs leaked)
+        emit?.({ sessionId: sid, agentPath: [], kind: 'user_message', input: text, evidence: 'acknowledged', receivedAt: Date.now(), source: { streamId: 'st', seq: ++seq, index: 0 } })
+      }
+      state = 'idle'
+      emit?.({ sessionId: sid, agentPath: [], kind: 'turn_ended', outcome: { kind: 'completed' }, receivedAt: Date.now(), source: { streamId: 'st', seq: ++seq, index: 0 } })
+    },
+    cancel: async () => { state = 'idle' },
+    answer: async () => false,
+    close: async () => { state = 'closed' },
+  }
+  const adapter: AgentAdapter = {
+    kind: 'stub',
+    detect: async () => ({ found: true, signedIn: 'yes' }),
+    listModels: async () => [{ id: 'm1', name: 'M1' }],
+    capabilities: () => ({ fork: 'none', ask: [], steer: false, queue: { supported: true, durable: false }, withdraw: true, discover: false }),
+    open: async (o) => { sid = o.sessionId; state = 'idle'; return session },
+    dispose: async () => {},
+  }
+  const s = await setup([{ id: 'dsh-sim', adapter }])
+  try {
+    await s.hub.call('node.session.open', { agentId: 'dsh-sim', mode: 'new', cwd: s.work, writes: false, sessionId: 'HID2' })
+    await s.hub.call('node.session.send', {
+      sessionId: 'HID2',
+      inputId: U(81),
+      text: 'same text',
+      when: 'now',
+      hidden: true,
+      origin: { kind: 'automation', source: 'wake:daily_digest' },
+    })
+    await s.hub.call('node.session.send', {
+      sessionId: 'HID2',
+      inputId: U(82),
+      text: 'same text',
+      when: 'now',
+      origin: { kind: 'user' },
+    })
+    await waitFor(() => {
+      const evs = s.hub.events.get('HID2') ?? []
+      return evs.some((e) => e.draft.kind === 'user_message' && (e.draft as { input?: string }).input === 'same text')
+    }, 4000, 'visible user_message with identical text after hidden input_handled')
+
+    const drafts = (s.hub.events.get('HID2') ?? []).map((e) => e.draft)
+    assert.equal(drafts.filter((d) => d.kind === 'input_handled' && (d as { inputId?: string }).inputId === U(81)).length, 1)
+    assert.equal(drafts.filter((d) => d.kind === 'user_message' && (d as { input?: string }).input === 'same text').length, 1)
+  } finally {
+    await s.node.stop(); await s.hub.close(); rmSync(s.root, { recursive: true, force: true })
+  }
+})
+test('queued legacy-Hub comment-only fallback envelope derives clean preview, marks textTruncated, and strips stacked envelopes', async () => {
+  const { splitContextEnvelopePrefix, stripContextEnvelopePrefix } = await import('../src/bot-runtime-client.ts')
+  const env1 = '[Anywhere Pre-Turn Context]\n[File Review Comments]\nThe user attached 2 review comment(s) anchored to specific file passages:\n1. File: a.md (L3)\n   Comment:\n   111\n[/File Review Comments]\n[/Anywhere Pre-Turn Context]'
+  const env2 = '[Anywhere Pre-Turn Context]\n[File Review Comments]\nsecond\n[/File Review Comments]\n[/Anywhere Pre-Turn Context]'
+  assert.equal(stripContextEnvelopePrefix(`${env1}\n\n${env2}\n\n正文`), '正文')
+  const split = splitContextEnvelopePrefix(`${env1}\n\n${env2}\n\n正文`)
+  assert.equal(split.body, '正文')
+  assert.ok(split.prefix.includes('111') && split.prefix.includes('second'))
+
+  const stub = makeStubAdapter({ canSteer: false })
+  const s = await setup([{ id: 'agy-sim', adapter: stub.adapter }])
+  try {
+    await s.hub.call('node.session.open', { agentId: 'agy-sim', mode: 'new', cwd: s.work, writes: false, sessionId: 'QRC1' })
+    // Start a blocking turn so the next message queues
+    await s.hub.call('node.session.send', { sessionId: 'QRC1', inputId: U(90), text: 'busy turn', when: 'now' })
+    // Simulate legacy Hub (0.2.0-dev.3) forwarding fallback-prefixed comment-only message WITHOUT reviewComments field
+    const res = await s.hub.call('node.session.send', {
+      sessionId: 'QRC1',
+      inputId: U(91),
+      text: env1,
+      when: 'after_turn',
+      origin: { kind: 'user' },
+    }) as { landed: string; queue?: { items: Array<{ inputId: string; preview?: string; textTruncated?: boolean }> } }
+    assert.equal(res.landed, 'queue')
+    const item = res.queue?.items.find((i) => i.inputId === U(91))
+    assert.ok(item, 'expected queued item in snapshot')
+    assert.equal(item!.preview, '2 Comments')
+    assert.equal(item!.textTruncated, true)
   } finally {
     await s.node.stop(); await s.hub.close(); rmSync(s.root, { recursive: true, force: true })
   }

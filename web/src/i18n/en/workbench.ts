@@ -289,6 +289,8 @@ export default {
   "wb.rc.stagedAria": "Staged comments",
   "wb.rc.stagedHint": "Hover or click to review / edit",
   "wb.rc.editComment": "Edit comment",
+  "wb.rc.saveComment": "Save comment",
+  "wb.rc.viewComment": "View comment",
   "wb.rc.deleteComment": "Delete comment",
   "wb.rc.deleteShort": "Delete",
   "wb.rc.quotesAria": "Quoted file excerpts",

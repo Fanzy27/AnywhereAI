@@ -5,9 +5,11 @@
  */
 import { useEffect, useMemo, useState } from 'react'
 import { Check, ChevronDown, Search, Server, Terminal, X } from 'lucide-react'
-import { BrandIcon, Button, Overlay, brandOfAgent, cx } from '../../ui'
+import { BrandIcon, Button, Overlay, Pill, brandOfAgent, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
+import { CliCompatNoticeText, CliDiagnosticsToggle } from '../live/CliCompatBadges'
+import { formatCliCompatTooltip } from '../live/cliCompatUi'
 import {
   setupValue,
   type RemoteHostProbeResult,
@@ -533,11 +535,39 @@ export function SshRelayForm({
                         <span className="row" style={{ width: 16, height: 16, alignItems: 'center', justifyContent: 'center', flexShrink: 0 }} aria-hidden>
                           {brand ? <BrandIcon brand={brand} size={15} /> : <Terminal size={14} />}
                         </span>
-                        <span>
-                          {a.name}{a.version ? ` · ${a.version}` : ''}
-                          {alreadyConnected && checked ? <span className="muted"> · {t('settings.relay.agentAlreadyConnected')}</span> : null}
-                          {alreadyConnected && !checked ? <span className="muted"> · {t('settings.relay.agentWillDisconnect')}</span> : null}
-                          {!alreadyConnected && matchedRelay && checked ? <span className="muted"> · {t('settings.relay.agentWillConnect')}</span> : null}
+                        <span className="stack grow" style={{ minWidth: 0 }}>
+                          <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                            <span>
+                              {a.name}{a.version ? ` · ${a.version}` : ''}
+                              {alreadyConnected && checked ? <span className="muted"> · {t('settings.relay.agentAlreadyConnected')}</span> : null}
+                              {alreadyConnected && !checked ? <span className="muted"> · {t('settings.relay.agentWillDisconnect')}</span> : null}
+                              {!alreadyConnected && matchedRelay && checked ? <span className="muted"> · {t('settings.relay.agentWillConnect')}</span> : null}
+                            </span>
+                            {a.compatStatus === 'too_old' && (
+                              <span title={formatCliCompatTooltip(a.compatStatus, a.compatWarning, a.upgradeHint)}>
+                                <Pill tone="danger">{t('live.cliCompat.tooOld')}</Pill>
+                              </span>
+                            )}
+                            {a.compatStatus === 'outdated' && (
+                              <span title={formatCliCompatTooltip(a.compatStatus, a.compatWarning, a.upgradeHint)}>
+                                <Pill tone="warn">{t('live.cliCompat.outdated')}</Pill>
+                              </span>
+                            )}
+                            {a.diagnostics && a.diagnostics.length > 0 && (
+                              <CliDiagnosticsToggle
+                                diagnostics={a.diagnostics}
+                                label={t('live.cliCompat.diagnosticsCount', { n: a.diagnostics.length })}
+                              />
+                            )}
+                          </span>
+                          <CliCompatNoticeText
+                            compatStatus={a.compatStatus}
+                            compatWarning={a.compatWarning}
+                            upgradeHint={a.upgradeHint}
+                            minVersionText={a.minimumVersion ? t('live.cliCompat.minVersion', { version: a.minimumVersion }) : undefined}
+                            className="settings-hint"
+                            style={{ fontSize: 12 }}
+                          />
                         </span>
                       </label>
                     )

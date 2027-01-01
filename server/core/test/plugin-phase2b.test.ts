@@ -557,7 +557,7 @@ describe('Phase 2B Hardened Git Verbs, Worktree Allocation Saga, Safe Scoped Sin
     assert.equal(diskManifest.runtime.web?.tier, 'sandboxed-webview')
     const worktreeTab = diskManifest.contributes.ui?.inspectorTabs?.find((t) => t.id === 'worktree-pr')
     assert.ok(worktreeTab?.sdui, 'Worktree & PR tab must preserve sdui/1 fallback')
-    assert.equal((worktreeTab as Record<string, unknown>)['replacesCoreTab'], 'changes', 'v1.0 replaces core Changes tab when enabled')
+    assert.equal(worktreeTab?.replacesCoreTab, 'changes', 'v1.0 replaces core Changes tab when enabled')
     assert.equal(diskManifest.contributes.ui?.draftSessionOptions?.length, 1)
 
     // 2) Load real `plugins/community-git-worktree` via `AA_PLUGIN_DEV_DIRS` and spawn out-of-proc `sidecar.mjs`

@@ -43,6 +43,7 @@ export function createHostMcpSyncController({
   getReporterAgentId = () => undefined,
   isMonitorBot = () => false,
   isReporterBot = () => false,
+  isBotExternalMcpAllowed = () => true,
   projectBotsByAgentId,
   resolveAgent,
   lazyWakeNonChief = false,
@@ -83,6 +84,11 @@ export function createHostMcpSyncController({
     }
     if (bot) {
       if (isMonitorBot(bot) || isReporterBot(bot)) return false
+      if (bot.allowExternalMcpRelay === false || bot.headless === true || bot.executionStance === 'scoped_mcp_only') return false
+      if (typeof bot.templateId === 'string' && bot.templateId.trim() !== '') return false
+    }
+    if (typeof isBotExternalMcpAllowed === 'function' && !isBotExternalMcpAllowed(id, bot)) {
+      return false
     }
     return isSuperAgentEligibleForMcp(
       {

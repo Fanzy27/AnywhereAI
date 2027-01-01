@@ -54,15 +54,17 @@ export function ComposerReviewCommentsBar({
 
   useEffect(() => clearCloseTimer, [clearCloseTimer])
 
-  // Close popover cleanly if all comments were removed or sent
+  // Close popover cleanly if all comments were removed or sent; clear stale editingId if deleted externally
   useEffect(() => {
     if (comments.length === 0) {
       clearCloseTimer()
       setOpen(false)
       setPinned(false)
       setEditingId(null)
+    } else if (editingId && !comments.some((c) => c.id === editingId)) {
+      setEditingId(null)
     }
-  }, [comments.length, clearCloseTimer])
+  }, [comments, editingId, clearCloseTimer])
 
   // External open request (e.g. clicking a staged highlight badge in the right sidebar)
   useEffect(() => {
@@ -89,7 +91,9 @@ export function ComposerReviewCommentsBar({
     if (!open) return
     const onPointerDown = (e: MouseEvent) => {
       const targetEl = e.target instanceof Element ? e.target : null
-      if (targetEl?.closest('[data-testid="inspector-staged-anchor-pill"]')) return
+      // PDF staged pills open this Composer popover, so don't dismiss before their click triggers;
+      // Markdown/Code right-gutter 💬 bubbles open their own view/edit card, so let outside-click dismiss cleanly.
+      if (targetEl?.closest('.orca-pdf-mark-pill')) return
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         clearCloseTimer()
         setOpen(false)
@@ -99,6 +103,7 @@ export function ComposerReviewCommentsBar({
     }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
+      if (isImeEvent(e) || imeRef.current.shouldIgnore(e)) return
       if (editingId) {
         e.preventDefault()
         setEditingId(null)
@@ -175,6 +180,7 @@ export function ComposerReviewCommentsBar({
                     ...(cm.page !== undefined ? { page: cm.page } : {}),
                     quote: cm.quote,
                     ...(cm.deviceId ? { deviceId: cm.deviceId } : {}),
+                    anchorId: cm.id,
                   })
                 }
                 return (
@@ -183,6 +189,7 @@ export function ComposerReviewCommentsBar({
                     className="aa-rc-pop-card"
                     role={isEditing ? undefined : 'button'}
                     tabIndex={isEditing ? undefined : 0}
+                    title={cm.quote || undefined}
                     data-testid="staged-comment-card"
                     onClick={handleJumpCard}
                     onKeyDown={(e) => {
@@ -270,12 +277,7 @@ export function ComposerReviewCommentsBar({
                         </div>
                       </div>
                     ) : (
-                      <>
-                        <div className="aa-rc-pop-body">{cm.comment}</div>
-                        {cm.quote && grp.items.length > 1 && (
-                          <div className="aa-rc-pop-quote">{cm.quote}</div>
-                        )}
-                      </>
+                      <div className="aa-rc-pop-body">{cm.comment}</div>
                     )}
                   </div>
                 )
@@ -349,6 +351,7 @@ export function ComposerQuoteRefsTray({
                 ...(qt.page !== undefined ? { page: qt.page } : {}),
                 quote: qt.quote,
                 ...(qt.deviceId ? { deviceId: qt.deviceId } : {}),
+                anchorId: qt.id,
               })}
             >
               <AnnotationFileIcon fileName={name} size={13} />

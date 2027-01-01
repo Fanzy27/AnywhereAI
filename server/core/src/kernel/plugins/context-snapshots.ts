@@ -120,11 +120,11 @@ export function promoteTaintLevel(
   return effective
 }
 
-/** Escape closing `</untrusted_data>` and `</plugin_instructions>` tags (case-insensitive, including malformed attributes). */
+/** Escape closing `</untrusted_data>` and `</plugin_instructions>` tags (case-insensitive, including malformed whitespace/attributes). */
 export function escapeUntrustedDataTags(text: string): string {
   return text
-    .replace(/<\/\s*untrusted_data\b[^>]*>/gi, '&lt;/untrusted_data&gt;')
-    .replace(/<\/\s*plugin_instructions\b[^>]*>/gi, '&lt;/plugin_instructions&gt;')
+    .replace(/<\s*\/\s*untrusted_data\b[^>]*>/gi, '&lt;/untrusted_data&gt;')
+    .replace(/<\s*\/\s*plugin_instructions\b[^>]*>/gi, '&lt;/plugin_instructions&gt;')
 }
 
 export function wrapUntrustedSnapshot(pluginId: string, providerId: string, text: string): string {

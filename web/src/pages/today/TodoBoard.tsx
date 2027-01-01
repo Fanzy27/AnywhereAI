@@ -22,6 +22,7 @@ import {
 import type { PageProps } from '../../App'
 import type { TodoItem } from '../../data/types'
 import { ymd } from '../../lib/clock'
+import { useActivePage } from '../../lib/active'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { isImeEvent } from '../../ui/ime'
@@ -50,6 +51,7 @@ import {
   filterAndSortBoardTodos,
   groupTodosByColumn,
   loadTodoBoardFilter,
+  pruneBoardHeldIds,
   saveTodoBoardFilter,
   todoProjectKeyOf,
   type TodoBoardColumnId,
@@ -137,11 +139,49 @@ export function TodoBoard({
   })
   const quickInputRef = useRef<HTMLInputElement>(null)
 
+  const onActive = useActivePage()
+  const [heldListIds, setHeldListIds] = useState<Set<string>>(() => new Set())
+  useEffect(() => {
+    setHeldListIds((prev) => (prev.size === 0 ? prev : new Set()))
+  }, [filter.mode, filter.status, filter.due, filter.project, filter.priority, filter.query])
+  const prevActiveRef = useRef(onActive)
+  useEffect(() => {
+    if (prevActiveRef.current && !onActive) {
+      setHeldListIds((prev) => (prev.size === 0 ? prev : new Set()))
+    }
+    prevActiveRef.current = onActive
+  }, [onActive])
+  // Prune deleted todos and release held items once they naturally match the active status/overdue filter again.
+  useEffect(() => {
+    setHeldListIds((prev) => pruneBoardHeldIds(prev, todos, sessions, filter))
+  }, [todos, sessions, filter.status, filter.due])
+
   const projects = useMemo(() => collectBoardProjects(todos), [todos])
+  const activeHeldListIds = filter.mode === 'list' && (filter.status !== 'all' || filter.due === 'overdue') ? heldListIds : undefined
   const visibleTodos = useMemo(
-    () => filterAndSortBoardTodos(todos, sessions, filter, today),
-    [todos, sessions, filter, today],
+    () => filterAndSortBoardTodos(todos, sessions, filter, today, activeHeldListIds),
+    [todos, sessions, filter, today, activeHeldListIds],
   )
+  const handleListToggle = useCallback((todo: TodoItem) => {
+    if (filter.mode === 'list' && (filter.status !== 'all' || filter.due === 'overdue')) {
+      setHeldListIds((prev) => {
+        if (prev.has(todo.id)) return prev
+        const next = new Set(prev)
+        next.add(todo.id)
+        return next
+      })
+    }
+    toggleTodo(todo.id)
+  }, [filter.mode, filter.status, filter.due, toggleTodo])
+  const handleDeleteTodo = useCallback((todoId: string) => {
+    setHeldListIds((prev) => {
+      if (!prev.has(todoId)) return prev
+      const next = new Set(prev)
+      next.delete(todoId)
+      return next
+    })
+    deleteTodo(todoId)
+  }, [deleteTodo])
   const columns = useMemo(() => groupTodosByColumn(visibleTodos, sessions), [visibleTodos, sessions])
 
   // Prune selection to still-existing visible ids
@@ -861,11 +901,11 @@ export function TodoBoard({
                   batchMode={batchMode}
                   selected={selectedIds.has(todo.id)}
                   onToggleSelect={() => toggleSelect(todo.id)}
-                  onToggle={() => toggleTodo(todo.id)}
+                  onToggle={() => handleListToggle(todo)}
                   onOpenDetail={() => setDetailTodoId(todo.id)}
                   onStart={!todo.done ? () => setLaunchTodoId(todo.id) : undefined}
                   onOpenSession={(sid) => go('chat', sid)}
-                  onDelete={() => deleteTodo(todo.id)}
+                  onDelete={() => handleDeleteTodo(todo.id)}
                   onOpenMenu={(anchor) => setCtxMenu({ todo, anchor })}
                   swipeEnabled={Boolean(compact)}
                   testId={`tb-list-row-${todo.id}`}
@@ -909,7 +949,7 @@ export function TodoBoard({
         onClose={() => setCtxMenu(null)}
         items={ctxMenu ? buildTodoContextMenu(ctxMenu.todo, {
           t,
-          onToggle: (item) => toggleTodo(item.id),
+          onToggle: (item) => handleListToggle(item),
           onEditDetail: (item) => setDetailTodoId(item.id),
           onLaunch: (item) => setLaunchTodoId(item.id),
           onOpenSession: (sid) => go('chat', sid),
@@ -918,7 +958,7 @@ export function TodoBoard({
             toast(t(due ? 'todo.toast.dueUpdated' : 'todo.toast.dueCleared'), { tone: 'ok' })
           },
           onOpenDoc: (path) => go('docs', path),
-          onDelete: (item) => deleteTodo(item.id),
+          onDelete: (item) => handleDeleteTodo(item.id),
           onToast: toast,
         }) : []}
       />

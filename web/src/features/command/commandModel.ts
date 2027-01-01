@@ -8,7 +8,7 @@ import type { PageId } from '../../lib/router'
 import { hubClient } from '../../lib/api'
 import type { HubClient } from '../../lib/api/client'
 import type { DocSearchMode } from '../../lib/api/docBackend'
-import { cleanBotDutyText, collectProjectBotIds, findLatestAgentSession, isBot, isBuiltinWorkerBot, isProjectBotAgent } from '../chat/botUi'
+import { cleanBotDutyText, collectProjectBotIds, findLatestAgentSession, isBot, isBuiltinWorkerBot, isProjectBotAgent, isWorkerDrawerAgent } from '../chat/botUi'
 import { isSilentPreviewArtifact } from '../chat/sessionPreview'
 import { sessionTitle } from '../chat/sessionTitle'
 import { getUiContributionsSnapshot, hasActiveTodayWidgets, isPluginEnabled, pluginNavParamOf } from '../../kernel/uiRegistry'
@@ -814,7 +814,7 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
     for (const p of input.projects ?? []) {
       if (p.botAgentId) projectByBotId.set(p.botAgentId, p)
     }
-    const visibleBots = input.agents.filter((a) => !isBuiltinWorkerBot(a) && a.botStatus !== 'deleted' && isBot(a))
+    const visibleBots = input.agents.filter((a) => !isWorkerDrawerAgent(a) && a.botStatus !== 'deleted' && isBot(a))
     for (const bot of visibleBots) {
       const isChief = bot.kind === 'super'
       const isKeeper = isProjectBotAgent(bot, projectBotIds)
@@ -920,7 +920,7 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
     for (const s of input.sessions) {
       if (s.state === 'archived') continue
       const ag = agentMap.get(s.agentId)
-      if (ag && isBuiltinWorkerBot(ag)) continue
+      if (ag && isWorkerDrawerAgent(ag)) continue
       if (s.agentId === 'ag_reporter') continue
       const title = sessionTitle(s.title, t)
       const agentName = ag?.name ?? s.agentId

@@ -24,6 +24,7 @@ import {
   type NodeHello,
 } from '@anywhereai/protocol'
 import type { Db, SqlRunner, Tx } from '../db/pool.ts'
+import { computeConfirmationArgsSha256, consumeBoundHumanApproval } from '../chief/confirmations.ts'
 import { newId } from '../util/ids.ts'
 import type { Log } from '../util/logger.ts'
 import type { KernelOutboxService } from './outbox.ts'
@@ -163,6 +164,7 @@ export interface MergeWorktreeResult {
 
 export interface ReleaseWorktreeInput {
   allocationId: string
+  callerPluginId?: string | undefined
   deleteBranch?: boolean | undefined
   confirmDestructive?: boolean | undefined
   humanDecisionId?: string | undefined
@@ -428,7 +430,15 @@ export class WorkspaceAllocationService {
   async callDeviceVerb<V extends GitVerbName>(
     deviceId: string,
     params: Extract<DeviceVerbParams, { verb: V }>,
-    opts: { pluginId?: string | undefined; projectId?: string | null | undefined; timeoutMs?: number | undefined } = {},
+    opts: {
+      pluginId?: string | undefined
+      projectId?: string | null | undefined
+      allocationId?: string | undefined
+      sessionId?: string | undefined
+      humanDecisionId?: string | undefined
+      bypassStrictConfirm?: boolean | undefined
+      timeoutMs?: number | undefined
+    } = {},
   ): Promise<DeviceVerbResultOf<V>> {
     const parsed = DeviceVerbParamsSchema.safeParse(params)
     if (!parsed.success) {
@@ -437,6 +447,7 @@ export class WorkspaceAllocationService {
       })
     }
     const clean = parsed.data
+    const isPluginCaller = Boolean(opts.pluginId && opts.pluginId !== 'kernel')
     if (opts.pluginId) {
       this.assertPluginPermissions(opts.pluginId, { requiredVerb: clean.verb })
       if (clean.verb === 'git.push' && opts.pluginId !== 'kernel') {
@@ -453,6 +464,80 @@ export class WorkspaceAllocationService {
           projectId: proj.id,
           repoPath: clean.repoPath,
         })
+      }
+      if (isPluginCaller && activeAlloc && activeAlloc.pluginId !== opts.pluginId) {
+        const callerRec = this.plugins.getPlugin(opts.pluginId!)
+        if (callerRec?.trustTier !== 'official') {
+          throw new ProtocolError('E_FORBIDDEN', `plugin "${opts.pluginId}" does not own worktree allocation "${activeAlloc.id}"`, {
+            pluginId: opts.pluginId ?? null,
+            allocationId: activeAlloc.id,
+          })
+        }
+      }
+    } else if (isPluginCaller) {
+      // Fail closed when a non-kernel plugin omits `projectId`: require EITHER an active allocation owned by
+      // this plugin OR (when invoked through a session-bound MCP gateway call) the session's kernel-bound worktree.
+      const callerRec = this.plugins.getPlugin(opts.pluginId!)
+      if (callerRec?.trustTier !== 'official') {
+        const ownedAlloc = opts.allocationId
+          ? await this.getAllocation(opts.allocationId)
+          : await this.getActiveAllocationForCwd(deviceId, clean.repoPath)
+        let pathAuthorized = Boolean(
+          ownedAlloc
+          && ownedAlloc.status === 'ready'
+          && ownedAlloc.deviceId === deviceId
+          && ownedAlloc.pluginId === opts.pluginId
+          && (
+            isPathWithinLoose(clean.repoPath, ownedAlloc.worktreePath)
+            || isPathWithinLoose(clean.repoPath, ownedAlloc.repoRoot)
+          ),
+        )
+        if (!pathAuthorized && opts.sessionId) {
+          const bound = await this.getActiveSessionBinding(opts.sessionId).catch(() => null)
+          if (
+            bound
+            && bound.allocation.status === 'ready'
+            && bound.binding.deviceId === deviceId
+            && isPathWithinLoose(clean.repoPath, bound.binding.effectiveCwd)
+          ) {
+            pathAuthorized = true
+          }
+        }
+        if (!pathAuthorized) {
+          throw new ProtocolError(
+            'E_FORBIDDEN',
+            `plugin "${opts.pluginId}" calling device verb "${clean.verb}" without projectId must target an active worktree allocation it owns`,
+            { pluginId: opts.pluginId ?? null, verb: clean.verb, repoPath: clean.repoPath },
+          )
+        }
+      }
+    }
+
+    // Root strict_confirm enforcement for high-impact Git verbs (`git.push`, `git.merge`, `git.worktree.remove`)
+    // so direct sidecar `host.device.callVerb` calls can NEVER bypass human confirmation.
+    const isStrictConfirmVerb =
+      clean.verb === 'git.push' || clean.verb === 'git.merge' || clean.verb === 'git.worktree.remove'
+    if (isPluginCaller && isStrictConfirmVerb && opts.bypassStrictConfirm !== true) {
+      const decisionId = opts.humanDecisionId?.trim() ?? ''
+      let approved = false
+      if (decisionId && opts.sessionId) {
+        approved = await consumeBoundHumanApproval(this.db, {
+          decisionId,
+          sessionId: opts.sessionId,
+          actorId: `plugin:${opts.pluginId}`,
+          action: 'mcp_tool_call',
+          pluginId: opts.pluginId ?? null,
+          toolName: clean.verb,
+          args: clean as unknown as Record<string, unknown>,
+          now: this.now(),
+        }).catch(() => false)
+      }
+      if (!approved) {
+        throw new ProtocolError(
+          'E_APPROVAL_REQUIRED',
+          `device verb "${clean.verb}" requires a verified bound humanDecisionId (strict_confirm)`,
+          { pluginId: opts.pluginId ?? null, verb: clean.verb, requiresConfirmation: true },
+        )
       }
     }
 
@@ -1001,6 +1086,16 @@ export class WorkspaceAllocationService {
         })
       }
       const alloc = rowToAllocation(row)
+      if (input.callerPluginId && input.callerPluginId !== 'kernel' && alloc.pluginId !== input.callerPluginId) {
+        const callerRec = this.plugins.getPlugin(input.callerPluginId)
+        if (callerRec?.trustTier !== 'official') {
+          throw new ProtocolError(
+            'E_FORBIDDEN',
+            `plugin "${input.callerPluginId}" cannot release workspace allocation "${alloc.id}" owned by "${alloc.pluginId}"`,
+            { callerPluginId: input.callerPluginId, allocationId: alloc.id },
+          )
+        }
+      }
       if (alloc.status === 'released') {
         return { kind: 'already_released', allocation: alloc }
       }
@@ -1079,22 +1174,38 @@ export class WorkspaceAllocationService {
     const destructive = dirty || input.deleteBranch === true
     let confirmed = input.confirmDestructive === true
     if (!confirmed && input.humanDecisionId?.trim()) {
-      // Strictly verify `humanDecisionId` is approved, recent (<15m), bound to a session of THIS allocation, and unconsumed!
+      // Strictly verify & atomically consume `humanDecisionId` (approved, recent <15m, unconsumed,
+      // bound to an ACTIVE session of THIS allocation, exact action/plugin/tool/args_sha256).
       const minDecidedAt = this.now() - 15 * 60_000
-      const decRow = (await this.db.query<{ id: string }>(
-        `SELECT c.id
-           FROM session_action_confirmations c
-           JOIN session_workspace_bindings b ON b.session_id = c.session_id
-          WHERE c.id = $1
-            AND b.allocation_id = $2
-            AND c.status = 'approved'
-            AND c.action = 'session_archive'
-            AND COALESCE(c.decided_at, c.created_at) >= $3
-          LIMIT 1`,
-        [input.humanDecisionId.trim(), existing.id, minDecidedAt],
-      )).rows[0]
-      const alreadyConsumed = existing.meta?.['consumedDecisionId'] === input.humanDecisionId.trim()
-      confirmed = Boolean(decRow) && !alreadyConsumed
+      const cleanDecisionId = input.humanDecisionId.trim()
+      const alreadyConsumed = existing.meta?.['consumedDecisionId'] === cleanDecisionId
+      if (!alreadyConsumed) {
+        const expectedArgsHash = computeConfirmationArgsSha256({
+          allocationId: existing.id,
+          deleteBranch: input.deleteBranch === true,
+          force: input.force === true,
+        })
+        const decRow = (await this.db.query<{ id: string }>(
+          `UPDATE session_action_confirmations c
+              SET consumed_at = $4,
+                  consumed_by = $5
+             FROM session_workspace_bindings b
+            WHERE c.id = $1
+              AND b.session_id = c.session_id
+              AND b.allocation_id = $2
+              AND b.released_at IS NULL
+              AND c.status = 'approved'
+              AND c.consumed_at IS NULL
+              AND c.action = 'workspace_destructive'
+              AND c.plugin_id IS NOT DISTINCT FROM $6
+              AND c.tool_name = 'git.worktree.remove'
+              AND c.args_sha256 = $7
+              AND COALESCE(c.decided_at, c.created_at) >= $3
+            RETURNING c.id`,
+          [cleanDecisionId, existing.id, minDecidedAt, this.now(), `workspace:release:${existing.id}`, existing.pluginId, expectedArgsHash],
+        )).rows[0]
+        confirmed = Boolean(decRow)
+      }
     }
     if (destructive && !confirmed) {
       await revertReleasing()
@@ -1256,19 +1367,36 @@ export class WorkspaceAllocationService {
       let confirmed = input.confirmMerge === true
       if (!confirmed && input.humanDecisionId?.trim()) {
         const minDecidedAt = this.now() - 15 * 60_000
-        const decRow = (await tx.query<{ id: string }>(
-          `SELECT c.id
-             FROM session_action_confirmations c
-             JOIN session_workspace_bindings b ON b.session_id = c.session_id
-            WHERE c.id = $1
-              AND b.allocation_id = $2
-              AND c.status = 'approved'
-              AND COALESCE(c.decided_at, c.created_at) >= $3
-            LIMIT 1`,
-          [input.humanDecisionId.trim(), existing.id, minDecidedAt],
-        )).rows[0]
-        const alreadyConsumed = existing.meta?.['consumedMergeDecisionId'] === input.humanDecisionId.trim()
-        confirmed = Boolean(decRow) && !alreadyConsumed
+        const cleanDecisionId = input.humanDecisionId.trim()
+        const alreadyConsumed = existing.meta?.['consumedMergeDecisionId'] === cleanDecisionId
+        if (!alreadyConsumed) {
+          const expectedArgsHash = computeConfirmationArgsSha256({
+            allocationId: existing.id,
+            targetBranch: input.targetBranch ?? null,
+            noFf: input.noFf !== false,
+            message: input.message ?? null,
+          })
+          const decRow = (await tx.query<{ id: string }>(
+            `UPDATE session_action_confirmations c
+                SET consumed_at = $4,
+                    consumed_by = $5
+               FROM session_workspace_bindings b
+              WHERE c.id = $1
+                AND b.session_id = c.session_id
+                AND b.allocation_id = $2
+                AND b.released_at IS NULL
+                AND c.status = 'approved'
+                AND c.consumed_at IS NULL
+                AND c.action = 'workspace_destructive'
+                AND c.plugin_id IS NOT DISTINCT FROM $6
+                AND c.tool_name = 'git.merge'
+                AND c.args_sha256 = $7
+                AND COALESCE(c.decided_at, c.created_at) >= $3
+              RETURNING c.id`,
+            [cleanDecisionId, existing.id, minDecidedAt, this.now(), `workspace:merge:${existing.id}`, existing.pluginId, expectedArgsHash],
+          )).rows[0]
+          confirmed = Boolean(decRow)
+        }
       }
       if (!confirmed) {
         throw new ProtocolError(

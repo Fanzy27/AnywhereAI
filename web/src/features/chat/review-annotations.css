@@ -11,6 +11,8 @@
   --aa-rc-inset-bg: #f2f2f5;
   --aa-rc-blue: #2563eb;
   --aa-rc-blue-hover: #1d4ed8;
+  --aa-rc-blue-solid: #2563eb;
+  --aa-rc-blue-solid-hover: #1d4ed8;
   --aa-rc-blue-ink: #2556bd;
   --aa-rc-blue-soft: rgba(37, 99, 235, 0.10);
   --aa-rc-blue-soft-strong: rgba(37, 99, 235, 0.17);
@@ -19,6 +21,15 @@
   --aa-rc-on-blue: #ffffff;
   --aa-rc-pending-bg: rgba(37, 99, 235, 0.20);
   --aa-rc-pending-ring: rgba(37, 99, 235, 0.36);
+  --aa-rc-staged-hl-bg: rgba(37, 99, 235, 0.16);
+  --aa-rc-staged-hl-md-bg: #dbeafe;
+  --aa-rc-staged-bubble-bg: rgba(0, 0, 0, 0.045);
+  --aa-rc-staged-bubble-hover: rgba(0, 0, 0, 0.09);
+  --aa-rc-staged-bubble-border: rgba(0, 0, 0, 0.13);
+  --aa-rc-staged-bubble-fg: rgba(24, 24, 27, 0.72);
+  --aa-rc-edit-pill-bg: rgba(0, 0, 0, 0.075);
+  --aa-rc-edit-pill-hover: rgba(0, 0, 0, 0.125);
+  --aa-rc-edit-pill-fg: #18181b;
   --aa-rc-staged-bg: rgba(37, 99, 235, 0.10);
   --aa-rc-staged-line: rgba(37, 99, 235, 0.55);
   --aa-rc-sent-underline: rgba(37, 99, 235, 0.42);
@@ -37,6 +48,8 @@
   --aa-rc-inset-bg: #27282f;
   --aa-rc-blue: #4d8ef7;
   --aa-rc-blue-hover: #649efa;
+  --aa-rc-blue-solid: #2f6fed;
+  --aa-rc-blue-solid-hover: #3f7ef4;
   --aa-rc-blue-ink: #6fa4f8;
   --aa-rc-blue-soft: rgba(77, 142, 247, 0.16);
   --aa-rc-blue-soft-strong: rgba(77, 142, 247, 0.26);
@@ -45,6 +58,15 @@
   --aa-rc-on-blue: #ffffff;
   --aa-rc-pending-bg: rgba(46, 98, 184, 0.48);
   --aa-rc-pending-ring: rgba(77, 142, 247, 0.45);
+  --aa-rc-staged-hl-bg: rgba(34, 72, 134, 0.54);
+  --aa-rc-staged-hl-md-bg: #172d52;
+  --aa-rc-staged-bubble-bg: rgba(255, 255, 255, 0.06);
+  --aa-rc-staged-bubble-hover: rgba(255, 255, 255, 0.12);
+  --aa-rc-staged-bubble-border: rgba(255, 255, 255, 0.15);
+  --aa-rc-staged-bubble-fg: rgba(255, 255, 255, 0.78);
+  --aa-rc-edit-pill-bg: rgba(255, 255, 255, 0.12);
+  --aa-rc-edit-pill-hover: rgba(255, 255, 255, 0.19);
+  --aa-rc-edit-pill-fg: #f3f4f6;
   --aa-rc-staged-bg: rgba(77, 142, 247, 0.15);
   --aa-rc-staged-line: rgba(111, 164, 248, 0.65);
   --aa-rc-sent-underline: rgba(111, 164, 248, 0.42);
@@ -127,13 +149,16 @@
  * ========================================================================== */
 .aa-rc-annotatable {
   position: relative;
+  isolation: isolate;
   flex: 1 0 auto;
   min-width: 0;
   display: flex;
   flex-direction: column;
 }
 .aa-rc-annotatable.is-markdown > .orca-fe-md {
-  padding-right: 42px;
+  position: relative;
+  z-index: 1;
+  padding-right: 46px;
 }
 .aa-rc-annotatable.is-pdf {
   flex: 1 1 0;
@@ -154,17 +179,24 @@
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  z-index: 5;
+  z-index: 6;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
   transition: background 100ms, transform 100ms;
   user-select: none;
+}
+/* Forgiving hit target so cursor never slips off the edge of `+` */
+.aa-rc-block-add-btn::before {
+  content: "";
+  position: absolute;
+  inset: -6px;
 }
 .aa-rc-block-add-btn:hover {
   background: var(--aa-rc-blue-hover);
   transform: scale(1.05);
 }
 
-.aa-rc-pending-layer {
+.aa-rc-pending-layer,
+.aa-rc-staged-highlight-layer {
   position: absolute;
   inset: 0;
   pointer-events: none;
@@ -180,47 +212,76 @@
 :root[data-theme="dark"] .aa-rc-pending-rect {
   mix-blend-mode: screen;
 }
-.aa-rc-staged-anchor-stripe {
+
+/* Exact-span deep-blue highlight for staged comments (Ref 2 — no full-paragraph wash, no left stripe) */
+.aa-rc-staged-highlight-rect {
   position: absolute;
-  left: 0;
-  width: 3px;
+  background: var(--aa-rc-staged-hl-bg);
   border-radius: 2px;
-  background: var(--aa-rc-blue);
-  opacity: 0.78;
-  pointer-events: none;
-  z-index: 4;
+  mix-blend-mode: multiply;
 }
-.aa-rc-staged-anchor-wash {
-  position: absolute;
-  left: 0;
-  right: 0;
-  background: var(--aa-rc-staged-bg);
-  border-radius: 4px;
-  pointer-events: none;
-  z-index: 3;
+:root[data-theme="dark"] .aa-rc-staged-highlight-rect {
+  mix-blend-mode: screen;
 }
-.aa-rc-staged-anchor-pill {
+/* In Markdown preview, place exact-span highlight cleanly behind text so characters stay 100% crisp white/ink */
+.aa-rc-annotatable.is-markdown > div > .aa-rc-staged-highlight-layer {
+  z-index: 0;
+}
+.aa-rc-annotatable.is-markdown .aa-rc-staged-highlight-rect {
+  background: var(--aa-rc-staged-hl-md-bg);
+  mix-blend-mode: normal;
+}
+
+/* Right-gutter circular 💬 icon button (Ref 1 & 2 default outline; Ref 3 active solid blue) */
+.aa-rc-staged-bubble-btn {
   position: absolute;
   right: 8px;
-  height: 20px;
-  padding: 0 6px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--aa-rc-blue) 36%, transparent);
-  background: var(--aa-rc-blue-soft);
-  color: var(--aa-rc-blue-ink);
-  font-family: var(--font);
-  font-size: 11px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--aa-rc-staged-bubble-border);
+  background: var(--aa-rc-staged-bubble-bg);
+  color: var(--aa-rc-staged-bubble-fg);
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  justify-content: center;
   cursor: pointer;
-  z-index: 5;
-  transition: background 110ms;
+  z-index: 8;
+  transition: background 120ms, border-color 120ms, color 120ms, box-shadow 120ms, transform 120ms;
+  user-select: none;
 }
-.aa-rc-staged-anchor-pill:hover {
-  background: var(--aa-rc-blue-soft-strong);
+.aa-rc-staged-bubble-btn:hover {
+  background: var(--aa-rc-staged-bubble-hover);
+  color: var(--text);
+}
+.aa-rc-staged-bubble-btn.is-active {
+  background: var(--aa-rc-blue-solid);
+  border-color: transparent;
+  color: #ffffff;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--aa-rc-blue-solid) 28%, transparent);
+}
+.aa-rc-staged-bubble-btn.is-active:hover {
+  background: var(--aa-rc-blue-solid-hover);
+  color: #ffffff;
+}
+.aa-rc-staged-bubble-count {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--aa-rc-blue-solid);
+  color: #ffffff;
+  font-family: var(--font);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 15px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
 }
 
 /* Already-sent comment subtle dashed anchor + clickable pill (1:1 with Demo hl-sent) */
@@ -333,6 +394,8 @@
   margin-left: -4px;
   border-radius: 8px;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: background 100ms, color 100ms;
 }
 .aa-rc-inline-cancel:hover {
@@ -342,11 +405,12 @@
 .aa-rc-inline-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  flex-shrink: 0;
 }
 .aa-rc-inline-mic {
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   padding: 0;
   border: 0;
   border-radius: 50%;
@@ -355,6 +419,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   cursor: pointer;
   transition: background 110ms, color 110ms;
 }
@@ -374,7 +439,7 @@
 
 .aa-rc-inline-submit {
   height: 32px;
-  padding: 0 15px;
+  padding: 0 14px;
   border: 0;
   border-radius: 999px;
   background: var(--aa-rc-blue);
@@ -382,6 +447,8 @@
   font-family: var(--font);
   font-size: 13.5px;
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: background 120ms, color 120ms;
 }
@@ -389,6 +456,132 @@
   background: var(--aa-rc-blue-hover);
 }
 .aa-rc-inline-submit:disabled {
+  background: var(--aa-rc-blue-disabled-bg);
+  color: var(--aa-rc-blue-disabled-fg);
+  cursor: not-allowed;
+}
+
+/* ==========================================================================
+ * 3B. Post-Comment Floating View Card (Ref 1) & Edit Card (Ref 3)
+ * ========================================================================== */
+.aa-rc-comment-card {
+  position: fixed;
+  z-index: 1252;
+  max-width: calc(100vw - 64px);
+  max-height: min(65vh, 460px);
+  overflow-y: auto;
+  background: var(--aa-rc-float);
+  border: 1px solid var(--aa-rc-float-border);
+  border-radius: 16px;
+  box-shadow: var(--aa-rc-shadow-float);
+  display: flex;
+  flex-direction: column;
+  animation: aaRcCardDrop 120ms var(--ease, cubic-bezier(0.2, 0.7, 0.2, 1));
+}
+.aa-rc-comment-card.is-view {
+  padding: 15px 15px 13px;
+}
+.aa-rc-comment-card.is-edit {
+  padding: 10px 10px 10px;
+}
+
+.aa-rc-comment-entry {
+  display: flex;
+  flex-direction: column;
+}
+.aa-rc-comment-entry.has-divider {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.aa-rc-comment-view-body {
+  font-family: var(--font);
+  font-size: 14.5px;
+  line-height: 1.55;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  padding: 1px 2px 16px;
+}
+
+.aa-rc-comment-view-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.aa-rc-inline-delete {
+  border: 0;
+  background: transparent;
+  color: var(--text-3);
+  font-family: var(--font);
+  font-size: 13.5px;
+  font-weight: 500;
+  padding: 5px 8px;
+  margin-left: -6px;
+  border-radius: 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 100ms, color 100ms;
+}
+.aa-rc-inline-delete:hover {
+  background: var(--danger-soft, rgba(240, 123, 117, 0.14));
+  color: var(--danger, #f07b75);
+}
+
+.aa-rc-inline-edit-pill {
+  height: 32px;
+  padding: 0 15px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--aa-rc-edit-pill-bg);
+  color: var(--aa-rc-edit-pill-fg);
+  font-family: var(--font);
+  font-size: 13.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background 120ms, color 120ms;
+}
+.aa-rc-inline-edit-pill:hover {
+  background: var(--aa-rc-edit-pill-hover);
+}
+
+.aa-rc-comment-edit-ta {
+  min-height: 42px;
+  margin-bottom: 10px;
+}
+.aa-rc-comment-edit-ta:focus {
+  border-color: transparent;
+}
+
+.aa-rc-comment-edit-footer {
+  padding: 0 2px 1px;
+  gap: 4px;
+}
+.aa-rc-comment-edit-footer .aa-rc-inline-delete {
+  margin-left: -2px;
+  padding: 5px 6px;
+}
+.aa-rc-comment-edit-footer .aa-rc-inline-cancel {
+  margin-left: 0;
+  padding: 5px 6px;
+}
+
+.aa-rc-inline-save {
+  height: 34px;
+  padding: 0 14px;
+  background: var(--aa-rc-blue-solid);
+  color: #ffffff;
+}
+.aa-rc-inline-save:hover:not(:disabled) {
+  background: var(--aa-rc-blue-solid-hover);
+}
+.aa-rc-inline-save:disabled {
   background: var(--aa-rc-blue-disabled-bg);
   color: var(--aa-rc-blue-disabled-fg);
   cursor: not-allowed;
@@ -529,7 +722,7 @@
 
 .aa-rc-pop-card {
   position: relative;
-  background: var(--aa-rc-float-sub);
+  background: transparent;
   border: 1px solid transparent;
   border-radius: 10px;
   padding: 9px 11px;
@@ -541,7 +734,7 @@
 }
 .aa-rc-pop-card:hover {
   background: var(--aa-rc-float-hover);
-  border-color: var(--line-strong);
+  border-color: var(--aa-rc-float-border);
 }
 
 .aa-rc-pop-card-top {
@@ -705,8 +898,13 @@
   background: var(--aa-rc-blue);
   color: var(--aa-rc-on-blue);
 }
-.aa-rc-xs-primary:hover {
+.aa-rc-xs-primary:hover:not(:disabled) {
   background: var(--aa-rc-blue-hover);
+}
+.aa-rc-xs-primary:disabled {
+  background: var(--aa-rc-blue-disabled-bg);
+  color: var(--aa-rc-blue-disabled-fg);
+  cursor: not-allowed;
 }
 
 /* ==========================================================================

@@ -10,6 +10,7 @@
  */
 import type { Agent } from '../../data/types'
 import type { HubDevice } from '../../lib/api/mappers'
+import { formatCliCompatTooltip } from '../live/cliCompatUi.ts'
 import {
   executorEngineDisplayName,
   type BotExecutionMode,
@@ -21,6 +22,7 @@ import {
 export type ExecutorUnavailableReason =
   | 'offline'
   | 'needs_login'
+  | 'cli_too_old'
   | 'unverified'
   | 'blocked'
   | 'ssh_relay'
@@ -230,6 +232,7 @@ export function buildEqualExecutorGroups(input: {
       const rejected = c.capabilityParity.rejectedReasons ?? []
       let unavailableReason: ExecutorUnavailableReason | undefined
       if (!c.online) unavailableReason = 'offline'
+      else if (rejected.some((r) => r.startsWith('cli_version_too_old'))) unavailableReason = 'cli_too_old'
       else if (rejected.some((r) => r.startsWith('ssh_relay_unsupported'))) unavailableReason = 'ssh_relay'
       else if (rejected.some((r) => r.startsWith('dsh_awaiting_model'))) unavailableReason = 'awaiting_model'
       else if (!c.enabledInPhase) unavailableReason = 'unverified'
@@ -314,12 +317,18 @@ export function buildEqualExecutorGroups(input: {
         const needsLogin = ag.state === 'blocked'
         const agOffline = !grp.online || ag.state === 'offline'
         const noMcp = ag.mcpServers === false
+        const cliTooOld = ag.compatStatus === 'too_old'
         let unavailableReason: ExecutorUnavailableReason | undefined
         if (!grp.online || agOffline) unavailableReason = 'offline'
         else if (isSshRelay) unavailableReason = 'ssh_relay'
         else if (!enabled) unavailableReason = 'unverified'
+        else if (cliTooOld) unavailableReason = 'cli_too_old'
         else if (noMcp) unavailableReason = 'no_mcp'
         else if (needsLogin) unavailableReason = 'needs_login'
+
+        const tooltipHint = cliTooOld
+          ? (formatCliCompatTooltip(ag.compatStatus, ag.compatWarning, ag.upgradeHint) || ag.loginHint)
+          : ag.loginHint
 
         grp.agents.push({
           key,
@@ -332,11 +341,11 @@ export function buildEqualExecutorGroups(input: {
           executorKind,
           executorEngine,
           ...(ag.model ? { modelHint: ag.model } : {}),
-          selectable: grp.online && !agOffline && !isSshRelay && !noMcp && !needsLogin && enabled,
+          selectable: grp.online && !agOffline && !isSshRelay && !noMcp && !needsLogin && !cliTooOld && enabled,
           isCurrent: false,
           online: grp.online && !agOffline,
           ...(unavailableReason ? { unavailableReason } : {}),
-          ...(ag.loginHint ? { loginHint: ag.loginHint } : {}),
+          ...(tooltipHint ? { loginHint: tooltipHint } : {}),
         })
       }
     }

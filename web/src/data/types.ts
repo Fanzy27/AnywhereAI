@@ -5,6 +5,15 @@ export type Platform = 'macos' | 'windows' | 'linux' | 'android' | 'ios' | 'web'
 export type DeviceState = 'online' | 'intermittent' | 'offline'
 export type AgentState = 'idle' | 'working' | 'waiting_user' | 'blocked' | 'offline'
 export type Tier = 'read' | 'act' | 'control' | 'never'
+export type CliCompatStatus = 'supported' | 'outdated' | 'too_old' | 'unknown'
+export type CliProbeStatus = 'ok' | 'refused' | 'missing' | 'timeout' | 'cwd_access_denied' | 'output_limit' | 'unprobed'
+export interface CliDiagnostic {
+  code: string
+  level: 'info' | 'warn' | 'error'
+  message: string
+  at?: number
+  detail?: Record<string, unknown>
+}
 
 export interface Device {
   id: string
@@ -44,6 +53,20 @@ export interface Agent {
   preferences?: AgentPreferences
   /** Engine runtime id from `node.hello` (`claude`, `codex`, `dsh`, `antigravity`, …); keys the native permission-mode table. */
   runtime?: string
+  /** Installed CLI version string reported by the device node (additive). */
+  cliVersion?: string
+  /** CLI version compatibility status evaluated on the device node (additive). */
+  compatStatus?: CliCompatStatus
+  /** Minimum supported CLI version floor when known (additive). */
+  minimumVersion?: string
+  /** Actionable compatibility warning when the installed CLI is outdated or too old (additive). */
+  compatWarning?: string
+  /** Actionable upgrade command or instruction (additive). */
+  upgradeHint?: string
+  /** Outcome of the latest CLI version/binary probe (additive). */
+  probeStatus?: CliProbeStatus
+  /** Bounded list of active runtime degradation / negotiation diagnostics for this agent (additive). */
+  cliDiagnostics?: CliDiagnostic[]
   taskId?: string
   doing?: string             // one-line "what it is doing now"
   model: string
@@ -78,11 +101,14 @@ export interface Agent {
   awaitingModel?: boolean
   /** Authoritative server Bot Registry metadata (present for super / server-bot agents). */
   botId?: string
+  botTier?: 'chief' | 'project_keeper' | 'plugin_worker' | 'custom_specialist'
+  uiVisibility?: 'sidebar' | 'project_drawer' | 'worker_drawer'
+  sessionMode?: 'persistent' | 'ephemeral_worker'
   botStatus?: 'active' | 'disabled' | 'deleted'
   templateId?: string
   permissionMode?: 'read' | 'write' | 'full'
   permissionModeId?: string
-  executionStance?: 'delegate_only' | 'hands_on' | 'readonly_mcp' | 'vault_mcp_only'
+  executionStance?: 'delegate_only' | 'hands_on' | 'readonly_mcp' | 'vault_mcp_only' | 'scoped_mcp_only'
   instructions?: string
   color?: string
   executionMode?: 'server' | 'local'

@@ -6,15 +6,17 @@
 import { randomUUID, createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { projectConfigDocPath, resolveEffectiveCodeWritePolicy, type EffectiveCodeWritePolicy } from '@anywhereai/protocol'
-import { ProtocolError, QUEUE_LIMIT, FEATURES, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, isBuiltinMonitorBotName, isBuiltinReporterBotName, ENGINE_PERMISSION_CATALOGS, isNativePermissionMode, nativeModeForTier, permissionCatalogFor, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, isUserQueueOrigin, type AgentDeliveryCapabilities, type AskMode, type BotCircuitBreakerState, type BotExecutionMode, type BotExecutionStance, type BotPermissionMode, type BotRegistryRecord, type BotSwitchModeRequest, type BotSwitchModeResult, type DeliveryMode, type DeviceVerbParams, type DeviceVerbResultOf, type GitVerbName, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type LiveSessionReport, type SessionStatusReport, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
+import { projectConfigDocPath, resolveEffectiveCodeWritePolicy, validateSessionBeforeOpenResult, MAX_PLUGIN_EVENT_PAYLOAD_BYTES, PLUGIN_NAMESPACED_EVENT_RE, OWN_SLUG_EVENT_SUFFIX_RE, type EffectiveCodeWritePolicy, type TaintLevel } from '@anywhereai/protocol'
+import { ProtocolError, QUEUE_LIMIT, FEATURES, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, isBuiltinMonitorBotName, isBuiltinReporterBotName, ENGINE_PERMISSION_CATALOGS, isNativePermissionMode, nativeModeForTier, permissionCatalogFor, resolveTierForNativeMode, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, isUserQueueOrigin, type AgentDeliveryCapabilities, type AskMode, type BotCircuitBreakerState, type BotExecutionMode, type BotExecutionStance, type BotPermissionMode, type BotRegistryRecord, type BotSwitchModeRequest, type BotSwitchModeResult, type DeliveryMode, type DeviceVerbParams, type DeviceVerbResultOf, type GitVerbName, type MessageQuoteRef, type MessageReviewComment, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type LiveSessionReport, type SessionStatusReport, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
 import { executeBotFallbackToDefault, executeBotModeSwitch, replayPendingRebindQueuesForDevice } from '../bots/switch.ts'
 import { loadActiveBuiltinBotPrompt } from '../bots/builtin-rules.ts'
-import { expectedMemoryToolsForKind } from '../bots/memory-mcp.ts'
 import { resolveBotEffectiveTools } from '../bots/capabilities.ts'
 import { buildUnifiedRoleContract, resolveEffectiveExecutionStance, type ProjectContractMeta } from '../bots/contract.ts'
+import { resolveEffectiveBotPolicy } from '../bots/policy.ts'
 import { checkBotTemplateToolAccess } from '../bots/template-upgrades.ts'
+import { consumeBoundHumanApproval } from '../chief/confirmations.ts'
 import { MessageLedger } from '../chief/ledger.ts'
+import { SessionTaintService, wrapUntrustedData } from '../kernel/taint.ts'
 import { WorkLinkService } from '../kernel/work-links.ts'
 import { KernelOutboxService } from '../kernel/outbox.ts'
 import { BotHandoffService } from '../kernel/bot-handoffs.ts'
@@ -64,7 +66,7 @@ import { resolveReporterBot } from '../reports/runner.ts'
 import { KeyedQueue } from '../util/sync.ts'
 import { isPathWithinRoot, normalizeProjectPath, pickDeepestProject } from '../projects/paths.ts'
 import { dedupeMentionRefs, mergePreTurnContextBlocks, resolveMentionRefs } from './mention-refs.ts'
-import { formatReviewAnnotationsContext, sanitizeQuoteRefs, sanitizeReviewComments } from './review-annotations.ts'
+import { formatReviewAnnotationsContext, sanitizeQuoteRefs, sanitizeReviewComments, stripRedundantClientFallbackReviewContext } from './review-annotations.ts'
 
 const IMPORT_MAX_PAGES = 400
 const IMPORT_RPC_TIMEOUT_MS = 90_000
@@ -490,11 +492,17 @@ function formatDeferredConfigSummary(cfg: DeferredSessionConfig): string {
   return parts.join(', ') || 'session settings'
 }
 
+const CLI_COMPAT_CIRCUIT_BREAKER_CAUSE_CODES = new Set([
+  'E_CLI_VERSION_UNSUPPORTED',
+  'E_CLI_FLAG_UNSUPPORTED',
+  'E_CLI_PROTOCOL_INCOMPATIBLE',
+])
 const HARD_CIRCUIT_BREAKER_CAUSE_CODES = new Set([
   'E_UNAUTHENTICATED',
   'E_CAPABILITY_UNSUPPORTED',
   'E_MODEL_UNSUPPORTED',
   'E_EFFORT_UNSUPPORTED',
+  ...CLI_COMPAT_CIRCUIT_BREAKER_CAUSE_CODES,
   'E_TOKEN_REVOKED',
 ])
 const RECOVERABLE_CIRCUIT_BREAKER_CAUSE_CODES = new Set([
@@ -504,7 +512,7 @@ const RECOVERABLE_CIRCUIT_BREAKER_CAUSE_CODES = new Set([
   'E_AGENT_UNAVAILABLE',
   'E_OUTCOME_UNKNOWN',
 ])
-const HARD_BREAKER_AUTH_OR_DRIFT_RE = /E_TOKEN_REVOKED|token was revoked|HTTP 401|HTTP 403|\b403 Forbidden\b|\(code 403\)|PERMISSION_DENIED|E_UNAUTHENTICATED|E_MODEL_UNSUPPORTED|E_EFFORT_UNSUPPORTED|unauthorized|not mounted|contract_hash_mismatch|bundle_hash_mismatch/i
+const HARD_BREAKER_AUTH_OR_DRIFT_RE = /E_TOKEN_REVOKED|token was revoked|HTTP 401|HTTP 403|\b403 Forbidden\b|\(code 403\)|PERMISSION_DENIED|E_UNAUTHENTICATED|E_MODEL_UNSUPPORTED|E_EFFORT_UNSUPPORTED|E_CLI_VERSION_UNSUPPORTED|E_CLI_FLAG_UNSUPPORTED|E_CLI_PROTOCOL_INCOMPATIBLE|unauthorized|not mounted|contract_hash_mismatch|bundle_hash_mismatch/i
 const HARD_BREAKER_TOOL_DRIFT_RE = /missing_tools:|missing_memory_tools:|missing_sections:|unauthorized_extra_tools:|drift detected/i
 const DEAD_PROCESS_PROBE_ERR_RE = /ACP executor process is not running|claude(?: sdk)? session closed|codex session closed/i
 const LEGACY_RECOVERABLE_BREAKER_REASON_RE = /^(?:E_DEVICE_OFFLINE|E_RUNTIME_RESTARTED|E_RUNTIME_EXITED|E_AGENT_UNAVAILABLE|E_OUTCOME_UNKNOWN):|ACP executor process is not running|executor process exited|claude(?: sdk)? session closed|codex session closed|HTTP 50[0234]\b|fetch failed|ECONNRESET|ETIMEDOUT|timed out|aborted due to timeout/i
@@ -718,10 +726,26 @@ export class Hub {
   readonly pluginGateway: PluginMcpGateway
   /** Microkernel Worktree Allocation Saga & Hardened Device Verb service (`workspace_allocations`). */
   readonly workspaces: WorkspaceAllocationService
+  /** Durable per-session taint watermark enforced across both `aa` MCP Gateway & `anywhere` ToolRouter. */
+  readonly sessionTaint: SessionTaintService
   /** Per-session SHA-256 delta cache for O(1) Push `plugin_context_snapshots` reads in `deliver()`. */
   private readonly pluginContextHashes = new Map<string, Record<string, string>>()
-  /** Consumed single-use HITL decision IDs for MCP `requiresHumanApproval` tool calls. */
-  private readonly consumedMcpApprovalIds = new Set<string>()
+  /** Devices whose `bootChanged` connect deferred `requeueDeviceInterrupted` for `pendingOutboxSessions` (keyed by deviceId -> bootChangedAt). */
+  private readonly pendingBootRequeueDevices = new Map<string, { bootChangedAt: number }>()
+  /** Tracked queued `inputId`s observed in each session's live queue (`onQueue`) for `hidden: true` Phase-2 fallback (bounded). */
+  private readonly trackedQueuedWakeInputIds = new Map<string, { deviceId: string | null; ids: Set<string> }>()
+  /** Lightweight `sessionId -> deviceId` mirror populated by `onMeta` so `onQueue` & device-level purges work synchronously. */
+  private readonly sessionDeviceCache = new Map<string, string | null>()
+  /** Recently explicitly withdrawn/stopped wake keys (`sessionId\0inputId`) so `onQueue` never mis-acks them. */
+  private readonly explicitlyDroppedWakeInputIds = new Map<string, number>()
+  /** Refcounted active queue-drop operations per session (`stop`/`archive`/`delete`) — suppresses `onQueue` fallback acks cleanly even across overlapping calls. */
+  private readonly droppingQueueSessions = new Map<string, number>()
+  /** Hub-verified human queued inputIds (`sessionId\0inputId` -> ts) that were NOT tainted by `pull_on_turn` (eligible to clear taint upon execution). */
+  private readonly verifiedHumanQueuedInputIds = new Map<string, number>()
+  /** Hub-issued tainted inputIds (`sessionId\0inputId` -> ts) from `pull_on_turn` or untrusted wakes (must NEVER clear taint in `onEvents`). */
+  private readonly taintedInputIds = new Map<string, number>()
+  /** Per-plugin sliding-window rate buckets for Host RPC calls (`events.emit`, `bots.wake`, `ai.assist`). */
+  private readonly pluginHostRateBuckets = new Map<string, number[]>()
   /** Optional Hub-level AI assist hook wired by `boot.ts` for third-party plugin sidecar `host.ai.assist`. */
   pluginAiAssist?: (
     pluginId: string,
@@ -732,6 +756,20 @@ export class Hub {
     pluginId: string,
     input: { title: string; body?: string; severity?: 'info' | 'warn' | 'alert'; deepLink?: string; category?: string },
   ) => Promise<{ ok: true; id?: number }>
+  /** Optional Hub-level wake sink wired by `boot.ts` for `host.bots.wake` and template triggers (routes through `ChiefWakes`). */
+  pluginWakeSink?: (input: {
+    pluginId: string
+    targetBotId: string
+    dedupeKey: string
+    text: string
+    priority?: number
+    payload?: Record<string, unknown>
+    taintLevel: TaintLevel
+    correlationId?: string
+    cascadeDepth: number
+  }) => Promise<{ ok: boolean; wakeId?: number; skippedReason?: string }>
+  /** Hook set by `ChiefService` to dispatch notifications when Core-side Two-Phase Queue Ack confirms a queued wake started. */
+  onQueuedWakesAcked?: (wakes: import('../chief/wakes.ts').WakeRow[]) => Promise<void> | void
 
   /** `hasOnlyImportEvents` results: checked through `through` (a committed last_seq) at store timeline `epoch`. */
   private readonly importOnlyCache = new Map<string, { engineRef: string; epoch: number; through: number; result: boolean }>()
@@ -744,6 +782,7 @@ export class Hub {
     this.agentPreferences = new AgentPreferencesStore(d.db)
     this.workLinks = new WorkLinkService(d.db, () => this.nowMs())
     this.outbox = new KernelOutboxService({ db: d.db, log: d.log, now: () => this.nowMs() })
+    this.sessionTaint = new SessionTaintService(d.db, () => this.nowMs())
     this.botHandoffs = new BotHandoffService(d.db, () => this.nowMs())
     this.botKvMemory = new BotKvMemoryService(d.db, () => this.nowMs())
     this.projectBotBindings = new ProjectBotBindingService(d.db, () => this.nowMs())
@@ -879,15 +918,42 @@ export class Hub {
         },
       },
     })
+    const consumePluginRate = (bucketKey: string, maxCount: number, windowMs: number): void => {
+      const now = this.nowMs()
+      const cutoff = now - windowMs
+      const list = (this.pluginHostRateBuckets.get(bucketKey) ?? []).filter((ts) => ts > cutoff)
+      if (list.length >= maxCount) {
+        this.pluginHostRateBuckets.set(bucketKey, list)
+        throw new ProtocolError('E_RATE_LIMITED', `plugin rate limit exceeded for ${bucketKey} (${maxCount} per ${Math.round(windowMs / 1000)}s)`)
+      }
+      list.push(now)
+      this.pluginHostRateBuckets.set(bucketKey, list)
+      if (this.pluginHostRateBuckets.size > 500) {
+        for (const [k, v] of this.pluginHostRateBuckets.entries()) {
+          if (v.length === 0 || v[v.length - 1]! <= cutoff) this.pluginHostRateBuckets.delete(k)
+        }
+      }
+    }
     this.sidecars.hostBridge = {
       listActiveCapabilities: () => this.plugins.capabilities.listActive().map((c) => c.capabilityId),
-      invokeCapability: (callerPluginId, capabilityId, method, payload, ctx) =>
-        this.plugins.capabilities
+      invokeCapability: async (callerPluginId, capabilityId, method, payload, ctx) => {
+        // Security (ADR-4): NEVER trust sidecar-supplied `sessionPrivacy`; look up DB authoritatively (fail closed to 'sensitive').
+        let verifiedPrivacy: 'normal' | 'private' | 'sensitive' | undefined
+        if (ctx?.sessionId) {
+          try {
+            const sRow = await this.store.getRow(ctx.sessionId)
+            verifiedPrivacy = sRow ? sRow.privacy : 'sensitive'
+          } catch {
+            verifiedPrivacy = 'sensitive'
+          }
+        }
+        return this.plugins.capabilities
           .forPlugin(callerPluginId, {
             ...(ctx?.sessionId ? { sessionId: ctx.sessionId } : {}),
-            ...(ctx?.sessionPrivacy ? { sessionPrivacy: ctx.sessionPrivacy } : {}),
+            ...(verifiedPrivacy ? { sessionPrivacy: verifiedPrivacy } : {}),
           })
-          .invoke(capabilityId, method, payload),
+          .invoke(capabilityId, method, payload)
+      },
       pushSnapshot: (input) =>
         this.plugins.snapshots.putSnapshot({
           pluginId: input.pluginId,
@@ -897,24 +963,39 @@ export class Hub {
           taintLevel: input.taintLevel ?? 'user_local',
         }),
       workspaces: {
-        listAllocations: (_pluginId, filter = {}) =>
-          this.workspaces.listAllocations({
+        listAllocations: (callerPluginId, filter = {}) => {
+          const rec = this.plugins.getPlugin(callerPluginId)
+          const isOfficial = rec?.trustTier === 'official'
+          return this.workspaces.listAllocations({
+            // Security (ADR-4): non-official plugins can ONLY enumerate their own worktree allocations.
+            ...(!isOfficial ? { pluginId: callerPluginId } : (typeof filter['pluginId'] === 'string' ? { pluginId: filter['pluginId'] } : {})),
             ...(typeof filter['deviceId'] === 'string' ? { deviceId: filter['deviceId'] } : {}),
             ...(typeof filter['projectId'] === 'string' ? { projectId: filter['projectId'] } : {}),
             ...(typeof filter['sessionId'] === 'string' ? { sessionId: filter['sessionId'] } : {}),
             ...(typeof filter['status'] === 'string' ? { status: filter['status'] as never } : {}),
             ...(typeof filter['limit'] === 'number' ? { limit: filter['limit'] } : {}),
-          }),
-        getSessionBinding: async (_pluginId, sessionId) => {
+          })
+        },
+        getSessionBinding: async (callerPluginId, sessionId) => {
           const row = await this.store.getRow(sessionId).catch(() => undefined)
           if (!row) return null
+          const rec = this.plugins.getPlugin(callerPluginId)
+          const isOfficial = rec?.trustTier === 'official'
+          if (row.privacy === 'sensitive' && !isOfficial) {
+            throw new ProtocolError('E_FORBIDDEN', `non-official plugin "${callerPluginId}" cannot inspect sensitive session binding`, {
+              pluginId: callerPluginId,
+              sessionId,
+              reason: 'sensitive_session_privacy_gate',
+            })
+          }
           const bound = await this.workspaces.getActiveSessionBinding(sessionId).catch(() => null)
+          const canSeeAlloc = Boolean(bound && (isOfficial || bound.allocation.pluginId === callerPluginId))
           return {
             deviceId: row.device_id,
             projectId: row.project_id,
-            cwd: bound?.binding.effectiveCwd ?? row.cwd,
-            allocation: bound?.allocation ?? null,
-            binding: bound?.binding ?? null,
+            cwd: canSeeAlloc ? (bound!.binding.effectiveCwd ?? row.cwd) : row.cwd,
+            allocation: canSeeAlloc ? bound!.allocation : null,
+            binding: canSeeAlloc ? bound!.binding : null,
           }
         },
         allocate: (pluginId, input) =>
@@ -931,11 +1012,13 @@ export class Hub {
             ...(typeof input['sessionId'] === 'string' ? { sessionId: input['sessionId'] } : {}),
             ...(input['meta'] && typeof input['meta'] === 'object' ? { meta: input['meta'] as Record<string, unknown> } : {}),
           }),
-        release: (_pluginId, input) =>
+        release: (callerPluginId, input) =>
           this.workspaces.release({
             allocationId: String(input['allocationId'] ?? ''),
+            callerPluginId,
             ...(typeof input['deleteBranch'] === 'boolean' ? { deleteBranch: input['deleteBranch'] } : {}),
-            ...(typeof input['confirmDestructive'] === 'boolean' ? { confirmDestructive: input['confirmDestructive'] } : {}),
+            // Security (R1 P0-2): NEVER forward `confirmDestructive` from untrusted sidecar Host RPC;
+            // sidecars MUST supply a verified bound `humanDecisionId` for destructive worktree removal.
             ...(typeof input['force'] === 'boolean' ? { force: input['force'] } : {}),
             ...(typeof input['humanDecisionId'] === 'string' ? { humanDecisionId: input['humanDecisionId'] } : {}),
           }),
@@ -943,11 +1026,35 @@ export class Hub {
           this.workspaces.callDeviceVerb(deviceId, verbParams as never, {
             pluginId,
             projectId: opts?.projectId ?? null,
+            ...(opts?.allocationId ? { allocationId: opts.allocationId } : {}),
+            ...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
+            ...(opts?.humanDecisionId ? { humanDecisionId: opts.humanDecisionId } : {}),
           }),
       },
-      aiAssist: (pluginId, input) =>
-        this.pluginAiAssist ? this.pluginAiAssist(pluginId, input) : Promise.resolve({ configured: false }),
+      aiAssist: async (pluginId, input) => {
+        const rec = this.plugins.getPlugin(pluginId)
+        if (rec?.trustTier !== 'official') {
+          consumePluginRate(`ai_assist:${pluginId}`, 60, 60 * 60_000)
+          if (input.sessionId) {
+            const sRow = await this.store.getRow(input.sessionId).catch(() => undefined)
+            if (!sRow || sRow.privacy === 'sensitive') {
+              throw new ProtocolError('E_FORBIDDEN', `plugin "${pluginId}" cannot run host.ai.assist on a sensitive session`, {
+                pluginId,
+                sessionId: input.sessionId,
+              })
+            }
+          }
+        }
+        return this.pluginAiAssist ? this.pluginAiAssist(pluginId, input) : { configured: false }
+      },
       sendNotification: async (pluginId, input) => {
+        const rec = this.plugins.getPlugin(pluginId)
+        if (!rec || !rec.enabled) {
+          throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${pluginId}" is not active`)
+        }
+        if (rec.trustTier !== 'official') {
+          consumePluginRate(`notifications_send:${pluginId}`, 20, 3_600_000)
+        }
         if (this.pluginNotificationSink) {
           return this.pluginNotificationSink(pluginId, input)
         }
@@ -956,6 +1063,100 @@ export class Hub {
           at: this.nowMs(),
         })
         return { ok: true }
+      },
+      emitEvent: async (pluginId, input) => {
+        const rec = this.plugins.getPlugin(pluginId)
+        if (!rec || !rec.enabled) {
+          throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${pluginId}" is not active`)
+        }
+        consumePluginRate(`events_emit:${pluginId}`, 60, 60_000)
+        const rawName = input.eventName.trim()
+        const ownPluginPrefix = `plugin:${pluginId}:`
+        const ownSlugPrefix = `${rec.slug}:`
+        let canonicalEventType: string
+        if (rawName.startsWith(ownPluginPrefix) && PLUGIN_NAMESPACED_EVENT_RE.test(rawName)) {
+          canonicalEventType = rawName
+        } else if (rawName.startsWith(ownSlugPrefix) && OWN_SLUG_EVENT_SUFFIX_RE.test(rawName.slice(ownSlugPrefix.length))) {
+          canonicalEventType = rawName
+        } else if (OWN_SLUG_EVENT_SUFFIX_RE.test(rawName)) {
+          canonicalEventType = `${ownPluginPrefix}${rawName}`
+        } else {
+          throw new ProtocolError(
+            'E_FORBIDDEN',
+            `plugin "${pluginId}" may only emit events under "${ownPluginPrefix}<topic>" or "${ownSlugPrefix}<topic>" (got "${rawName}")`,
+            { pluginId, eventName: rawName },
+          )
+        }
+        const safePayload = input.payload ?? {}
+        const bytes = Buffer.byteLength(JSON.stringify(safePayload), 'utf8')
+        if (bytes > MAX_PLUGIN_EVENT_PAYLOAD_BYTES) {
+          throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `event payload exceeds ${MAX_PLUGIN_EVENT_PAYLOAD_BYTES} bytes (${bytes})`)
+        }
+        const taintLevel: TaintLevel = rec.trustTier === 'official' ? 'user_local' : 'external_untrusted'
+        const emitted = await this.outbox.emit(
+          canonicalEventType as import('../kernel/outbox.ts').KernelEventType,
+          {
+            sourcePluginId: pluginId,
+            taintLevel,
+            ...(input.dedupeKey ? { dedupeKey: input.dedupeKey } : {}),
+            ...(input.correlationId ? { correlationId: input.correlationId } : {}),
+            data: safePayload,
+          },
+          { aggregateKind: 'plugin_event', aggregateId: pluginId },
+        )
+        await this.outbox.drainMatchingConsumers(canonicalEventType).catch(() => undefined)
+        return { ok: true, eventId: emitted.id, eventType: canonicalEventType }
+      },
+      wakeBot: async (pluginId, input) => {
+        const rec = this.plugins.getPlugin(pluginId)
+        if (!rec || !rec.enabled) {
+          throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${pluginId}" is not active`)
+        }
+        if (!this.pluginWakeSink) {
+          throw new ProtocolError('E_UNSUPPORTED_METHOD', 'bot wake sink is not wired on this Hub')
+        }
+        const isOfficial = rec.trustTier === 'official'
+        const targetBot = this.botRegistry ? await this.botRegistry.getBot(input.botId) : undefined
+        if (!targetBot || targetBot.status !== 'active') {
+          throw new ProtocolError('E_NOT_FOUND', `active target bot "${input.botId}" not found`, { botId: input.botId })
+        }
+        // Security (ADR-6): third-party plugins may ONLY wake Bots instantiated from their OWN templates!
+        if (!isOfficial) {
+          const ownPrefix = `${pluginId}:`
+          if (!targetBot.templateId || !targetBot.templateId.startsWith(ownPrefix)) {
+            throw new ProtocolError(
+              'E_FORBIDDEN',
+              `plugin "${pluginId}" may only wake Bots created from its own templates ("${ownPrefix}*"), not "${input.botId}"`,
+              { pluginId, botId: input.botId },
+            )
+          }
+          consumePluginRate(`bots_wake:${pluginId}`, 10, 60 * 60_000)
+        }
+        const cascadeDepth = Math.max(0, Math.trunc(input.cascadeDepth ?? 0)) + 1
+        const maxAllowedDepth = isOfficial ? 2 : 1
+        if (cascadeDepth > maxAllowedDepth) {
+          return { ok: false, skippedReason: 'cascade_depth_exceeded' }
+        }
+        const taintLevel: TaintLevel = isOfficial ? 'user_local' : 'external_untrusted'
+        const header = input.title ? `[Plugin Signal: ${pluginId}] ${input.title}\n` : `[Plugin Signal: ${pluginId}]\n`
+        const framedText = taintLevel === 'external_untrusted'
+          ? `${header}${wrapUntrustedData(input.text, { source: `plugin:${pluginId}`, id: input.dedupeKey })}`
+          : `${header}${input.text}`
+        return this.pluginWakeSink({
+          pluginId,
+          targetBotId: targetBot.id,
+          dedupeKey: `plugwake:${pluginId}:${input.dedupeKey}`,
+          text: framedText.slice(0, 11_500),
+          priority: Math.min(isOfficial ? 90 : 75, Math.max(10, Math.trunc(input.priority ?? 65))),
+          payload: {
+            ...(input.payload ?? {}),
+            sourcePluginId: pluginId,
+            taintLevel,
+          },
+          taintLevel,
+          ...(input.correlationId ? { correlationId: input.correlationId } : {}),
+          cascadeDepth,
+        })
       },
     }
     const botToolAccessChecker = (
@@ -976,62 +1177,37 @@ export class Hub {
     this.pluginGateway = new PluginMcpGateway({
       plugins: this.plugins,
       epochs: this.toolEpochs,
+      sessionTaint: this.sessionTaint,
       now: () => this.nowMs(),
       checkBotToolAccess: botToolAccessChecker,
-      verifyHumanApproval: async ({ sessionId, decisionId, pluginId, toolName }) => {
-        const cleanId = decisionId.trim()
-        if (!cleanId) return false
-        const consumeKey = `${sessionId}:${pluginId}:${toolName}:${cleanId}`
-        if (this.consumedMcpApprovalIds.has(consumeKey)) return false
-        const minDecidedAt = this.nowMs() - 15 * 60_000
-        // 1. Check approved `session_action_confirmations` bound to this session
-        const confRow = (await this.db.query<{ id: string }>(
-          `SELECT id
-             FROM session_action_confirmations
-            WHERE id = $1
-              AND session_id = $2
-              AND status = 'approved'
-              AND COALESCE(decided_at, created_at) >= $3
-            LIMIT 1`,
-          [cleanId, sessionId, minDecidedAt],
-        ).catch(() => ({ rows: [] }))).rows[0]
-        let approved = Boolean(confRow)
-        // 2. Fallback: check recent human-approved durable `app_resolved` event on this session
-        if (!approved) {
-          const evRow = (await this.db.query<{ seq: number }>(
-            `SELECT seq
-               FROM events
-              WHERE session_id = $1
-                AND kind = 'app_resolved'
-                AND ts >= $2
-                AND (body->>'requestId' = $3 OR body->>'id' = $3)
-                AND (
-                  body->>'outcome' IN ('approved', 'answered')
-                  OR body->>'decision' IN ('allow', 'allow_once', 'allow_always', 'approve', 'approved')
-                )
-              LIMIT 1`,
-            [sessionId, minDecidedAt, cleanId],
-          ).catch(() => ({ rows: [] }))).rows[0]
-          approved = Boolean(evRow)
-        }
-        if (approved) {
-          if (this.consumedMcpApprovalIds.size > 5_000) this.consumedMcpApprovalIds.clear()
-          this.consumedMcpApprovalIds.add(consumeKey)
-        }
-        return approved
+      verifyHumanApproval: async ({ sessionId, actorId, decisionId, pluginId, toolName, args }) => {
+        // Security (ADR-4): Strictly bound atomic single-use SQL consumption (`mcp_tool_call`, exact
+        // `plugin_id` + `tool_name` + `args_sha256` + `actor_id`). Generic `app_resolved` fallback REMOVED.
+        return consumeBoundHumanApproval(this.db, {
+          decisionId,
+          sessionId,
+          actorId,
+          action: 'mcp_tool_call',
+          pluginId,
+          toolName,
+          args,
+          now: this.nowMs(),
+        }).catch(() => false)
       },
       resolveSessionMeta: async (sessionId) => {
         const row = await this.store.getRow(sessionId).catch(() => undefined)
         if (!row) return null
         let botKind: string | null = null
         let botTemplateId: string | null = null
+        let botExecutionStance: string | null = null
         if (row.bot_id) {
-          const bRow = (await this.db.query<{ kind: string; template_id: string | null }>(
-            `SELECT kind, template_id FROM bots WHERE id = $1 LIMIT 1`,
+          const bRow = (await this.db.query<{ kind: string; template_id: string | null; execution_stance: string | null }>(
+            `SELECT kind, template_id, execution_stance FROM bots WHERE id = $1 LIMIT 1`,
             [row.bot_id],
           ).catch(() => ({ rows: [] }))).rows[0]
           botKind = bRow?.kind ?? null
           botTemplateId = bRow?.template_id ?? null
+          botExecutionStance = bRow?.execution_stance ?? null
         }
         return {
           privacy: row.privacy,
@@ -1043,6 +1219,7 @@ export class Hub {
           botId: row.bot_id,
           botKind,
           botTemplateId,
+          botExecutionStance,
         }
       },
       resolveSessionBoundScope: async (sessionId) => {
@@ -1168,6 +1345,10 @@ export class Hub {
                 void this.handleBotSessionRuntimeEventFailure(c.sessionId, 'E_UNAUTHENTICATED', reason, { immediate: true }).catch(() => undefined)
                 break
               }
+              if (fc === 'cli_version') {
+                void this.handleBotSessionRuntimeEventFailure(c.sessionId, 'E_CLI_VERSION_UNSUPPORTED', reason, { immediate: true }).catch(() => undefined)
+                break
+              }
               if (fc === 'runtime_exited' && c.deviceId !== null) {
                 void this.handleBotSessionRuntimeEventFailure(c.sessionId, 'E_RUNTIME_EXITED', reason, { immediate: false }).catch(() => undefined)
                 break
@@ -1182,6 +1363,89 @@ export class Hub {
               void this.handleBotSessionRuntimeEventFailure(c.sessionId, 'E_RUNTIME_EXITED', reason, { immediate: false }).catch(() => undefined)
               break
             }
+          }
+        }
+        // Core-side Two-Phase Queue Ack: confirm/drop queued wakes from authoritative SessionStore events
+        // (deduplicated per batch so concurrent confirms never double-notify, and stamping Phase-2 taint!).
+        if (this.wakes) {
+          const startedIds = new Set<string>()
+          const droppedItems: Array<{ inputId: string; reason: string }> = []
+          const humanCandidateInputIds: string[] = []
+          for (const e of c.events) {
+            if (e.kind === 'user_message' || e.kind === 'turn_active' || e.kind === 'input_handled') {
+              const iid = typeof e.inputId === 'string' && e.inputId.trim() !== '' ? e.inputId.trim() : undefined
+              if (iid) startedIds.add(iid)
+              // Security (R2 P0-1): ONLY explicit `origin.kind === 'user'` with a non-empty `inputId` and non-replay
+              // evidence can ever clear taint in `onEvents`, and ONLY when it matches a Hub-verified non-tainted queued human turn!
+              if (e.kind === 'user_message' && e.origin?.kind === 'user' && e.evidence !== 'conversation' && iid) {
+                humanCandidateInputIds.push(iid)
+              }
+            } else if (e.kind === 'turn_ended') {
+              if (typeof e.inputId === 'string' && e.inputId.trim() !== '') startedIds.add(e.inputId.trim())
+              if (Array.isArray(e.inputIds)) {
+                for (const id of e.inputIds) {
+                  if (typeof id === 'string' && id.trim() !== '') startedIds.add(id.trim())
+                }
+              }
+            } else if (e.kind === 'input_withdrawn') {
+              if (typeof e.inputId === 'string' && e.inputId.trim() !== '') {
+                droppedItems.push({ inputId: e.inputId.trim(), reason: 'user_withdrawn_from_queue' })
+              }
+            } else if (e.kind === 'input_dropped') {
+              if (typeof e.inputId === 'string' && e.inputId.trim() !== '') {
+                droppedItems.push({ inputId: e.inputId.trim(), reason: `input_dropped:${e.reason}` })
+              }
+            }
+          }
+          if (startedIds.size > 0 || humanCandidateInputIds.length > 0) {
+            const tracked = this.trackedQueuedWakeInputIds.get(c.sessionId)
+            for (const iid of startedIds) tracked?.ids.delete(iid)
+            void (async () => {
+              const allAcked: import('../chief/wakes.ts').WakeRow[] = []
+              const ackedInputIds = new Set<string>()
+              for (const iid of startedIds) {
+                const acked = await this.wakes!.confirmQueuedStarted(c.sessionId, iid).catch(() => [])
+                if (acked.length > 0) {
+                  allAcked.push(...acked)
+                  ackedInputIds.add(iid)
+                }
+              }
+              let stampedUntrusted = false
+              if (allAcked.length > 0) {
+                const untrusted = allAcked.find((w) => w.taintLevel === 'external_untrusted' || w.payload?.['taintLevel'] === 'external_untrusted')
+                if (untrusted) {
+                  stampedUntrusted = true
+                  await this.sessionTaint.markUntrusted(c.sessionId, `wake_queued:${untrusted.kind}:${String(untrusted.id)}`, {
+                    sticky: c.meta.worker === true,
+                  }).catch(() => undefined)
+                }
+                await this.onQueuedWakesAcked?.(allAcked)
+              }
+              if (humanCandidateInputIds.length > 0 && !stampedUntrusted) {
+                let confirmedHuman = false
+                for (const candIid of humanCandidateInputIds) {
+                  const key = `${c.sessionId}\u0000${candIid}`
+                  if (this.taintedInputIds.has(key)) continue
+                  if (!this.verifiedHumanQueuedInputIds.delete(key)) continue
+                  if (ackedInputIds.has(candIid)) continue
+                  const isWake = await this.wakes!.isWakeInputId(c.sessionId, candIid).catch(() => true)
+                  if (!isWake) {
+                    confirmedHuman = true
+                    break
+                  }
+                }
+                if (confirmedHuman) {
+                  const hasUntrusted = await this.wakes!.hasPendingUntrustedQueuedWake(c.sessionId).catch(() => true)
+                  if (!hasUntrusted) {
+                    await this.sessionTaint.clearOnHumanTurn(c.sessionId, { seq: c.meta.lastSeq }).catch(() => undefined)
+                  }
+                }
+              }
+            })().catch(() => undefined)
+          }
+          for (const dItem of droppedItems) {
+            this.recordExplicitDrop(c.sessionId, dItem.inputId)
+            void this.wakes.dropQueuedWithdrawn(c.sessionId, dItem.inputId, dItem.reason).catch(() => undefined)
           }
         }
         if (!this.push || c.meta.worker === true || c.meta.kind === 'ask-fork') return
@@ -1207,6 +1471,8 @@ export class Hub {
         }
       },
       onMeta: (m) => {
+        if (this.sessionDeviceCache.size > 10_000) this.sessionDeviceCache.clear()
+        this.sessionDeviceCache.set(m.id, m.deviceId ?? null)
         d.fanout.publish(m.id, { type: 'meta', session: m })
         if (m.state === 'archived') {
           this.clearPendingSessionConfig(m.id)
@@ -1216,7 +1482,80 @@ export class Hub {
           this.schedulePendingConfigFlush(m.id, 0)
         }
       },
-      onQueue: (q) => d.fanout.publish(q.sessionId, { type: 'queue', queue: q }),
+      onQueue: (q) => {
+        d.fanout.publish(q.sessionId, { type: 'queue', queue: q })
+        if (!this.wakes) return
+        if (this.droppingQueueSessions.has(q.sessionId)) {
+          this.trackedQueuedWakeInputIds.delete(q.sessionId)
+          return
+        }
+        const cachedDevId = this.sessionDeviceCache.get(q.sessionId) ?? null
+        const prevEntry = this.trackedQueuedWakeInputIds.get(q.sessionId)
+        const devId = cachedDevId ?? prevEntry?.deviceId ?? null
+        // Wake P0-B: suppress fallback acks while a restarted device (`bootChanged`) is reconciling lost pre-crash queues.
+        if (devId && this.pendingBootRequeueDevices.has(devId)) {
+          this.trackedQueuedWakeInputIds.delete(q.sessionId)
+          return
+        }
+        const currentIds = q.items.map((i) => i.inputId)
+        if (currentIds.length > 0) {
+          void this.wakes.refreshQueuedLeases(q.sessionId, currentIds).catch(() => undefined)
+        }
+        // Fallback Phase-2 confirmation strictly for `hidden: true` wakes (R3 P0-1 / R2 P0-A/B):
+        // when a previously observed queued inputId leaves the live DeviceNode queue while online, NOT in boot
+        // recovery, and NOT explicitly withdrawn/stopped, confirm ONLY matching `hidden = TRUE` wakes!
+        const nextWakeIds = new Set(currentIds.filter((id) => typeof id === 'string' && id.trim() !== ''))
+        if (prevEntry && prevEntry.ids.size > 0) {
+          const dequeuedIds: string[] = []
+          for (const prevId of prevEntry.ids) {
+            if (nextWakeIds.has(prevId)) continue
+            const dropKey = `${q.sessionId}\u0000${prevId}`
+            if (this.explicitlyDroppedWakeInputIds.has(dropKey)) {
+              this.explicitlyDroppedWakeInputIds.delete(dropKey)
+              continue
+            }
+            dequeuedIds.push(prevId)
+          }
+          if (dequeuedIds.length > 0) {
+            void (async () => {
+              if (this.droppingQueueSessions.has(q.sessionId)) return
+              const sRow = await this.store.getRow(q.sessionId).catch(() => undefined)
+              if (!sRow || sRow.state === 'archived' || !sRow.device_id || !this.isOnline(sRow.device_id)) return
+              if (this.pendingBootRequeueDevices.has(sRow.device_id)) return
+              const liveDequeued = dequeuedIds.filter((iid) => !this.explicitlyDroppedWakeInputIds.has(`${q.sessionId}\u0000${iid}`))
+              if (liveDequeued.length === 0) return
+              // Shield freshly-dequeued wakes (both visible and hidden) across the async `onDequeued -> session.prompt()`
+              // gap so `claim()` never treats an in-flight start as an expired lost queue item.
+              await this.wakes!.refreshQueuedLeases(q.sessionId, liveDequeued, 60_000).catch(() => undefined)
+              const allAcked: import('../chief/wakes.ts').WakeRow[] = []
+              for (const iid of liveDequeued) {
+                const dropKey = `${q.sessionId}\u0000${iid}`
+                if (this.explicitlyDroppedWakeInputIds.has(dropKey)) continue
+                const acked = await this.wakes!.confirmQueuedStarted(q.sessionId, iid, { hiddenOnly: true }).catch(() => [])
+                if (acked.length > 0) allAcked.push(...acked)
+              }
+              if (allAcked.length > 0) {
+                const untrusted = allAcked.find((w) => w.taintLevel === 'external_untrusted' || w.payload?.['taintLevel'] === 'external_untrusted')
+                if (untrusted) {
+                  await this.sessionTaint.markUntrusted(q.sessionId, `wake_dequeued:${untrusted.kind}:${String(untrusted.id)}`, {
+                    sticky: sRow.worker === true,
+                  }).catch(() => undefined)
+                }
+                await this.onQueuedWakesAcked?.(allAcked)
+              }
+            })().catch(() => undefined)
+          }
+        }
+        if (nextWakeIds.size > 0) {
+          if (this.trackedQueuedWakeInputIds.size >= 5_000 && !this.trackedQueuedWakeInputIds.has(q.sessionId)) {
+            const oldest = this.trackedQueuedWakeInputIds.keys().next().value
+            if (oldest !== undefined) this.trackedQueuedWakeInputIds.delete(oldest)
+          }
+          this.trackedQueuedWakeInputIds.set(q.sessionId, { deviceId: devId, ids: nextWakeIds })
+        } else {
+          this.trackedQueuedWakeInputIds.delete(q.sessionId)
+        }
+      },
       onReset: (sid, seq) => d.fanout.publish(sid, { type: 'reset', resetSeq: seq, sessionId: sid }),
     })
     const catchupIntervalMs = d.externalCatchupIntervalMs
@@ -1291,6 +1630,8 @@ export class Hub {
       this.connectReconcileTimers.delete(deviceId)
     }
     this.pendingOutboxReconcile.delete(deviceId)
+    this.pendingBootRequeueDevices.delete(deviceId)
+    this.clearTrackedQueuedWakesForDevice(deviceId)
     this.clearHydratedBotSessionsForDevice(deviceId)
     this.presence.set(deviceId, { state: 'offline' })
     this.offlineSince.set(deviceId, since)
@@ -1302,6 +1643,77 @@ export class Hub {
       })
     }
   }
+  /** Record a Hub-issued tainted `inputId` so `onEvents` NEVER clears session taint on its echoed `user_message`. */
+  markTaintedInput(sessionId: string, inputId: string): void {
+    if (!sessionId || !inputId) return
+    const now = Date.now()
+    if (this.taintedInputIds.size >= 2_000) {
+      for (const [k, ts] of this.taintedInputIds) {
+        if (now - ts > 15 * 60_000) this.taintedInputIds.delete(k)
+      }
+      if (this.taintedInputIds.size >= 2_000) {
+        const oldest = this.taintedInputIds.keys().next().value
+        if (oldest !== undefined) this.taintedInputIds.delete(oldest)
+      }
+    }
+    const key = `${sessionId}\u0000${inputId}`
+    this.taintedInputIds.set(key, now)
+    this.verifiedHumanQueuedInputIds.delete(key)
+  }
+
+  /** Clear tracked live-queue fallback state for a single session (e.g. on `rebindSession` across host switch). */
+  clearTrackedQueuedWakesForSession(sessionId: string): void {
+    this.trackedQueuedWakeInputIds.delete(sessionId)
+  }
+
+  /** Synchronously purge tracked live-queue fallback entries for a device (disconnect / bootChanged). */
+  clearTrackedQueuedWakesForDevice(deviceId: string): void {
+    for (const [sid, entry] of this.trackedQueuedWakeInputIds) {
+      const devId = entry.deviceId ?? this.sessionDeviceCache.get(sid) ?? null
+      if (devId === null || devId === deviceId) {
+        this.trackedQueuedWakeInputIds.delete(sid)
+      }
+    }
+  }
+
+  /** Arm boot-change suppression synchronously BEFORE `core.hello` OK so post-restart `pushQueue(items: [])` never false-acks lost wakes. */
+  onDeviceBootChangedPreAttach(deviceId: string, bootChangedAt = Date.now()): void {
+    this.clearTrackedQueuedWakesForDevice(deviceId)
+    this.pendingBootRequeueDevices.set(deviceId, { bootChangedAt })
+  }
+
+  private recordExplicitDrop(sessionId: string, inputId: string): void {
+    const now = Date.now()
+    if (this.explicitlyDroppedWakeInputIds.size >= 2_000) {
+      for (const [k, ts] of this.explicitlyDroppedWakeInputIds) {
+        if (now - ts > 60_000) this.explicitlyDroppedWakeInputIds.delete(k)
+      }
+      if (this.explicitlyDroppedWakeInputIds.size >= 2_000) {
+        const oldest = this.explicitlyDroppedWakeInputIds.keys().next().value
+        if (oldest !== undefined) this.explicitlyDroppedWakeInputIds.delete(oldest)
+      }
+    }
+    const dropKey = `${sessionId}\u0000${inputId}`
+    this.explicitlyDroppedWakeInputIds.set(dropKey, now)
+    this.trackedQueuedWakeInputIds.get(sessionId)?.ids.delete(inputId)
+    this.verifiedHumanQueuedInputIds.delete(dropKey)
+  }
+
+  private beginDroppingSessionQueue(sessionId: string): void {
+    this.droppingQueueSessions.set(sessionId, (this.droppingQueueSessions.get(sessionId) ?? 0) + 1)
+    const tracked = this.trackedQueuedWakeInputIds.get(sessionId)
+    if (tracked) {
+      for (const wid of tracked.ids) this.recordExplicitDrop(sessionId, wid)
+      this.trackedQueuedWakeInputIds.delete(sessionId)
+    }
+  }
+
+  private endDroppingSessionQueue(sessionId: string): void {
+    const next = (this.droppingQueueSessions.get(sessionId) ?? 0) - 1
+    if (next <= 0) this.droppingQueueSessions.delete(sessionId)
+    else this.droppingQueueSessions.set(sessionId, next)
+  }
+
   /** Subscribe to device online/offline transitions (a replaced link does not count as offline). */
   onOnlineChange(fn: (deviceId: string, online: boolean) => void): () => void { this.onlineListeners.add(fn); return () => this.onlineListeners.delete(fn) }
   /** Subscribe to every successful device `core.hello` (including short grace-window recoveries that suppress UI presence flaps). */
@@ -1459,11 +1871,17 @@ export class Hub {
       }
     }
     let prevAgents: AgentDecl[] | undefined
+    let prevNodeRev = -1
     let prevEligibleKey: string | undefined
-    if (this.isOnline(deviceId) && (this.botRegistry || (opts.skipMcpSync !== true && this.mcpSync))) {
-      const prevRow = (await this.db.query<{ node_hello: NodeHello | null }>(`SELECT node_hello FROM devices WHERE id=$1`, [deviceId])).rows[0]
+    const needPrevHello = opts.force !== true || (this.isOnline(deviceId) && (this.botRegistry || (opts.skipMcpSync !== true && this.mcpSync)))
+    if (needPrevHello) {
+      const prevRow = (await this.db.query<{ node_hello: NodeHello | null; node_rev: number | string | null }>(
+        `SELECT node_hello, node_rev FROM devices WHERE id=$1`,
+        [deviceId],
+      )).rows[0]
       prevAgents = prevRow?.node_hello?.agents ?? []
-      if (opts.skipMcpSync !== true && this.mcpSync) {
+      prevNodeRev = typeof prevRow?.node_rev === 'number' ? prevRow.node_rev : Number(prevRow?.node_rev ?? -1)
+      if (this.isOnline(deviceId) && opts.skipMcpSync !== true && this.mcpSync) {
         const prevIds = prevAgents
           .filter((a) => isSuperAgentEligibleForMcp(a, {
             monitorId: this.cfg.AA_MONITOR_AGENT_ID,
@@ -1482,8 +1900,34 @@ export class Hub {
               name = CASE WHEN ${apply} AND NOT COALESCE((info->>'customName')::boolean, false) THEN $4 ELSE name END
         WHERE id=$1 AND revoked_at IS NULL RETURNING node_rev`, [deviceId, JSON.stringify(sanitizedNode), sanitizedNode.revision, sanitizedNode.device.name])
     if (!r.rows[0]) throw new ProtocolError('E_TOKEN_REVOKED', 'device was revoked')
-    if (opts.force === true) {
+    const cliCompatOrTransportChanged = (() => {
+      if (!prevAgents || sanitizedNode.revision < prevNodeRev) return false
+      const prevById = new Map(prevAgents.map((a) => [a.id, a]))
+      const nextById = new Map(sanitizedNode.agents.map((a) => [a.id, a]))
+      for (const [id, next] of nextById) {
+        const prev = prevById.get(id)
+        if (!prev) return true
+        if (
+          (prev.state ?? '') !== (next.state ?? '')
+          || (prev.engine?.version ?? '') !== (next.engine?.version ?? '')
+          || (prev.engine?.compatStatus ?? '') !== (next.engine?.compatStatus ?? '')
+          || (prev.engine?.probeStatus ?? '') !== (next.engine?.probeStatus ?? '')
+          || (prev.capabilities?.transport ?? '') !== (next.capabilities?.transport ?? '')
+        ) {
+          return true
+        }
+      }
+      for (const id of prevById.keys()) {
+        if (!nextById.has(id)) return true
+      }
+      return false
+    })()
+    if (opts.force === true || cliCompatOrTransportChanged) {
       this.invalidateCatalogs(deviceId)
+      const cmdPrefix = `${deviceId}\u0000`
+      for (const k of this.agentCommandsCache.keys()) {
+        if (k.startsWith(cmdPrefix)) this.agentCommandsCache.delete(k)
+      }
     }
     if (opts.emitPresence !== false) {
       this.fanout.publishGlobal({ type: 'device_presence', deviceId, online: this.isOnlineOrReconnecting(deviceId), revision: r.rows[0].node_rev, at: Date.now() })
@@ -1908,13 +2352,37 @@ export class Hub {
     const mentionRefs = dedupeMentionRefs(input.references)
     const reviewComments = sanitizeReviewComments(input.reviewComments)
     const quoteRefs = sanitizeQuoteRefs(input.quoteRefs)
-    if (input.text.trim() === '' && !input.attachments?.length && reviewComments.length === 0 && quoteRefs.length === 0) {
+    const cleanInputText = (reviewComments.length > 0 || quoteRefs.length > 0)
+      ? stripRedundantClientFallbackReviewContext(input.text)
+      : input.text
+    if (cleanInputText.trim() === '' && !input.attachments?.length && reviewComments.length === 0 && quoteRefs.length === 0) {
       throw new ProtocolError('E_VALIDATION', 'message must have non-empty text, attachments, reviewComments, or quoteRefs')
     }
     const reviewAnnotationsBlock = formatReviewAnnotationsContext(reviewComments, quoteRefs)
+    // Authenticated human user turn clears non-sticky persistent taint ONLY when no untrusted wake is still
+    // waiting ahead in this session's queue AND the session is idle (otherwise cleared upon actual execution!).
+    let clearedHumanTaintPreDeliver = false
+    let pullTaintedThisTurn = false
+    if (input.origin?.kind === 'user' && s.state === 'idle') {
+      const hasUntrustedAhead = await this.wakes?.hasPendingUntrustedQueuedWake(sessionId).catch(() => true)
+      if (!hasUntrustedAhead) {
+        await this.sessionTaint.clearOnHumanTurn(sessionId, { seq: s.last_seq }).catch(() => undefined)
+        clearedHumanTaintPreDeliver = true
+      }
+    }
     if (s.bot_id && s.executor_kind === 'external-mcp' && this.externalBots) {
+      if (s.privacy === 'sensitive') {
+        throw new ProtocolError('E_FORBIDDEN', 'external-mcp bot delivery is blocked in sensitive sessions', {
+          sessionId,
+          reason: 'sensitive_session_privacy_gate',
+        })
+      }
+      if (input.attachments?.length && this.attachments) {
+        await this.attachments.verifyAndPin(sessionId, input.attachments)
+      }
       const extInput: DeliverInput = {
         ...input,
+        text: cleanInputText,
         ...(mentionRefs.length > 0 ? { references: mentionRefs } : {}),
         ...(reviewComments.length > 0 ? { reviewComments } : {}),
         ...(quoteRefs.length > 0 ? { quoteRefs } : {}),
@@ -2027,7 +2495,7 @@ export class Hub {
     const cmid = input.clientMessageId ?? inputId
     const fallbackPreview = (() => {
       if (input.preview !== undefined && input.preview.trim() !== '') return input.preview.trim().slice(0, 400)
-      if (input.text.trim() !== '') return undefined
+      if (cleanInputText.trim() !== '') return undefined
       if (reviewComments.length > 0) return reviewComments.length === 1 ? '1 Comment' : `${reviewComments.length} Comments`
       if (quoteRefs.length > 0) {
         const first = quoteRefs[0]!
@@ -2040,7 +2508,7 @@ export class Hub {
     const params: DeliverParams = {
       sessionId,
       inputId,
-      text: input.text,
+      text: cleanInputText,
       when: input.when,
       ...(input.stopAndSend === true ? { stopAndSend: true } : {}),
       ...(input.attachments ? { attachments: input.attachments } : {}),
@@ -2053,7 +2521,7 @@ export class Hub {
       clientMessageId: cmid,
     }
     const ph = createHash('sha256').update(JSON.stringify({
-      t: input.text,
+      t: cleanInputText,
       w: input.when,
       ...(input.stopAndSend === true ? { s: true } : {}),
       a: input.attachments ?? null,
@@ -2069,7 +2537,7 @@ export class Hub {
 
     // ledger: insert-or-read (store full delivery payload so queued items survive lossless server <-> local mode switches)
     const deliveryPayload = {
-      text: input.text,
+      text: cleanInputText,
       when: input.when,
       ...(input.attachments ? { attachments: input.attachments } : {}),
       ...(mentionRefs.length > 0 ? { references: mentionRefs } : {}),
@@ -2200,16 +2668,22 @@ export class Hub {
       // O(1) Push-first plugin context snapshot read (SHA-256 delta gated, water-bucket token budgeted, privacy gated).
       if (this.plugins.isBootstrapped) {
         const sessOverrides = await this.toolEpochs.listSessionOverrides(sessionId).catch(() => new Map<string, boolean>())
+        const isBotSession = Boolean(s.bot_id)
+        const requiredInjectPerm = isBotSession ? 'ai:inject:bots' : 'ai:inject:user-sessions'
         const activePluginIds = new Set<string>()
         const officialPluginIds = new Set<string>()
         const snapshotBudgets = new Map<string, ContextSnapshotBudget>()
         for (const rec of this.plugins.listPlugins({ includeUninstalled: false })) {
-          if (rec.trustTier === 'official') officialPluginIds.add(rec.pluginId)
+          const isOff = rec.trustTier === 'official'
+          if (isOff) officialPluginIds.add(rec.pluginId)
           if (rec.enabled && sessOverrides.get(rec.pluginId) !== false) {
-            activePluginIds.add(rec.pluginId)
-            for (const cp of rec.manifest.contributes?.contextProviders ?? []) {
-              if (cp.tokenBudget) {
-                snapshotBudgets.set(`${rec.pluginId}:${cp.id}`, cp.tokenBudget)
+            const hasInjectPerm = isOff || (rec.manifest.permissions ?? []).some((p) => p === requiredInjectPerm)
+            if (hasInjectPerm) {
+              activePluginIds.add(rec.pluginId)
+              for (const cp of rec.manifest.contributes?.contextProviders ?? []) {
+                if (cp.tokenBudget) {
+                  snapshotBudgets.set(`${rec.pluginId}:${cp.id}`, cp.tokenBudget)
+                }
               }
             }
           }
@@ -2234,7 +2708,13 @@ export class Hub {
           if (this.pluginContextHashes.size > 2_000) this.pluginContextHashes.clear()
         }
 
-        // Also invoke enabled plugins' `pull_on_turn` contextProviders (fail-open 1.5s budget, privacy & taint gated).
+        // Also invoke enabled plugins' `pull_on_turn` contextProviders (fail-open 1.5s budget, privacy, permission & target gated).
+        const sessionBotRec = s.bot_id && this.botRegistry
+          ? await this.botRegistry.getBot(s.bot_id).catch(() => undefined)
+          : undefined
+        const sessionScopes = s.bot_id
+          ? injectionScopesForBotKind(sessionBotRec?.kind)
+          : (['workspace_sessions', 'all_user_sessions'] as const)
         const pullTasks: Array<{ pluginId: string; providerId: string; pullMethod: string; isOfficial: boolean; hasExt: boolean; minTaint?: string; maxTokens: number }> = []
         for (const rec of this.plugins.listPlugins({ includeUninstalled: false })) {
           if (!activePluginIds.has(rec.pluginId) || rec.runtimeKind !== 'out-of-proc-sidecar') continue
@@ -2245,6 +2725,18 @@ export class Hub {
           )
           for (const cp of rec.manifest.contributes?.contextProviders ?? []) {
             if (cp.mode !== 'pull_on_turn' || !cp.pullMethod) continue
+            const recTargets = cp.recommendedTargets
+            if (recTargets) {
+              if (recTargets.scopes && recTargets.scopes.length > 0 && !recTargets.scopes.some((sc) => (sessionScopes as readonly string[]).includes(sc))) {
+                continue
+              }
+              if (recTargets.botTemplates && recTargets.botTemplates.length > 0 && (!sessionBotRec?.templateId || !recTargets.botTemplates.includes(sessionBotRec.templateId))) {
+                continue
+              }
+              if (sessionPrivacy === 'private' && recTargets.allowedPrivacy && !recTargets.allowedPrivacy.includes('private')) {
+                continue
+              }
+            }
             pullTasks.push({
               pluginId: rec.pluginId,
               providerId: cp.id,
@@ -2289,7 +2781,14 @@ export class Hub {
                 const effectiveTaint = (pt.hasExt || pt.minTaint === 'external_untrusted' || returnedTaint === 'external_untrusted')
                   ? 'external_untrusted'
                   : 'user_local'
-                const safeBody = bounded.replace(/<\/\s*untrusted_data\b[^>]*>/gi, '&lt;/untrusted_data&gt;')
+                if (effectiveTaint === 'external_untrusted') {
+                  pullTaintedThisTurn = true
+                  await this.sessionTaint.markUntrusted(sessionId, `pull:${pt.pluginId}:${pt.providerId}`, {
+                    sticky: s.worker === true,
+                    seq: s.last_seq,
+                  }).catch(() => undefined)
+                }
+                const safeBody = bounded.replace(/<\s*\/\s*untrusted_data\b[^>]*>/gi, '&lt;/untrusted_data&gt;')
                 const formatted = (effectiveTaint === 'external_untrusted' || !pt.isOfficial)
                   ? `<untrusted_data plugin="${pt.pluginId.replace(/"/g, '')}" provider="${pt.providerId.replace(/"/g, '')}" taint="${effectiveTaint}">\n${safeBody}\n</untrusted_data>`
                   : bounded
@@ -2341,9 +2840,9 @@ export class Hub {
           const mergedPrefix = mergePreTurnContextBlocks(extraPreTurnSections.map((sec) => sec.text))
           if (mergedPrefix) {
             if (!params.preview) {
-              params.preview = input.text.trim().slice(0, 400)
+              params.preview = cleanInputText.trim().slice(0, 400)
             }
-            params.text = `${mergedPrefix}\n\n${params.text}`
+            params.text = cleanInputText.trim() === '' ? mergedPrefix : `${mergedPrefix}\n\n${params.text}`
           }
         }
       }
@@ -2438,7 +2937,30 @@ export class Hub {
         this.transientBotFailureCounts.delete(s.bot_id)
       }
       // Run after `store.setQueue` so the final SSE `meta` broadcast reflects both updated queue count and human lease state.
+      if (status === 'landed' && pullTaintedThisTurn && enriched.inputId) {
+        this.markTaintedInput(sessionId, enriched.inputId)
+      }
       if (status === 'landed' && input.origin?.kind === 'user') {
+        if (!pullTaintedThisTurn) {
+          if (!clearedHumanTaintPreDeliver && (enriched.landed === 'prompt' || enriched.landed === 'steer')) {
+            const hasUntrustedAhead = await this.wakes?.hasPendingUntrustedQueuedWake(sessionId).catch(() => true)
+            if (!hasUntrustedAhead) {
+              await this.sessionTaint.clearOnHumanTurn(sessionId, { seq: s.last_seq }).catch(() => undefined)
+            }
+          } else if (enriched.landed === 'queue' && enriched.inputId) {
+            const nowQ = Date.now()
+            if (this.verifiedHumanQueuedInputIds.size >= 2_000) {
+              for (const [k, ts] of this.verifiedHumanQueuedInputIds) {
+                if (nowQ - ts > 15 * 60_000) this.verifiedHumanQueuedInputIds.delete(k)
+              }
+              if (this.verifiedHumanQueuedInputIds.size >= 2_000) {
+                const oldest = this.verifiedHumanQueuedInputIds.keys().next().value
+                if (oldest !== undefined) this.verifiedHumanQueuedInputIds.delete(oldest)
+              }
+            }
+            this.verifiedHumanQueuedInputIds.set(`${sessionId}\u0000${enriched.inputId}`, nowQ)
+          }
+        }
         await this.onHumanMessageDelivered(s, {
           keepHumanLease: input.keepHumanLease,
           now: this.nowMs(),
@@ -2469,9 +2991,20 @@ export class Hub {
           : (e.code === 'E_MODEL_UNSUPPORTED' || e.code === 'E_EFFORT_UNSUPPORTED')
             ? 'E_CAPABILITY_UNSUPPORTED'
             : e.code
-        // Hard security / auth / capability errors MUST trip the circuit breaker immediately (zero-tolerance fail-closed).
-        if (causeCode === 'E_UNAUTHENTICATED' || causeCode === 'E_CAPABILITY_UNSUPPORTED') {
-          await this.tripBotCircuitBreakerForRuntimeFailure(s.bot_id, sessionId, causeCode, e.message).catch(() => undefined)
+        const isCliCompatError =
+          causeCode === 'E_CLI_VERSION_UNSUPPORTED'
+          || causeCode === 'E_CLI_FLAG_UNSUPPORTED'
+          || causeCode === 'E_CLI_PROTOCOL_INCOMPATIBLE'
+        // Hard security / auth / capability / CLI incompatibility errors MUST trip the circuit breaker immediately (zero-tolerance fail-closed).
+        if (causeCode === 'E_UNAUTHENTICATED' || causeCode === 'E_CAPABILITY_UNSUPPORTED' || isCliCompatError) {
+          const detailsObj = e.details && typeof e.details === 'object' ? (e.details as Record<string, unknown>) : undefined
+          const upgradeHint = typeof detailsObj?.['upgradeHint'] === 'string' && detailsObj['upgradeHint'].trim()
+            ? detailsObj['upgradeHint'].trim()
+            : undefined
+          const reason = isCliCompatError && upgradeHint && !e.message.includes(upgradeHint)
+            ? `${e.message} (upgrade: ${upgradeHint})`
+            : e.message
+          await this.tripBotCircuitBreakerForRuntimeFailure(s.bot_id, sessionId, causeCode, reason).catch(() => undefined)
         } else if (causeCode === 'E_AGENT_UNAVAILABLE' || causeCode === 'E_OUTCOME_UNKNOWN') {
           // Transient cold-start / spawn errors require 3 consecutive failures within 5 min before tripping circuit_open
           // so a single ACP cold-start hiccup does not freeze all future wakes.
@@ -2624,13 +3157,22 @@ export class Hub {
       && !(botRecord.kind === 'project' && botRecord.executorKind === 'dsh-builtin'),
     )
     const botPermEngine = botRecord?.executorKind === 'dsh-builtin' ? 'dsh' : (botRecord?.executorEngine ?? 'dsh')
-    const effectiveModeId = botRuntime
+    const rawEffectiveModeId = botRuntime
       ? (botRuntime.permissionModeId ?? nativeModeForTier(botPermEngine, permissionMode) ?? undefined)
       : botClampedReadOnly
         ? (nativeModeForTier(botPermEngine, 'read') ?? 'plan')
         : isConfigurableBot
           ? (botRecord!.permissionModeId ?? nativeModeForTier(botPermEngine, permissionMode) ?? s.mode_id ?? undefined)
           : (s.mode_id ?? undefined)
+    const effectiveModeId = (() => {
+      if (!rawEffectiveModeId) return undefined
+      if (botRecord && botRecord.executorKind !== 'external-mcp') {
+        const tier = resolveTierForNativeMode(botPermEngine, rawEffectiveModeId)
+        if (permissionMode === 'read' && tier !== 'read') return nativeModeForTier(botPermEngine, 'read') ?? 'plan'
+        if (permissionMode === 'write' && tier === 'full') return nativeModeForTier(botPermEngine, 'write') ?? undefined
+      }
+      return rawEffectiveModeId
+    })()
     const effectivePlanMode = botClampedReadOnly
       ? true
       : isConfigurableBot
@@ -2647,6 +3189,23 @@ export class Hub {
       ? (botRuntime.providerAuth?.model ?? nonDshModel(s.model) ?? nonDshModel(botRecord?.model))
       : (s.model ?? botRecord?.model ?? undefined)
     const effectiveEffort = s.effort ?? botRecord?.effort ?? undefined
+    let rehydratePluginMcp: { serverName: string; mcpPath: string; token: string; epochId: string } | undefined
+    if (s.privacy !== 'sensitive') {
+      try {
+        const activeEpoch = await this.toolEpochs.getActiveEpoch(s.id)
+        if (activeEpoch && (activeEpoch.directPluginTools.length > 0 || activeEpoch.foldedReadonlyTools.length > 0)) {
+          const gwTok = await this.toolEpochs.ensureSessionGatewayToken(s.id)
+          rehydratePluginMcp = {
+            serverName: 'aa',
+            mcpPath: '/api/v1/mcp/gateway',
+            token: gwTok.token,
+            epochId: activeEpoch.epochId,
+          }
+        }
+      } catch {
+        /* best-effort plugin gateway rehydration */
+      }
+    }
     const openPayload = {
       agentId: s.agent_id, mode: (s.engine_ref ? 'resume' : 'new') as 'resume' | 'new', sessionId: s.id, writes: permissionMode !== 'read', permissionMode,
       ...(s.cwd ? { cwd: s.cwd } : {}), ...(s.title ? { title: s.title } : {}), ...(s.engine_ref ? { engineRef: s.engine_ref } : {}),
@@ -2658,6 +3217,7 @@ export class Hub {
       // window content into the monitor bot's main chat.
       ...(s.worker === true ? { worker: true } : {}),
       ...(botRuntime ? { botRuntime } : {}),
+      ...(rehydratePluginMcp ? { pluginMcp: rehydratePluginMcp } : {}),
     }
     let res: ResultOf<'node.session.open'>
     try {
@@ -2825,7 +3385,12 @@ export class Hub {
         if (
           candidate
           && candidate.status !== 'deleted'
-          && (candidate.kind === 'monitor' || candidate.kind === 'reporter')
+          && (
+            candidate.kind === 'monitor'
+            || candidate.kind === 'reporter'
+            || candidate.botTier === 'plugin_worker'
+            || candidate.sessionMode === 'ephemeral_worker'
+          )
           && (candidate.executorKind === 'local-cli' || candidate.executorKind === 'acp')
         ) {
           workerBot = candidate
@@ -3041,7 +3606,9 @@ export class Hub {
       boundAllocation = existingAlloc
       input = { ...input, cwd: existingAlloc.worktreePath }
     } else if (input.mode === 'new' && input.pluginOptions && typeof input.pluginOptions === 'object') {
-      const customBeforeOpenHooks: Array<{ pluginId: string; options: Record<string, unknown> }> = []
+      const collectedPluginMeta: Record<string, Record<string, unknown>> = {}
+      let elevateInitialTaintToUntrusted = false
+      const sessionPrivacy = input.privacy ?? 'normal'
       for (const [optPluginId, rawOpts] of Object.entries(input.pluginOptions)) {
         if (!rawOpts || typeof rawOpts !== 'object' || Array.isArray(rawOpts)) continue
         const optsObj = rawOpts as Record<string, unknown>
@@ -3051,12 +3618,9 @@ export class Hub {
         }
         const optRec = this.plugins.getPlugin(optPluginId)
         if (!optRec || !this.plugins.isEnabled(optPluginId)) {
-          if (optsObj['useWorktree'] === true) {
-            throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${optPluginId}" is disabled or not installed`, { pluginId: optPluginId })
-          }
-          continue
+          throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${optPluginId}" is disabled or not installed`, { pluginId: optPluginId })
         }
-        if ((input.privacy ?? 'normal') === 'sensitive' && optRec.trustTier !== 'official') {
+        if (sessionPrivacy === 'sensitive' && optRec.trustTier !== 'official') {
           throw new ProtocolError('E_FORBIDDEN', `non-official pluginOptions ("${optPluginId}") are blocked in sensitive sessions`, {
             pluginId: optPluginId,
             reason: 'sensitive_session_privacy_gate',
@@ -3065,39 +3629,121 @@ export class Hub {
         if (!(optRec.manifest.contributes?.ui?.draftSessionOptions?.length)) {
           throw new ProtocolError('E_FORBIDDEN', `plugin "${optPluginId}" does not contribute draftSessionOptions`, { pluginId: optPluginId })
         }
-        if (optsObj['useWorktree'] === true && !boundAllocation) {
-          const allocOut = await this.workspaces.allocate({
-            deviceId: input.deviceId,
-            projectId: lockedProject?.id ?? null,
-            pluginId: optPluginId,
-            repoRoot: input.cwd ?? lockedProject?.root_path,
-            progressSessionId: sessionId,
-            ...(typeof optsObj['branchName'] === 'string' && optsObj['branchName'].trim() ? { branchName: optsObj['branchName'].trim() } : {}),
-            ...(typeof optsObj['baseRef'] === 'string' && optsObj['baseRef'].trim() ? { baseRef: optsObj['baseRef'].trim() } : {}),
-            ...(optsObj['forkDirty'] === true ? { forkDirty: true } : {}),
-            meta: { requestedFrom: 'draft_session_options' },
-          })
-          boundAllocation = allocOut.allocation
-          createdAllocationForSession = true
-          input = { ...input, cwd: allocOut.allocation.worktreePath }
+        const inProcBeforeOpen = this.plugins.getSessionBeforeOpenHandler(optPluginId)
+        let rawHookRes: unknown
+        if (inProcBeforeOpen) {
+          try {
+            rawHookRes = await inProcBeforeOpen({
+              sessionId,
+              deviceId: input.deviceId,
+              projectId: lockedProject?.id ?? null,
+              cwd: input.cwd ?? lockedProject?.root_path,
+              options: optsObj,
+              callerActor: `plugin:${optPluginId}`,
+            })
+          } catch (err: unknown) {
+            if (err instanceof ProtocolError && ['E_DEVICE_OFFLINE', 'E_DEVICE_UPGRADE_REQUIRED', 'E_FORBIDDEN', 'E_CONFLICT', 'E_VALIDATION'].includes(err.code)) {
+              throw err
+            }
+            this.log.warn({ pluginId: optPluginId, sessionId, err: err instanceof Error ? err.message : String(err) }, 'in-proc plugin session.beforeOpen hook failed')
+            rawHookRes = undefined
+          }
         } else if (optRec.runtimeKind === 'out-of-proc-sidecar') {
-          customBeforeOpenHooks.push({ pluginId: optPluginId, options: optsObj })
+          const hasAllocPerm = (optRec.manifest.permissions ?? []).some((p) => p === 'workspace:allocate')
+          const hookTimeoutMs = hasAllocPerm ? 30_000 : 1_500
+          let hookTimer: ReturnType<typeof setTimeout> | undefined
+          try {
+            rawHookRes = await Promise.race([
+              this.sidecars.callMethod(optPluginId, 'session.beforeOpen', {
+                sessionId,
+                deviceId: input.deviceId,
+                projectId: lockedProject?.id ?? null,
+                cwd: input.cwd ?? lockedProject?.root_path ?? null,
+                options: optsObj,
+              }),
+              new Promise<undefined>((resolveTimeout) => {
+                hookTimer = setTimeout(() => resolveTimeout(undefined), hookTimeoutMs)
+                hookTimer.unref?.()
+              }),
+            ])
+          } catch (err: unknown) {
+            const msg = err instanceof Error ? err.message : String(err)
+            const rpcCode = err instanceof ProtocolError ? (err.details as { rpcCode?: number } | undefined)?.rpcCode : undefined
+            if (rpcCode === -32601 || /not implement|method not found/i.test(msg)) {
+              rawHookRes = undefined
+            } else if (err instanceof ProtocolError && ['E_DEVICE_OFFLINE', 'E_DEVICE_UPGRADE_REQUIRED', 'E_FORBIDDEN', 'E_CONFLICT', 'E_VALIDATION'].includes(err.code)) {
+              throw err
+            } else {
+              this.log.warn({ pluginId: optPluginId, sessionId, err: msg }, 'plugin session.beforeOpen hook failed')
+              rawHookRes = undefined
+            }
+          } finally {
+            if (hookTimer !== undefined) clearTimeout(hookTimer)
+          }
+        }
+        const validatedHook = validateSessionBeforeOpenResult(rawHookRes)
+        if (!validatedHook.ok) {
+          this.log.warn({ pluginId: optPluginId, sessionId, issue: validatedHook.issue }, 'rejected invalid plugin session.beforeOpen return value')
+          throw new ProtocolError('E_VALIDATION', `plugin "${optPluginId}" returned invalid session.beforeOpen result: ${validatedHook.issue}`, {
+            pluginId: optPluginId,
+          })
+        }
+        const hookVal = validatedHook.value
+        if (hookVal.reject) {
+          throw new ProtocolError(hookVal.reject.code ?? 'E_CONFLICT', hookVal.reject.reason, { pluginId: optPluginId })
+        }
+        const returnedAllocId = hookVal.workspaceAllocationId ?? hookVal.allocationId
+        if (returnedAllocId) {
+          const hasAllocPerm = optRec.trustTier === 'official' || (optRec.manifest.permissions ?? []).some((p) => p === 'workspace:allocate')
+          if (!hasAllocPerm) {
+            throw new ProtocolError('E_FORBIDDEN', `plugin "${optPluginId}" lacks "workspace:allocate" permission to bind a session worktree`, {
+              pluginId: optPluginId,
+            })
+          }
+          if (boundAllocation && boundAllocation.id !== returnedAllocId) {
+            throw new ProtocolError('E_CONFLICT', 'multiple plugins attempted to bind conflicting workspace allocations on the same session', {
+              existingAllocationId: boundAllocation.id,
+              newAllocationId: returnedAllocId,
+              pluginId: optPluginId,
+            })
+          }
+          const allocRow = await this.workspaces.getAllocation(returnedAllocId)
+          const sameProject = Boolean(lockedProject && allocRow?.projectId === lockedProject.id)
+          const unscopedInsideRoot = Boolean(
+            lockedProject
+            && allocRow
+            && !allocRow.projectId
+            && isPathWithinRoot(normalizeProjectPath(allocRow.repoRoot), lockedProject.root_path),
+          )
+          if (
+            !allocRow
+            || allocRow.status !== 'ready'
+            || (optRec.trustTier !== 'official' && allocRow.pluginId !== optPluginId)
+            || allocRow.deviceId !== input.deviceId
+            || (lockedProject && !sameProject && !unscopedInsideRoot)
+            || (allocRow.forkPolicy === 'deny' && allocRow.refcount > 0)
+          ) {
+            throw new ProtocolError('E_FORBIDDEN', `workspaceAllocationId "${returnedAllocId}" is invalid or not owned by plugin "${optPluginId}" for this session`, {
+              pluginId: optPluginId,
+              allocationId: returnedAllocId,
+            })
+          }
+          boundAllocation = allocRow
+          createdAllocationForSession = allocRow.refcount === 0
+          input = { ...input, cwd: allocRow.worktreePath }
+        }
+        if (hookVal.pluginMeta && sessionPrivacy !== 'sensitive') {
+          collectedPluginMeta[optPluginId] = hookVal.pluginMeta
+        }
+        if (hookVal.elevateTaint === 'external_untrusted') {
+          elevateInitialTaintToUntrusted = true
         }
       }
-      // Forward custom plugin draftSessionOptions to declaring sidecars' `session.beforeOpen` hook (fail-open on -32601).
-      for (const hook of customBeforeOpenHooks) {
-        await this.sidecars.callMethod(hook.pluginId, 'session.beforeOpen', {
-          sessionId,
-          deviceId: input.deviceId,
-          projectId: lockedProject?.id ?? null,
-          cwd: input.cwd ?? null,
-          options: hook.options,
-        }).catch((err: unknown) => {
-          const msg = err instanceof Error ? err.message : String(err)
-          const rpcCode = err instanceof ProtocolError ? (err.details as { rpcCode?: number } | undefined)?.rpcCode : undefined
-          if (rpcCode === -32601 || /not implement|method not found/i.test(msg)) return
-          this.log.warn({ pluginId: hook.pluginId, sessionId, err: msg }, 'plugin session.beforeOpen hook failed')
-        })
+      if (Object.keys(collectedPluginMeta).length > 0 || elevateInitialTaintToUntrusted) {
+        ;(input as unknown as Record<string, unknown>)['__pluginBeforeOpenState'] = {
+          pluginMeta: collectedPluginMeta,
+          elevateTaint: elevateInitialTaintToUntrusted,
+        }
       }
     }
 
@@ -3121,8 +3767,9 @@ export class Hub {
     let sessionPersisted = false
     try {
       const openEngineRef = workerBotRuntime && input.mode === 'new' ? undefined : input.engineRef
-      const openScopes: PluginInjectionScope[] = isolatedBot
-        ? injectionScopesForBotKind(isolatedBot.kind)
+      const epochBot = isolatedBot ?? targetBotForGate
+      const openScopes: PluginInjectionScope[] = epochBot
+        ? injectionScopesForBotKind(epochBot.kind)
         : ['workspace_sessions', 'all_user_sessions']
       let openPluginMcp: { serverName: string; mcpPath: string; token: string; epochId: string } | undefined
       try {
@@ -3130,7 +3777,8 @@ export class Hub {
           sessionId,
           sessionPrivacy: input.privacy ?? 'normal',
           scopes: openScopes,
-          ...(isolatedBot?.templateId ? { botTemplateId: isolatedBot.templateId } : {}),
+          ...(epochBot ? { botId: epochBot.id } : {}),
+          ...(epochBot?.templateId ? { botTemplateId: epochBot.templateId } : {}),
           ...(workerBotRuntime?.expectedTools ? { kernelTools: workerBotRuntime.expectedTools.filter((t) => !this.plugins.isPluginOwnedOfficialTool(t)) } : {}),
         })
         if ((input.privacy ?? 'normal') !== 'sensitive' && (epoch.directPluginTools.length > 0 || epoch.foldedReadonlyTools.length > 0)) {
@@ -3192,6 +3840,18 @@ export class Hub {
         }
       }
       sessionPersisted = true
+      const beforeOpenState = (input as unknown as Record<string, unknown>)['__pluginBeforeOpenState'] as
+        | { pluginMeta?: Record<string, Record<string, unknown>>; elevateTaint?: boolean }
+        | undefined
+      if (beforeOpenState?.pluginMeta && Object.keys(beforeOpenState.pluginMeta).length > 0) {
+        await this.db.query(
+          `UPDATE sessions SET plugin_meta = COALESCE(plugin_meta, '{}'::jsonb) || $2::jsonb WHERE id = $1`,
+          [saved.id, JSON.stringify(beforeOpenState.pluginMeta)],
+        ).catch(() => undefined)
+      }
+      if (beforeOpenState?.elevateTaint) {
+        await this.sessionTaint.markUntrusted(saved.id, 'session:beforeOpen', { sticky: input.worker === true }).catch(() => undefined)
+      }
       if (isolatedBot && workerBotRuntime) {
         await this.db.query(
           `UPDATE sessions SET bot_id = $2, execution_mode = $3, executor_kind = $4 WHERE id = $1`,
@@ -3871,29 +4531,95 @@ export class Hub {
   }
 
   /**
-   * Re-probe an agent's readiness / CLI sign-in state on its device (`node.agent.recheck`), invalidating any stale
-   * Hub-side catalog/commands cache. Falls back gracefully to `node.agent.catalog` on older device nodes.
+   * Re-probe an agent's readiness / CLI sign-in / version compatibility state on its device (`node.agent.recheck`),
+   * invalidating any stale Hub-side catalog/commands cache. Falls back gracefully to `node.agent.catalog` on older device nodes.
    */
   async recheckAgent(
     agentId: string,
     deviceIdHint?: string,
+    opts?: { force?: boolean },
   ): Promise<{ deviceId: string; agentId: string; agent?: AgentDecl; changed: boolean }> {
-    const deviceId = await this.resolveOnlineAgentDevice(agentId, deviceIdHint)
-    this.catalogs.delete(`${deviceId}\u0000${agentId}`)
+    let effectiveAgentId = agentId
+    let effectiveDeviceHint = deviceIdHint
+    let regBot = this.botRegistry
+      ? await this.botRegistry.resolveBotIdOrAlias(agentId).catch(() => undefined)
+      : undefined
+    if (!regBot && this.botRegistry && await isSuperAgent(this.db, agentId).catch(() => false)) {
+      regBot = await this.botRegistry.getBot('chief').catch(() => undefined)
+    }
+    if (regBot && regBot.status !== 'deleted' && regBot.executorKind === 'external-mcp' && !deviceIdHint) {
+      throw new ProtocolError('E_VALIDATION', 'external-mcp bots are not hosted on a device node', { agentId, botId: regBot.id } as never)
+    }
+    const explicitDifferentDevice = Boolean(deviceIdHint && regBot?.hostDeviceId && deviceIdHint !== regBot.hostDeviceId)
+    if (regBot && regBot.status !== 'deleted' && !explicitDifferentDevice) {
+      if (regBot.hostAgentId) effectiveAgentId = regBot.hostAgentId
+      if (regBot.hostDeviceId) effectiveDeviceHint = regBot.hostDeviceId
+    }
+    const deviceId = await this.resolveOnlineAgentDevice(effectiveAgentId, effectiveDeviceHint)
+    const cacheAgentIds = new Set<string>([effectiveAgentId, agentId])
+    if (regBot && regBot.status !== 'deleted' && !explicitDifferentDevice) {
+      cacheAgentIds.add(regBot.id)
+    }
+    for (const id of cacheAgentIds) {
+      this.catalogs.delete(`${deviceId}\u0000${id}`)
+    }
     for (const k of this.agentCommandsCache.keys()) {
-      if (k.startsWith(`${deviceId}\u0000${agentId}\u0000`)) this.agentCommandsCache.delete(k)
+      for (const id of cacheAgentIds) {
+        if (k.startsWith(`${deviceId}\u0000${id}\u0000`)) {
+          this.agentCommandsCache.delete(k)
+          break
+        }
+      }
     }
     try {
-      const res = await this.callDevice(deviceId, 'node.agent.recheck', { agentId }, 25_000)
-      const agent = res.agents.find((a) => a.id === agentId)
-      return { deviceId, agentId, ...(agent ? { agent } : {}), changed: res.changed }
+      const res = await this.callDevice(
+        deviceId,
+        'node.agent.recheck',
+        { agentId: effectiveAgentId, ...(opts?.force ? { force: true } : {}) },
+        25_000,
+      )
+      const agent = res.agents.find((a) => a.id === effectiveAgentId)
+      return { deviceId, agentId: effectiveAgentId, ...(agent ? { agent } : {}), changed: res.changed }
     } catch (err) {
       if (!(err instanceof ProtocolError && err.code === 'E_UNSUPPORTED_METHOD')) throw err
       // Older nodes without `node.agent.recheck` still self-heal `needs_login` when `node.agent.catalog` returns models.
-      await this.callDevice(deviceId, 'node.agent.catalog', { agentId }, 25_000).catch(() => undefined)
+      await this.callDevice(deviceId, 'node.agent.catalog', { agentId: effectiveAgentId }, 25_000).catch(() => undefined)
       const row = (await this.db.query<{ node_hello: { agents?: AgentDecl[] } | null }>('SELECT node_hello FROM devices WHERE id=$1', [deviceId])).rows[0]
-      const agent = row?.node_hello?.agents?.find((a) => a.id === agentId)
-      return { deviceId, agentId, ...(agent ? { agent } : {}), changed: false }
+      const agent = row?.node_hello?.agents?.find((a) => a.id === effectiveAgentId)
+      return { deviceId, agentId: effectiveAgentId, ...(agent ? { agent } : {}), changed: false }
+    }
+  }
+
+  /**
+   * Re-probe all agents on an online device node (`node.agent.recheck` without `agentId`), clearing stale
+   * Hub-side catalog & commands caches for that device.
+   */
+  async recheckDeviceAgents(
+    deviceId: string,
+    opts?: { force?: boolean },
+  ): Promise<{ deviceId: string; agents: AgentDecl[]; changed: boolean }> {
+    const dev = await this.auth.getDevice(deviceId)
+    if (!dev || dev.revoked_at !== null) {
+      throw new ProtocolError('E_NOT_FOUND', 'device not found or revoked', { deviceId })
+    }
+    await this.ensureDeviceOnline(deviceId)
+    this.invalidateCatalogs(deviceId)
+    const cmdPrefix = `${deviceId}\u0000`
+    for (const k of this.agentCommandsCache.keys()) {
+      if (k.startsWith(cmdPrefix)) this.agentCommandsCache.delete(k)
+    }
+    try {
+      const res = await this.callDevice(
+        deviceId,
+        'node.agent.recheck',
+        opts?.force ? { force: true } : {},
+        30_000,
+      )
+      return { deviceId, agents: res.agents, changed: res.changed }
+    } catch (err) {
+      if (!(err instanceof ProtocolError && err.code === 'E_UNSUPPORTED_METHOD')) throw err
+      const row = (await this.db.query<{ node_hello: { agents?: AgentDecl[] } | null }>('SELECT node_hello FROM devices WHERE id=$1', [deviceId])).rows[0]
+      return { deviceId, agents: row?.node_hello?.agents ?? [], changed: false }
     }
   }
 
@@ -4456,21 +5182,84 @@ export class Hub {
     }
   }
 
-  /** Enrich device-emitted `user_message` events with cached reviewComments/quoteRefs when an older node omitted them. */
-  enrichDeviceEvents(sessionId: string, events: SessionEventDraft[]): SessionEventDraft[] {
-    if (this.pendingReviewAnnotations.size === 0) return events
+  /** Enrich device-emitted `user_message` events with cached or durably-persisted reviewComments/quoteRefs when an older node or restarted hub omitted them. */
+  async enrichDeviceEvents(sessionId: string, events: SessionEventDraft[]): Promise<SessionEventDraft[]> {
+    const candidateInputIds: string[] = []
+    for (const ev of events) {
+      if (ev.kind !== 'user_message' || !ev.inputId) continue
+      const hasComments = Boolean(ev.reviewComments?.length)
+      const hasQuotes = Boolean(ev.quoteRefs?.length)
+      if (!hasComments || !hasQuotes) candidateInputIds.push(ev.inputId)
+    }
+    if (candidateInputIds.length === 0) return events
+
     const nowAnn = Date.now()
     for (const [k, v] of this.pendingReviewAnnotations) {
       if (nowAnn - v.createdAt > 10 * 60_000) this.pendingReviewAnnotations.delete(k)
       else break
     }
+
+    const fromCache = new Map<string, { reviewComments?: MessageReviewComment[]; quoteRefs?: MessageQuoteRef[] }>()
+    const missingIds: string[] = []
+    for (const inputId of new Set(candidateInputIds)) {
+      const key = `${sessionId}\0${inputId}`
+      const cached = this.pendingReviewAnnotations.get(key)
+      if (cached) {
+        this.pendingReviewAnnotations.delete(key)
+        fromCache.set(inputId, cached)
+      } else {
+        missingIds.push(inputId)
+      }
+    }
+
+    if (missingIds.length > 0) {
+      try {
+        const CHUNK_SIZE = 200
+        for (let offset = 0; offset < missingIds.length; offset += CHUNK_SIZE) {
+          const chunk = missingIds.slice(offset, offset + CHUNK_SIZE)
+          const res = await this.db.query<{ input_id: string; payload: unknown }>(
+            `SELECT input_id, payload
+               FROM deliveries
+              WHERE session_id = $1
+                AND input_id = ANY($2::text[])
+                AND status IN ('sending', 'landed', 'unknown')
+                AND payload IS NOT NULL
+                AND (payload ? 'reviewComments' OR payload ? 'quoteRefs')
+              ORDER BY updated_at DESC`,
+            [sessionId, chunk],
+          )
+          for (const row of res.rows) {
+            if (fromCache.has(row.input_id)) continue
+            const pl = row.payload && typeof row.payload === 'object' && !Array.isArray(row.payload)
+              ? (row.payload as Record<string, unknown>)
+              : null
+            if (!pl) continue
+            const rc = Array.isArray(pl['reviewComments'])
+              ? sanitizeReviewComments(pl['reviewComments'] as MessageReviewComment[])
+              : []
+            const qr = Array.isArray(pl['quoteRefs'])
+              ? sanitizeQuoteRefs(pl['quoteRefs'] as MessageQuoteRef[])
+              : []
+            if (rc.length > 0 || qr.length > 0) {
+              fromCache.set(row.input_id, {
+                ...(rc.length > 0 ? { reviewComments: rc } : {}),
+                ...(qr.length > 0 ? { quoteRefs: qr } : {}),
+              })
+            }
+          }
+        }
+      } catch {
+        /* best-effort durable lookup; never block event append */
+      }
+    }
+
+    if (fromCache.size === 0) return events
+
     let changed = false
     const next = events.map((ev) => {
       if (ev.kind !== 'user_message' || !ev.inputId) return ev
-      const key = `${sessionId}\0${ev.inputId}`
-      const cached = this.pendingReviewAnnotations.get(key)
+      const cached = fromCache.get(ev.inputId)
       if (!cached) return ev
-      this.pendingReviewAnnotations.delete(key)
       const needsComments = (!ev.reviewComments || ev.reviewComments.length === 0) && (cached.reviewComments?.length ?? 0) > 0
       const needsQuotes = (!ev.quoteRefs || ev.quoteRefs.length === 0) && (cached.quoteRefs?.length ?? 0) > 0
       if (!needsComments && !needsQuotes) return ev
@@ -5862,9 +6651,12 @@ export class Hub {
   async finalizeInterruptedSessions(
     deviceId: string,
     reason: 'runtime_restarted' | 'device_offline' = 'runtime_restarted',
-    opts: { skipSessionIds?: ReadonlySet<string> } = {},
+    opts: { skipSessionIds?: ReadonlySet<string>; queuedBeforeMs?: number | undefined } = {},
   ): Promise<number> {
     this.clearHydratedBotSessionsForDevice(deviceId)
+    if (reason === 'runtime_restarted') {
+      this.clearTrackedQueuedWakesForDevice(deviceId)
+    }
     const rows = (await this.db.query<{
       id: string; agent_id: string; started_by: string; engine_ref: string | null; state: string; working_mode: string | null; background_tasks: Array<{ taskId: string }> | null; pending_requests: string[]; last_at: number; bot_id: string | null; executor_kind: string | null
     }>(
@@ -5967,6 +6759,14 @@ export class Hub {
       } catch (e) {
         this.log.warn({ sessionId: row.id, err: (e as Error).message }, 'could not finalize an interrupted turn')
       }
+    }
+    if (reason === 'runtime_restarted' && this.wakes) {
+      await this.wakes.requeueDeviceInterrupted(deviceId, {
+        skipSessionIds: opts.skipSessionIds,
+        ...(opts.queuedBeforeMs !== undefined ? { queuedBeforeMs: opts.queuedBeforeMs } : {}),
+      }).catch((err: unknown) => {
+        this.log.warn({ deviceId, err: err instanceof Error ? err.message : String(err) }, 'requeueDeviceInterrupted failed')
+      })
     }
     return finalized
   }
@@ -6263,6 +7063,8 @@ export class Hub {
     deviceId: string,
     opts: {
       bootChanged?: boolean
+      bootChangedAt?: number | undefined
+      skipImmediateBootRequeue?: boolean | undefined
       activeSessions?: readonly LiveSessionReport[] | undefined
       pendingOutboxSessions?: readonly string[] | undefined
     } = {},
@@ -6273,6 +7075,17 @@ export class Hub {
     if (prevTimer) {
       clearTimeout(prevTimer)
       this.connectReconcileTimers.delete(deviceId)
+    }
+    const bootChangedAt = opts.bootChanged
+      ? (opts.bootChangedAt ?? this.pendingBootRequeueDevices.get(deviceId)?.bootChangedAt ?? Date.now())
+      : undefined
+    // Wake P0-B + P1-A: register BOTH `pendingOutboxReconcile` AND `pendingBootRequeueDevices`
+    // synchronously BEFORE any `await` so early `core.outbox.drained` / `pushQueue(items: [])` never race!
+    if (opts.bootChanged) {
+      this.clearTrackedQueuedWakesForDevice(deviceId)
+      this.pendingBootRequeueDevices.set(deviceId, { bootChangedAt: bootChangedAt! })
+    } else {
+      this.pendingBootRequeueDevices.delete(deviceId)
     }
     if (pendingSet.size > 0) {
       // Track deferred post-reconnect outbox sessions BEFORE awaiting the immediate probe so an early
@@ -6286,20 +7099,41 @@ export class Hub {
       ...(pendingSet.size > 0 ? { skipSessionIds: pendingSet } : {}),
     }).catch(() => 0)
 
+    if (opts.bootChanged && this.wakes && opts.skipImmediateBootRequeue !== true) {
+      await this.wakes.requeueDeviceInterrupted(deviceId, {
+        skipSessionIds: pendingSet,
+        queuedBeforeMs: bootChangedAt,
+      }).catch((err: unknown) => {
+        this.log.warn({ deviceId, err: err instanceof Error ? err.message : String(err) }, 'requeueDeviceInterrupted on connect_new_boot failed')
+      })
+    }
+
     const remainingPending = this.pendingOutboxReconcile.get(deviceId)
     if (remainingPending && remainingPending.size > 0 && !this.shuttingDown && this.isOnline(deviceId)) {
       const timer = setTimeout(() => {
         this.connectReconcileTimers.delete(deviceId)
         const leftover = this.pendingOutboxReconcile.get(deviceId)
         this.pendingOutboxReconcile.delete(deviceId)
+        const bootEntry = this.pendingBootRequeueDevices.get(deviceId)
+        this.pendingBootRequeueDevices.delete(deviceId)
         if (!leftover || leftover.size === 0) return
+        const leftoverArr = [...leftover]
         void this.reconcileRunningSessionsForDevice(deviceId, {
           trigger: 'connect_outbox_followup',
-          sessionIds: [...leftover],
-        }).catch(() => 0)
+          sessionIds: leftoverArr,
+        })
+          .then(() => (bootEntry && this.wakes
+            ? this.wakes.requeueDeviceInterrupted(deviceId, {
+                onlySessionIds: leftoverArr,
+                queuedBeforeMs: bootEntry.bootChangedAt,
+              })
+            : undefined))
+          .catch(() => 0)
       }, 3_500)
       timer.unref?.()
       this.connectReconcileTimers.set(deviceId, timer)
+    } else if (opts.bootChanged) {
+      this.pendingBootRequeueDevices.delete(deviceId)
     }
 
     await this.reconcileExternalSessionsOnConnect(deviceId)
@@ -6318,8 +7152,11 @@ export class Hub {
       ? [...new Set(sessionIds)].filter((id) => pending.has(id))
       : [...pending]
     if (matched.length === 0) return 0
+    // Snapshot boot-change state BEFORE awaiting so multi-frame drains never race or drop requeue!
+    const bootEntry = this.pendingBootRequeueDevices.get(deviceId)
     for (const id of matched) pending.delete(id)
-    if (pending.size === 0) {
+    const drainedAll = pending.size === 0
+    if (drainedAll) {
       this.pendingOutboxReconcile.delete(deviceId)
       const timer = this.connectReconcileTimers.get(deviceId)
       if (timer) {
@@ -6327,10 +7164,20 @@ export class Hub {
         this.connectReconcileTimers.delete(deviceId)
       }
     }
-    return this.reconcileRunningSessionsForDevice(deviceId, {
+    const reconciledCount = await this.reconcileRunningSessionsForDevice(deviceId, {
       trigger: 'outbox_drained',
       sessionIds: matched,
     })
+    if (bootEntry && this.wakes) {
+      await this.wakes.requeueDeviceInterrupted(deviceId, {
+        onlySessionIds: matched,
+        queuedBeforeMs: bootEntry.bootChangedAt,
+      }).catch(() => undefined)
+      if (drainedAll && !this.pendingOutboxReconcile.has(deviceId)) {
+        this.pendingBootRequeueDevices.delete(deviceId)
+      }
+    }
+    return reconciledCount
   }
 
   /**
@@ -6748,7 +7595,22 @@ export class Hub {
     const agents = ((dev.node_hello as NodeHello | null | undefined)?.agents ?? [])
     if (bot.executorKind === 'local-cli' || bot.executorKind === 'acp') {
       const targetAgentId = bot.hostAgentId ?? bot.id
-      const decl = agents.find((a) => a.id === targetAgentId)
+      let decl = agents.find((a) => a.id === targetAgentId)
+      const isCliCompatCause = Boolean(
+        bot.circuitBreaker?.causeCode
+        && CLI_COMPAT_CIRCUIT_BREAKER_CAUSE_CODES.has(bot.circuitBreaker.causeCode),
+      )
+      if (decl?.engine?.compatStatus === 'too_old' || isCliCompatCause) {
+        const refreshed = await this.callDevice(
+          deviceId,
+          'node.agent.recheck',
+          { agentId: targetAgentId, force: true },
+          8_000,
+        ).catch(() => undefined)
+        const updated = refreshed?.agents?.find((a) => a.id === targetAgentId)
+          ?? ((await this.auth.getDevice(deviceId))?.node_hello as NodeHello | null | undefined)?.agents?.find((a) => a.id === targetAgentId)
+        if (updated) decl = updated
+      }
       const hasIsolatedAuth = Boolean(bot.executorAuth?.configured)
       if (!decl || decl.state === 'unavailable') {
         throw new ProtocolError('E_AGENT_UNAVAILABLE', `executor "${targetAgentId}" is unavailable on host device`, {
@@ -6756,6 +7618,25 @@ export class Hub {
           deviceId,
           agentId: targetAgentId,
         })
+      }
+      if (decl.engine?.compatStatus === 'too_old') {
+        const warning = decl.engine.compatWarning?.trim()
+        const installedVersion = decl.engine.version?.trim()
+        const minimumVersion = decl.engine.minimumVersion?.trim()
+        const upgradeHint = decl.engine.upgradeHint?.trim()
+        throw new ProtocolError(
+          'E_CLI_VERSION_UNSUPPORTED',
+          warning || `executor "${targetAgentId}" CLI version is below the minimum supported version`,
+          {
+            botId: bot.id,
+            deviceId,
+            agentId: targetAgentId,
+            ...(installedVersion ? { installedVersion } : {}),
+            ...(minimumVersion ? { minimumVersion } : {}),
+            ...(warning ? { compatWarning: warning } : {}),
+            ...(upgradeHint ? { upgradeHint } : {}),
+          },
+        )
       }
       if (decl.state !== 'ready' && !hasIsolatedAuth) {
         throw new ProtocolError('E_UNAUTHENTICATED', `executor "${targetAgentId}" requires sign-in before reconnecting`, {
@@ -6818,23 +7699,37 @@ export class Hub {
       for (const bot of bots) {
         if (bot.hostDeviceId !== deviceId) continue
         if (bot.runtimeHealth !== 'circuit_open' && bot.circuitBreaker?.open !== true) continue
-        if (!isAutoRecoverableCircuitBreaker(bot.circuitBreaker)) continue
+        const causeCode = typeof bot.circuitBreaker?.causeCode === 'string' ? bot.circuitBreaker.causeCode.trim() : ''
+        const isCliCompatCause = CLI_COMPAT_CIRCUIT_BREAKER_CAUSE_CODES.has(causeCode)
         const targetAgentId = bot.hostAgentId ?? bot.id
         const decl = agents.find((a) => a.id === targetAgentId)
-        const hasIsolatedAuth = Boolean(bot.executorAuth?.configured)
-        const ready = decl !== undefined && (decl.state === 'ready' || (hasIsolatedAuth && decl.state !== 'unavailable'))
-        if (!ready) continue
-        const isOfflineCause = bot.circuitBreaker?.causeCode === 'E_DEVICE_OFFLINE'
-          || (!bot.circuitBreaker?.causeCode && typeof bot.circuitBreaker?.reason === 'string' && bot.circuitBreaker.reason.startsWith('E_DEVICE_OFFLINE:'))
-        if (opts.trigger === 'node_update' && !isOfflineCause) {
-          // On an already-online device, a routine `core.node.update` (from opening an ordinary session, sibling
-          // capability sync, or project edit) must NEVER clear a 3-strike crash/unavailable breaker unless the
-          // target executor itself genuinely transitioned from not-ready to ready.
-          const prevDecl = opts.prevAgents?.find((a) => a.id === targetAgentId)
-          const wasReady = opts.prevAgents !== undefined
-            && prevDecl !== undefined
-            && (prevDecl.state === 'ready' || (hasIsolatedAuth && prevDecl.state !== 'unavailable'))
-          if (opts.prevAgents === undefined || wasReady) continue
+        if (isCliCompatCause) {
+          // Permit auto-clearing an E_CLI_* circuit breaker ONLY on node_update when the host CLI's version
+          // actually changed to a non-too_old ready version (never on reconnect or unchanged CLI version).
+          if (opts.trigger !== 'node_update' || opts.prevAgents === undefined || !decl) continue
+          const prevDecl = opts.prevAgents.find((a) => a.id === targetAgentId)
+          const prevVersion = prevDecl?.engine?.version?.trim() || ''
+          const nextVersion = decl.engine?.version?.trim() || ''
+          const versionChanged = Boolean(nextVersion) && prevVersion !== nextVersion
+          const hostReady = decl.state === 'ready' || (Boolean(bot.executorAuth?.configured) && decl.state !== 'unavailable')
+          if (!versionChanged || decl.engine?.compatStatus === 'too_old' || !hostReady) continue
+        } else {
+          if (!isAutoRecoverableCircuitBreaker(bot.circuitBreaker)) continue
+          const hasIsolatedAuth = Boolean(bot.executorAuth?.configured)
+          const ready = decl !== undefined && (decl.state === 'ready' || (hasIsolatedAuth && decl.state !== 'unavailable'))
+          if (!ready) continue
+          const isOfflineCause = causeCode === 'E_DEVICE_OFFLINE'
+            || (!causeCode && typeof bot.circuitBreaker?.reason === 'string' && bot.circuitBreaker.reason.startsWith('E_DEVICE_OFFLINE:'))
+          if (opts.trigger === 'node_update' && !isOfflineCause) {
+            // On an already-online device, a routine `core.node.update` (from opening an ordinary session, sibling
+            // capability sync, or project edit) must NEVER clear a 3-strike crash/unavailable breaker unless the
+            // target executor itself genuinely transitioned from not-ready to ready.
+            const prevDecl = opts.prevAgents?.find((a) => a.id === targetAgentId)
+            const wasReady = opts.prevAgents !== undefined
+              && prevDecl !== undefined
+              && (prevDecl.state === 'ready' || (hasIsolatedAuth && prevDecl.state !== 'unavailable'))
+            if (opts.prevAgents === undefined || wasReady) continue
+          }
         }
         const prevCause = bot.circuitBreaker?.causeCode ?? 'legacy_transient'
         const cleared = await this.botRegistry.clearCircuitBreaker(bot.id)
@@ -6852,7 +7747,9 @@ export class Hub {
             code: 'E_BOT_EXECUTOR_RECOVERED',
             text: prevCause === 'E_DEVICE_OFFLINE'
               ? '主机设备已重新上线，执行器连接已自动恢复，排队中的待办/回执唤醒将自动继续。'
-              : '执行器已确认就绪并自动恢复连接，排队中的待办/回执唤醒将自动继续。',
+              : isCliCompatCause
+                ? 'CLI 已升级并确认兼容，执行器连接已自动恢复，排队中的待办/回执唤醒将自动继续。'
+                : '执行器已确认就绪并自动恢复连接，排队中的待办/回执唤醒将自动继续。',
             receivedAt: this.nowMs(),
           }]).catch(() => undefined)
         }
@@ -6891,9 +7788,15 @@ export class Hub {
     })
     if (sessionId) {
       const isAuth = causeCode === 'E_UNAUTHENTICATED'
+      const isCliCompat =
+        causeCode === 'E_CLI_VERSION_UNSUPPORTED'
+        || causeCode === 'E_CLI_FLAG_UNSUPPORTED'
+        || causeCode === 'E_CLI_PROTOCOL_INCOMPATIBLE'
       const text = isAuth
         ? `执行器认证已失效或过期（${fullReason}），已触发熔断并停止执行，防止静默降级。请重新完成登录/更新独立凭据，或点击「一键切回服务端默认执行器」无损恢复。`
-        : `执行器运行中断连或异常退出（${fullReason}），已触发熔断并停止执行。可点击「重试恢复当前执行器」或「一键切回服务端默认执行器」无损恢复。`
+        : isCliCompat
+          ? `执行器 CLI 版本或协议不兼容（${fullReason}），已触发熔断并停止执行，防止重试风暴。请升级目标设备上的 CLI 后重试，或点击「一键切回服务端默认执行器」无损恢复。`
+          : `执行器运行中断连或异常退出（${fullReason}），已触发熔断并停止执行。可点击「重试恢复当前执行器」或「一键切回服务端默认执行器」无损恢复。`
       await this.store.append(null, sessionId, [{
         sessionId,
         agentPath: [],
@@ -7131,6 +8034,9 @@ export class Hub {
       const pluginId = sepIdx > 0 ? bot.templateId.slice(0, sepIdx) : ''
       const tplKey = sepIdx > 0 ? bot.templateId.slice(sepIdx + 1) : ''
       const pluginRec = pluginId ? this.plugins.getPlugin(pluginId) : undefined
+      if (pluginRec && !pluginRec.enabled) {
+        return 'deny_all'
+      }
       const manifestTpl = pluginRec?.manifest.contributes?.botTemplates?.find((t) => t.key === tplKey)
       if (manifestTpl && pluginRec) {
         const floor = deriveBotTemplateSecurityFloor(
@@ -7178,7 +8084,7 @@ export class Hub {
     effectiveCodeWritePolicy?: EffectiveCodeWritePolicy
   }> {
     const base = this.resolveEffectiveBotNativeToolPolicy(bot)
-    if (bot.kind === 'project' && bot.projectId) {
+    if (bot.projectId) {
       const docsEnabled = this.plugins.isActiveOrUnbootstrapped('anywhere.docs')
       const pRow = (await this.db.query<{ code_write_policy: string | null }>(
         `SELECT code_write_policy FROM projects WHERE id = $1 LIMIT 1`,
@@ -7250,9 +8156,17 @@ export class Hub {
     if (bot.kind === 'monitor' || bot.kind === 'reporter') {
       await this.botRegistry.ensureBuiltinWorkerToolPolicies(bot.id, bot.kind).catch(() => undefined)
     }
+    const docsEnabled = this.plugins.isActiveOrUnbootstrapped('anywhere.docs')
+    const inboxEnabled = this.plugins.isActiveOrUnbootstrapped('anywhere.inbox')
     const botToken = await this.ensureExecutorBotToken(bot.id, deviceId, engine)
+    const prePolicy = resolveEffectiveBotPolicy({
+      bot,
+      plugins: this.plugins,
+      docsEnabled,
+      inboxEnabled,
+    })
     const externalMcpServers: Array<{ slug: string; relayPath: string }> = []
-    if (bot.permissionProfile.canAccessMcpRelay) {
+    if (prePolicy.allowExternalMcpRelay && bot.permissionProfile.canAccessMcpRelay) {
       const rows = (await this.db.query<{ server_id: string; slug: string }>(
         `SELECT s.id AS server_id, s.slug
            FROM mcp_agent_bindings b
@@ -7275,12 +8189,10 @@ export class Hub {
         }
       : undefined
 
-    const docsEnabled = this.plugins.isActiveOrUnbootstrapped('anywhere.docs')
-    const expectedMemoryTools = [...expectedMemoryToolsForKind(bot.kind, { docsEnabled })]
     const dev = await this.auth.getDevice(deviceId).catch(() => undefined)
     const hello = dev?.node_hello as NodeHello | null | undefined
     const agentDecl = hello?.agents?.find((a) => a.id === (bot.hostAgentId ?? bot.id))
-    const baseAllowedTools = bot.permissionProfile.allowedTools.filter((t) => !this.plugins.isOfficialToolDisabled(t))
+    const baseAllowedTools = prePolicy.allowedCoreTools.filter((t) => !this.plugins.isOfficialToolDisabled(t))
     const expectedTools = resolveBotEffectiveTools({
       baseTools: baseAllowedTools,
       executorKind: bot.executorKind,
@@ -7296,7 +8208,8 @@ export class Hub {
         ? 'readonly_mcp'
         : rawExecutionStance
     let projectMeta: ProjectContractMeta | null = null
-    if (bot.kind === 'project' && bot.projectId) {
+    let projectPolicyCtx: { id: string; codeWritePolicy?: string | null; rootPath?: string | null } | null = null
+    if (bot.projectId) {
       const pRow = (await this.db.query<{
         id: string; name: string; slug: string; device_id: string; device_name: string | null; root_path: string; doc_path: string | null
         default_agent_id: string | null; default_model: string | null; default_effort: string | null; default_permission: string | null
@@ -7311,28 +8224,31 @@ export class Hub {
         [bot.projectId],
       ).catch(() => ({ rows: [] }))).rows[0]
       if (pRow) {
-        projectMeta = {
-          id: pRow.id,
-          name: pRow.name,
-          slug: pRow.slug,
-          deviceId: pRow.device_id,
-          deviceName: pRow.device_name,
-          rootPath: pRow.root_path,
-          docPath: pRow.doc_path,
-          configDocPath: projectConfigDocPath(pRow.doc_path, pRow.slug),
-          defaultAgentId: pRow.default_agent_id,
-          defaultModel: pRow.default_model,
-          defaultEffort: pRow.default_effort,
-          defaultPermission: pRow.default_permission,
-          defaultModeId: pRow.default_mode_id,
-          routingHint: pRow.routing_hint,
-          autonomyMode: pRow.autonomy_mode,
-          codeWritePolicy: pRow.code_write_policy,
+        projectPolicyCtx = { id: pRow.id, codeWritePolicy: pRow.code_write_policy, rootPath: pRow.root_path }
+        if (bot.kind === 'project') {
+          projectMeta = {
+            id: pRow.id,
+            name: pRow.name,
+            slug: pRow.slug,
+            deviceId: pRow.device_id,
+            deviceName: pRow.device_name,
+            rootPath: pRow.root_path,
+            docPath: pRow.doc_path,
+            configDocPath: projectConfigDocPath(pRow.doc_path, pRow.slug),
+            defaultAgentId: pRow.default_agent_id,
+            defaultModel: pRow.default_model,
+            defaultEffort: pRow.default_effort,
+            defaultPermission: pRow.default_permission,
+            defaultModeId: pRow.default_mode_id,
+            routingHint: pRow.routing_hint,
+            autonomyMode: pRow.autonomy_mode,
+            codeWritePolicy: pRow.code_write_policy,
+          }
         }
       }
     }
-    const rawCodeWritePolicy = projectMeta?.codeWritePolicy === 'vault_only' || projectMeta?.codeWritePolicy === 'repo_markdown' || projectMeta?.codeWritePolicy === 'project_code'
-      ? projectMeta.codeWritePolicy
+    const rawCodeWritePolicy = projectPolicyCtx?.codeWritePolicy === 'vault_only' || projectPolicyCtx?.codeWritePolicy === 'repo_markdown' || projectPolicyCtx?.codeWritePolicy === 'project_code'
+      ? projectPolicyCtx.codeWritePolicy
       : undefined
     // ADR-1 strict security floor: `vault_only` MUST clamp to `read_only` (and readonly_sandbox / read permission)
     // whenever `anywhere.docs` is disabled or uninstalled — NEVER widened to `repo_markdown` or `project_code` / `full`!
@@ -7340,13 +8256,21 @@ export class Hub {
       ? resolveEffectiveCodeWritePolicy(rawCodeWritePolicy, docsEnabled)
       : undefined
     const vaultOnlyClamped = effectiveCodeWritePolicy === 'read_only'
+    const compiledPolicy = resolveEffectiveBotPolicy({
+      bot: { ...bot, executionStance },
+      plugins: this.plugins,
+      project: projectPolicyCtx,
+      docsEnabled,
+      inboxEnabled,
+    })
     const enforcedNativeToolPolicy: BotNativeToolPolicy = vaultOnlyClamped
       ? (effectiveNativeToolPolicy === 'deny_all' ? 'deny_all' : 'readonly_sandbox')
-      : effectiveNativeToolPolicy
+      : compiledPolicy.nativeToolPolicy
     this.assertDeviceSupportsBotPolicy(deviceId, bot, enforcedNativeToolPolicy)
-    const enforcedPermissionMode: BotPermissionMode = vaultOnlyClamped
-      ? 'read'
-      : (bot.permissionMode ?? 'full')
+    // Security (ADR-2): compiledPolicy is the single authoritative permission clamp
+    // (monitor/readonly_sandbox/deny_all/scoped_mcp_only/vaultOnlyClamped -> 'read'; reporter/vault_mcp_only -> 'write').
+    const enforcedPermissionMode: BotPermissionMode = compiledPolicy.permissionMode
+    const expectedMemoryTools = [...compiledPolicy.allowedMemoryTools]
     const customBuiltinRule = bot.kind === 'monitor' || bot.kind === 'reporter'
       ? await loadActiveBuiltinBotPrompt(this.db, bot.kind).catch(() => '')
       : undefined
@@ -7368,6 +8292,7 @@ export class Hub {
       },
       diskless: true,
       projectMeta: effectiveProjectMeta,
+      ...(bot.reportsTo === null ? { supervisorName: null } : {}),
       customBuiltinRule,
       compact: true,
       plugins: this.plugins,
@@ -7388,9 +8313,17 @@ export class Hub {
       strictMcp: true,
       permissionMode: enforcedPermissionMode,
       ...((): { permissionModeId?: string } => {
-        const modeId = vaultOnlyClamped
+        let modeId = vaultOnlyClamped
           ? nativeModeForTier(engine, 'read')
           : (bot.permissionModeId ?? nativeModeForTier(engine, enforcedPermissionMode))
+        if (modeId) {
+          const resolvedTier = resolveTierForNativeMode(engine, modeId)
+          if (enforcedPermissionMode === 'read' && resolvedTier !== 'read') {
+            modeId = nativeModeForTier(engine, 'read')
+          } else if (enforcedPermissionMode === 'write' && resolvedTier === 'full') {
+            modeId = nativeModeForTier(engine, 'write')
+          }
+        }
         return modeId ? { permissionModeId: modeId } : {}
       })(),
       executionStance,
@@ -7471,9 +8404,16 @@ export class Hub {
       const clampedReadOnly = floor.vaultOnlyClamped || floor.nativeToolPolicy === 'deny_all' || floor.nativeToolPolicy === 'readonly_sandbox'
       const nextPerm: BotPermissionMode = clampedReadOnly ? 'read' : (bot.permissionMode ?? patch.permissionMode ?? 'full')
       const permEngine = bot.executorKind === 'dsh-builtin' ? 'dsh' : (bot.executorEngine ?? 'dsh')
-      const nextModeId = clampedReadOnly
+      const rawNextModeId = clampedReadOnly
         ? (nativeModeForTier(permEngine, 'read') ?? 'plan')
         : (bot.permissionModeId ?? nativeModeForTier(permEngine, nextPerm))
+      const nextModeId = (() => {
+        if (!rawNextModeId) return undefined
+        const resolvedTier = resolveTierForNativeMode(permEngine, rawNextModeId)
+        if (nextPerm === 'read' && resolvedTier !== 'read') return nativeModeForTier(permEngine, 'read') ?? 'plan'
+        if (nextPerm === 'write' && resolvedTier === 'full') return nativeModeForTier(permEngine, 'write') ?? undefined
+        return rawNextModeId
+      })()
       const nextPlanMode = clampedReadOnly ? true : nextModeId === 'plan'
       if (bot.executorKind === 'local-cli' || bot.executorKind === 'acp') {
         this.clearHydratedBotSessionsForBot(bot.id)
@@ -8986,13 +9926,24 @@ export class Hub {
       const marked = await this.markHumanStopped([sessionId], { reason }).catch(() => ({ pausedTaskIds: [] as string[] }))
       pausedTaskIds = marked.pausedTaskIds
     }
-    const r = await this.callDevice(s.device_id, 'node.session.stop', {
-      sessionId,
-      dropQueue,
-      ...(stopBackgroundTasks !== undefined ? { stopBackgroundTasks } : {}),
-      ...(reason ? { reason } : {}),
-      ...(s.writes ? { releaseLease: true } : {}),
-    })
+    if (dropQueue) {
+      this.beginDroppingSessionQueue(sessionId)
+    }
+    let r: ResultOf<'node.session.stop'>
+    try {
+      r = await this.callDevice(s.device_id, 'node.session.stop', {
+        sessionId,
+        dropQueue,
+        ...(stopBackgroundTasks !== undefined ? { stopBackgroundTasks } : {}),
+        ...(reason ? { reason } : {}),
+        ...(s.writes ? { releaseLease: true } : {}),
+      })
+      if (dropQueue) {
+        await this.wakes?.dropAllQueuedForSession(sessionId, reason ?? 'session_stopped_drop_queue').catch(() => undefined)
+      }
+    } finally {
+      if (dropQueue) this.endDroppingSessionQueue(sessionId)
+    }
     if (s.writes) {
       const released = r.leaseReleased === true
         ? true
@@ -9158,15 +10109,40 @@ export class Hub {
       if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived')
       if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
       await this.ensureDeviceOnline(s.device_id)
-      const r = await this.callDevice(s.device_id, 'node.session.withdraw', { sessionId, inputId })
-      const queue = (r as { queue?: SessionQueueState }).queue
-      if (queue) await this.store.setQueue(s.device_id, queue).catch(() => false)
-      if (!r.withdrawn) {
-        if (r.code === 'not_cancellable') {
-          throw new ProtocolError('E_FORBIDDEN', 'queued message cannot be cancelled on this device', { code: 'not_cancellable', inputId })
+      // Wake P0-A: pre-register explicit drop BEFORE `node.session.withdraw` and `store.setQueue` so `onQueue`
+      // never races ahead and falsely acks a withdrawn wake! Roll back if device declines withdrawal.
+      const dropKey = `${sessionId}\u0000${inputId}`
+      const hadTracked = this.trackedQueuedWakeInputIds.get(sessionId)?.ids.has(inputId) === true
+      this.recordExplicitDrop(sessionId, inputId)
+      let r: ResultOf<'node.session.withdraw'>
+      let queue: SessionQueueState | undefined
+      try {
+        r = await this.callDevice(s.device_id, 'node.session.withdraw', { sessionId, inputId })
+        queue = (r as { queue?: SessionQueueState }).queue
+        if (!r.withdrawn) {
+          this.explicitlyDroppedWakeInputIds.delete(dropKey)
+          if (hadTracked) {
+            const cur = this.trackedQueuedWakeInputIds.get(sessionId)
+            if (cur) cur.ids.add(inputId)
+          }
+          if (queue) await this.store.setQueue(s.device_id, queue).catch(() => false)
+          if (r.code === 'not_cancellable') {
+            throw new ProtocolError('E_FORBIDDEN', 'queued message cannot be cancelled on this device', { code: 'not_cancellable', inputId })
+          }
+          throw new ProtocolError('E_CONFLICT', 'queued message is no longer pending', { code: r.code ?? 'not_queued' })
         }
-        throw new ProtocolError('E_CONFLICT', 'queued message is no longer pending', { code: r.code ?? 'not_queued' })
+        if (queue) await this.store.setQueue(s.device_id, queue).catch(() => false)
+      } catch (err) {
+        if (!(err instanceof ProtocolError && (err.code === 'E_FORBIDDEN' || err.code === 'E_CONFLICT'))) {
+          this.explicitlyDroppedWakeInputIds.delete(dropKey)
+          if (hadTracked) {
+            const cur = this.trackedQueuedWakeInputIds.get(sessionId)
+            if (cur) cur.ids.add(inputId)
+          }
+        }
+        throw err
       }
+      await this.wakes?.dropQueuedWithdrawn(sessionId, inputId, 'user_withdrawn_from_queue').catch(() => undefined)
       this.pendingReviewAnnotations.delete(`${sessionId}\0${inputId}`)
       return { ok: true, withdrawn: true, inputId, ...(queue ? { queue } : {}) }
     })
@@ -9320,39 +10296,46 @@ export class Hub {
     }
     let r: ResultOf<'node.session.archive'>
     let deviceOfflineFallback = false
+    this.beginDroppingSessionQueue(sessionId)
     try {
-      r = await this.callDevice(s.device_id, 'node.session.archive', { sessionId })
-    } catch (e) {
-      if (
-        e instanceof ProtocolError
-        && (e.code === 'E_SESSION_NOT_FOUND' || e.code === 'E_DEVICE_OFFLINE')
-        && s.started_by === 'device'
-      ) {
-        r = { archived: true }
-        deviceOfflineFallback = e.code === 'E_DEVICE_OFFLINE'
-      } else {
-        throw e
+      try {
+        r = await this.callDevice(s.device_id, 'node.session.archive', { sessionId })
+      } catch (e) {
+        if (
+          e instanceof ProtocolError
+          && (e.code === 'E_SESSION_NOT_FOUND' || e.code === 'E_DEVICE_OFFLINE')
+          && s.started_by === 'device'
+        ) {
+          r = { archived: true }
+          deviceOfflineFallback = e.code === 'E_DEVICE_OFFLINE'
+        } else {
+          throw e
+        }
       }
-    }
-    if (r.archived) {
-      this.clearPendingSessionConfig(sessionId)
-      this.clearSessionInjectionState(sessionId)
-      this.clearPendingReviewAnnotationsForSession(sessionId)
-      await this.toolEpochs.revokeSessionGatewayTokens(sessionId, 'session_archived').catch(() => undefined)
-      await this.workspaces.unbindSession(sessionId).catch(() => undefined)
-      if (s.writes && !deviceOfflineFallback) await this.releaseOnDevice(s.device_id, sessionId, 'archived').catch(() => undefined)
-      await this.store.archive(sessionId)
-      if (s.project_id) {
-        this.fanout.publishGlobal({ type: 'project_updated', projectId: s.project_id, at: Date.now() })
+      if (r.archived) {
+        this.clearPendingSessionConfig(sessionId)
+        this.clearSessionInjectionState(sessionId)
+        this.clearPendingReviewAnnotationsForSession(sessionId)
+        await this.toolEpochs.revokeSessionGatewayTokens(sessionId, 'session_archived').catch(() => undefined)
+        await this.workspaces.unbindSession(sessionId).catch(() => undefined)
+        if (s.writes && !deviceOfflineFallback) await this.releaseOnDevice(s.device_id, sessionId, 'archived').catch(() => undefined)
+        await this.store.archive(sessionId)
+        if (s.project_id) {
+          this.fanout.publishGlobal({ type: 'project_updated', projectId: s.project_id, at: Date.now() })
+        }
+        this.trackedQueuedWakeInputIds.delete(sessionId)
+        await this.wakes?.dropAllQueuedForSession(sessionId, 'session_archived').catch(() => undefined)
+        this.analytics?.recordSessionLifecycle({
+          eventType: 'session.archived',
+          actorKind: s.worker === true ? 'system' : (by === 'human' ? 'user' : 'system'),
+          sessionId,
+          deviceId: s.device_id,
+          agentId: s.agent_id,
+          payload: { worker: s.worker === true, stoppedBy: by },
+        })
       }
-      this.analytics?.recordSessionLifecycle({
-        eventType: 'session.archived',
-        actorKind: s.worker === true ? 'system' : (by === 'human' ? 'user' : 'system'),
-        sessionId,
-        deviceId: s.device_id,
-        agentId: s.agent_id,
-        payload: { worker: s.worker === true, stoppedBy: by },
-      })
+    } finally {
+      this.endDroppingSessionQueue(sessionId)
     }
     return {
       archived: r.archived,
@@ -9435,48 +10418,56 @@ export class Hub {
       }
     }
 
-    if (s.state !== 'archived') {
-      if (by === 'human' && s.worker !== true && isCollabFlagEnabled('humanStopHardHalt')) {
-        await this.markHumanStopped([sessionId], { reason: 'deleted_by_human' }).catch(() => undefined)
-      }
-      if (s.device_id && this.isOnline(s.device_id)) {
-        const isActive = s.turn_active
-          || s.state === 'running'
-          || s.state === 'waiting_user'
-          || s.state === 'queued'
-          || s.queued_count > 0
-        if (isActive) {
-          await this.callDevice(s.device_id, 'node.session.stop', {
-            sessionId,
-            dropQueue: true,
-            stopBackgroundTasks: true,
-            reason: 'deleted',
-            ...(s.writes ? { releaseLease: true } : {}),
-          }, 15_000).catch((err: unknown) => {
+    this.beginDroppingSessionQueue(sessionId)
+    try {
+      if (s.state !== 'archived') {
+        if (by === 'human' && s.worker !== true && isCollabFlagEnabled('humanStopHardHalt')) {
+          await this.markHumanStopped([sessionId], { reason: 'deleted_by_human' }).catch(() => undefined)
+        }
+        if (s.device_id && this.isOnline(s.device_id)) {
+          const isActive = s.turn_active
+            || s.state === 'running'
+            || s.state === 'waiting_user'
+            || s.state === 'queued'
+            || s.queued_count > 0
+          if (isActive) {
+            await this.callDevice(s.device_id, 'node.session.stop', {
+              sessionId,
+              dropQueue: true,
+              stopBackgroundTasks: true,
+              reason: 'deleted',
+              ...(s.writes ? { releaseLease: true } : {}),
+            }, 15_000).catch((err: unknown) => {
+              if (!(err instanceof ProtocolError && (err.code === 'E_SESSION_NOT_FOUND' || err.code === 'E_DEVICE_OFFLINE'))) {
+                this.log.warn({ sessionId, deviceId: s.device_id, err: err instanceof Error ? err.message : String(err) }, 'node.session.stop before delete failed')
+              }
+            })
+          }
+          await this.callDevice(s.device_id, 'node.session.archive', { sessionId }, 15_000).catch((err: unknown) => {
             if (!(err instanceof ProtocolError && (err.code === 'E_SESSION_NOT_FOUND' || err.code === 'E_DEVICE_OFFLINE'))) {
-              this.log.warn({ sessionId, deviceId: s.device_id, err: err instanceof Error ? err.message : String(err) }, 'node.session.stop before delete failed')
+              this.log.warn({ sessionId, deviceId: s.device_id, err: err instanceof Error ? err.message : String(err) }, 'node.session.archive before delete failed')
             }
           })
-        }
-        await this.callDevice(s.device_id, 'node.session.archive', { sessionId }, 15_000).catch((err: unknown) => {
-          if (!(err instanceof ProtocolError && (err.code === 'E_SESSION_NOT_FOUND' || err.code === 'E_DEVICE_OFFLINE'))) {
-            this.log.warn({ sessionId, deviceId: s.device_id, err: err instanceof Error ? err.message : String(err) }, 'node.session.archive before delete failed')
+          if (s.writes) {
+            await this.releaseOnDevice(s.device_id, sessionId, 'archived').catch(() => undefined)
           }
-        })
-        if (s.writes) {
-          await this.releaseOnDevice(s.device_id, sessionId, 'archived').catch(() => undefined)
         }
       }
-    }
 
-    // Clear all Hub-side in-memory per-session state before removing the DB row.
-    this.markSessionDeleted(sessionId)
-    this.clearPendingSessionConfig(sessionId)
-    this.externalAutoImportQueued.delete(sessionId)
-    this.importOnlyCache.delete(sessionId)
-    this.hydratedBotSessionLinks.delete(sessionId)
-    this.clearSessionInjectionState(sessionId)
-    this.clearPendingReviewAnnotationsForSession(sessionId)
+      // Clear all Hub-side in-memory per-session state before removing the DB row.
+      this.markSessionDeleted(sessionId)
+      this.clearPendingSessionConfig(sessionId)
+      this.externalAutoImportQueued.delete(sessionId)
+      this.importOnlyCache.delete(sessionId)
+      this.hydratedBotSessionLinks.delete(sessionId)
+      this.clearSessionInjectionState(sessionId)
+      this.clearPendingReviewAnnotationsForSession(sessionId)
+      this.trackedQueuedWakeInputIds.delete(sessionId)
+      this.sessionDeviceCache.delete(sessionId)
+      await this.wakes?.dropAllQueuedForSession(sessionId, 'session_deleted').catch(() => undefined)
+    } finally {
+      this.endDroppingSessionQueue(sessionId)
+    }
     await this.toolEpochs.purgeSessionState(sessionId).catch(() => undefined)
     await this.workspaces.unbindSession(sessionId).catch(() => undefined)
     for (const key of [...this.externalSyncNoticeAt.keys()]) {
@@ -10020,6 +11011,11 @@ export class Hub {
     this.offlineGrace.clear()
     for (const t of this.connectReconcileTimers.values()) clearTimeout(t)
     this.connectReconcileTimers.clear()
+    this.pendingBootRequeueDevices.clear()
+    this.trackedQueuedWakeInputIds.clear()
+    this.droppingQueueSessions.clear()
+    this.verifiedHumanQueuedInputIds.clear()
+    this.taintedInputIds.clear()
     for (const scheduled of this.pendingConfigFlushTimers.values()) clearTimeout(scheduled.timer)
     this.pendingConfigFlushTimers.clear()
     this.pendingSessionConfigs.clear()

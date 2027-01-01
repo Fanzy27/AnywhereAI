@@ -14,6 +14,7 @@ import {
   BotKindSchema,
   BotPermissionModeSchema,
   BotSwitchModeRequestSchema,
+  BotWakePolicySchema,
   ExecutorCapabilityDeclarationSchema,
   ExternalBotProviderSchema,
   ExternalTriggerPayloadModeSchema,
@@ -23,9 +24,19 @@ import {
   ProtocolError,
   isExternalBotRoleAllowed,
   issuesOf,
+  nativeModeForTier,
+  resolveBotTier,
+  resolveBotUiVisibility,
+  resolveTierForNativeMode,
   type BotRegistryRecord,
   type JsonValue,
 } from '@anywhereai/protocol'
+import {
+  PLUGIN_WORKER_KERNEL_DENIED_CORE_TOOLS,
+  evaluateBotWritePrivacyAndTaint,
+  isBotVaultPathReadable,
+  resolveEffectiveBotPolicy,
+} from './policy.ts'
 import type { Hub } from '../hub/hub.ts'
 import type { Principal } from '../auth/service.ts'
 import { requireScope } from '../auth/service.ts'
@@ -143,6 +154,7 @@ const BotRegistryPatchBody = z.object({
   permissionMode: BotPermissionModeSchema.optional(),
   permissionModeId: z.string().min(1).max(80).nullable().optional(),
   executionStance: BotExecutionStanceSchema.optional(),
+  wakePolicy: BotWakePolicySchema.optional(),
   reportsTo: Id.nullable().optional(),
   status: z.enum(['active', 'disabled']).optional(),
 }).strict()
@@ -397,15 +409,23 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
     const effectiveColor = b.color ?? activeTpl?.template.defaultColor
     const effectiveExecutionStance = activeTpl ? activeTpl.template.executionStance : b.executionStance
     const effectivePermissionMode = activeTpl
-      ? (activeTpl.enforcedNativeToolPolicy === 'deny_all' || activeTpl.enforcedNativeToolPolicy === 'readonly_sandbox'
-          ? 'read'
-          : (b.permissionMode === 'full' && activeTpl.trustTier !== 'official' ? 'write' : (b.permissionMode ?? 'write')))
+      ? (activeTpl.template.executionStance === 'vault_mcp_only'
+          ? (b.permissionMode === 'read' ? 'read' : 'write')
+          : (activeTpl.enforcedNativeToolPolicy === 'deny_all' || activeTpl.enforcedNativeToolPolicy === 'readonly_sandbox'
+              ? 'read'
+              : (b.permissionMode === 'full' && activeTpl.trustTier !== 'official' ? 'write' : (b.permissionMode ?? 'write'))))
       : b.permissionMode
     const effectiveReportsTo = b.reportsTo
       ?? (activeTpl?.template.defaultReportsTo === 'none' ? undefined : CHIEF_BOT_ID)
 
     // Verify capability parity before committing the new Bot record!
-    const perm = await registry.computePermissionProfile({ id: botId, kind: b.kind })
+    const perm = await registry.computePermissionProfile({
+      id: botId,
+      kind: b.kind,
+      templateId: b.templateId ?? null,
+      executionStance: effectiveExecutionStance,
+      headless: activeTpl?.template.headless,
+    })
     let createAgentDecl: import('@anywhereai/protocol').AgentDecl | undefined
     let createDeviceCaps: readonly string[] | undefined
     let createDeviceTransport: string | undefined
@@ -428,13 +448,22 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
           agentId: targetAgentId,
         })
       }
-      if (
-        createAgentDecl
+      const needsTooOldRecheck = createAgentDecl?.engine?.compatStatus === 'too_old'
+      const needsAuthRecheck =
+        createAgentDecl !== undefined
         && (createAgentDecl.state === 'needs_login' || createAgentDecl.state === 'unavailable')
         && b.declaredCapabilities?.authReady !== false
+      if (
+        createAgentDecl
+        && (needsTooOldRecheck || needsAuthRecheck)
         && hub.isOnline(b.hostDeviceId)
       ) {
-        const refreshed = await hub.callDevice(b.hostDeviceId, 'node.agent.recheck', { agentId: createAgentDecl.id }, 8_000).catch(() => undefined)
+        const refreshed = await hub.callDevice(
+          b.hostDeviceId,
+          'node.agent.recheck',
+          { agentId: createAgentDecl.id, ...(needsTooOldRecheck ? { force: true } : {}) },
+          8_000,
+        ).catch(() => undefined)
         const updated = refreshed?.agents?.find((a) => a.id === createAgentDecl!.id)
           ?? ((await hub.auth.getDevice(b.hostDeviceId))?.node_hello as import('@anywhereai/protocol').NodeHello | null | undefined)?.agents?.find((a) => a.id === createAgentDecl!.id)
         if (updated) createAgentDecl = updated
@@ -481,6 +510,7 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
       executionMode,
       executorKind,
       declared,
+      agentDecl: createAgentDecl,
       ...(executorKind === 'acp' ? { dialectId: resolveAcpDialectId(createAgentDecl, targetAgentId) } : {}),
       allowedTools: activeAllowedTools,
       vaultWriteScope: perm.vaultWriteScope,
@@ -492,6 +522,26 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
         botId,
         capabilityParity: parity as unknown as JsonValue,
       })
+    }
+
+    const resolvedBotTier = activeTpl ? 'plugin_worker' as const : 'custom_specialist' as const
+    const resolvedHeadless = activeTpl?.template.headless === true
+    const resolvedSessionMode = activeTpl?.template.sessionMode
+      ?? (resolvedHeadless ? 'ephemeral_worker' as const : 'persistent' as const)
+    const resolvedUiVisibility = activeTpl
+      ? resolveBotUiVisibility({ botTier: resolvedBotTier, headless: resolvedHeadless, kind: b.kind })
+      : 'sidebar' as const
+    const createEngine = executorKind === 'dsh-builtin'
+      ? 'dsh'
+      : (declared.executorEngine ?? resolveExecutorEngine({ executorKind, agentDecl: createAgentDecl, targetAgentId }))
+    let clampedCreateModeId = b.permissionModeId
+    if (clampedCreateModeId && effectivePermissionMode) {
+      const modeTier = resolveTierForNativeMode(createEngine, clampedCreateModeId)
+      if (effectivePermissionMode === 'read' && modeTier !== 'read') {
+        clampedCreateModeId = nativeModeForTier(createEngine, 'read') ?? null
+      } else if (effectivePermissionMode === 'write' && modeTier === 'full') {
+        clampedCreateModeId = nativeModeForTier(createEngine, 'write') ?? null
+      }
     }
 
     let bot = await registry.upsertBot({
@@ -511,8 +561,12 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
       model: b.model ?? null,
       effort: b.effort ?? null,
       ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}),
-      ...(b.permissionModeId !== undefined ? { permissionModeId: b.permissionModeId } : {}),
+      ...(clampedCreateModeId !== undefined ? { permissionModeId: clampedCreateModeId } : {}),
       ...(effectiveExecutionStance !== undefined ? { executionStance: effectiveExecutionStance } : {}),
+      ...(activeTpl ? { templateId: activeTpl.templateId } : {}),
+      botTier: resolvedBotTier,
+      uiVisibility: resolvedUiVisibility,
+      sessionMode: resolvedSessionMode,
       declaredCapabilities: declared,
       legacyMirrorSource: 'server_api',
     })
@@ -524,6 +578,9 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
             SET template_id = $2,
                 native_tool_policy = $3,
                 headless = $4,
+                bot_tier = 'plugin_worker',
+                ui_visibility = $8,
+                session_mode = $9,
                 template_base_prompt = $5,
                 template_base_snapshot = $5,
                 approved_template_version = $6,
@@ -533,12 +590,25 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
           bot.id,
           activeTpl.templateId,
           activeTpl.enforcedNativeToolPolicy,
-          activeTpl.template.headless === true,
+          resolvedHeadless,
           tplBasePrompt ?? '',
           tplPlugin?.version ?? '1.0.0',
           nowTpl,
+          resolvedUiVisibility,
+          resolvedSessionMode,
         ],
       )
+      // Seed `agent_tool_policies` strictly from template `defaultToolGrants.coreTools` minus kernel-denied tools (never widening).
+      const grantedCoreTools = (activeTpl.template.defaultToolGrants?.coreTools ?? [])
+        .filter((t) => !(PLUGIN_WORKER_KERNEL_DENIED_CORE_TOOLS as readonly string[]).includes(t))
+      for (const toolName of grantedCoreTools) {
+        await hub.db.query(
+          `INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at)
+           VALUES ($1, $2, true, $3)
+           ON CONFLICT (agent_id, tool) DO NOTHING`,
+          [bot.id, toolName, nowTpl],
+        ).catch(() => undefined)
+      }
       if (b.projectId) {
         await hub.projectBotBindings.bind({
           projectId: b.projectId,
@@ -551,19 +621,21 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
       if (refreshedBot) bot = refreshedBot
     }
 
-    // Ensure Vault profile, memory, and bots/org entry exist (works even with zero devices online!)
-    await hub.botOrg?.ensureBot({
-      id: bot.id,
-      name: bot.name,
-      kind: 'custom',
-      ...(bot.role ? { role: bot.role } : {}),
-      defaultReportsTo: bot.reportsTo ?? CHIEF_BOT_ID,
-    }).catch(() => undefined)
+    // Ensure Vault profile, memory, and bots/org entry exist (honoring `defaultReportsTo: 'none'` -> no forced Chief supervisor).
+    if (!(activeTpl?.template.defaultReportsTo === 'none' && bot.reportsTo === null)) {
+      await hub.botOrg?.ensureBot({
+        id: bot.id,
+        name: bot.name,
+        kind: 'custom',
+        ...(bot.role ? { role: bot.role } : {}),
+        defaultReportsTo: bot.reportsTo ?? CHIEF_BOT_ID,
+      }).catch(() => undefined)
+    }
 
-    // Ensure a durable server-side primary session exists for external / hostless bots so timeline,
-    // acceptances, and wakes have an anchor immediately even when no laptop is online.
+    // Ensure a durable server-side primary session exists for persistent bots; ephemeral_worker bots spin up
+    // on-demand worker sessions per run/wake instead of cluttering the sidebar with permanent sessions.
     let sessionId = bot.primarySessionId ?? undefined
-    if (!sessionId) {
+    if (!sessionId && resolvedSessionMode !== 'ephemeral_worker') {
       sessionId = newId('ses')
       const now = Date.now()
       const initPerm = bot.executorKind === 'external-mcp' ? 'read' : (bot.permissionMode ?? 'full')
@@ -695,6 +767,7 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
       executionMode,
       executorKind,
       declared,
+      agentDecl,
       ...(executorKind === 'acp' ? { dialectId: resolveAcpDialectId(agentDecl, targetAgentId) } : {}),
       allowedTools: filterAdaptivePlatformTools(
         bot.permissionProfile.allowedTools.filter((t) => !hub.plugins.isOfficialToolDisabled(t)),
@@ -1032,18 +1105,41 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
     const { agentId } = parse(AgentIdParam, req.params)
     await botScopedAuth(req, agentId)
     const bot = await resolveBotOrThrow(agentId)
-    if (bot.kind === 'monitor') {
-      throw new ProtocolError('E_FORBIDDEN', 'monitor bot memory is read-only')
+    const docsOn = hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')
+    let botProject: { id: string; codeWritePolicy?: string | null } | null = null
+    if (bot.projectId) {
+      const pRow = (await hub.db.query<{ id: string; code_write_policy: string | null }>(
+        `SELECT id, code_write_policy FROM projects WHERE id = $1 LIMIT 1`,
+        [bot.projectId],
+      ).catch(() => ({ rows: [] as Array<{ id: string; code_write_policy: string | null }> }))).rows[0]
+      if (pRow) botProject = { id: pRow.id, codeWritePolicy: pRow.code_write_policy }
+    }
+    const effPolicy = resolveEffectiveBotPolicy({
+      bot,
+      project: botProject,
+      docsEnabled: docsOn,
+      plugins: hub.plugins,
+      capabilities: hub.plugins?.capabilities,
+    })
+    if (bot.kind === 'monitor' || !effPolicy.allowedMemoryTools.includes('memory_write')) {
+      throw new ProtocolError('E_FORBIDDEN', `bot "${bot.id}" memory is read-only`)
     }
     const b = parse(BotMemoryPutBody, req.body ?? {})
-    if (!hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')) {
-      const activeSid = b.sessionId ?? bot.primarySessionId
-      if (activeSid) {
-        const sRow = (await hub.db.query<{ privacy: string }>('SELECT privacy FROM sessions WHERE id = $1 LIMIT 1', [activeSid])).rows[0]
-        if (sRow?.privacy === 'sensitive') {
-          throw new ProtocolError('E_FORBIDDEN', 'persistent bot_kv_memory writes are blocked in sensitive sessions')
-        }
-      }
+    const sid = await resolveBotSessionId(bot, b.sessionId)
+    const targetPath = b.target === 'shared' ? 'memory' : bot.memoryPath
+    const writeGate = await evaluateBotWritePrivacyAndTaint({
+      db: hub.db,
+      sessionTaint: hub.sessionTaint,
+      plugins: hub.plugins,
+      bot,
+      requestedSessionId: sid,
+      toolName: 'memory_write',
+      writes: [{ scope: b.target, path: targetPath }],
+    })
+    if (!writeGate.ok) {
+      throw new ProtocolError(writeGate.code, writeGate.message)
+    }
+    if (!docsOn) {
       if (b.target === 'shared' && bot.id !== CHIEF_BOT_ID) {
         throw new ProtocolError('E_FORBIDDEN', 'only Chief may update shared bot memory')
       }
@@ -1062,10 +1158,8 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
       })
       return { ok: true, backend: 'bot_kv_memory', entry }
     }
-    const targetPath = b.target === 'shared' ? 'memory' : bot.memoryPath
-    const writer = await registry.resolveDocWriter(bot.id)
+    const writer = await registry.resolveDocWriter(bot.id, { operation: 'memory_write' })
     if (!writer) throw new ProtocolError('E_FORBIDDEN', 'cannot resolve bot document writer scope')
-    const sid = await resolveBotSessionId(bot, b.sessionId)
     const result = await commit(
       {
         session: sid,
@@ -1090,21 +1184,31 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
     const { agentId } = parse(AgentIdParam, req.params)
     await botScopedAuth(req, agentId)
     assertDocsEnabled()
-    await resolveBotOrThrow(agentId)
+    const bot = await resolveBotOrThrow(agentId)
+    const aclCtx = { botId: bot.id, botTier: resolveBotTier(bot), ownMemoryPath: bot.memoryPath }
     const q = parse(BotDocsListQuery, req.query ?? {})
-    if (q.q) {
-      return searchDocs(hub.db, q.q, {
-        ...(q.prefix ? { prefix: q.prefix } : {}),
-        limit: q.limit,
-        tokenize: d.tokenize,
-        excludeSealed: true,
-      })
+    const data = q.q
+      ? await searchDocs(hub.db, q.q, {
+          ...(q.prefix ? { prefix: q.prefix } : {}),
+          limit: q.limit,
+          tokenize: d.tokenize,
+          excludeSealed: true,
+        })
+      : await listDocs(hub.db, {
+          ...(q.prefix ? { prefix: q.prefix } : {}),
+          limit: q.limit,
+          excludeSealed: true,
+        })
+    const rawObj = data as unknown as Record<string, unknown>
+    const filtered: Record<string, unknown> = { ...rawObj }
+    for (const listKey of ['docs', 'hits', 'items'] as const) {
+      if (Array.isArray(filtered[listKey])) {
+        filtered[listKey] = (filtered[listKey] as Array<{ path?: string }>).filter(
+          (item) => typeof item?.path !== 'string' || isBotVaultPathReadable(aclCtx, item.path),
+        )
+      }
     }
-    return listDocs(hub.db, {
-      ...(q.prefix ? { prefix: q.prefix } : {}),
-      limit: q.limit,
-      excludeSealed: true,
-    })
+    return filtered
   })
 
   app.get('/api/v1/bots/:agentId/docs/read', async (req) => {
@@ -1113,7 +1217,8 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
     assertDocsEnabled()
     const bot = await resolveBotOrThrow(agentId)
     const q = parse(BotDocReadQuery, req.query ?? {})
-    if (isSealedPath(q.path)) {
+    const aclCtx = { botId: bot.id, botTier: resolveBotTier(bot), ownMemoryPath: bot.memoryPath }
+    if (isSealedPath(q.path) || !isBotVaultPathReadable(aclCtx, q.path)) {
       throw new ProtocolError('E_DOC_NOT_FOUND', 'document not found')
     }
     const doc = await getAgentVisibleDoc(q.path)
@@ -1136,6 +1241,18 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
     const writer = await registry.resolveDocWriter(bot.id)
     if (!writer) throw new ProtocolError('E_FORBIDDEN', 'cannot resolve bot document writer scope')
     const sid = await resolveBotSessionId(bot, b.sessionId)
+    const docWriteGate = await evaluateBotWritePrivacyAndTaint({
+      db: hub.db,
+      sessionTaint: hub.sessionTaint,
+      plugins: hub.plugins,
+      bot,
+      requestedSessionId: sid,
+      toolName: 'doc_write',
+      writes: b.writes.map((w) => ({ path: w.path })),
+    })
+    if (!docWriteGate.ok) {
+      throw new ProtocolError(docWriteGate.code, docWriteGate.message)
+    }
     const result = await commit(
       {
         session: sid,

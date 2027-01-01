@@ -1,13 +1,9 @@
 /**
  * Strongly typed frozen contracts for `@anywhereai/plugin-sdk` v1.0.0 (`pluginApiVersion: '1.0'`).
  *
- * Covers the complete Phase 1–4 surface:
- *  - Manifest, runtime (`builtin-inproc` | `out-of-proc-sidecar` | `none`), stateScope, placement
- *  - Closed 16-primitive `sdui/v1`, `ui.workspaceViewers`, `ui.linkSchemes`, `ui.draftSessionOptions`,
- *    `ui.starterPrompts`, `replacesCoreTab`
- *  - Multimodal `PluginContentPart`, `Selection <-> Reveal` bus types
- *  - Symmetric `migration: { export, import, fullResyncMethod }` contract + JSON Schema
- *  - Bot templates, tools, `safe_scoped_sink`, prompts, push/pull context providers, storage API
+ * All shared manifest, permission, Bot template, SDUI, migration, and Host-RPC schemas are
+ * re-exported directly from `@anywhereai/protocol` (Single Source of Truth) so author-time
+ * SDK validation and Core install-time validation can never drift.
  */
 import {
   MAX_PLUGIN_MIGRATION_BYTES,
@@ -18,25 +14,70 @@ import {
   buildMigrationChecksumCanonicalJson,
   canonicalJsonStringify,
   resolveEffectiveCodeWritePolicy,
+  type BackendRuntimeKind,
+  type BotNativeToolPolicy,
+  type BotTemplateContribution,
+  type CapabilityDeclaration,
+  type CapabilityRequirement,
+  type ContextProviderContribution,
+  type DataSensitivity,
+  type DeviceVerbScope,
+  type InjectionTargetRecommendation,
   type LinkSchemeContribution,
+  type LocalizedText,
   type MigrationChecksumEnvelope,
   type NormalizedPluginMigrationContract,
   type PluginApiVersion,
+  type PluginBotTemplateContribution,
+  type PluginBotWakeInput,
   type PluginContentPart,
+  type PluginContextProviderContribution,
+  type PluginContributions,
+  type PluginDataState,
+  type PluginDependencies,
+  type PluginEventEmitInput,
+  type PluginInjectionScope,
   type PluginLocator,
+  type PluginManifest,
   type PluginMigrationBundle,
   type PluginMigrationContract,
   type PluginMigrationImportMode,
+  type PluginPermission,
+  type PluginPromptContribution,
+  type PluginPromptSlot,
+  type PluginQuickSettingContribution,
   type PluginRevealRequest,
   type PluginSelectionRef,
+  type PluginSettingsDynamicListSource,
+  type PluginSettingsSubPage,
+  type PluginSettingsWorkbenchSpec,
+  type PluginStoreHighlight,
+  type PluginStorePresentation,
+  type PluginStorePreview,
+  type PluginToolContribution,
+  type PluginTrustTier,
+  type PluginUiContributions,
+  type PluginUiInspectorTabContribution,
+  type PluginUiSettingsSectionContribution,
   type PluginViewRef,
+  type PromptContribution,
   type ReplacesCoreTab,
+  type SafeScopedSinkPolicy,
   type SduiAction,
   type SduiDraftSessionOption,
   type SduiFormField,
   type SduiNode,
   type SduiViewSpec,
+  type SessionBeforeOpenResult,
+  type SidecarPlacement,
+  type SidecarStateScope,
   type StarterPromptContribution,
+  type TaintLevel,
+  type ToolContribution,
+  type UiSurfaceTier,
+  type VerifiedCallContext,
+  type VerifiedCapabilityCallContext,
+  type VerifiedSessionBoundScope,
   type WorkspaceViewerContribution,
 } from '@anywhereai/protocol'
 
@@ -55,389 +96,71 @@ export {
 }
 
 export type {
+  BackendRuntimeKind,
+  BotNativeToolPolicy,
+  BotTemplateContribution,
+  CapabilityDeclaration,
+  CapabilityRequirement,
+  ContextProviderContribution,
+  DataSensitivity,
+  DeviceVerbScope,
+  InjectionTargetRecommendation,
   LinkSchemeContribution,
+  LocalizedText,
   MigrationChecksumEnvelope,
   NormalizedPluginMigrationContract,
   PluginApiVersion,
+  PluginBotTemplateContribution,
+  PluginBotWakeInput,
   PluginContentPart,
+  PluginContextProviderContribution,
+  PluginContributions,
+  PluginDataState,
+  PluginDependencies,
+  PluginEventEmitInput,
+  PluginInjectionScope,
   PluginLocator,
+  PluginManifest,
   PluginMigrationBundle,
   PluginMigrationContract,
   PluginMigrationImportMode,
+  PluginPermission,
+  PluginPromptContribution,
+  PluginPromptSlot,
+  PluginQuickSettingContribution,
   PluginRevealRequest,
   PluginSelectionRef,
+  PluginSettingsDynamicListSource,
+  PluginSettingsSubPage,
+  PluginSettingsWorkbenchSpec,
+  PluginStoreHighlight,
+  PluginStorePresentation,
+  PluginStorePreview,
+  PluginToolContribution,
+  PluginTrustTier,
+  PluginUiContributions,
+  PluginUiInspectorTabContribution,
+  PluginUiSettingsSectionContribution,
   PluginViewRef,
+  PromptContribution,
   ReplacesCoreTab,
+  SafeScopedSinkPolicy,
   SduiAction,
   SduiDraftSessionOption,
   SduiFormField,
   SduiNode,
   SduiViewSpec,
+  SessionBeforeOpenResult,
+  SidecarPlacement,
+  SidecarStateScope,
   StarterPromptContribution,
+  TaintLevel,
+  ToolContribution,
+  UiSurfaceTier,
+  VerifiedCallContext,
+  VerifiedCapabilityCallContext,
+  VerifiedSessionBoundScope,
   WorkspaceViewerContribution,
-}
-
-export type PluginTrustTier = 'official' | 'verified' | 'community_local'
-export type BackendRuntimeKind = 'builtin-inproc' | 'out-of-proc-sidecar' | 'none'
-export type SidecarStateScope = 'hub_singleton' | 'device_workspace'
-export type SidecarPlacement = 'server-unit' | 'device-pinned' | 'device-workspace' | 'remote-http'
-export type UiSurfaceTier = 'builtin-chunk' | 'sdui' | 'sandboxed-webview'
-export type DataSensitivity = 'public' | 'private' | 'sealed'
-export type TaintLevel = 'trusted_metadata' | 'user_local' | 'external_untrusted'
-export type PluginPromptSlot = 'work_tracking_rule' | 'delivery_rule' | 'memory_rule'
-export type PluginInjectionScope = 'plugin_bots' | 'workspace_sessions' | 'steward_bots' | 'all_user_sessions'
-export type LocalizedText = string | { zh: string; en: string }
-export type DeviceVerbScope = 'git.worktree' | 'git.inspect' | 'git.push' | 'workspace.read_meta'
-
-export type PluginPermission =
-  | 'storage:kv'
-  | 'storage:sqlite'
-  | 'storage:blobs'
-  | { kind: 'network:outbound'; domains: string[] }
-  | { kind: 'oauth:connector'; providers: string[] }
-  | 'session:read'
-  | 'session:lifecycle'
-  | 'workspace:allocate'
-  | { kind: 'device:verbs'; verbs: DeviceVerbScope[] }
-  | 'browser:capture_active_session'
-  | 'ai:inject:bots'
-  | 'ai:inject:user-sessions'
-  | 'bot:register'
-  | 'scheduler:jobs'
-  | 'notifications:send'
-  | 'routes:http'
-  | { kind: 'capability:consume'; capability: string }
-
-export interface CapabilityDeclaration {
-  id: string
-  version: string
-  overridesCoreSlot?: 'storage.bot_memory' | 'home.layout_source'
-  methods: string[]
-  extensionHooks?: string[]
-}
-
-export interface CapabilityRequirement {
-  capability: string
-  versionRange: string
-  preferredProvider?: string
-}
-
-export interface InjectionTargetRecommendation {
-  scopes: PluginInjectionScope[]
-  botTemplates?: string[]
-  workspaceContains?: string[]
-  requiresCapabilities?: string[]
-  allowedPrivacy?: Array<'normal' | 'private'>
-}
-
-export interface SafeScopedSinkPolicy {
-  /** Kernel-enforced target boundary when executing an `act` tool under `external_untrusted` taint. */
-  boundary: 'bound_worktree' | 'bound_pr' | 'session_scope' | 'project_scope'
-  pathArgKeys?: string[]
-  branchArgKeys?: string[]
-  repoArgKeys?: string[]
-  prNumberArgKeys?: string[]
-  verdictArgKey?: string
-  allowedVerdicts?: string[]
-  forbidTrueArgKeys?: string[]
-}
-
-export interface ToolContribution {
-  name: string
-  officialAlias?: string
-  description: string
-  inputSchema: Record<string, unknown>
-  tier: 'none' | 'read' | 'act'
-  taintPolicy?: 'strict_confirm' | 'safe_scoped_sink'
-  taintScope?: SafeScopedSinkPolicy
-  /** When true, AI MCP `tools/call` ALWAYS requires an explicit verified human approval decision (even in untainted sessions). */
-  requiresHumanApproval?: boolean
-  stewardControlPlane?: boolean
-  idempotent?: boolean
-  maxResultBytes?: number
-  executor?:
-    | { kind: 'core_handler'; method: string }
-    | { kind: 'sidecar_mcp'; toolName: string }
-    | { kind: 'device_verb'; verb: string }
-  recommendedTargets: InjectionTargetRecommendation
-}
-
-export interface PromptContribution {
-  id: string
-  channel: 'static_system'
-  slot?: PluginPromptSlot
-  priority: number
-  semanticTags?: string[]
-  exclusiveDomain?: string
-  tokenBudget: { maxTokens: number; overflow: 'truncate' | 'drop' }
-  recommendedTargets: InjectionTargetRecommendation
-  template?: LocalizedText
-  builderMethod?: string
-}
-
-export interface ContextProviderContribution {
-  id: string
-  mode: 'push_snapshot' | 'pull_on_turn'
-  cacheStrategy: 'hash_delta' | 'always'
-  minTaint?: TaintLevel
-  tokenBudget: { minTokens: number; maxTokens: number; truncationMode: 'tail_lines' | 'drop' }
-  recommendedTargets: InjectionTargetRecommendation
-  pullMethod?: string
-}
-
-export interface BotTemplateContribution {
-  key: string
-  defaultName: LocalizedText
-  defaultRole: LocalizedText
-  defaultColor?: string
-  cardinality: 'singleton' | 'per_project' | 'multi'
-  autoProvision?: boolean
-  nativeToolPolicy: 'deny_all' | 'readonly_sandbox' | 'project_scoped'
-  headless: boolean
-  executionStance: 'delegate_only' | 'hands_on' | 'readonly_mcp' | 'vault_mcp_only' | 'scoped_mcp_only'
-  allowExternalMcpRelay: boolean
-  sessionMode: 'persistent' | 'ephemeral_worker'
-  defaultReportsTo?: 'chief' | 'none'
-  baseSystemPrompt: LocalizedText
-  defaultToolGrants: {
-    coreTools?: string[]
-    pluginTools?: string[]
-    optionalCapabilityTools?: Array<{ capability: string; tools: string[] }>
-  }
-  triggers?: Array<
-    | { kind: 'manual' }
-    | { kind: 'schedule'; defaultCron: string; configurable: boolean }
-    | { kind: 'event'; eventName: string }
-  >
-}
-
-export interface PluginQuickSettingContribution {
-  id: string
-  title: LocalizedText
-  subtitle?: LocalizedText
-  icon: string
-  accentColor?: string
-  kind: 'tile' | 'row' | 'toggle'
-  order?: number
-  targetSection?: string
-  configToggleKey?: string
-}
-
-export interface PluginSettingsSubPage {
-  /** Stable sub-page identifier used in deep routes (`#/settings/plugin:<id>/<subPageId>`). */
-  id: string
-  group?: string
-  groupLabel?: LocalizedText
-  title: LocalizedText
-  subtitle?: LocalizedText
-  icon?: string
-  order?: number
-  /** `builtin-view` is restricted exclusively to `official` plugins. */
-  mode: 'schema-subset' | 'sdui' | 'builtin-view'
-  schemaKeys?: string[]
-  sdui?: SduiViewSpec
-  builtinViewKey?: string
-}
-
-export interface PluginSettingsDynamicListSource {
-  id: string
-  sectionLabel: LocalizedText
-  /** Relative plugin API sub-path (auto-prefixed with `/api/v1/plugins/:id/api/`). */
-  listEndpoint: string
-  detailSduiEndpoint: string
-  createAction?: {
-    label: LocalizedText
-    icon?: string
-    sduiEndpoint: string
-  }
-}
-
-export interface PluginSettingsWorkbenchSpec {
-  defaultPageId?: string
-  sidebarHeaderCard?: SduiViewSpec
-  pages: PluginSettingsSubPage[]
-  dynamicLists?: PluginSettingsDynamicListSource[]
-}
-
-export interface PluginStoreHighlight {
-  title: LocalizedText
-  description: LocalizedText
-}
-
-export interface PluginStorePreview {
-  title: LocalizedText
-  lines: LocalizedText[]
-}
-
-export interface PluginStorePresentation {
-  tagline?: LocalizedText
-  overview?: LocalizedText
-  accentColor?: string
-  highlights?: PluginStoreHighlight[]
-  preview?: PluginStorePreview
-}
-
-export interface PluginDependencies {
-  required?: string[]
-  recommended?: string[]
-}
-
-export interface PluginUiContributions {
-  navItems?: Array<{
-    id: string
-    label: LocalizedText
-    icon: string
-    route: string
-    officialRouteAlias?: string
-    placement: 'primary' | 'secondary' | 'mobile-more'
-    order: number
-    sdui?: SduiViewSpec
-    view?: PluginViewRef
-  }>
-  workspaceViewers?: WorkspaceViewerContribution[]
-  inspectorTabs?: Array<{
-    id: string
-    title: LocalizedText
-    icon: string
-    order: number
-    replacesCoreTab?: ReplacesCoreTab
-    when?: {
-      surfaces?: Array<'chat' | 'inbox'>
-      hasProject?: boolean
-      workspaceContains?: string[]
-      botTemplates?: string[]
-    }
-    keepMounted?: boolean
-    sdui?: SduiViewSpec
-    view?: PluginViewRef
-  }>
-  draftSessionOptions?: SduiDraftSessionOption[]
-  linkSchemes?: LinkSchemeContribution[]
-  starterPrompts?: StarterPromptContribution[]
-  settingsSections?: Array<{
-    id: string
-    group: 'connect' | 'control' | 'plugins' | 'app'
-    title: LocalizedText
-    icon: string
-    mode: 'auto-schema' | 'custom-view'
-    sdui?: SduiViewSpec
-  }>
-  /** Optional Level-2 drill-down settings workbench with dedicated sub-navigation. */
-  settingsWorkbench?: PluginSettingsWorkbenchSpec
-  quickSettings?: PluginQuickSettingContribution[]
-  homeWidgets?: Array<{
-    id: string
-    title: LocalizedText
-    defaultEnabled?: boolean
-    platforms?: Array<'desktop' | 'phone'>
-    defaultSize: 'compact' | 'wide' | 'tall'
-    sdui?: SduiViewSpec
-  }>
-  mobileWidgets?: Array<{
-    widgetId: string
-    title: LocalizedText
-    refreshIntervalMin: number
-    summaryMethod: string
-  }>
-}
-
-export interface PluginContributions {
-  ui?: PluginUiContributions
-  botTemplates?: BotTemplateContribution[]
-  tools?: ToolContribution[]
-  prompts?: PromptContribution[]
-  contextProviders?: ContextProviderContribution[]
-  scheduledJobs?: Array<{
-    id: string
-    cron?: string
-    intervalMs?: number
-    respectQuietHours?: boolean
-    method: string
-  }>
-}
-
-export interface PluginManifest {
-  id: string
-  slug: string
-  version: string
-  pluginApiVersion: PluginApiVersion
-  displayName: LocalizedText
-  description: LocalizedText
-  author: { name: string; url?: string }
-  license: string
-  icon?: string
-  distribution?: {
-    builtin?: boolean
-    recommended?: boolean
-    category: 'productivity' | 'knowledge' | 'integration' | 'devtools' | 'research' | 'agent' | 'ui'
-  }
-  engines?: {
-    anywhereai: string
-    protocolFeatures?: string[]
-    minWebVersion?: string
-  }
-  runtime: {
-    core?: {
-      kind: BackendRuntimeKind
-      stateScope?: SidecarStateScope
-      defaultPlacement?: SidecarPlacement
-      transport?: 'stdio' | 'streamable-http'
-      command?: string
-      args?: string[]
-      endpoint?: string
-      idleSuspendSec?: number
-      memoryLimitMb?: number
-    }
-    deviceNode?: {
-      kind: BackendRuntimeKind
-      command?: string
-      args?: string[]
-      platforms?: Array<'macos' | 'windows' | 'linux'>
-    }
-    web?: {
-      tier: UiSurfaceTier
-      assetsDir?: string
-      sduiFile?: string
-    }
-  }
-  permissions: PluginPermission[]
-  capabilities?: {
-    provides?: CapabilityDeclaration[]
-    requires?: CapabilityRequirement[]
-    optional?: CapabilityRequirement[]
-    conflicts?: string[]
-  }
-  /** Consumer-facing presentation copy & preview metadata for the Plugin Store & Detail Page. */
-  presentation?: PluginStorePresentation
-  /** Explicit plugin-level required & recommended dependencies. */
-  dependencies?: PluginDependencies
-  /** Symmetric portable plugin data migration contract (`export` / `import` / `fullResyncMethod`). */
-  migration?: PluginMigrationContract
-  contributes: PluginContributions
-  settingsSchema?: {
-    type: 'object'
-    properties: Record<string, SduiFormField>
-  }
-}
-
-export interface VerifiedSessionBoundScope {
-  readonly sessionId?: string | undefined
-  readonly projectId?: string | null | undefined
-  readonly deviceId?: string | null | undefined
-  readonly worktreePath?: string | undefined
-  readonly repoRoot?: string | undefined
-  readonly branchName?: string | undefined
-  readonly repo?: string | undefined
-  readonly prNumber?: number | undefined
-}
-
-export interface VerifiedCallContext {
-  readonly callerActor: `plugin:${string}` | `bot:${string}` | 'kernel'
-  readonly humanDecisionId?: string
-  readonly sessionId?: string
-  readonly sessionPrivacy?: 'normal' | 'private' | 'sensitive'
-  readonly taintLevel?: TaintLevel
-  readonly boundScope?: VerifiedSessionBoundScope
 }
 
 export interface PluginStorageApi {
@@ -498,13 +221,13 @@ export interface PluginWorkspaceHostApi {
   release(input: {
     allocationId: string
     deleteBranch?: boolean
-    confirmDestructive?: boolean
     force?: boolean
+    humanDecisionId?: string
   }): Promise<Record<string, unknown>>
   callDeviceVerb(
     deviceId: string,
     params: Record<string, unknown>,
-    opts?: { projectId?: string | null },
+    opts?: { projectId?: string | null; allocationId?: string; humanDecisionId?: string; sessionId?: string },
   ): Promise<Record<string, unknown>>
 }
 
@@ -527,6 +250,16 @@ export interface PluginNotificationHostApi {
   }): Promise<{ ok: true; id?: number }>
 }
 
+export interface PluginEventsHostApi {
+  /** Emit a plugin-namespaced durable event (`plugin:<pluginId>:<eventName>`) into the Kernel Outbox. */
+  emit(input: PluginEventEmitInput): Promise<{ ok: true; eventId: number; eventType: string }>
+}
+
+export interface PluginBotsHostApi {
+  /** Enqueue a rate-limited, taint-stamped wake for a Bot instantiated from one of this plugin's templates. */
+  wake(input: PluginBotWakeInput): Promise<{ ok: boolean; wakeId?: number; skippedReason?: string }>
+}
+
 export interface PluginRuntimeContext {
   readonly pluginId: string
   readonly slug: string
@@ -543,6 +276,8 @@ export interface PluginRuntimeContext {
   readonly workspaces?: PluginWorkspaceHostApi
   readonly ai?: PluginAiHostApi
   readonly notifications?: PluginNotificationHostApi
+  readonly events?: PluginEventsHostApi
+  readonly bots?: PluginBotsHostApi
 }
 
 export type PluginToolHandler = (
@@ -593,7 +328,7 @@ export interface PluginSessionHooks {
       options: Record<string, unknown>
     },
     ctx: PluginRuntimeContext,
-  ) => Promise<Record<string, unknown> | void> | Record<string, unknown> | void
+  ) => Promise<SessionBeforeOpenResult | void> | SessionBeforeOpenResult | void
 }
 
 export type PluginMigrationExportHandler = (
@@ -623,6 +358,15 @@ export interface PluginMigrationHandlers {
   fullResync?: PluginMigrationResyncHandler
 }
 
+export type PluginEventHandler = (
+  event: {
+    eventType: string
+    payload: Record<string, unknown>
+    createdAt?: number
+  },
+  ctx: PluginRuntimeContext,
+) => Promise<void> | void
+
 export interface PluginDefinition {
   manifest: PluginManifest
   trustTier?: Exclude<PluginTrustTier, 'official'> | 'official'
@@ -635,6 +379,7 @@ export interface PluginDefinition {
   mobileWidgets?: Record<string, PluginMobileWidgetHandler>
   sessionHooks?: PluginSessionHooks
   migration?: PluginMigrationHandlers
+  onEvent?: PluginEventHandler
   onEnable?: (ctx: PluginRuntimeContext) => Promise<void> | void
   onDisable?: (ctx: PluginRuntimeContext) => Promise<void> | void
   onConfigUpdated?: (config: Record<string, unknown>, patch: Record<string, unknown>, ctx: PluginRuntimeContext) => Promise<void> | void
@@ -652,6 +397,7 @@ export interface DefinedPlugin {
   readonly mobileWidgets: Readonly<Record<string, PluginMobileWidgetHandler>>
   readonly sessionHooks?: Readonly<PluginSessionHooks>
   readonly migration?: Readonly<PluginMigrationHandlers>
+  readonly onEvent?: PluginEventHandler
   readonly onEnable?: (ctx: PluginRuntimeContext) => Promise<void> | void
   readonly onDisable?: (ctx: PluginRuntimeContext) => Promise<void> | void
   readonly onConfigUpdated?: (config: Record<string, unknown>, patch: Record<string, unknown>, ctx: PluginRuntimeContext) => Promise<void> | void

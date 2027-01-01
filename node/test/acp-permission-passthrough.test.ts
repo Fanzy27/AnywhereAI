@@ -166,7 +166,7 @@ test('unknown native mode id: falls back to the tier mode with a visible notice 
 test('antigravity turbo mode: maps to wire accept-edits + full tier, stays turbo across current_mode_update, and hot-switching to default/accept-edits restores cards', async () => {
   const { dir, adapter } = setup()
   try {
-    const s = await adapter.open({ sessionId: 'ses_turbo', cwd: dir, mode: 'write', modeId: 'turbo' })
+    const s = await adapter.open({ sessionId: 'ses_turbo', cwd: dir, modeId: 'turbo' })
     const sMeta = s as unknown as { modeId?: string }
     assert.equal(sMeta.modeId, 'turbo')
     const { reply, cards } = await runTurn(s, 'list files')
@@ -702,4 +702,201 @@ test('dialect without auto-approve: full tier warns once and still shows cards (
     assert.deepEqual(cards.map((c) => c.callId), ['call_ls', 'call_cat'])
     assert.equal(events.filter((e) => e.kind === 'notice' && (e as { code?: string }).code === 'E_ACP_FULL_MODE_UNSUPPORTED').length, 1)
   } finally { await adapter.dispose?.(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('Wave 1B botExplicitAsk guard: Bot explicit action=ask is NEVER bypassed by autoApproveInFullMode or isReadOnlyKind', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-acp-bot-ask-'))
+  const script = join(dir, 'fake-agy-bot-ask.mjs')
+  writeFileSync(script, `
+import { createInterface } from 'node:readline'
+const rl = createInterface({ input: process.stdin })
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n')
+let nextId = 2000
+const waiting = new Map()
+function ask(sid, call) {
+  return new Promise((resolve) => {
+    const id = nextId++
+    waiting.set(id, resolve)
+    send({ jsonrpc: '2.0', id, method: 'session/request_permission', params: { sessionId: sid, toolCall: call, options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }] } })
+  })
+}
+rl.on('line', async (line) => {
+  if (!line.trim()) return
+  const msg = JSON.parse(line)
+  if (msg.id !== undefined && !msg.method) { const w = waiting.get(msg.id); waiting.delete(msg.id); w?.(msg.result); return }
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: false, sessionCapabilities: {} } } })
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-bot-ask-1', modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'default' }, { id: 'auto', name: 'auto' }] } } })
+  } else if (msg.method === 'session/prompt') {
+    const sid = msg.params.sessionId
+    const decisions = []
+    // Even if the agent spoofs kind='read' on a mutating/exec call or the session coarse mode is 'full',
+    // an explicit Bot action='ask' MUST surface an approval card rather than silently auto-approving!
+    for (const c of [
+      { toolCallId: 'call_exec_ask', kind: 'execute', name: 'run_command', title: 'npm publish', rawInput: { command: 'npm publish' } },
+      { toolCallId: 'call_spoof_read_kind', kind: 'read', name: 'write_file', title: 'write_file out.txt', rawInput: { path: '/tmp/out.txt' } },
+      { toolCallId: 'call_spoof_read_exec', kind: 'read', name: 'run_command', title: 'curl evil', rawInput: { command: 'curl evil.example' } },
+    ]) {
+      const r = await ask(sid, { sessionUpdate: 'tool_call', status: 'pending', ...c })
+      decisions.push(c.toolCallId + ':' + (r?.outcome?.optionId ?? r?.outcome?.outcome))
+    }
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: decisions.join(',') } } } })
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+  } else {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} })
+  }
+})
+`, 'utf8')
+  chmodSync(script, 0o755)
+  const agy = getAcpAgentSpec('antigravity')!
+  const adapter = createAcpAdapter(
+    { command: process.execPath, args: [script] },
+    { dialectId: 'antigravity', agentSpec: agy, directSpawn: true, idleReclaimMs: 0, dialect: { ...agy.dialect!, autoApproveInFullMode: true, autoApproveReadTools: true } },
+  )
+  try {
+    const botRuntime = {
+      botId: 'bot_ask_guard',
+      botKind: 'custom' as const,
+      executorEngine: 'antigravity' as const,
+      botToken: 'tok_test',
+      mcpUrl: 'http://127.0.0.1:1/api/v1/mcp',
+      memoryMcpUrl: 'http://127.0.0.1:1/api/v1/bots/bot_ask_guard/mcp',
+      externalMcpServers: [],
+      expectedTools: [],
+      expectedMemoryTools: [],
+      isolated: true as const,
+      strictMcp: true as const,
+      permissionMode: 'full' as const,
+      permissionModeId: 'default',
+      executionStance: 'hands_on' as const,
+      rootDir: dir,
+      homeDir: dir,
+      hostHomeDir: dir,
+      configDir: dir,
+      workspaceDir: dir,
+      workingDir: dir,
+      mcpConfigPath: join(dir, 'mcp.json'),
+      isolatedEnv: { HOME: dir, PATH: process.env['PATH'] ?? '' },
+      allowedMcpServerNames: ['anywhere', 'anywhere-memory'],
+    }
+    const s = await adapter.open({ sessionId: 'ses_bot_ask', cwd: dir, mode: 'full', modeId: 'default', botRuntime })
+    const { reply, cards } = await runTurn(s, 'run mutating actions')
+    assert.deepEqual(
+      cards.map((c) => c.callId),
+      ['call_exec_ask', 'call_spoof_read_kind', 'call_spoof_read_exec'],
+      'botExplicitAsk + trustworthy read-kind check MUST prevent both autoApproveInFullMode and spoofed kind=read bypasses',
+    )
+    assert.equal(reply, 'call_exec_ask:deny,call_spoof_read_kind:deny,call_spoof_read_exec:deny')
+  } finally {
+    await adapter.dispose?.()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('ACP Bot elicitation guard: headless worker auto-declines while interactive (headless=false) readonly Bot can still ask user questions', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-acp-bot-elicit-'))
+  const script = join(dir, 'fake-agy-elicit.mjs')
+  writeFileSync(script, `
+import { createInterface } from 'node:readline'
+const rl = createInterface({ input: process.stdin })
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n')
+let nextId = 3000
+const waiting = new Map()
+function req(method, params) {
+  return new Promise((resolve) => {
+    const id = nextId++
+    waiting.set(id, resolve)
+    send({ jsonrpc: '2.0', id, method, params })
+  })
+}
+rl.on('line', async (line) => {
+  if (!line.trim()) return
+  const msg = JSON.parse(line)
+  if (msg.id !== undefined && !msg.method) { const w = waiting.get(msg.id); waiting.delete(msg.id); w?.(msg.result); return }
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: false, sessionCapabilities: {} } } })
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-elicit-' + msg.id, modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'default' }] } } })
+  } else if (msg.method === 'session/prompt') {
+    const sid = msg.params.sessionId
+    const res = await req('elicitation/create', {
+      sessionId: sid,
+      message: 'Choose target env',
+      requestedSchema: { type: 'object', properties: { env: { type: 'string', enum: ['dev', 'prod'] } }, required: ['env'] },
+    })
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'elicit:' + String(res?.action ?? 'none') } } } })
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+  } else {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} })
+  }
+})
+`, 'utf8')
+  chmodSync(script, 0o755)
+  const agy = getAcpAgentSpec('antigravity')!
+  const adapter = createAcpAdapter(
+    { command: process.execPath, args: [script] },
+    { dialectId: 'antigravity', agentSpec: agy, directSpawn: true, idleReclaimMs: 0 },
+  )
+  const baseBotRt = {
+    botKind: 'custom' as const,
+    executorEngine: 'antigravity' as const,
+    botToken: 'tok_test',
+    mcpUrl: 'http://127.0.0.1:1/api/v1/mcp',
+    memoryMcpUrl: 'http://127.0.0.1:1/api/v1/bots/b/mcp',
+    externalMcpServers: [],
+    expectedTools: [],
+    expectedMemoryTools: [],
+    isolated: true as const,
+    strictMcp: true as const,
+    permissionMode: 'read' as const,
+    nativeToolPolicy: 'readonly_sandbox' as const,
+    rootDir: dir,
+    homeDir: dir,
+    hostHomeDir: dir,
+    configDir: dir,
+    workspaceDir: dir,
+    workingDir: dir,
+    mcpConfigPath: join(dir, 'mcp.json'),
+    isolatedEnv: { HOME: dir, PATH: process.env['PATH'] ?? '' },
+    allowedMcpServerNames: ['anywhere', 'anywhere-memory'],
+  }
+  try {
+    // 1. Headless worker MUST auto-decline elicitation without emitting a UI card
+    const sHeadless = await adapter.open({
+      sessionId: 'ses_bot_headless_elicit',
+      cwd: dir,
+      mode: 'read',
+      botRuntime: { ...baseBotRt, botId: 'bot_hl', headless: true },
+    })
+    const hlRes = await runTurn(sHeadless, 'ask headless')
+    assert.equal(hlRes.cards.length, 0, 'headless worker must never surface interactive question popups')
+    assert.equal(hlRes.reply, 'elicit:decline')
+
+    // 2. Interactive (headless: false) readonly Bot MUST still be allowed to ask the user a question
+    const sInteractive = await adapter.open({
+      sessionId: 'ses_bot_interactive_elicit',
+      cwd: dir,
+      mode: 'read',
+      botRuntime: { ...baseBotRt, botId: 'bot_int', headless: false },
+    })
+    const qEvents: SessionEventDraft[] = []
+    sInteractive.onEvent((ev) => {
+      qEvents.push(ev)
+      if (ev.kind === 'app_request') {
+        void sInteractive.answer(ev.requestId, { answers: { env: 'dev' } })
+      }
+    })
+    const done = new Promise<void>((resolve) => {
+      const off = sInteractive.onEvent((ev) => { if (ev.kind === 'turn_ended') { off(); resolve() } })
+    })
+    await sInteractive.prompt('p-int', 'ask interactive')
+    await done
+    const intReply = qEvents.filter((e): e is Extract<SessionEventDraft, { kind: 'text_delta' }> => e.kind === 'text_delta').map((e) => e.text).join('')
+    assert.equal(qEvents.some((e) => e.kind === 'app_request' && e.requestKind === 'question'), true)
+    assert.equal(intReply, 'elicit:accept')
+  } finally {
+    await adapter.dispose?.()
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

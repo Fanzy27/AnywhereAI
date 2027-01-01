@@ -22,7 +22,7 @@ export const CLAUDE_BUILTIN_COMMANDS: readonly SlashCommandDecl[] = [
   { name: 'clear', description: 'Clear conversation history and start fresh', source: 'native', scope: 'builtin' },
   { name: 'review', description: 'Review uncommitted changes or a pull request', argumentHint: '[PR or instructions]', source: 'native', scope: 'builtin', aliases: ['code-review'], modeAction: 'review' },
   { name: 'model', description: 'Switch the active Claude model', argumentHint: '<model>', source: 'native', scope: 'builtin' },
-  { name: 'effort', description: 'Set reasoning effort level', argumentHint: '<low|medium|high|max>', source: 'native', scope: 'builtin' },
+  { name: 'effort', description: 'Set reasoning effort level', argumentHint: '<low|medium|high|xhigh|max>', source: 'native', scope: 'builtin' },
   { name: 'context', description: 'Inspect current context window usage', source: 'native', scope: 'builtin' },
   { name: 'usage', description: 'Show session token usage and cost', source: 'native', scope: 'builtin', aliases: ['cost', 'stats'] },
   { name: 'init', description: 'Initialize CLAUDE.md for this repository', source: 'native', scope: 'builtin' },
@@ -309,6 +309,63 @@ export interface RawClaudeSdkCommand {
   argument_hint?: unknown
   builtin?: unknown
   aliases?: unknown
+  source?: unknown
+  type?: unknown
+  isSkill?: unknown
+}
+
+/** Normalize a Claude `system:commands_changed` `commands` array (strings or descriptor objects). */
+export function parseClaudeCommandsChanged(rawCommands: unknown): {
+  sdkCommands: RawClaudeSdkCommand[]
+  slashNames: string[]
+  skillNames: string[]
+} {
+  if (!Array.isArray(rawCommands)) return { sdkCommands: [], slashNames: [], skillNames: [] }
+  const sdkCommands: RawClaudeSdkCommand[] = []
+  const slashNames: string[] = []
+  const skillNames: string[] = []
+  for (const item of rawCommands) {
+    if (typeof item === 'string') {
+      const clean = item.trim().replace(/^\/+/, '')
+      if (clean) slashNames.push(clean)
+    } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const rec = item as RawClaudeSdkCommand
+      if (typeof rec.name === 'string' && rec.name.trim()) {
+        const clean = rec.name.trim().replace(/^\/+/, '')
+        sdkCommands.push(rec)
+        slashNames.push(clean)
+        if (rec.source === 'skill' || rec.type === 'skill' || rec.isSkill === true) {
+          skillNames.push(clean)
+        }
+      }
+    }
+  }
+  return { sdkCommands, slashNames, skillNames }
+}
+
+/**
+ * Reconcile cached `initSkills` when `system:commands_changed` arrives so removed skills
+ * do not keep reappearing via `mergeClaudeCommands`.
+ */
+export function reconcileClaudeInitSkills(
+  prevInitSkills: readonly string[],
+  parsed: { slashNames: readonly string[]; skillNames: readonly string[] },
+  rawSkills?: unknown,
+): string[] {
+  if (Array.isArray(rawSkills)) {
+    return (rawSkills as unknown[]).filter((x): x is string => typeof x === 'string')
+  }
+  const activeNames = new Set(parsed.slashNames.map((n) => n.trim().replace(/^\/+/, '')).filter(Boolean))
+  const next = new Set<string>()
+  for (const prev of prevInitSkills) {
+    const clean = prev.trim().replace(/^\/+/, '')
+    if (clean && activeNames.has(clean)) next.add(clean)
+  }
+  for (const skill of parsed.skillNames) {
+    const clean = skill.trim().replace(/^\/+/, '')
+    if (clean) next.add(clean)
+  }
+  return [...next]
 }
 
 export function mergeClaudeCommands(opts: {
@@ -316,6 +373,7 @@ export function mergeClaudeCommands(opts: {
   initSlashCommands?: readonly string[] | undefined
   initSkills?: readonly string[] | undefined
   fsCommands?: readonly SlashCommandDecl[] | undefined
+  withheldCommands?: readonly string[] | undefined
 }): SlashCommandDecl[] {
   const skillSet = new Set(
     (opts.initSkills ?? [])
@@ -418,5 +476,11 @@ export function mergeClaudeCommands(opts: {
     }
   }
 
-  return [...byName.values()]
+  const withheldSet = new Set(
+    (opts.withheldCommands ?? [])
+      .map((c) => c.trim().replace(/^\/+/, '').toLowerCase())
+      .filter(Boolean),
+  )
+  if (withheldSet.size === 0) return [...byName.values()]
+  return [...byName.values()].filter((c) => !withheldSet.has(c.name.toLowerCase()))
 }

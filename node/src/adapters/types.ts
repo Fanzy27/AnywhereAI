@@ -13,7 +13,7 @@
  *    `prompt` (start a turn), optional `steer` and `cancel`;
  *  - `answer` takes the protocol decision (and optionId / question answers) instead of a bare string.
  */
-import type { SessionEventDraft, ApprovalDecision, AgentCapabilities, InputOrigin, SubagentEntry, SlashCommandDecl, AgentModeDecl, WorkingMode, AttachmentMediaError } from '@anywhereai/protocol'
+import type { SessionEventDraft, ApprovalDecision, AgentCapabilities, CliCompatStatus, CliProbeStatus, CliDiagnostic, InputOrigin, SubagentEntry, SlashCommandDecl, AgentModeDecl, WorkingMode, AttachmentMediaError } from '@anywhereai/protocol'
 import type { SupervisedProcess } from '../runtime/supervisor.ts'
 import type { ResolvedBotRuntime } from '../bot-executor-isolation.ts'
 
@@ -64,6 +64,27 @@ export interface RemoteExecResult {
   stderr: string
 }
 
+export interface RemoteExecutableResolveOptions {
+  /** Primary executable command name or path to resolve. */
+  command: string
+  /** Optional ordered fallback command aliases (checked in order after/with `command`). */
+  commands?: readonly string[] | undefined
+  /** Optional extra search directories on the remote host. */
+  extraDirs?: readonly string[] | undefined
+  /** Optional prefix args passed before `--version` / `-V` when probing for namesake disambiguation. */
+  versionArgs?: readonly string[] | undefined
+  /** When true, a binary that exits non-zero on `--version`/`-V` is treated as an unrelated namesake (e.g. FreeSurfer `dsh`) and skipped. */
+  refusedVersionIsAnotherProgram?: boolean | undefined
+  /** When true, skip IDE launcher shims (e.g. `Antigravity.app/Contents/MacOS/agy`). */
+  excludeAntigravityIde?: boolean | undefined
+  /** When true, skip VS Code Copilot extension shims. */
+  excludeVsCodeCopilot?: boolean | undefined
+  /** Optional env overrides applied when running namesake version probes. */
+  env?: Readonly<Record<string, string>> | undefined
+  /** Optional env variable names to unset when running namesake version probes. */
+  stripEnv?: readonly string[] | undefined
+}
+
 /**
  * Pluggable process transport for running agent CLIs on a remote host (e.g. SSH stdio relay via `ssh -T`).
  * Never uses port forwarding (`-L/-R/-D`).
@@ -95,6 +116,10 @@ export interface RemoteSpawnTransport {
   }): Promise<RemoteExecResult>
   /** Resolve an executable on the remote host's PATH + extraDirs. */
   which(command: string, extraDirs?: readonly string[]): Promise<string | undefined>
+  /** Resolve an executable walking all remote PATH matches while skipping IDE/VS Code shims and refused namesakes. */
+  resolveExecutable?(opts: RemoteExecutableResolveOptions): Promise<string | undefined>
+  /** Invalidate any cached remote executable lookups (e.g. after CLI upgrade or explicit recheck). */
+  invalidateWhichCache?(): void
 }
 
 export type ExternalRunState = 'idle' | 'running' | 'waiting_user'
@@ -116,11 +141,26 @@ export interface ImportedHistoryBatch {
   workingMode?: WorkingMode | undefined
 }
 
+export interface CliCompatibilityInfo {
+  readonly status: CliCompatStatus
+  readonly installedVersion?: string | undefined
+  readonly minimumVersion?: string | undefined
+  readonly warning?: string | undefined
+  readonly upgradeHint?: string | undefined
+  readonly probeStatus?: CliProbeStatus | undefined
+}
+
 export interface DetectResult {
   found: boolean
   path?: string
   version?: string
   signedIn: 'yes' | 'no' | 'unknown'
+  compatStatus?: CliCompatStatus | undefined
+  minimumVersion?: string | undefined
+  compatWarning?: string | undefined
+  upgradeHint?: string | undefined
+  probeStatus?: CliProbeStatus | undefined
+  diagnostics?: readonly CliDiagnostic[] | undefined
 }
 
 export interface ModelInfo {
@@ -258,6 +298,10 @@ export interface ConfigureSessionOptions {
 
 export interface ConfigureSessionResult {
   hotSwitched?: boolean | undefined
+  /** True when the change was accepted and deferred until the active turn finishes (do NOT close/reopen the session). */
+  deferred?: boolean | undefined
+  /** True when a requested modeId escalation was blocked by the active permission tier cap. */
+  blocked?: boolean | undefined
   model?: string | undefined
   effort?: string | undefined
   planMode?: boolean | undefined
@@ -385,11 +429,19 @@ export interface AgentAdapter {
    * The real per-agent catalogue for `node.agent.catalog`. Optional: when absent the node falls back to
    * `listModels()` with `source:'static'`. Results are cached by the node for 60 s.
    */
-  catalog?(): Promise<CatalogInfo>
+  catalog?(opts?: { background?: boolean; bypassCache?: boolean }): Promise<CatalogInfo>
   /** Model the engine runs when a session passes none (reported in `node.hello` `AgentDecl.engine.model`). */
   defaultModel?(): string | undefined
   /** Capabilities declared in node.hello. */
   capabilities(): AgentCapabilities
+  /** Latest detected or handshake-observed CLI version string (sanitized <= 200 chars), when known. */
+  version?(): string | undefined
+  /** Latest evaluated CLI compatibility status (supported / outdated / too_old / unknown), when known. */
+  compatibility?(): CliCompatibilityInfo | undefined
+  /** Active non-secret CLI negotiation / runtime degradation diagnostics surfaced in `node.hello`. */
+  diagnostics?(): readonly CliDiagnostic[]
+  /** Re-check binary fingerprint/version and invalidate stale caches or drain outdated warm hosts on upgrade. */
+  refreshVersion?(): Promise<void>
   /** Subscribe to runtime capability/version updates (e.g. after ACP `initialize` advertises `fork`). */
   onCapabilitiesChanged?(cb: () => void): () => void
   /** Declarative adapter metadata propagated into `node.hello` / `core.node.update`. */

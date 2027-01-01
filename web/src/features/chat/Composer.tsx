@@ -248,6 +248,177 @@ export function reconcileComposerDraft(input: {
   return { nextText: propText, nextPrevPropText: propText, nextPendingFlushed: [], externalSync: true }
 }
 
+/**
+ * Auto-size a composer `<textarea>` without collapsing its ancestor dock height during shrink measurement.
+ * Setting `el.style.height = 'auto'` directly on a multi-line textarea before reading `el.scrollHeight`
+ * forces a synchronous reflow that momentarily expands `.chat-scroll` (`flex: 1`) and causes the browser
+ * to clamp `.chat-scroll.scrollTop` downward on every Backspace / Chinese IME commit. Temporarily locking
+ * `lockEl.style.minHeight` around the `'auto'` measurement keeps `.chat-bottom-dock` and `.chat-scroll`
+ * completely invariant until the final height is written.
+ */
+export interface TextareaFitState {
+  lastHeight: string
+  prevTextLen: number
+  prevValue?: string
+  prevWidth?: number
+  prevMaxHeight?: number
+}
+
+export interface ComposerPopupLayout {
+  placement: 'above' | 'below'
+  maxHeight: number
+}
+
+/**
+ * Compute bounded vertical placement and `max-height` for the floating `/` & `@` composer popups so they
+ * never clip above the top edge of short desktop windows, centered draft pages, or mobile soft-keyboard
+ * visual viewports (`--ph-vvh` / `visualViewport`), and never cover top navigation/context bars.
+ */
+export function computeComposerPopupLayout(input: {
+  composerTop: number
+  composerBottom: number
+  ceilingTop: number
+  floorBottom: number
+  desiredMaxHeight: number
+  gap?: number
+  minHeight?: number
+}): ComposerPopupLayout {
+  const gap = input.gap ?? 4
+  const minHeight = input.minHeight ?? 72
+  const availableAbove = Math.floor(input.composerTop - gap - input.ceilingTop)
+  const availableBelow = Math.floor(input.floorBottom - input.composerBottom - gap)
+  // Prefer opening above the composer (standard chat UX). Only flip below when space above is
+  // severely cramped (< 140px) AND space below offers meaningfully more room (e.g. centered draft page
+  // with tall banners above the composer).
+  if (availableAbove < 140 && availableBelow > availableAbove + 40) {
+    const boundedBelow = Math.max(0, availableBelow)
+    return {
+      placement: 'below',
+      maxHeight: Math.max(Math.min(minHeight, Math.max(48, boundedBelow)), Math.min(input.desiredMaxHeight, boundedBelow)),
+    }
+  }
+  const boundedAbove = Math.max(0, availableAbove)
+  return {
+    placement: 'above',
+    maxHeight: Math.max(Math.min(minHeight, Math.max(48, boundedAbove)), Math.min(input.desiredMaxHeight, boundedAbove)),
+  }
+}
+
+/** Scroll the active popup option into view within its own listbox without ever scrolling ancestor containers. */
+function scrollOptionIntoView(list: HTMLElement | null, item: HTMLElement | null): void {
+  if (!list || !item) return
+  const listRect = list.getBoundingClientRect()
+  const itemRect = item.getBoundingClientRect()
+  if (listRect.height <= 0 || itemRect.height <= 0) return
+  const pad = 6
+  if (itemRect.top < listRect.top + pad) {
+    list.scrollTop -= (listRect.top + pad - itemRect.top)
+  } else if (itemRect.bottom > listRect.bottom - pad) {
+    list.scrollTop += (itemRect.bottom - (listRect.bottom - pad))
+  }
+}
+
+export function fitTextareaWithoutLayoutCollapse(
+  el: Pick<HTMLTextAreaElement, 'value' | 'style' | 'scrollHeight' | 'clientHeight' | 'scrollTop'> & { clientWidth?: number },
+  lockEl: { style: Pick<CSSStyleDeclaration, 'minHeight'>; getBoundingClientRect: () => { height: number } } | null,
+  state: TextareaFitState,
+  maxHeight: number,
+): void {
+  const width = typeof el.clientWidth === 'number' ? el.clientWidth : undefined
+  // Skip measurement when hidden/unlaid-out (e.g. keep-alive tab) so we never wipe inline height with scrollHeight=0.
+  if (width === 0 && el.clientHeight === 0) return
+
+  // Re-sync if React remounted a fresh <textarea> (e.g. across desktop <-> phone layout switch).
+  if (state.lastHeight !== '' && el.style.height === '') {
+    state.lastHeight = ''
+  }
+
+  if (!el.value) {
+    if (state.lastHeight !== '' || el.style.height !== '') {
+      el.style.height = ''
+      state.lastHeight = ''
+    }
+    state.prevTextLen = 0
+    state.prevValue = ''
+    state.prevWidth = width
+    state.prevMaxHeight = maxHeight
+    return
+  }
+
+  const val = el.value
+  const len = val.length
+  const prevVal = state.prevValue
+  const widthChanged = width !== undefined && state.prevWidth !== undefined && Math.abs(width - state.prevWidth) > 0.5
+  const maxHeightChanged = state.prevMaxHeight !== undefined && state.prevMaxHeight !== maxHeight
+  // Pure append at the end of the draft at unchanged width/maxHeight cannot decrease wrapped line count;
+  // any replacement (paste over selection, IME commit, undo/cut, mid-text edit, or width/maxHeight change)
+  // enters the locked shrink-check path so multi-line -> fewer-line replacements never stay stuck tall.
+  const isPureAppend = prevVal !== undefined
+    ? (len > prevVal.length && val.startsWith(prevVal))
+    : (len > state.prevTextLen)
+  const mayShrink = !isPureAppend || widthChanged || maxHeightChanged
+  state.prevTextLen = len
+  state.prevValue = val
+  state.prevWidth = width
+  state.prevMaxHeight = maxHeight
+
+  // Fast path: single-line textarea with no inline override that still fits CSS min-height.
+  if (state.lastHeight === '') {
+    if (el.scrollHeight <= el.clientHeight + 1) return
+    const nextH = `${Math.min(el.scrollHeight, maxHeight)}px`
+    el.style.height = nextH
+    state.lastHeight = nextH
+    return
+  }
+
+  // Pure append while already multi-line at same width & maxHeight: only grow if content overflowed.
+  if (!mayShrink) {
+    if (el.scrollHeight > el.clientHeight + 1) {
+      const nextH = `${Math.min(el.scrollHeight, maxHeight)}px`
+      if (nextH !== state.lastHeight) {
+        el.style.height = nextH
+        state.lastHeight = nextH
+      }
+    }
+    return
+  }
+
+  // Fast path for tall scrollable drafts that still overflow `maxHeight` at unchanged width & cap:
+  // height MUST remain `maxHeight` without forcing a temporary `'auto'` reflow.
+  if (!widthChanged && !maxHeightChanged && state.lastHeight === `${maxHeight}px` && el.scrollHeight > maxHeight + 1) {
+    return
+  }
+
+  // Shrink-check path (Backspace / Delete / IME commit / paste-over-selection / undo / width resize):
+  // lock the composer container height so the temporary `'auto'` reflow never changes `.chat-scroll.clientHeight`.
+  const savedScrollTop = el.scrollTop
+  const prevLockMinH = lockEl ? lockEl.style.minHeight : ''
+  let locked = false
+  if (lockEl) {
+    const rectH = lockEl.getBoundingClientRect().height
+    if (rectH > 0) {
+      lockEl.style.minHeight = `${rectH}px`
+      locked = true
+    }
+  }
+  try {
+    el.style.height = 'auto'
+    if (el.scrollHeight <= el.clientHeight + 1) {
+      el.style.height = ''
+      state.lastHeight = ''
+    } else {
+      const nextH = `${Math.min(el.scrollHeight, maxHeight)}px`
+      el.style.height = nextH
+      state.lastHeight = nextH
+    }
+    if (savedScrollTop > 0) el.scrollTop = savedScrollTop
+  } finally {
+    if (locked && lockEl) {
+      lockEl.style.minHeight = prevLockMinH
+    }
+  }
+}
+
 export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUpload, draft, onDraft, onDraftTextFlush, prefs, onPrefs, busy, monitoring = false, canSteer = false, canCompact, disabled, disabledReason, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, permissionTier, permissionEngine, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand, hidePhoneOptions = false, openOptionsSeq = 0, botMinimal = false, botMinimalHint, botPlusMenu, mentionAgents, mentionSessions, mentionProjects, sentHistory }: {
   name: string; agentLabel?: string; cli: boolean; engineId?: string; sessionId?: string; liveUpload?: boolean; draft: Draft; onDraft: (d: Draft) => void
   /** Optional atomic text-only flush callback so debounced typing never clobbers concurrently added reviewComments/quoteRefs. */
@@ -574,29 +745,36 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   const attachUnavailable = disabled || !!attachDisabled
   const attachReason = attachDisabled || (disabled ? t('cx.att.unavailableOffline') : undefined)
 
-  const lastHeightRef = useRef<string>('')
-  const prevTextLenRef = useRef(text.length)
+  const fitStateRef = useRef<TextareaFitState>({ lastHeight: '', prevTextLen: text.length, prevValue: text })
   const fit = () => {
     const el = ta.current
     if (!el) return
-    if (!el.value) {
-      if (lastHeightRef.current !== '') {
-        el.style.height = ''
-        lastHeightRef.current = ''
-      }
-      prevTextLenRef.current = 0
-      return
-    }
-    const shrank = el.value.length < prevTextLenRef.current
-    prevTextLenRef.current = el.value.length
-    if (shrank) el.style.height = 'auto'
-    const nextH = `${Math.min(el.scrollHeight, 152)}px`
-    if (nextH !== lastHeightRef.current || shrank) {
-      el.style.height = nextH
-      lastHeightRef.current = nextH
-    }
+    const lockEl = composerRef.current ?? el.parentElement
+    fitTextareaWithoutLayoutCollapse(el, lockEl, fitStateRef.current, phone ? 132 : 152)
   }
+  const fitRef = useRef(fit)
+  fitRef.current = fit
   useLayoutEffect(fit, [text])
+  useLayoutEffect(() => { fit() }, [phone, sessionKey]) // eslint-disable-line react-hooks/exhaustive-deps
+  // Re-fit textarea when its horizontal width changes (window resize, Inspector/sidebar drag, browser zoom,
+  // orientation change, or hidden -> visible tab return) without looping on vertical height changes.
+  useEffect(() => {
+    const el = ta.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    let lastW = el.clientWidth
+    const ro = new ResizeObserver(() => {
+      const cur = ta.current
+      if (!cur) return
+      const w = cur.clientWidth
+      if (w <= 0) { lastW = 0; return }
+      if (Math.abs(w - lastW) > 0.5) {
+        lastW = w
+        fitRef.current()
+      }
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [phone])
   // Selecting “reply” puts the caret straight back in the composer; Backspace can then drop the quote immediately.
   useEffect(() => { if (quote) ta.current?.focus() }, [quote?.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -702,8 +880,9 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     }
   }, [rawMention, mentionKey, expandMentionAgents, dismissedMentionKey])
   useEffect(() => {
-    const el = mentionListRef.current?.querySelector<HTMLElement>('li[aria-selected="true"]')
-    el?.scrollIntoView?.({ block: 'nearest' })
+    const list = mentionListRef.current
+    const el = list?.querySelector<HTMLElement>('li[aria-selected="true"]') ?? null
+    scrollOptionIntoView(list, el)
   }, [activeMentionIdx, mention?.items.length])
   const pickMention = (candidate: MentionCandidate) => {
     if (!mention) return
@@ -1044,9 +1223,76 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   }, [sessionId]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => setSlashIdx(0), [text])
   useEffect(() => {
-    const el = slashListRef.current?.querySelector<HTMLElement>('li[aria-selected="true"]')
-    el?.scrollIntoView?.({ block: 'nearest' })
+    const list = slashListRef.current
+    const el = list?.querySelector<HTMLElement>('li[aria-selected="true"]') ?? null
+    scrollOptionIntoView(list, el)
   }, [slashIdx, slash.length])
+
+  // Dynamically bound floating `/` & `@` popup max-height (and rare downward flip on cramped draft pages)
+  // against the real enclosing chat container, top header bar, and mobile visualViewport / soft keyboard.
+  const popupKind: 'slash' | 'mention' | null = slash.length > 0 ? 'slash' : mention ? 'mention' : null
+  const [popupLayout, setPopupLayout] = useState<ComposerPopupLayout | null>(null)
+  useLayoutEffect(() => {
+    if (!popupKind) {
+      setPopupLayout((cur) => (cur === null ? cur : null))
+      return
+    }
+    const measure = () => {
+      const el = composerRef.current
+      if (!el || typeof window === 'undefined') return
+      const rect = el.getBoundingClientRect()
+      if (rect.width <= 0 && rect.height <= 0) return
+      const pane = el.closest('.chat-conv, .chat-draft') as HTMLElement | null
+      const shell = el.closest('.ph-push, .ph-direct-shell') as HTMLElement | null
+      const paneRect = pane?.getBoundingClientRect() ?? null
+      const shellRect = shell?.getBoundingClientRect() ?? null
+      const paneHeader = pane?.querySelector(':scope > .chat-ctx-bar') as HTMLElement | null
+      const shellHeader = shell?.querySelector(':scope > .ph-conv-bar, :scope > .ph-direct-head') as HTMLElement | null
+      const headerBottom = Math.max(
+        paneHeader ? paneHeader.getBoundingClientRect().bottom : 0,
+        shellHeader ? shellHeader.getBoundingClientRect().bottom : 0,
+      )
+      const vv = window.visualViewport
+      const vvTop = vv ? vv.offsetTop : 0
+      const vvBottom = vv ? (vv.offsetTop + vv.height) : window.innerHeight
+      const ceilingTop = Math.max(
+        vvTop,
+        paneRect ? paneRect.top : 0,
+        shellRect ? shellRect.top : 0,
+        headerBottom,
+      ) + 8
+      const floorBottom = Math.min(
+        vvBottom,
+        paneRect ? paneRect.bottom : vvBottom,
+        shellRect ? shellRect.bottom : vvBottom,
+      ) - 8
+      const desiredMaxHeight = popupKind === 'mention' ? (phone ? 300 : 336) : (phone ? 260 : 296)
+      const next = computeComposerPopupLayout({
+        composerTop: rect.top,
+        composerBottom: rect.bottom,
+        ceilingTop,
+        floorBottom,
+        desiredMaxHeight,
+      })
+      setPopupLayout((cur) => (cur && cur.placement === next.placement && cur.maxHeight === next.maxHeight ? cur : next))
+    }
+    measure()
+    const el = composerRef.current
+    const container = el?.closest('.chat-conv, .chat-draft, .ph-push, .ph-direct-shell') as HTMLElement | null
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null
+    if (ro && el) ro.observe(el)
+    if (ro && container && container !== el) ro.observe(container)
+    window.addEventListener('resize', measure)
+    const vv = window.visualViewport
+    vv?.addEventListener('resize', measure)
+    vv?.addEventListener('scroll', measure)
+    return () => {
+      ro?.disconnect()
+      window.removeEventListener('resize', measure)
+      vv?.removeEventListener('resize', measure)
+      vv?.removeEventListener('scroll', measure)
+    }
+  }, [popupKind, phone, text, attachments.length, reviewComments.length, quoteRefs.length, notes.length, voicePhase])
 
   const patchAttachment = (targetId: string, patch: Partial<UserAttachment>) => {
     const cur = draftRef.current
@@ -1606,10 +1852,12 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     />
   )
 
+  const popupStyle = popupLayout ? { maxHeight: `${popupLayout.maxHeight}px` } : undefined
+  const popupBelow = popupLayout?.placement === 'below'
   const lists = (<>
       {notes.map((n) => <div key={n} className="chat-note" role="status">{n}</div>)}
       {slash.length > 0 && (
-        <ul ref={slashListRef} className="cx-slash" role="listbox" aria-label={t('cx.cmd.label')}>
+        <ul ref={slashListRef} className={cx('cx-slash', popupBelow && 'is-below')} style={popupStyle} role="listbox" aria-label={t('cx.cmd.label')}>
           {slash.map((c, i) => {
             const Icon = slashEntryIcon(c)
             const desc = c.label ?? t(c.labelKey)
@@ -1640,7 +1888,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
         </ul>
       )}
       {mention && !slash.length && (
-        <ul ref={mentionListRef} className="cx-slash cx-mention-list" role="listbox" aria-label={t('cx.mention.label')}>
+        <ul ref={mentionListRef} className={cx('cx-slash cx-mention-list', popupBelow && 'is-below')} style={popupStyle} role="listbox" aria-label={t('cx.mention.label')}>
           {(() => {
             let flatIdx = 0
             return mention.groups.map((group) => (

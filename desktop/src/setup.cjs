@@ -162,6 +162,312 @@ function isBuiltinDshCommand(rawCmd, mod, searchDirs) {
   }
   return false;
 }
+const FALLBACK_STRUCTURED_CLI_SPECS = {
+  claude: {
+    id: "claude",
+    name: "Claude Code",
+    outdatedBelow: "2.0.0",
+    installHint: "npm install -g @anthropic-ai/claude-code",
+  },
+  codex: {
+    id: "codex",
+    name: "Codex",
+    minimumVersions: ["0.136.0"],
+    installHint: "npm install -g @openai/codex",
+  },
+};
+
+function getStructuredCliSpecSafe(mod, baseId) {
+  const fromMod = typeof mod?.getStructuredCliSpec === "function"
+    ? mod.getStructuredCliSpec(baseId)
+    : mod?.STRUCTURED_CLI_SPECS?.[baseId];
+  return fromMod || FALLBACK_STRUCTURED_CLI_SPECS[baseId];
+}
+
+function claudeNativeAgentConfig(home, claudeConfigDir) {
+  const customDir = typeof claudeConfigDir === "string" && claudeConfigDir.trim()
+    ? claudeConfigDir.trim()
+    : "";
+  if (!customDir) return nativeAgentConfig(home, "claude");
+  try {
+    const file = path.join(customDir, "settings.json");
+    if (fs.statSync(file).size > 1024 * 1024) return { files: {}, ready: false, configured: false };
+    const settings = fs.readFileSync(file, "utf8");
+    let parsed;
+    try { parsed = JSON.parse(settings); } catch { /* ignore */ }
+    const ready = !!(parsed?.env?.ANTHROPIC_API_KEY || parsed?.env?.ANTHROPIC_AUTH_TOKEN);
+    return {
+      files: ready ? { "settings.json": JSON.stringify({ env: parsed.env, modelSettings: parsed.modelSettings }) } : {},
+      ready,
+      configured: !!settings,
+    };
+  } catch {
+    return { files: {}, ready: false, configured: false };
+  }
+}
+
+function profileOverriddenEnvKeys(structuredProfile) {
+  const keys = new Set();
+  const envObj = structuredProfile?.env;
+  if (envObj && typeof envObj === "object") {
+    for (const k of Object.keys(envObj)) keys.add(k);
+  }
+  return keys;
+}
+
+const DESKTOP_DIAG_SECRET_PATTERNS = [
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
+  /\bBasic\s+[A-Za-z0-9+/=]{8,}/gi,
+  /\bsk-[A-Za-z0-9._-]{8,}/g,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}/g,
+  /\bglpat-[A-Za-z0-9_-]{16,}/g,
+  /\bxox[bpa]-[A-Za-z0-9-]{10,}/g,
+  /\bxapp-[A-Za-z0-9-]{10,}/g,
+  /\bya29\.[A-Za-z0-9._-]{15,}/g,
+  /\b(?:tok|aa)_[A-Za-z0-9._-]{8,}/g,
+  /\bAIza[A-Za-z0-9_-]{20,}/g,
+  /\b((?:https?|wss?|ftp|ssh):\/\/[^/\s:@]+):([^/\s@]+)@/gi,
+  /\b(api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|bot[_-]?token|device[_-]?token|token|secret|password|passwd|authorization|cookie|private[_-]?key)\s*([:=])\s*(?:"[^"\r\n]{4,}"|'[^'\r\n]{4,}'|[^\s'",;}{)\]]{4,})/gi,
+];
+
+const DESKTOP_DIAG_SECRET_KEY = /^(device_?token|pairing_?code|token|access_?token|auth_?token|refresh_?token|id_?token|bot_?token|api_?token|oauth_?token|authorization|cookie|set-cookie|password|passwd|secret|client_?secret|api_?key|x-api-key|private_?key|ticket)$/i;
+
+function redactDesktopDiagText(raw, maxLen = 300) {
+  let out = String(raw ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+  if (!out) return "";
+  for (const re of DESKTOP_DIAG_SECRET_PATTERNS) {
+    out = out.replace(re, (match, g1, g2) => {
+      if (match.includes("://") && g1 && g2) return `${g1}:[redacted]@`;
+      if (g1 && (g2 === "=" || g2 === ":")) return `${g1}${g2}[redacted]`;
+      return "[redacted]";
+    });
+  }
+  return out.slice(0, maxLen);
+}
+
+function sanitizeDesktopDiagValue(val, depth = 0) {
+  if (val === null || typeof val === "boolean") return val;
+  if (typeof val === "number") return Number.isFinite(val) ? val : undefined;
+  if (typeof val === "string") return redactDesktopDiagText(val, 200);
+  if (depth >= 4) return undefined;
+  if (Array.isArray(val)) {
+    const out = [];
+    for (const item of val.slice(0, 16)) {
+      const cleaned = sanitizeDesktopDiagValue(item, depth + 1);
+      if (cleaned !== undefined) out.push(cleaned);
+    }
+    return out;
+  }
+  if (typeof val === "object") {
+    const out = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(val)) {
+      if (count >= 16) break;
+      if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+      const key = String(k).slice(0, 80);
+      if (!key) continue;
+      const cleaned = DESKTOP_DIAG_SECRET_KEY.test(key) ? "[redacted]" : sanitizeDesktopDiagValue(v, depth + 1);
+      if (cleaned !== undefined) {
+        out[key] = cleaned;
+        count += 1;
+      }
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function sanitizeDesktopDiagnostics(list) {
+  if (!Array.isArray(list) || list.length === 0) return undefined;
+  const out = [];
+  for (const item of list) {
+    if (!item || typeof item.code !== "string" || !item.code.trim()) continue;
+    const code = item.code.trim().slice(0, 80);
+    const level = item.level === "info" || item.level === "error" ? item.level : "warn";
+    const message = redactDesktopDiagText(item.message ?? code, 300) || code;
+    const at = typeof item.at === "number" && Number.isFinite(item.at) && item.at >= 0 && item.at <= Number.MAX_SAFE_INTEGER
+      ? Math.trunc(item.at)
+      : undefined;
+    const rawDetail = item.detail && typeof item.detail === "object" && !Array.isArray(item.detail)
+      ? sanitizeDesktopDiagValue(item.detail, 0)
+      : undefined;
+    const detail = rawDetail && Object.keys(rawDetail).length > 0 ? rawDetail : undefined;
+    out.push({
+      code,
+      level,
+      message,
+      ...(at !== undefined ? { at } : {}),
+      ...(detail !== undefined ? { detail } : {}),
+    });
+    if (out.length >= 16) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function buildDesktopProbeFailureDiagnostics(name, status, exitCode) {
+  const safeName = String(name || "CLI").replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 120) || "CLI";
+  const safeStatus = String(status || "missing").slice(0, 40);
+  let message;
+  switch (safeStatus) {
+    case "timeout":
+      message = `${safeName} CLI version probe timed out`;
+      break;
+    case "cwd_access_denied":
+      message = `${safeName} CLI version probe failed due to working directory access permissions`;
+      break;
+    case "output_limit":
+      message = `${safeName} CLI version probe exceeded maximum output limit`;
+      break;
+    case "refused":
+      message = `${safeName} CLI refused version probe${typeof exitCode === "number" ? ` (exit ${exitCode})` : ""}`;
+      break;
+    default:
+      message = `${safeName} CLI executable could not be started`;
+      break;
+  }
+  return sanitizeDesktopDiagnostics([
+    {
+      code: `cli_probe_${safeStatus}`,
+      level: "error",
+      message,
+      at: Date.now(),
+      detail: {
+        probeStatus: safeStatus,
+        ...(typeof exitCode === "number" && Number.isFinite(exitCode) ? { exitCode } : {}),
+      },
+    },
+  ]);
+}
+
+function clampScannedAgentCard(card) {
+  if (!card || typeof card !== "object") return card;
+  const out = { ...card };
+  if (typeof out.id === "string") out.id = out.id.trim().slice(0, 200);
+  out.name = String(out.name || out.id || "").trim().slice(0, 200) || String(out.id || "").slice(0, 200);
+  if (out.command !== undefined) out.command = String(out.command).slice(0, 400);
+  if (Array.isArray(out.args)) out.args = out.args.slice(0, 40).map((a) => String(a).slice(0, 400));
+  if (out.path !== undefined) out.path = String(out.path).slice(0, 4096);
+  if (out.version !== undefined) out.version = String(out.version).slice(0, 200);
+  if (out.minimumVersion !== undefined) out.minimumVersion = String(out.minimumVersion).slice(0, 100);
+  if (out.compatWarning !== undefined) out.compatWarning = String(out.compatWarning).slice(0, 500);
+  if (out.upgradeHint !== undefined) out.upgradeHint = String(out.upgradeHint).slice(0, 300);
+  if (out.diagnostics !== undefined) {
+    const cleanDiags = sanitizeDesktopDiagnostics(out.diagnostics);
+    if (cleanDiags) out.diagnostics = cleanDiags;
+    else delete out.diagnostics;
+  }
+  if (out.extends !== undefined) out.extends = String(out.extends).slice(0, 120);
+  if (out.loginHint !== undefined) out.loginHint = String(out.loginHint).slice(0, 500);
+  if (out.loginCommand !== undefined) out.loginCommand = String(out.loginCommand).slice(0, 300);
+  if (out.resumeCommand !== undefined) out.resumeCommand = String(out.resumeCommand).slice(0, 300);
+  if (out.installHint !== undefined) out.installHint = String(out.installHint).slice(0, 500);
+  if (out.error !== undefined) out.error = String(out.error).slice(0, 200);
+  return out;
+}
+
+function compileVersionPatternDesktop(mod, pattern) {
+  if (!pattern || typeof pattern !== "string") return undefined;
+  const trimmed = pattern.trim();
+  if (!trimmed) return undefined;
+  if (typeof mod?.compileVersionPattern === "function") {
+    return mod.compileVersionPattern(trimmed);
+  }
+  try {
+    const re = new RegExp(trimmed, "i");
+    return (raw) => {
+      const clean = String(raw || "").replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\r/g, "");
+      const m = re.exec(clean);
+      const captured = (m?.[1] ?? m?.[0])?.trim();
+      return captured || undefined;
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveStructuredMinimumPolicyDesktop(mod, profile, baseMinimumVersions) {
+  if (typeof mod?.resolveStructuredMinimumPolicy === "function") {
+    return mod.resolveStructuredMinimumPolicy(profile, baseMinimumVersions);
+  }
+  if (Array.isArray(profile?.minimumVersions) && profile.minimumVersions.length > 0) {
+    return [...profile.minimumVersions];
+  }
+  if (profile?.minimumVersion) {
+    if (Array.isArray(baseMinimumVersions) && baseMinimumVersions.length > 1) {
+      const parseMajor = (v) => {
+        const m = /^v?(\d+)/.exec(String(v || "").trim());
+        return m ? Number.parseInt(m[1], 10) : undefined;
+      };
+      const patchedMajor = parseMajor(profile.minimumVersion);
+      if (patchedMajor !== undefined) {
+        const updated = baseMinimumVersions.filter((f) => parseMajor(f) !== patchedMajor);
+        updated.push(profile.minimumVersion);
+        return updated;
+      }
+    }
+    return [profile.minimumVersion];
+  }
+  return Array.isArray(baseMinimumVersions) && baseMinimumVersions.length > 0 ? [...baseMinimumVersions] : undefined;
+}
+
+const CLAUDE_AUTH_ENV_KEYS = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"];
+function readEnvKeyCaseAwareDesktop(env, key, platform = process.platform) {
+  if (!env || typeof env !== "object") return undefined;
+  if (platform !== "win32") return typeof env[key] === "string" ? env[key] : undefined;
+  const upper = key.toUpperCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toUpperCase() === upper && typeof v === "string") return v;
+  }
+  return undefined;
+}
+function deleteEnvKeyCaseAwareDesktop(env, key, platform = process.platform) {
+  if (!env || typeof env !== "object") return;
+  if (platform !== "win32") {
+    delete env[key];
+    return;
+  }
+  const upper = key.toUpperCase();
+  for (const k of Object.keys(env)) {
+    if (k.toUpperCase() === upper) delete env[k];
+  }
+}
+function hasExplicitClaudeAuthEnvDesktop(env, platform = process.platform) {
+  if (!env || typeof env !== "object") return false;
+  return CLAUDE_AUTH_ENV_KEYS.some((k) => Boolean(readEnvKeyCaseAwareDesktop(env, k, platform)?.trim()));
+}
+
+async function probeStructuredProfileAuthDesktop(mod, profile, bin, env) {
+  const authCheck = profile?.authCheck;
+  if (!authCheck || !Array.isArray(authCheck.args) || authCheck.args.length === 0) {
+    return undefined;
+  }
+  if (typeof mod?.probeStructuredProfileAuth === "function") {
+    try {
+      return await mod.probeStructuredProfileAuth(profile, bin, { env });
+    } catch {
+      return "unknown";
+    }
+  }
+  if (typeof mod?.probeAcpAuthStatus !== "function" || typeof mod?.buildDeclarativeAuthParser !== "function") {
+    return undefined;
+  }
+  const synthSpec = {
+    id: profile.id,
+    name: profile.name || profile.id,
+    command: bin,
+    args: () => [],
+    authCheckArgs: authCheck.args,
+    ...(authCheck.timeoutMs !== undefined ? { authCheckTimeoutMs: authCheck.timeoutMs } : {}),
+    parseAuthStatus: mod.buildDeclarativeAuthParser(authCheck),
+  };
+  try {
+    return await mod.probeAcpAuthStatus(synthSpec, bin, { env });
+  } catch {
+    return "unknown";
+  }
+}
+
 const stripBuiltinDsh = (ids) =>
   Array.isArray(ids)
     ? [...new Set(ids.map((id) => (typeof id === "string" ? id.trim() : "")).filter((id) => Boolean(id) && !isBuiltinDshAgentId(id)))]
@@ -271,6 +577,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
     agentsScannedAt = 0,
     agentsScanTask = null,
     agentsScanTaskEpoch = 0,
+    agentsScanTaskForce = false,
     agentsScanEpoch = 0,
     agentsScanAbort = null,
     adaptersRestored = false,
@@ -4499,6 +4806,8 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       agentsScanAbort = null;
     }
     agentsScanTask = null;
+    agentsScanTaskForce = false;
+    claudeAuthCache.clear();
   }
   async function runRawAgentScan({ force = false, signal } = {}) {
     if (typeof scanAgentsImpl === "function") {
@@ -4508,63 +4817,198 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       nodeDist(process.resourcesPath, app.isPackaged),
     );
     if (signal?.aborted || disposed) return [];
+    if (force) {
+      try { mod.clearCliVersionCaches?.(); } catch { /* ignore */ }
+      try { mod.clearAgentProfilesCache?.(); } catch { /* ignore */ }
+    }
     if (typeof mod.refreshSearchDirs === "function") {
-      await mod.refreshSearchDirs().catch(() => undefined);
+      await mod.refreshSearchDirs(force ? { force: true } : undefined).catch(() => undefined);
     }
     if (signal?.aborted || disposed) return [];
+    const customSpecs = safeCustomAcpSpecs(mod);
+    const agentProfiles = safeAgentProfiles(mod);
     const cli = await Promise.all(
       ["claude", "codex"].map(async (id) => {
-        const bin = installedAgent(mod, id);
+        const cliSpec = getStructuredCliSpecSafe(mod, id);
+        const profile = typeof mod.resolveStructuredProfile === 'function'
+          ? mod.resolveStructuredProfile(id, agentProfiles)
+          : undefined;
+        const displayName = profile?.name || cliSpec?.name || (id === "claude" ? "Claude Code" : "Codex");
+        const cmdCandidates = Array.isArray(profile?.commands) && profile.commands.length > 0
+          ? profile.commands
+          : [profile?.command || id];
+        const profilePath = profile?.env?.PATH ?? profile?.env?.Path;
+        const baseInstallHint = profile?.installHint ?? cliSpec?.installHint;
+        let bin;
+        for (const cand of cmdCandidates) {
+          bin = cand === id && !profilePath
+            ? installedAgent(mod, id)
+            : mod.findExecutable(cand, profilePath, localSearchDirs(mod));
+          if (bin) break;
+        }
         if (!bin)
           return {
             id,
-            name: id === "claude" ? "Claude Code" : "Codex",
+            name: displayName,
             installed: false,
+            probeStatus: "missing",
+            ...(baseInstallHint ? { upgradeHint: String(baseInstallHint).slice(0, 300), installHint: String(baseInstallHint).slice(0, 500) } : {}),
+            ...(profile?.loginHint ? { loginHint: profile.loginHint } : {}),
+            ...(profile?.loginCommand ? { loginCommand: profile.loginCommand } : {}),
+            ...(profile?.resumeCommand ? { resumeCommand: profile.resumeCommand } : {}),
           };
-        const p = await mod.probeVersion(bin);
+        const baseParser = compileVersionPatternDesktop(mod, profile?.versionPattern);
+        const p = typeof mod.probeCliVersion === 'function'
+          ? await mod.probeCliVersion({
+              agentId: id,
+              executable: bin,
+              ...(profile?.versionArgs ? { versionArgs: profile.versionArgs } : {}),
+              ...(baseParser ? { customParser: baseParser } : {}),
+              ...(profile?.env ? { env: profile.env } : {}),
+            }).then((r) => ({
+              ok: Boolean(r?.ok),
+              version: r?.parsedVersion || r?.rawVersion,
+              rawOutput: r?.rawOutput,
+              status: r?.status || (r?.ok ? "ok" : "missing"),
+              exitCode: r?.exitCode,
+            })).catch(() => ({ ok: false, status: "missing" }))
+          : await mod.probeVersion(bin).then((r) => ({
+              ok: Boolean(r?.ok),
+              version: (baseParser && r?.rawOutput ? baseParser(r.rawOutput) : undefined) || (baseParser && r?.version ? baseParser(r.version) : undefined) || r?.version,
+              rawOutput: r?.rawOutput,
+              status: r?.status || (r?.ok ? "ok" : "missing"),
+              exitCode: r?.exitCode,
+            })).catch(() => ({ ok: false, status: "missing" }));
         if (signal?.aborted || disposed) {
           return {
             id,
-            name: id === "claude" ? "Claude Code" : "Codex",
+            name: displayName,
             installed: false,
+            probeStatus: "unprobed",
           };
         }
-        const launcher = installedAgent(mod, id);
-        const native = data.nativeAgents?.[id] ?? nativeAgentConfig(app.getPath('home'), id, id === 'codex' ? { codexHome: codexRealHome(launcher) } : {});
+        const launcher = bin;
+        let versionStr = p.ok && p.version ? String(p.version).slice(0, 200) : undefined;
+        const versionedProfile = versionStr && typeof mod.resolveStructuredProfile === 'function'
+          ? (mod.resolveStructuredProfile(id, agentProfiles, versionStr) ?? profile)
+          : profile;
+        const effParser = compileVersionPatternDesktop(mod, versionedProfile?.versionPattern) ?? baseParser;
+        if (p.ok && effParser && effParser !== baseParser && p.rawOutput) {
+          const reparsed = effParser(p.rawOutput);
+          if (reparsed) versionStr = String(reparsed).slice(0, 200);
+        }
+        const effectiveProfileEnv = versionedProfile?.env ?? profile?.env;
+        const profileClaudeConfigDir = id === 'claude' ? (effectiveProfileEnv?.CLAUDE_CONFIG_DIR?.trim() || undefined) : undefined;
+        const profileCodexHome = id === 'codex' ? (effectiveProfileEnv?.CODEX_HOME?.trim() || undefined) : undefined;
+        const native = data.nativeAgents?.[id] ?? (
+          id === 'codex'
+            ? nativeAgentConfig(app.getPath('home'), id, { codexHome: profileCodexHome || codexRealHome(launcher) })
+            : claudeNativeAgentConfig(app.getPath('home'), profileClaudeConfigDir)
+        );
         const compatible = data.model && ((id === 'claude' && data.model.protocol === 'anthropic') || (id === 'codex' && data.model.protocol === 'openai'));
+        const declaredAuth = p.ok
+          ? await probeStructuredProfileAuthDesktop(mod, versionedProfile, bin, {
+              HOME: app.getPath('home'),
+              ...(effectiveProfileEnv ?? {}),
+            })
+          : undefined;
         // The user's real CLI may already be signed in with its own OAuth login (e.g. Claude Code desktop / `claude auth login`).
-        const userSignedIn = id === 'claude' ? await claudeLoggedIn(bin, mod, { force, signal }) : false;
+        const userSignedIn = declaredAuth !== undefined
+          ? declaredAuth === 'yes'
+          : (id === 'claude'
+              ? await claudeLoggedIn(bin, mod, { force, signal, claudeConfigDir: profileClaudeConfigDir, env: effectiveProfileEnv })
+              : false);
+        const effInstallHint = versionedProfile?.installHint ?? baseInstallHint;
+        const baseMinVersions = Array.isArray(cliSpec?.minimumVersions) && cliSpec.minimumVersions.length > 0
+          ? [...cliSpec.minimumVersions]
+          : (id === 'codex' && mod.CODEX_MINIMUM_VERSION ? [mod.CODEX_MINIMUM_VERSION] : undefined);
+        const minPolicy = resolveStructuredMinimumPolicyDesktop(mod, versionedProfile, baseMinVersions);
+        const hasProfileMinOverride = Boolean(
+          versionedProfile?.minimumVersion
+          || (Array.isArray(versionedProfile?.minimumVersions) && versionedProfile.minimumVersions.length > 0),
+        );
+        const outdatedBelow = !hasProfileMinOverride ? cliSpec?.outdatedBelow : undefined;
+        const compat = p.ok && typeof mod.evaluateCliVersionCompat === 'function'
+          ? mod.evaluateCliVersionCompat(versionStr, {
+              agentId: id,
+              agentName: displayName,
+              command: bin,
+              ...(effParser ? { customParser: effParser } : {}),
+              minimumVersions: minPolicy ? [...minPolicy] : undefined,
+              ...(outdatedBelow ? { outdatedBelow } : {}),
+              ignoreMinimumVersion: versionedProfile?.ignoreMinimumVersion,
+              ...(effInstallHint ? { installHint: effInstallHint } : {}),
+            })
+          : undefined;
+        const rawUpgradeHint = p.ok
+          ? (compat?.upgradeHint || (compat?.status === 'outdated' || compat?.status === 'too_old' ? effInstallHint : undefined))
+          : effInstallHint;
+        const upgradeHint = rawUpgradeHint ? String(rawUpgradeHint).slice(0, 300) : undefined;
+        const probeStatus = p.status || (p.ok ? "ok" : "missing");
+        const probeDiags = !p.ok ? buildDesktopProbeFailureDiagnostics(displayName, probeStatus, p.exitCode) : undefined;
+        const readiness = !p.ok
+          ? 'unavailable'
+          : declaredAuth !== undefined
+            ? (declaredAuth === 'no' ? 'needs_login' : 'ready')
+            : (native.ready || compatible || userSignedIn || (id === 'codex' && isUserLauncher(launcher)) ? 'ready' : 'needs_login');
+        const signedInField = declaredAuth !== undefined
+          ? (declaredAuth !== 'unknown' ? { signedIn: declaredAuth } : {})
+          : (userSignedIn ? { signedIn: 'yes' } : {});
         return {
           id,
-          name: id === "claude" ? "Claude Code" : "Codex",
+          name: displayName,
           installed: p.ok,
           path: bin,
+          probeStatus,
           selected: (data.agentIds ?? []).includes(id),
           // A user launcher (wrapper) manages its own auth: the platform must not demand a login it cannot see.
-          readiness: !p.ok ? 'unavailable' : native.ready || compatible || userSignedIn || (id === 'codex' && isUserLauncher(launcher)) ? 'ready' : 'needs_login',
-          configured: !!(native.ready || compatible || userSignedIn || (id === 'codex' && isUserLauncher(launcher))),
-          ...(userSignedIn ? { signedIn: 'yes' } : {}),
-          ...(p.version ? { version: p.version.slice(0, 200) } : {}),
+          readiness,
+          configured: readiness === 'ready',
+          ...signedInField,
+          ...(versionStr ? { version: versionStr } : {}),
+          ...(compat ? { compatStatus: compat.status } : {}),
+          ...(compat?.minimumVersion ? { minimumVersion: String(compat.minimumVersion).slice(0, 100) } : {}),
+          ...(compat?.warning ? { compatWarning: String(compat.warning).slice(0, 500) } : {}),
+          ...(upgradeHint ? { upgradeHint } : {}),
+          ...(probeDiags ? { diagnostics: probeDiags } : {}),
+          ...(effInstallHint ? { installHint: String(effInstallHint).slice(0, 500) } : {}),
+          ...(versionedProfile?.loginHint ? { loginHint: versionedProfile.loginHint } : {}),
+          ...(versionedProfile?.loginCommand ? { loginCommand: versionedProfile.loginCommand } : {}),
+          ...(versionedProfile?.resumeCommand ? { resumeCommand: versionedProfile.resumeCommand } : {}),
           ...(!p.ok ? { error: "E_AGENT_UNAVAILABLE" } : {}),
         };
       }),
     );
     if (signal?.aborted || disposed) return [];
-    const customSpecs = safeCustomAcpSpecs(mod);
-    const agentProfiles = safeAgentProfiles(mod);
     const extraStructuredProfiles = typeof mod.listCustomStructuredProfiles === 'function'
       ? mod.listCustomStructuredProfiles(agentProfiles)
       : [];
     const extraStructuredCards = await Promise.all(
       extraStructuredProfiles.map(async (sp) => {
-        const cmd = sp.command || sp.baseRuntime;
-        const bin = mod.findExecutable(cmd, "", localSearchDirs(mod));
+        const baseSpec = getStructuredCliSpecSafe(mod, sp.baseRuntime);
+        const baseInstallHint = sp.installHint ?? baseSpec?.installHint;
+        const cmdCandidates = Array.isArray(sp.commands) && sp.commands.length > 0
+          ? sp.commands
+          : [sp.command || sp.baseRuntime];
+        const profilePath = sp.env?.PATH ?? sp.env?.Path;
+        let bin;
+        let matchedCmd = cmdCandidates[0] || sp.baseRuntime;
+        for (const cand of cmdCandidates) {
+          const hit = mod.findExecutable(cand, profilePath, localSearchDirs(mod));
+          if (hit) {
+            bin = hit;
+            matchedCmd = cand;
+            break;
+          }
+        }
         if (!bin) {
           return {
             id: sp.id,
             name: sp.name || sp.id,
-            command: cmd,
+            command: matchedCmd,
             installed: false,
+            probeStatus: "missing",
+            ...(baseInstallHint ? { upgradeHint: String(baseInstallHint).slice(0, 300), installHint: String(baseInstallHint).slice(0, 500) } : {}),
             custom: true,
             extends: sp.baseRuntime,
             selected: (data.agentIds ?? []).includes(sp.id),
@@ -4572,22 +5016,96 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
             configured: false,
           };
         }
-        const p = await mod.probeVersion(bin).catch(() => ({ ok: false }));
+        const baseParser = compileVersionPatternDesktop(mod, sp.versionPattern);
+        const p = typeof mod.probeCliVersion === 'function'
+          ? await mod.probeCliVersion({
+              agentId: sp.baseRuntime,
+              executable: bin,
+              ...(sp.versionArgs ? { versionArgs: sp.versionArgs } : {}),
+              ...(baseParser ? { customParser: baseParser } : {}),
+              ...(sp.env ? { env: sp.env } : {}),
+            }).then((r) => ({
+              ok: Boolean(r?.ok),
+              version: r?.parsedVersion || r?.rawVersion,
+              rawOutput: r?.rawOutput,
+              status: r?.status || (r?.ok ? "ok" : "missing"),
+              exitCode: r?.exitCode,
+            })).catch(() => ({ ok: false, status: "missing" }))
+          : await mod.probeVersion(bin).then((r) => ({
+              ok: Boolean(r?.ok),
+              version: (baseParser && r?.rawOutput ? baseParser(r.rawOutput) : undefined) || (baseParser && r?.version ? baseParser(r.version) : undefined) || r?.version,
+              rawOutput: r?.rawOutput,
+              status: r?.status || (r?.ok ? "ok" : "missing"),
+              exitCode: r?.exitCode,
+            })).catch(() => ({ ok: false, status: "missing" }));
+        let versionStr = p.ok && p.version ? String(p.version).slice(0, 200) : undefined;
+        const resolved = versionStr && typeof mod.resolveStructuredProfile === 'function'
+          ? (mod.resolveStructuredProfile(sp.id, agentProfiles, versionStr) ?? sp)
+          : sp;
+        const effParser = compileVersionPatternDesktop(mod, resolved.versionPattern) ?? baseParser;
+        if (p.ok && effParser && effParser !== baseParser && p.rawOutput) {
+          const reparsed = effParser(p.rawOutput);
+          if (reparsed) versionStr = String(reparsed).slice(0, 200);
+        }
+        const effInstallHint = resolved.installHint ?? baseInstallHint;
+        const baseMinVersions = Array.isArray(baseSpec?.minimumVersions) && baseSpec.minimumVersions.length > 0
+          ? [...baseSpec.minimumVersions]
+          : (sp.baseRuntime === 'codex' && mod.CODEX_MINIMUM_VERSION ? [mod.CODEX_MINIMUM_VERSION] : undefined);
+        const minPolicy = resolveStructuredMinimumPolicyDesktop(mod, resolved, baseMinVersions);
+        const hasProfileMinOverride = Boolean(
+          resolved.minimumVersion
+          || (Array.isArray(resolved.minimumVersions) && resolved.minimumVersions.length > 0),
+        );
+        const outdatedBelow = !hasProfileMinOverride ? baseSpec?.outdatedBelow : undefined;
+        const compat = p.ok && typeof mod.evaluateCliVersionCompat === 'function'
+          ? mod.evaluateCliVersionCompat(versionStr, {
+              agentId: sp.baseRuntime,
+              agentName: resolved.name || sp.id,
+              command: bin,
+              ...(effParser ? { customParser: effParser } : {}),
+              minimumVersions: minPolicy ? [...minPolicy] : undefined,
+              ...(outdatedBelow ? { outdatedBelow } : {}),
+              ignoreMinimumVersion: resolved.ignoreMinimumVersion,
+              ...(effInstallHint ? { installHint: effInstallHint } : {}),
+            })
+          : undefined;
+        const declaredAuth = p.ok
+          ? await probeStructuredProfileAuthDesktop(mod, resolved, bin, {
+              HOME: app.getPath('home'),
+              ...(resolved.env ?? {}),
+            })
+          : undefined;
+        const rawUpgradeHint = p.ok
+          ? (compat?.upgradeHint || (compat?.status === 'outdated' || compat?.status === 'too_old' ? effInstallHint : undefined))
+          : effInstallHint;
+        const upgradeHint = rawUpgradeHint ? String(rawUpgradeHint).slice(0, 300) : undefined;
+        const probeStatus = p.status || (p.ok ? "ok" : "missing");
+        const probeDiags = !p.ok ? buildDesktopProbeFailureDiagnostics(resolved.name || sp.id, probeStatus, p.exitCode) : undefined;
+        const readiness = !p.ok ? 'unavailable' : declaredAuth === 'no' ? 'needs_login' : 'ready';
         return {
           id: sp.id,
-          name: sp.name || sp.id,
-          command: cmd,
+          name: resolved.name || sp.id,
+          command: matchedCmd,
           installed: Boolean(p.ok),
           path: bin,
+          probeStatus,
           custom: true,
           extends: sp.baseRuntime,
           selected: (data.agentIds ?? []).includes(sp.id),
-          readiness: p.ok ? 'ready' : 'unavailable',
-          configured: Boolean(p.ok),
-          ...(sp.loginHint ? { loginHint: sp.loginHint } : {}),
-          ...(sp.loginCommand ? { loginCommand: sp.loginCommand } : {}),
-          ...(sp.resumeCommand ? { resumeCommand: sp.resumeCommand } : {}),
-          ...(p.version ? { version: p.version.slice(0, 200) } : {}),
+          readiness,
+          configured: readiness === 'ready',
+          ...(p.ok && declaredAuth && declaredAuth !== 'unknown' ? { signedIn: declaredAuth } : {}),
+          ...(resolved.loginHint ? { loginHint: resolved.loginHint } : {}),
+          ...(resolved.loginCommand ? { loginCommand: resolved.loginCommand } : {}),
+          ...(resolved.resumeCommand ? { resumeCommand: resolved.resumeCommand } : {}),
+          ...(versionStr ? { version: versionStr } : {}),
+          ...(compat ? { compatStatus: compat.status } : {}),
+          ...(compat?.minimumVersion ? { minimumVersion: String(compat.minimumVersion).slice(0, 100) } : {}),
+          ...(compat?.warning ? { compatWarning: String(compat.warning).slice(0, 500) } : {}),
+          ...(upgradeHint ? { upgradeHint } : {}),
+          ...(probeDiags ? { diagnostics: probeDiags } : {}),
+          ...(effInstallHint ? { installHint: String(effInstallHint).slice(0, 500) } : {}),
+          ...(!p.ok ? { error: "E_AGENT_UNAVAILABLE" } : {}),
         };
       }),
     );
@@ -4599,27 +5117,45 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
           profiles: agentProfiles,
         })
       : [];
-    const acpCards = acpList.map((a) => ({
-      id: a.id,
-      name: a.name,
-      command: a.command,
-      ...(Array.isArray(a.args) ? { args: a.args } : {}),
-      installed: a.installed,
-      ...(a.path ? { path: a.path } : {}),
-      selected: (data.agentIds ?? []).includes(a.id),
-      readiness: !a.installed ? 'unavailable' : a.signedIn === 'no' ? 'needs_login' : 'ready',
-      configured: a.installed && a.signedIn !== 'no',
-      ...(a.signedIn && a.signedIn !== 'unknown' ? { signedIn: a.signedIn } : {}),
-      transport: 'acp',
-      ...(a.custom ? { custom: true } : {}),
-      ...(a.extends ? { extends: a.extends } : {}),
-      ...(a.loginHint ? { loginHint: a.loginHint } : {}),
-      ...(a.loginCommand ? { loginCommand: a.loginCommand } : {}),
-      ...(a.resumeCommand ? { resumeCommand: a.resumeCommand } : {}),
-      ...(a.installHint ? { installHint: a.installHint } : {}),
-      ...(a.interop ? { interop: a.interop } : {}),
-      ...(a.version ? { version: a.version } : {}),
-    }));
+    const acpCards = acpList.map((a) => {
+      const probeStatus = a.probeStatus || (a.installed ? "ok" : "missing");
+      const rawUpgradeHint = a.installed
+        ? (a.compatStatus === 'outdated' || a.compatStatus === 'too_old' ? (a.upgradeHint || a.installHint) : undefined)
+        : (a.upgradeHint || a.installHint);
+      const upgradeHint = rawUpgradeHint ? String(rawUpgradeHint).slice(0, 300) : undefined;
+      const acpDiags = Array.isArray(a.diagnostics) && a.diagnostics.length > 0
+        ? sanitizeDesktopDiagnostics(a.diagnostics)
+        : (!a.installed && a.path && probeStatus !== "missing" && probeStatus !== "ok"
+            ? buildDesktopProbeFailureDiagnostics(a.name || a.id, probeStatus)
+            : undefined);
+      return {
+        id: a.id,
+        name: a.name,
+        command: a.command,
+        ...(Array.isArray(a.args) ? { args: a.args } : {}),
+        installed: a.installed,
+        ...(a.path ? { path: a.path } : {}),
+        probeStatus,
+        selected: (data.agentIds ?? []).includes(a.id),
+        readiness: !a.installed ? 'unavailable' : a.signedIn === 'no' ? 'needs_login' : 'ready',
+        configured: a.installed && a.signedIn !== 'no',
+        ...(a.signedIn && a.signedIn !== 'unknown' ? { signedIn: a.signedIn } : {}),
+        transport: 'acp',
+        ...(a.custom ? { custom: true } : {}),
+        ...(a.extends ? { extends: a.extends } : {}),
+        ...(a.loginHint ? { loginHint: a.loginHint } : {}),
+        ...(a.loginCommand ? { loginCommand: a.loginCommand } : {}),
+        ...(a.resumeCommand ? { resumeCommand: a.resumeCommand } : {}),
+        ...(a.installHint ? { installHint: String(a.installHint).slice(0, 500) } : {}),
+        ...(upgradeHint ? { upgradeHint } : {}),
+        ...(acpDiags ? { diagnostics: acpDiags } : {}),
+        ...(a.interop ? { interop: a.interop } : {}),
+        ...(a.version ? { version: String(a.version).slice(0, 200) } : {}),
+        ...(a.compatStatus ? { compatStatus: a.compatStatus } : {}),
+        ...(a.minimumVersion ? { minimumVersion: String(a.minimumVersion).slice(0, 100) } : {}),
+        ...(a.compatWarning ? { compatWarning: String(a.compatWarning).slice(0, 500) } : {}),
+      };
+    });
     // Bundled DSH is AnywhereAI's built-in Super Agent runtime (auto-hosted on the remote server as
     // `anywhereai-chief`, or automatically enabled as `Anywhere` in Local Edition) — never expose it
     // as a selectable local CLI/device agent.
@@ -4627,7 +5163,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       ...cli,
       ...extraStructuredCards,
       ...acpCards,
-    ];
+    ].map(clampScannedAgentCard).slice(0, 120);
   }
   function startAgentScan({ force = false } = {}) {
     if (disposed) {
@@ -4638,7 +5174,11 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       return Promise.resolve(cloneAgentsWithSelection(cachedAgents));
     }
     if (agentsScanTask && agentsScanTaskEpoch === agentsScanEpoch) {
-      return agentsScanTask;
+      if (!force || agentsScanTaskForce) {
+        return agentsScanTask;
+      }
+      // Explicit force scan must NOT coalesce onto an in-flight passive scan!
+      invalidateAgentScanCache();
     }
     const epoch = agentsScanEpoch;
     const ac = new AbortController();
@@ -4646,7 +5186,13 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
     const task = (async () => {
       try {
         const fresh = await runRawAgentScan({ force, signal: ac.signal });
-        if (disposed || ac.signal.aborted) {
+        if (disposed) {
+          return cachedAgents ? cloneAgentsWithSelection(cachedAgents) : [];
+        }
+        if (ac.signal.aborted) {
+          if (agentsScanTask && agentsScanTask !== task) {
+            return await agentsScanTask;
+          }
           return cachedAgents ? cloneAgentsWithSelection(cachedAgents) : [];
         }
         const snapshot = Array.isArray(fresh) ? fresh : [];
@@ -4667,6 +5213,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       } finally {
         if (agentsScanTask === task) {
           agentsScanTask = null;
+          agentsScanTaskForce = false;
         }
         if (agentsScanAbort === ac) {
           agentsScanAbort = null;
@@ -4675,6 +5222,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
     })();
     agentsScanTask = task;
     agentsScanTaskEpoch = epoch;
+    agentsScanTaskForce = force;
     return task;
   }
   async function scanAgents(input) {
@@ -4700,6 +5248,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       homeDir: home,
       ...(aaHomeDir ? { aaHomeDir } : {}),
       ...(mod.KNOWN_PROFILE_BASE_IDS ? { knownBaseIds: mod.KNOWN_PROFILE_BASE_IDS } : {}),
+      onWarn: (msg) => {
+        console.warn(`[setup] agent-profiles.json warning: ${msg}`);
+      },
     });
     const dirs = localSearchDirs(mod);
     return loaded.filter((p) => p && !isBuiltinDshAgentId(p.id) && (!p.command || !isBuiltinDshCommand(p.command, mod, dirs)));
@@ -4733,12 +5284,17 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
     return mod.findExecutable("claude", "", dirs);
   }
   /** Is the user's real Claude Code CLI signed in? Cached briefly: scanAgents refreshes on TTL or explicit force. */
-  let claudeAuthCache = { bin: "", at: 0, ok: false };
-  function hasClaudeLocalCredentials(homeDir) {
-    if (process.env.ANTHROPIC_API_KEY?.trim() || process.env.ANTHROPIC_AUTH_TOKEN?.trim() || process.env.CLAUDE_CODE_OAUTH_TOKEN?.trim()) {
+  const claudeAuthCache = new Map();
+  function hasClaudeLocalCredentials(homeDir, { claudeConfigDir, env, isolated = false } = {}) {
+    // Only trust explicit profile/managed env overrides (NEVER ambient process.env API/OAuth keys,
+    // which cleanEnv() strips at runtime).
+    if (hasExplicitClaudeAuthEnvDesktop(env)) {
       return true;
     }
-    const cfgDir = process.env.CLAUDE_CONFIG_DIR?.trim() || path.join(homeDir, ".claude");
+    const cfgDir = (typeof claudeConfigDir === "string" && claudeConfigDir.trim())
+      || (readEnvKeyCaseAwareDesktop(env, "CLAUDE_CONFIG_DIR")?.trim())
+      || (!isolated && readEnvKeyCaseAwareDesktop(process.env, "CLAUDE_CONFIG_DIR")?.trim())
+      || path.join(homeDir, ".claude");
     for (const cand of [path.join(cfgDir, ".credentials.json"), path.join(cfgDir, "credentials.json")]) {
       try {
         if (fs.existsSync(cand) && fs.readFileSync(cand, "utf8").trim().length > 2) return true;
@@ -4746,16 +5302,65 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
     }
     return false;
   }
-  function claudeLoggedIn(bin, mod, { force = false, signal } = {}) {
+  function claudeLoggedIn(bin, mod, { force = false, signal, claudeConfigDir, env, isolated = false } = {}) {
     if (!bin || signal?.aborted || disposed) return Promise.resolve(false);
-    if (!force && bin === claudeAuthCache.bin && Date.now() - claudeAuthCache.at < 60_000) return Promise.resolve(claudeAuthCache.ok);
-    if (hasClaudeLocalCredentials(app.getPath("home"))) {
-      claudeAuthCache = { bin, at: Date.now(), ok: true };
+    // Explicit API/OAuth credentials passed in `env` authenticate immediately without touching
+    // `claudeAuthCache` so they can never poison the unauthenticated default CLI cache entry.
+    if (hasExplicitClaudeAuthEnvDesktop(env)) {
       return Promise.resolve(true);
     }
-    const dirs = mod ? localSearchDirs(mod, [path.dirname(bin)]) : [path.dirname(bin), ...(process.env.PATH ?? "").split(path.delimiter).filter(Boolean)];
-    const authEnv = { ...process.env, PATH: [...new Set(dirs)].join(path.delimiter) };
-    delete authEnv.ELECTRON_RUN_AS_NODE;
+    const effectiveCfgDir = (typeof claudeConfigDir === "string" && claudeConfigDir.trim())
+      || (readEnvKeyCaseAwareDesktop(env, "CLAUDE_CONFIG_DIR")?.trim())
+      || (!isolated && readEnvKeyCaseAwareDesktop(process.env, "CLAUDE_CONFIG_DIR")?.trim())
+      || "";
+    const cacheKey = `${bin}\0${effectiveCfgDir}\0${isolated ? "1" : "0"}`;
+    const cached = claudeAuthCache.get(cacheKey);
+    if (!force && cached && Date.now() - cached.at < 60_000) return Promise.resolve(cached.ok);
+    if (hasClaudeLocalCredentials(app.getPath("home"), { claudeConfigDir: effectiveCfgDir, env, isolated })) {
+      claudeAuthCache.set(cacheKey, { at: Date.now(), ok: true });
+      return Promise.resolve(true);
+    }
+    const dirs = mod ? localSearchDirs(mod, [path.dirname(bin)]) : [path.dirname(bin), ...(process.env.PATH ?? process.env.Path ?? "").split(path.delimiter).filter(Boolean)];
+    const authEnv = typeof mod?.cleanEnv === "function"
+      ? mod.cleanEnv(process.env)
+      : { ...process.env };
+    // Always strip ambient API/OAuth keys (case-insensitively on Windows) before running `claude auth status`
+    // so the probe mirrors runtime cleanEnv() even when mod.cleanEnv is unavailable.
+    for (const k of CLAUDE_AUTH_ENV_KEYS) {
+      deleteEnvKeyCaseAwareDesktop(authEnv, k);
+    }
+    if (isolated) {
+      deleteEnvKeyCaseAwareDesktop(authEnv, "CLAUDE_CONFIG_DIR");
+    }
+    if (env && typeof env === "object") {
+      for (const [k, v] of Object.entries(env)) {
+        if (typeof v === "string") {
+          if (process.platform === "win32") deleteEnvKeyCaseAwareDesktop(authEnv, k);
+          authEnv[k] = v;
+        }
+      }
+    }
+    if (effectiveCfgDir) {
+      if (process.platform === "win32") deleteEnvKeyCaseAwareDesktop(authEnv, "CLAUDE_CONFIG_DIR");
+      authEnv.CLAUDE_CONFIG_DIR = effectiveCfgDir;
+    }
+    // Strip CLAUDE_CONFIG_DIR when it points to the default ~/.claude so macOS Keychain lookup succeeds.
+    if (typeof mod?.sanitizeClaudeConfigDir === "function") {
+      const sanitized = mod.sanitizeClaudeConfigDir(authEnv, app.getPath("home"), process.platform);
+      for (const k of Object.keys(authEnv)) {
+        if (!(k in sanitized)) delete authEnv[k];
+      }
+      Object.assign(authEnv, sanitized);
+    } else if (authEnv.CLAUDE_CONFIG_DIR) {
+      const normCfg = path.resolve(String(authEnv.CLAUDE_CONFIG_DIR)).replace(/[\\/]+$/, "");
+      const normDef = path.resolve(path.join(app.getPath("home"), ".claude")).replace(/[\\/]+$/, "");
+      if (process.platform === "win32" ? normCfg.toLowerCase() === normDef.toLowerCase() : normCfg === normDef) {
+        deleteEnvKeyCaseAwareDesktop(authEnv, "CLAUDE_CONFIG_DIR");
+      }
+    }
+    if (process.platform === "win32") deleteEnvKeyCaseAwareDesktop(authEnv, "PATH");
+    authEnv.PATH = [...new Set(dirs)].join(path.delimiter);
+    deleteEnvKeyCaseAwareDesktop(authEnv, "ELECTRON_RUN_AS_NODE");
     return new Promise((resolve) => {
       let settled = false;
       let child;
@@ -4773,9 +5378,16 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       signal?.addEventListener?.("abort", onAbort, { once: true });
       try {
         const launch = mod && typeof mod.resolveSpawnLaunch === "function"
-          ? mod.resolveSpawnLaunch(bin, ["auth", "status", "--json"])
+          ? mod.resolveSpawnLaunch(bin, ["auth", "status", "--json"], {
+              ...(typeof mod.findExecutable === "function"
+                ? { find: (n) => mod.findExecutable(n, authEnv.PATH) }
+                : {}),
+            })
           : { file: bin, args: ["auth", "status", "--json"] };
-        child = require("node:child_process").execFile(launch.file, launch.args, { encoding: "utf8", timeout: 8_000, env: authEnv, windowsHide: true, ...(launch.options ?? {}) }, (error, stdout, stderr) => {
+        const execEnv = launch.env && Object.keys(launch.env).length > 0
+          ? { ...authEnv, ...launch.env }
+          : authEnv;
+        child = require("node:child_process").execFile(launch.file, launch.args, { encoding: "utf8", timeout: 8_000, env: execEnv, windowsHide: true, ...(launch.options ?? {}) }, (error, stdout, stderr) => {
           const text = `${String(stdout ?? "")}\n${String(stderr ?? "")}`.trim();
           const timedOut = Boolean(error && (error.killed || error.signal === "SIGTERM" || error.code === "ETIMEDOUT"));
           let ok = false;
@@ -4792,7 +5404,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
           }
           // Only cache definitive auth probe outcomes; never poison cache for 60s on cold-start timeouts.
           if (!signal?.aborted && !disposed && !timedOut && (ok || definitive)) {
-            claudeAuthCache = { bin, at: Date.now(), ok };
+            claudeAuthCache.set(cacheKey, { at: Date.now(), ok });
           }
           finish(ok);
         });
@@ -5136,21 +5748,23 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       });
     }
     const customSpecs = safeCustomAcpSpecs(mod);
-    const agentProfiles = safeAgentProfiles(mod);
+    const reloadAgentProfiles = () => safeAgentProfiles(mod);
+    const agentProfiles = reloadAgentProfiles();
     for (const id of selectedIds) {
       // Generic ACP dialect agents (22+ built-in dialects, profile overrides/extensions, and custom ACP agents).
       const acpSpec = typeof mod.getAcpAgentSpec === 'function' ? mod.getAcpAgentSpec(id, customSpecs, agentProfiles) : undefined;
       if (acpSpec && typeof mod.createDialectAcpAdapter === 'function') {
-        const adapter = mod.createDialectAcpAdapter(id, { customSpecs, profiles: agentProfiles });
+        const adapter = mod.createDialectAcpAdapter(id, { customSpecs, profiles: agentProfiles, reloadProfiles: reloadAgentProfiles });
         result.push({ id: acpSpec.id, name: acpSpec.name, adapter });
         continue;
       }
       // Coexisting structured profiles extending `claude` or `codex` (e.g. `claude-canary`, `codex-beta` in agent-profiles.json).
-      const structuredProfile = typeof mod.resolveStructuredProfile === 'function'
-        ? mod.resolveStructuredProfile(id, agentProfiles)
+      const cachedVersion = cachedAgents?.find((a) => a.id === id && typeof a.version === 'string' && a.version.trim())?.version?.trim();
+      let structuredProfile = typeof mod.resolveStructuredProfile === 'function'
+        ? mod.resolveStructuredProfile(id, agentProfiles, cachedVersion)
         : undefined;
       if (structuredProfile && id !== 'claude' && id !== 'codex' && typeof mod.createRegisteredAdapter === 'function') {
-        const adapter = mod.createRegisteredAdapter(id, { profiles: agentProfiles });
+        const adapter = mod.createRegisteredAdapter(id, { profiles: agentProfiles, reloadProfiles: reloadAgentProfiles });
         result.push({
           id: structuredProfile.id,
           name: structuredProfile.name || structuredProfile.id,
@@ -5162,52 +5776,180 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       // Strict allow-list: never fall through to Codex for stale/unknown/tampered agent IDs.
       if (id !== 'claude' && id !== 'codex') continue;
       const m = data.model;
+      const resolveStructuredLauncher = (baseId, profile) => {
+        if (profile) {
+          const candidates = Array.isArray(profile.commands) && profile.commands.length > 0
+            ? profile.commands
+            : (profile.command ? [profile.command] : []);
+          const profilePath = profile.env?.PATH ?? profile.env?.Path;
+          if (candidates.length > 0) {
+            for (const cand of candidates) {
+              const hit = cand === baseId && !profilePath
+                ? installedAgent(mod, baseId)
+                : mod.findExecutable(cand, profilePath, localSearchDirs(mod));
+              if (hit) return hit;
+            }
+            // Never return an unresolved candidate string as a fake launcher path.
+            return undefined;
+          }
+        }
+        return installedAgent(mod, baseId);
+      };
+      // If versionRules exist and no cached version was available yet, probe once (cached inside cli-version.ts)
+      // so `profileOverriddenEnvKeys(structuredProfile)` only sees env keys from actually matched rules.
+      if (
+        !cachedVersion
+        && structuredProfile
+        && Array.isArray(structuredProfile.profile?.versionRules)
+        && structuredProfile.profile.versionRules.length > 0
+        && typeof mod.probeCliVersion === 'function'
+      ) {
+        const probeBin = resolveStructuredLauncher(id, structuredProfile);
+        if (probeBin) {
+          const versionParser = compileVersionPatternDesktop(mod, structuredProfile.versionPattern);
+          const probed = await mod.probeCliVersion({
+            agentId: id,
+            executable: probeBin,
+            ...(structuredProfile.versionArgs ? { versionArgs: structuredProfile.versionArgs } : {}),
+            ...(versionParser ? { customParser: versionParser } : {}),
+            ...(structuredProfile.env ? { env: structuredProfile.env } : {}),
+          }).catch(() => undefined);
+          const detectedVer = probed?.ok
+            ? (probed.parsedVersion || (versionParser ? versionParser(probed.rawOutput || probed.rawVersion || "") : undefined) || probed.rawVersion)
+            : undefined;
+          if (detectedVer) {
+            structuredProfile = mod.resolveStructuredProfile(id, agentProfiles, detectedVer) ?? structuredProfile;
+          }
+        }
+      }
+      const hasVersionRuleCommand = Boolean(
+        structuredProfile?.profile?.versionRules?.some((r) => Boolean(r?.command || (Array.isArray(r?.commands) && r.commands.length > 0))),
+      );
       // Codex runs the user's own entrypoint verbatim (no copied CODEX_HOME, no -c overrides): the real CLI decides gateway,
       // model, model catalogue, auth and even its tunnel. Also use the user's real CODEX_HOME when a vendor Codex Desktop binary
       // already has a ready native config so sessions stay bidirectionally visible in Codex Desktop.
-      const launcher = id === 'codex' ? (structuredProfile?.command || installedAgent(mod, id)) : undefined;
+      const launcher = id === 'codex' ? resolveStructuredLauncher(id, structuredProfile) : undefined;
       if (id === 'codex' && launcher !== undefined) {
-        const realHome = codexRealHome(launcher);
+        const realHome = structuredProfile?.env?.CODEX_HOME?.trim() || codexRealHome(launcher);
         const realConfig = nativeAgentConfig(app.getPath('home'), 'codex', { codexHome: realHome });
         if (isUserLauncher(launcher) || realConfig.ready) {
           fs.mkdirSync(path.join(dir, 'agents', 'home'), { recursive: true, mode: 0o700 });
-          const envObj = {
-            ...(!isUserLauncher(launcher) && realHome ? { CODEX_HOME: realHome } : {}),
+          const profileEnvKeys = profileOverriddenEnvKeys(structuredProfile);
+          const callerEnvObj = {
+            ...(!isUserLauncher(launcher) && realHome && !profileEnvKeys.has('CODEX_HOME') ? { CODEX_HOME: realHome } : {}),
+          };
+          const fallbackEnvObj = {
+            ...callerEnvObj,
             ...(structuredProfile?.env ?? {}),
           };
           const adapter = structuredProfile && typeof mod.createRegisteredAdapter === 'function'
             ? mod.createRegisteredAdapter('codex', {
-                command: launcher,
-                ...(Object.keys(envObj).length > 0 ? { env: envObj } : {}),
+                ...(!hasVersionRuleCommand ? { command: launcher } : {}),
+                ...(Object.keys(callerEnvObj).length > 0 ? { env: callerEnvObj } : {}),
                 profiles: agentProfiles,
+                reloadProfiles: reloadAgentProfiles,
               })
-            : mod.createCodexAdapter({
-                command: launcher,
-                ...(Object.keys(envObj).length > 0 ? { env: envObj } : {}),
-              });
+            : mod.createCodexAdapter(
+                {
+                  command: launcher,
+                  ...(Object.keys(fallbackEnvObj).length > 0 ? { env: fallbackEnvObj } : {}),
+                },
+                structuredProfile
+                  ? { profile: structuredProfile, reloadProfiles: reloadAgentProfiles }
+                  : { reloadProfiles: reloadAgentProfiles },
+              );
           const detect = adapter.detect.bind(adapter);
-          adapter.detect = async () => { const result = await detect(); return { ...result, signedIn: realConfig.ready || realConfig.configured ? 'yes' : 'unknown' }; };
+          adapter.detect = async () => {
+            const res = await detect();
+            if (!res.found) return res;
+            const freshProfiles = reloadAgentProfiles();
+            const liveProfile = typeof mod.resolveStructuredProfile === 'function'
+              ? (mod.resolveStructuredProfile('codex', freshProfiles, res.version) ?? structuredProfile)
+              : structuredProfile;
+            if (liveProfile?.authCheck) {
+              if (res.signedIn === 'yes' || res.signedIn === 'no') return res;
+              const declared = await probeStructuredProfileAuthDesktop(mod, liveProfile, res.path || launcher, {
+                HOME: app.getPath('home'),
+                ...fallbackEnvObj,
+                ...(liveProfile.env ?? {}),
+              });
+              if (declared !== undefined) return { ...res, signedIn: declared };
+            }
+            return { ...res, signedIn: realConfig.ready || realConfig.configured ? 'yes' : 'unknown' };
+          };
           result.push({ id: 'codex', name: structuredProfile?.name || 'Codex', adapter, realCli: launcher, realHome });
           continue;
         }
       }
-      // Claude: run the user's own CLI verbatim against their real ~/.claude (or $CLAUDE_CONFIG_DIR) whenever they already have
-      // an OAuth login OR a ready ~/.claude/settings.json credential so sessions stay bidirectionally visible in Claude CLI/Desktop.
+      // Claude: run the user's own CLI verbatim against their real ~/.claude (or $CLAUDE_CONFIG_DIR / profile CLAUDE_CONFIG_DIR)
+      // whenever they already have an OAuth login OR a ready settings.json credential so sessions stay bidirectionally visible.
       if (id === 'claude') {
-        const launcher = structuredProfile?.command || installedAgent(mod, id);
+        const launcher = resolveStructuredLauncher(id, structuredProfile);
         if (launcher !== undefined) {
-          const oauthReady = await claudeLoggedIn(launcher, mod);
-          const nativeClaude = nativeAgentConfig(app.getPath('home'), 'claude');
-          if (oauthReady || nativeClaude.ready || Boolean(process.env.CLAUDE_CONFIG_DIR)) {
+          const profileClaudeConfigDir = structuredProfile?.env?.CLAUDE_CONFIG_DIR?.trim() || undefined;
+          const effectiveClaudeConfigDir = profileClaudeConfigDir || process.env.CLAUDE_CONFIG_DIR?.trim() || undefined;
+          const declaredInitialAuth = structuredProfile?.authCheck
+            ? await probeStructuredProfileAuthDesktop(mod, structuredProfile, launcher, {
+                HOME: app.getPath('home'),
+                ...(structuredProfile?.env ?? {}),
+              })
+            : undefined;
+          const oauthReady = declaredInitialAuth !== undefined
+            ? declaredInitialAuth === 'yes'
+            : await claudeLoggedIn(launcher, mod, {
+                claudeConfigDir: effectiveClaudeConfigDir,
+                env: structuredProfile?.env,
+              });
+          const nativeClaude = claudeNativeAgentConfig(app.getPath('home'), effectiveClaudeConfigDir);
+          const hasManagedAnthropicModel = Boolean(!data.nativeAgents?.claude?.ready && m && m.protocol === 'anthropic');
+          if (
+            oauthReady
+            || nativeClaude.ready
+            || Boolean(effectiveClaudeConfigDir)
+            || (declaredInitialAuth !== undefined && !hasManagedAnthropicModel)
+          ) {
             const adapter = structuredProfile && typeof mod.createRegisteredAdapter === 'function'
               ? mod.createRegisteredAdapter('claude', {
-                  command: launcher,
-                  ...(structuredProfile.env ? { env: structuredProfile.env } : {}),
+                  ...(!hasVersionRuleCommand ? { command: launcher } : {}),
                   profiles: agentProfiles,
+                  reloadProfiles: reloadAgentProfiles,
                 })
-              : mod.createClaudeAdapter({ command: launcher });
+              : mod.createClaudeAdapter(
+                  {
+                    command: launcher,
+                    ...(structuredProfile?.env ? { env: structuredProfile.env } : {}),
+                  },
+                  structuredProfile
+                    ? { profile: structuredProfile.profile, profileId: structuredProfile.id, reloadProfiles: reloadAgentProfiles }
+                    : { reloadProfiles: reloadAgentProfiles },
+                );
             const detect = adapter.detect.bind(adapter);
-            adapter.detect = async () => ({ ...(await detect()), signedIn: 'yes' });
+            adapter.detect = async () => {
+              const res = await detect();
+              if (!res.found) return res;
+              const freshProfiles = reloadAgentProfiles();
+              const liveProfile = typeof mod.resolveStructuredProfile === 'function'
+                ? (mod.resolveStructuredProfile('claude', freshProfiles, res.version) ?? structuredProfile)
+                : structuredProfile;
+              if (liveProfile?.authCheck) {
+                if (res.signedIn === 'yes' || res.signedIn === 'no') return res;
+                const declared = await probeStructuredProfileAuthDesktop(mod, liveProfile, res.path || launcher, {
+                  HOME: app.getPath('home'),
+                  ...(liveProfile.env ?? {}),
+                });
+                if (declared !== undefined) return { ...res, signedIn: declared };
+              }
+              // Always re-check live native credentials/OAuth instead of returning frozen boot-time `oauthReady`,
+              // so post-logout / expired-OAuth demotions to `needs_login` never flicker back to `ready`.
+              const liveNative = claudeNativeAgentConfig(app.getPath('home'), effectiveClaudeConfigDir);
+              if (liveNative.ready) return { ...res, signedIn: 'yes' };
+              const liveOauth = await claudeLoggedIn(res.path || launcher, mod, {
+                force: true,
+                claudeConfigDir: effectiveClaudeConfigDir,
+                env: liveProfile?.env ?? structuredProfile?.env,
+              });
+              return { ...res, signedIn: liveOauth ? 'yes' : (res.signedIn === 'yes' ? 'yes' : 'no') };
+            };
             result.push({ id: 'claude', name: structuredProfile?.name || 'Claude Code', adapter, realCli: launcher });
             continue;
           }
@@ -5220,23 +5962,42 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
         m &&
         ((id === "claude" && m.protocol === "anthropic") ||
           (id === "codex" && m.protocol === "openai"));
-      const spec = {
-        command: installedAgent(mod, id) ?? id,
-        env: {
-          HOME: path.join(dir, 'agents', 'home'),
-          CODEX_HOME: path.join(dir, "agents", "codex"),
-          CLAUDE_CONFIG_DIR: path.join(dir, "agents", "claude"),
-          DSH_HOME: path.join(dir, "agents", "dsh"),
-        },
+      const resolvedManagedLauncher = resolveStructuredLauncher(id, structuredProfile);
+      const managedCommand = resolvedManagedLauncher || id;
+      const baseManagedEnv = {
+        HOME: path.join(dir, 'agents', 'home'),
+        CODEX_HOME: path.join(dir, "agents", "codex"),
+        CLAUDE_CONFIG_DIR: path.join(dir, "agents", "claude"),
+        DSH_HOME: path.join(dir, "agents", "dsh"),
       };
-      fs.mkdirSync(spec.env.HOME, { recursive: true, mode: 0o700 });
+      // Let explicit `agent-profiles.json` env overrides (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `HOME`, `DSH_HOME`, etc.)
+      // take precedence over `baseManagedEnv` defaults instead of being silently clobbered.
+      const profileEnvKeys = profileOverriddenEnvKeys(structuredProfile);
+      const callerManagedDefaults = {};
+      for (const [k, v] of Object.entries(baseManagedEnv)) {
+        if (!profileEnvKeys.has(k)) callerManagedDefaults[k] = v;
+      }
+      const spec = {
+        command: managedCommand,
+        env: { ...callerManagedDefaults },
+      };
+      const effectiveManagedHome = structuredProfile?.env?.HOME?.trim() || baseManagedEnv.HOME;
+      fs.mkdirSync(effectiveManagedHome, { recursive: true, mode: 0o700 });
+      const configuredModelEnv = {};
       if (configured) {
         const canonicalModelUrl = normalizeGatewayBaseUrl(m.url, m.protocol) || m.url;
         if (id === "claude") {
-          spec.args = ["--model", m.model];
-          spec.env = { ...spec.env, ANTHROPIC_BASE_URL: canonicalModelUrl, ANTHROPIC_API_KEY: m.key };
+          // Pass default model via `ANTHROPIC_MODEL` instead of `spec.args = ["--model", ...]` so
+          // `claude.ts` never injects `--model` into `--version` probes and SDK mode remains usable.
+          Object.assign(configuredModelEnv, {
+            ANTHROPIC_BASE_URL: canonicalModelUrl,
+            ANTHROPIC_API_KEY: m.key,
+            ANTHROPIC_MODEL: m.model,
+          });
+          spec.env = { ...spec.env, ...configuredModelEnv };
         } else {
-          spec.env = { ...spec.env, OPENAI_API_KEY: m.key };
+          Object.assign(configuredModelEnv, { OPENAI_API_KEY: m.key });
+          spec.env = { ...spec.env, ...configuredModelEnv };
           spec.args = [
             "-c",
             "model=" + JSON.stringify(m.model),
@@ -5253,27 +6014,71 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
           ];
         }
       }
-      const adapter = id === 'claude' ? mod.createClaudeAdapter(spec) : mod.createCodexAdapter(spec);
+      const effectiveManagedEnv = {
+        ...baseManagedEnv,
+        ...(structuredProfile?.env ?? {}),
+        ...configuredModelEnv,
+      };
+      const adapter = structuredProfile && typeof mod.createRegisteredAdapter === 'function'
+        ? mod.createRegisteredAdapter(id, {
+            ...(resolvedManagedLauncher && !hasVersionRuleCommand ? { command: resolvedManagedLauncher } : {}),
+            ...(spec.args ? { args: spec.args } : {}),
+            env: spec.env,
+            profiles: agentProfiles,
+          })
+        : (id === 'claude'
+            ? mod.createClaudeAdapter(
+                { ...spec, env: effectiveManagedEnv },
+                structuredProfile ? { profile: structuredProfile.profile, profileId: structuredProfile.id } : {},
+              )
+            : mod.createCodexAdapter(
+                { ...spec, env: effectiveManagedEnv },
+                structuredProfile ? { profile: structuredProfile } : {},
+              ));
       const detect = adapter.detect.bind(adapter);
       adapter.detect = async () => {
         const result = await detect();
+        if (!result.found) return result;
+        const liveProfile = result.version && typeof mod.resolveStructuredProfile === 'function'
+          ? (mod.resolveStructuredProfile(id, agentProfiles, result.version) ?? structuredProfile)
+          : structuredProfile;
+        if (liveProfile?.authCheck && !configured) {
+          if (result.signedIn === 'yes' || result.signedIn === 'no') {
+            return result;
+          }
+          const declared = await probeStructuredProfileAuthDesktop(mod, liveProfile, result.path || resolvedManagedLauncher || spec.command, {
+            ...effectiveManagedEnv,
+            ...(liveProfile.env ?? {}),
+          });
+          if (declared !== undefined) return { ...result, signedIn: declared };
+        }
         if (native?.ready || configured) return { ...result, signedIn: 'yes' };
-        // Re-check live host credentials on subsequent `recheck` calls instead of freezing startup `'no'` forever.
+        // Re-check live managed/profile credentials (NOT personal ~/.claude) on subsequent `recheck` calls.
         const liveHome = app.getPath("home");
         if (id === 'claude') {
-          const liveBin = spec.command;
-          const liveNative = nativeAgentConfig(liveHome, 'claude');
-          if (liveNative.ready || await claudeLoggedIn(liveBin, mod, { force: true })) {
+          const liveBin = resolvedManagedLauncher || spec.command;
+          const managedClaudeDir = effectiveManagedEnv.CLAUDE_CONFIG_DIR;
+          const liveNative = claudeNativeAgentConfig(liveHome, managedClaudeDir);
+          if (
+            liveNative.ready
+            || await claudeLoggedIn(liveBin, mod, {
+              force: true,
+              claudeConfigDir: managedClaudeDir,
+              env: effectiveManagedEnv,
+              isolated: true,
+            })
+          ) {
             return { ...result, signedIn: 'yes' };
           }
           return { ...result, signedIn: 'no' };
         }
-        const liveCodex = nativeAgentConfig(liveHome, 'codex', { codexHome: codexRealHome(spec.command) });
+        const managedCodexHome = effectiveManagedEnv.CODEX_HOME;
+        const liveCodex = nativeAgentConfig(liveHome, 'codex', { codexHome: managedCodexHome });
         return { ...result, signedIn: liveCodex.ready ? 'yes' : 'no' };
       };
       result.push({
         id,
-        name: id === "claude" ? "Claude Code" : "Codex",
+        name: structuredProfile?.name || (id === "claude" ? "Claude Code" : "Codex"),
         adapter,
       });
     }

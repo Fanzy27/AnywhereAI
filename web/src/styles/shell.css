@@ -222,6 +222,12 @@
   overflow-x: hidden;
   scrollbar-gutter: stable;
 }
+.app:not(.app-phone) .page-slot[data-page="today"]:has(> .wb-desk-shell) {
+  overflow: hidden;
+}
+.app-phone .page-slot[data-page="today"] {
+  overflow-anchor: none;
+}
 .app:not(.app-phone).is-rail-collapsed .page-slot[data-active="on"]:not([data-page="chat"]):not([data-page="docs"]):not([data-page="inbox"]) {
   margin-left: 8px;
 }
@@ -335,4 +341,77 @@
 .app-phone .global-conn-btn {
   min-height: 36px;
   padding: 0 12px;
+}
+
+/* Persistent floating doc-sync conflict pill:
+ *   - Fixed-positioned (zero #root height overflow / root scrollbar shake)
+ *   - Desktop (>=720px): top-center below topstrip so bottom Chat composer / Send / docks are never covered
+ *   - Phone (<720px): floats cleanly above the floating .tabbar (--ph-bottom), or below top bar while soft keyboard is open
+ *   - z-index 55: above shell chrome (30-35) & mobile inbox sheet (45), below modals/sheets (.scrim 60 / .modal 61) & toasts (95)
+ */
+.doc-unsynced-banner {
+  position: fixed;
+  left: 50%;
+  top: calc(var(--strip-h, 38px) + 10px);
+  bottom: auto;
+  transform: translateX(-50%);
+  z-index: 55;
+  max-width: min(460px, calc(100vw - 24px));
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border-radius: var(--r-pill, 999px);
+  font-size: var(--fs-xs);
+  line-height: 1.35;
+  color: var(--warn);
+  background: var(--surface-float, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--warn) 34%, var(--line));
+  box-shadow: var(--shadow-float);
+}
+.doc-unsynced-banner-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.doc-unsynced-banner-btn {
+  flex: none;
+  white-space: nowrap;
+  background: none;
+  border: none;
+  padding: 2px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  font: inherit;
+  color: inherit;
+  font-weight: 500;
+}
+.doc-unsynced-banner-btn:hover {
+  opacity: 0.82;
+}
+.doc-unsynced-banner-btn:focus-visible {
+  outline: 2px solid var(--warn);
+  outline-offset: 2px;
+}
+@media (max-width: 719px) {
+  .doc-unsynced-banner {
+    top: auto;
+    bottom: calc(var(--ph-bottom, 74px) + 8px);
+    padding: 6px 14px;
+  }
+  :root:has(.app-phone.kb-open) .doc-unsynced-banner {
+    top: calc(var(--safe-top, 0px) + 52px);
+    bottom: auto;
+  }
+}
+@media (pointer: coarse) {
+  .doc-unsynced-banner-btn {
+    min-height: 32px;
+    padding: 0 6px;
+    display: inline-flex;
+    align-items: center;
+  }
 }

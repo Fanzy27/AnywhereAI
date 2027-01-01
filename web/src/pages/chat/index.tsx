@@ -130,7 +130,7 @@ import {
 } from '../../features/chat/SessionOwnershipControls'
 import { usePrefs, type SidebarStyle } from '../settings/prefs'
 import { QuickApiModal } from '../settings/QuickApiModal'
-import { chatListSessions, cleanBotDutyText, collectProjectBotIds, findLatestAgentSession, isBot, isBuiltinWorkerBot, isDeviceExecutionAgent, isProjectBotAgent, selectWarmSessionIds } from '../../features/chat/botUi'
+import { chatListSessions, cleanBotDutyText, collectProjectBotIds, findLatestAgentSession, isBot, isBuiltinWorkerBot, isDeviceExecutionAgent, isHiddenSidebarAgent, isProjectBotAgent, isWorkerDrawerAgent, selectWarmSessionIds } from '../../features/chat/botUi'
 import { invalidateAgentCatalog, modelOf, useAgentCatalog } from '../../lib/api/catalog'
 import { findMatchingSlashCommand, isCompactSlashCommand, pickNonEmptyList } from '../../features/chat/slashCommands'
 import { executeSessionCommand, useAgentCommands, useSessionCommands } from '../../lib/api/commands'
@@ -160,15 +160,27 @@ import {
 } from '../../features/chat/reviewAnnotationContext'
 import { ReviewCommentsModal } from '../../features/chat/ReviewCommentsModal'
 import {
+  loadSessionPdfAnchors,
+  matchesAnnotationDevice,
+  pruneStalePdfAnchors,
+  saveSessionPdfAnchors,
+  upsertPdfAnchor,
+  type PdfAnnotationAnchor,
+} from '../../features/chat/pdfAnnotationAnchors'
+import {
   annotationFileName,
   appendUniqueQuoteRef,
+  applySentReviewOverlayToNodes,
   formatAnnotationLocation,
+  loadSentReviewOverlay,
   MAX_DRAFT_QUOTE_REFS,
   MAX_DRAFT_REVIEW_COMMENTS,
   nextQuoteRefId,
   nextReviewCommentId,
   normalizeQuoteRefs,
   normalizeReviewComments,
+  resolveQueuedReviewPreview,
+  subscribeSentReviewOverlay,
   type InspectorJumpTarget,
 } from '../../features/chat/reviewComments'
 import { apiErrorText, deferredConfigToastText, useDeferredSessionPatch } from '../../features/chat/sessionConfigure'
@@ -338,10 +350,10 @@ function ChatPageInner({ param, query, go }: PageProps) {
   const projects = useMemo(() => allProjects.filter((p) => p.status !== 'archived'), [allProjects])
   const archivedProjects = useMemo(() => selectArchivedProjects(allProjects), [allProjects])
   const projectBotIds = useMemo(() => collectProjectBotIds(projects), [projects])
-  // Built-in background worker bots (`监控员` / `报告员`) never appear in the main chat sidebar.
+  // Background worker drawer bots (`监控员` / `报告员` / headless `plugin_worker`) never appear in the main chat sidebar.
   const monitorAgentId = useMonitor().data?.agentId ?? null
   const hiddenWorkerIds = useMemo<ReadonlySet<string>>(
-    () => (liveOn ? new Set(liveAgents.data.filter((a) => isBuiltinWorkerBot(a, monitorAgentId)).map((a) => a.id)) : EMPTY_STRINGS),
+    () => (liveOn ? new Set(liveAgents.data.filter((a) => isWorkerDrawerAgent(a, monitorAgentId)).map((a) => a.id)) : EMPTY_STRINGS),
     [liveOn, liveAgents.data, monitorAgentId],
   )
   // Keep server Bots registered in the Bot Registry, bound to a project, or owning an active (non-archived) session
@@ -587,6 +599,9 @@ function ChatPageInner({ param, query, go }: PageProps) {
     })
   }, [hasStandbyChief, liveOn, liveAgents.data, activeDevices, liveDevices.raw, canOpenChiefQuickApi, scannedLocalAgents, localDesktopDeviceId])
 
+  const { refresh: refreshLiveAgents } = liveAgents
+  const { refresh: refreshLiveSessions } = liveSessions
+  const { refresh: refreshLiveDevices } = liveDevices
   const handleUseLocalChief = useCallback(async (opt: ReadyChiefLocalOption) => {
     if (activatingChiefKey || !liveOn) return
     setActivatingChiefKey(opt.key)
@@ -616,13 +631,13 @@ function ChatPageInner({ param, query, go }: PageProps) {
         })
       }
       toast(t('chat.chief.localActivatedToast', { name: opt.name }), { tone: 'ok' })
-      await Promise.all([liveAgents.refresh(), liveSessions.refresh(), liveDevices.refresh()])
+      await Promise.all([refreshLiveAgents(), refreshLiveSessions(), refreshLiveDevices()])
     } catch (e) {
       toast(apiErrorText(t, e), { tone: 'danger' })
     } finally {
       setActivatingChiefKey(null)
     }
-  }, [activatingChiefKey, liveOn, hub, scannedLocalAgents, localDesktopDeviceId, toast, t, liveAgents, liveSessions, liveDevices])
+  }, [activatingChiefKey, liveOn, hub, scannedLocalAgents, localDesktopDeviceId, toast, t, refreshLiveAgents, refreshLiveSessions, refreshLiveDevices])
   const [convStatus, setConvStatus] = useState<{ sid: string; state: 'running' | 'waiting_user' | 'idle'; workingMode?: WorkingMode } | null>(null)
   const [phoneFiles, setPhoneFiles] = useState<{ sid: string; count: number } | null>(null)
   const [phoneFilesOpenReq, setPhoneFilesOpenReq] = useState<{ sid: string; seq: number }>({ sid: '', seq: 0 })
@@ -714,7 +729,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
     return () => window.clearTimeout(id)
   }, [draftPendingSend])
   const ordered = useMemo(() => [...agents].sort((a, b) => (a.kind === 'super' ? -1 : b.kind === 'super' ? 1 : 0)), [agents])
-  const sidebarAgents = useMemo(() => ordered.filter((a) => !isProjectBotAgent(a, projectBotIds)), [ordered, projectBotIds])
+  const sidebarAgents = useMemo(() => ordered.filter((a) => !isHiddenSidebarAgent(a, monitorAgentId, projectBotIds)), [ordered, monitorAgentId, projectBotIds])
 
   const base = useCallback((s: Session): ChatMsg[] => {
     const all = [...chat, ...(!liveOn && s.id === 'se_chief' ? extraChat(lang) : [])].filter((m) => (m.sessionId ?? 'se_chief') === s.id)
@@ -1620,9 +1635,9 @@ function ChatPageInner({ param, query, go }: PageProps) {
         }
         toast(t('chat.fork.done'))
         goChatSession(r.session.id)
-        void liveSessions.refresh().catch(() => undefined)
+        void refreshLiveSessions().catch(() => undefined)
       } else {
-        await liveSessions.refresh().catch(() => undefined)
+        await refreshLiveSessions().catch(() => undefined)
         toast(t('chat.fork.done'))
       }
     } catch (e) {
@@ -1637,7 +1652,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
     } finally {
       forkingRef.current = false
     }
-  }, [liveOn, liveSessions, toast, t, goChatSession])
+  }, [liveOn, refreshLiveSessions, toast, t, goChatSession])
   const archiveSelected = async () => {
     if (!selected || !selAgent || isBot(selAgent) || archiving.current) return
     const next = sessions.filter((s) => s.agentId === selAgent.id && s.id !== selected.id && s.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]
@@ -2492,7 +2507,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
   const recheckWorkAgent = useCallback(async (agent: Agent) => {
     if (!liveOn) return
     try {
-      await recheckAgentAuth(agent.id, agent.deviceId)
+      await recheckAgentAuth(agent.id, agent.deviceId, { force: true })
       await Promise.all([liveAgents.refresh(), liveDevices.refresh()])
       toast(t('chat.ctx.workRecheckDone'), { tone: 'ok' })
     } catch (e) {
@@ -2503,6 +2518,19 @@ function ChatPageInner({ param, query, go }: PageProps) {
   const canUnarchiveSession = useCallback((s: Session) => {
     return s.state === 'archived' && !s.botId
   }, [])
+
+  const { markResult: markRunResult } = runs
+  const handleConvResult = useCallback((id: string, text: string, on: boolean) => {
+    if (!selected) return
+    markRunResult(selected.id, id, on)
+    storeMarkResult(selected.id, { id, text }, on)
+  }, [selected, markRunResult, storeMarkResult])
+
+  const handleConvForkMessage = useCallback((at?: number, seq?: number) => {
+    if (!selected || !selAgent) return
+    if (selAgentRegistered) void forkSession(selected, selAgent, at, seq)
+    else toast(t('chat.fork.unsupported'), { tone: 'danger' })
+  }, [selected, selAgent, selAgentRegistered, forkSession, toast, t])
 
   const convEl = selected && selAgent ? (
         <PaneErrorBoundary
@@ -2558,12 +2586,9 @@ function ChatPageInner({ param, query, go }: PageProps) {
           go={go}
           onTitle={(title) => setCreated((c) => c.map((s) => (s.id === selected.id && isUntitled(s.title) ? { ...s, title } : s)))}
           onStopExternal={() => { stopSession(selected.id); setCreated((current) => current.map((s) => s.id === selected.id ? { ...s, state: 'idle' } : s)) }}
-          onResult={(id, text, on) => { runs.markResult(selected.id, id, on); storeMarkResult(selected.id, { id, text }, on) }}
+          onResult={handleConvResult}
           onResizeInspector={panes.startInspectorDrag}
-          onForkMessage={(at, seq) => {
-            if (selAgentRegistered) void forkSession(selected, selAgent, at, seq)
-            else toast(t('chat.fork.unsupported'), { tone: 'danger' })
-          }}
+          onForkMessage={handleConvForkMessage}
           onStatusChange={phone ? (state, workingMode) => setConvStatus((cur) => (cur?.sid === selected.id && cur.state === state && cur.workingMode === workingMode ? cur : { sid: selected.id, state, ...(workingMode ? { workingMode } : {}) })) : undefined}
           onPhoneFilesChange={phone ? handlePhoneFilesChange : undefined}
           phoneOpenFilesSeq={phone && phoneFilesOpenReq.sid === selected.id ? phoneFilesOpenReq.seq : 0}
@@ -4567,7 +4592,7 @@ export const SessionList = memo(function SessionList({
 
   const allCount = groups.reduce((n, group) => n + group.items.length, 0)
   const superAgent = agents.find((agent) => agent.kind === 'super')
-  const customBots = agents.filter((agent) => isBot(agent) && agent.kind !== 'super' && !isProjectBotAgent(agent, projectBotIds))
+  const customBots = agents.filter((agent) => isBot(agent) && agent.kind !== 'super' && !isHiddenSidebarAgent(agent, null, projectBotIds))
   const projectKeepers = collectProjectKeepers({ projects, agents: allAgents, sessions })
   const keeperByProjectId = new Map(projectKeepers.map((entry) => [entry.project.id, entry]))
   const keeperSlice = sliceProjectKeepers(projectKeepers, {
@@ -7014,8 +7039,18 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     deviceOnline,
     cwd: inspectorCwd,
   })
+  const [sentReviewOverlayRev, setSentReviewOverlayRev] = useState(0)
+  useEffect(() => subscribeSentReviewOverlay(() => setSentReviewOverlayRev((v) => v + 1)), [])
+  const sentReviewOverlay = useMemo(
+    () => (liveOn ? loadSentReviewOverlay(stableHubKey(hub), sid) : new Map()),
+    [liveOn, hub, sid, sentReviewOverlayRev],
+  )
   // Legacy Chief-started sessions did not store delivery provenance: label their first user message as the Chief's kickoff.
-  const viewNodes = useMemo(() => markChiefKickoff(tr.nodes, session.startedBy), [tr.nodes, session.startedBy])
+  // Also merge any locally preserved reviewComments/quoteRefs for echoes from older Hubs (e.g. 0.2.0-dev.3).
+  const viewNodes = useMemo(
+    () => applySentReviewOverlayToNodes(markChiefKickoff(tr.nodes, session.startedBy), sentReviewOverlay),
+    [tr.nodes, session.startedBy, sentReviewOverlay],
+  )
   // Detect the echoed user message synchronously during render (never a post-paint effect) so the optimistic bubble
   // hands over to the real `<UserMsg>` in the exact same commit — zero 1-frame double bubble flash.
   const echoed = useMemo(() => {
@@ -7194,14 +7229,21 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     ? (ls.queue?.items ?? []).map((item) => {
         const origin = item.origin
         const cancellable = item.cancellable !== undefined ? item.cancellable : true
-        const previewText = item.preview?.trim() || '…'
+        const overlayHit = sentReviewOverlay.get(item.inputId)
+        const reviewComments = item.reviewComments?.length ? item.reviewComments : overlayHit?.reviewComments
+        const quoteRefs = item.quoteRefs?.length ? item.quoteRefs : overlayHit?.quoteRefs
+        const resolvedPreview = resolveQueuedReviewPreview(item.preview, { reviewComments, quoteRefs })
+        const previewText = resolvedPreview.text
         const textTruncated = item.textTruncated === true
+          || resolvedPreview.annotationOnly
           || (item.text === undefined && (item.preview?.length ?? 0) >= 200)
         return {
           id: item.inputId,
           text: previewText,
           ...(item.text ? { fullText: item.text } : {}),
           ...(textTruncated ? { textTruncated: true } : {}),
+          ...(reviewComments?.length ? { reviewComments } : {}),
+          ...(quoteRefs?.length ? { quoteRefs } : {}),
           at: item.enqueuedAt ?? Date.now(),
           ...(origin ? { origin } : {}),
           cancellable,
@@ -7417,13 +7459,15 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   }, [liveOn, liveBotRegistryId, refreshBotRegistryDetail])
 
   const isBotConversation = isBotAgent || isProjectBotAgent(agent, projectBotIds)
+  const pendingAcceptancesRef = useRef<readonly { id: string }[]>([])
+  const { openAcceptance: openInspectorAcceptance } = inspector
   const openAcceptanceInPlace = useCallback((acceptanceId?: string) => {
     if (phone) {
-      setMobileAccId(acceptanceId ?? pendingAcceptances[0]?.id ?? '')
+      setMobileAccId(acceptanceId ?? pendingAcceptancesRef.current[0]?.id ?? '')
       return
     }
-    inspector.openAcceptance(acceptanceId)
-  }, [phone, inspector])
+    openInspectorAcceptance(acceptanceId)
+  }, [phone, openInspectorAcceptance])
   openAcceptanceInPlaceRef.current = openAcceptanceInPlace
 
   // Live human-lease polling on Bot-started execution sessions (READ-ONLY: opening in Observer mode NEVER acquires a lease!)
@@ -7998,6 +8042,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       : []),
     [liveOn, extractionInbox.data.acceptances, sid, activeProjectId, isAnywhereSession],
   )
+  pendingAcceptancesRef.current = pendingAcceptances
   const demoPendingAcceptancesCount = useMemo(() => {
     if (liveOn || !demoOn) return 0
     const handled = new Set(demoHandledIds)
@@ -8640,10 +8685,38 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   const [popoverOpenTick, setPopoverOpenTick] = useState(0)
   const [jumpFlash, setJumpFlash] = useState<ActiveJumpFlash | null>(null)
   const jumpFlashSeqRef = useRef(0)
+  const [pdfAnchors, setPdfAnchors] = useState<Readonly<Record<string, PdfAnnotationAnchor>>>(() => loadSessionPdfAnchors(sid))
+  const [pdfFingerprints, setPdfFingerprints] = useState<Readonly<Record<string, string>>>({})
+  const pdfFingerprintsRef = useRef<Record<string, string>>({})
   useEffect(() => {
     setReviewModalComments(null)
     setJumpFlash(null)
+    setPdfAnchors(loadSessionPdfAnchors(sid))
+    pdfFingerprintsRef.current = {}
+    setPdfFingerprints({})
   }, [sid])
+  const commitPdfAnchors = useCallback((updater: (prev: Readonly<Record<string, PdfAnnotationAnchor>>) => Readonly<Record<string, PdfAnnotationAnchor>>) => {
+    setPdfAnchors((prev) => {
+      const next = updater(prev)
+      if (next !== prev) saveSessionPdfAnchors(sid, next)
+      return next
+    })
+  }, [sid])
+  const reportPdfDocumentLoaded = useCallback((path: string, deviceId: string | undefined, fingerprint: string) => {
+    if (!path || !fingerprint) return
+    const key = `${deviceId ?? ''}\0${path}`
+    const prevFp = pdfFingerprintsRef.current[key]
+    const fingerprintChanged = prevFp !== undefined && prevFp !== fingerprint
+    if (prevFp !== fingerprint) {
+      pdfFingerprintsRef.current[key] = fingerprint
+      setPdfFingerprints((prev) => (prev[key] === fingerprint ? prev : { ...prev, [key]: fingerprint }))
+    }
+    commitPdfAnchors((prev) => pruneStalePdfAnchors(prev, path, deviceId, fingerprint))
+    if (fingerprintChanged) {
+      setJumpFlash((cur) => (cur && cur.path === path && matchesAnnotationDevice(cur.deviceId, deviceId) ? null : cur))
+    }
+  }, [commitPdfAnchors])
+  const { updateDraft: updateSessionDraft } = runs
   const addReviewComment = useCallback((input: AddReviewCommentInput) => {
     if (isArchived) return
     const comment = input.comment.trim()
@@ -8666,31 +8739,48 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     }
     const nextMirror = normalizeReviewComments([...prev, nextItem])
     draftRef.current = { ...draftRef.current, reviewComments: nextMirror }
-    runs.updateDraft(sid, (cur) => {
+    updateSessionDraft(sid, (cur) => {
       const existing = normalizeReviewComments(cur.reviewComments)
       if (existing.length >= MAX_DRAFT_REVIEW_COMMENTS) return cur
       return { ...cur, reviewComments: normalizeReviewComments([...existing, nextItem]) }
     })
+    if (input.pdfAnchor?.fileFingerprint && input.pdfAnchor.rects.length > 0) {
+      commitPdfAnchors((cur) => upsertPdfAnchor(cur, {
+        id: nextItem.id,
+        kind: 'comment',
+        path: nextItem.path,
+        ...(nextItem.deviceId ? { deviceId: nextItem.deviceId } : {}),
+        fileFingerprint: input.pdfAnchor!.fileFingerprint,
+        page: nextItem.page ?? input.pdfAnchor!.rects[0]!.page,
+        rects: input.pdfAnchor!.rects,
+      }))
+    }
     toast(t('wb.rc.addedToast', { n: nextMirror.length }))
-  }, [isArchived, runs, sid, toast, t])
+  }, [isArchived, updateSessionDraft, sid, commitPdfAnchors, toast, t])
   const updateReviewComment = useCallback((id: string, nextComment: string) => {
     const trimmed = nextComment.trim().slice(0, 2_500)
     if (!trimmed) return
     const nextMirror = normalizeReviewComments(draftRef.current.reviewComments).map((c) => (c.id === id ? { ...c, comment: trimmed } : c))
     draftRef.current = { ...draftRef.current, reviewComments: nextMirror.length ? nextMirror : undefined }
-    runs.updateDraft(sid, (cur) => {
+    updateSessionDraft(sid, (cur) => {
       const next = normalizeReviewComments(cur.reviewComments).map((c) => (c.id === id ? { ...c, comment: trimmed } : c))
       return { ...cur, reviewComments: next.length ? next : undefined }
     })
-  }, [runs, sid])
+  }, [updateSessionDraft, sid])
   const removeReviewComment = useCallback((id: string) => {
     const nextMirror = normalizeReviewComments(draftRef.current.reviewComments).filter((c) => c.id !== id)
     draftRef.current = { ...draftRef.current, reviewComments: nextMirror.length ? nextMirror : undefined }
-    runs.updateDraft(sid, (cur) => {
+    updateSessionDraft(sid, (cur) => {
       const next = normalizeReviewComments(cur.reviewComments).filter((c) => c.id !== id)
       return { ...cur, reviewComments: next.length ? next : undefined }
     })
-  }, [runs, sid])
+    commitPdfAnchors((cur) => {
+      if (!Object.prototype.hasOwnProperty.call(cur, id)) return cur
+      const next = { ...cur }
+      delete next[id]
+      return next
+    })
+  }, [updateSessionDraft, sid, commitPdfAnchors])
   const addQuoteRef = useCallback((input: AddQuoteRefInput) => {
     if (isArchived) return
     const quote = input.quote.trim()
@@ -8705,24 +8795,39 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       quote: quote.slice(0, 2_000),
       ...(input.deviceId ? { deviceId: input.deviceId } : {}),
     }
+    const isSameQuote = (q: MessageQuoteRef) =>
+      q.path === item.path
+      && q.deviceId === item.deviceId
+      && q.lineStart === item.lineStart
+      && q.lineEnd === item.lineEnd
+      && q.page === item.page
+      && q.quote === item.quote
     const prev = normalizeQuoteRefs(draftRef.current.quoteRefs)
-    const dup = prev.some(
-      (q) => q.path === item.path && q.lineStart === item.lineStart && q.lineEnd === item.lineEnd && q.page === item.page && q.quote === item.quote,
-    )
+    const dup = prev.find(isSameQuote)
     if (!dup && prev.length >= MAX_DRAFT_QUOTE_REFS) {
       toast(t('wb.rc.quoteLimitToast', { max: MAX_DRAFT_QUOTE_REFS }), { tone: 'danger' })
       return
     }
     const nextMirror = appendUniqueQuoteRef(prev, item)
     draftRef.current = { ...draftRef.current, quoteRefs: nextMirror }
-    runs.updateDraft(sid, (cur) => {
+    updateSessionDraft(sid, (cur) => {
       const existing = normalizeQuoteRefs(cur.quoteRefs)
-      const isDup = existing.some(
-        (q) => q.path === item.path && q.lineStart === item.lineStart && q.lineEnd === item.lineEnd && q.page === item.page && q.quote === item.quote,
-      )
+      const isDup = existing.some(isSameQuote)
       if (!isDup && existing.length >= MAX_DRAFT_QUOTE_REFS) return cur
       return { ...cur, quoteRefs: appendUniqueQuoteRef(existing, item) }
     })
+    if (input.pdfAnchor?.fileFingerprint && input.pdfAnchor.rects.length > 0) {
+      const anchorId = dup?.id ?? item.id
+      commitPdfAnchors((cur) => upsertPdfAnchor(cur, {
+        id: anchorId,
+        kind: 'quote',
+        path: item.path,
+        ...(item.deviceId ? { deviceId: item.deviceId } : {}),
+        fileFingerprint: input.pdfAnchor!.fileFingerprint,
+        page: item.page ?? input.pdfAnchor!.rects[0]!.page,
+        rects: input.pdfAnchor!.rects,
+      }))
+    }
     const loc = formatAnnotationLocation(item)
     const label = loc ? `${item.fileName ?? annotationFileName(item.path)}:${loc}` : (item.fileName ?? annotationFileName(item.path))
     toast(t('wb.rc.quotedToast', { label }))
@@ -8730,21 +8835,44 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       const el = document.querySelector<HTMLTextAreaElement>('.chat-conv textarea.chat-input')
       el?.focus()
     }, 20)
-  }, [isArchived, runs, sid, toast, t])
+  }, [isArchived, updateSessionDraft, sid, commitPdfAnchors, toast, t])
   const removeQuoteRef = useCallback((id: string) => {
     const nextMirror = normalizeQuoteRefs(draftRef.current.quoteRefs).filter((q) => q.id !== id)
     draftRef.current = { ...draftRef.current, quoteRefs: nextMirror.length ? nextMirror : undefined }
-    runs.updateDraft(sid, (cur) => {
+    updateSessionDraft(sid, (cur) => {
       const next = normalizeQuoteRefs(cur.quoteRefs).filter((q) => q.id !== id)
       return { ...cur, quoteRefs: next.length ? next : undefined }
     })
-  }, [runs, sid])
-  const jumpToAnnotation = useCallback((target: InspectorJumpTarget) => {
-    handleOpenChatFile({
-      path: target.path,
-      ...(target.line !== undefined ? { line: target.line } : {}),
-      ...(target.deviceId ? { deviceId: target.deviceId } : {}),
+    commitPdfAnchors((cur) => {
+      if (!Object.prototype.hasOwnProperty.call(cur, id)) return cur
+      const next = { ...cur }
+      delete next[id]
+      return next
     })
+  }, [updateSessionDraft, sid, commitPdfAnchors])
+  const jumpToAnnotation = useCallback((target: InspectorJumpTarget) => {
+    const existing = inspector.files.find(
+      (f) => f.path === target.path && matchesAnnotationDevice(f.deviceId, target.deviceId),
+    )
+    const reused = existing
+      ? inspector.focusOpenFile(openFileKey(existing), target.line !== undefined ? { line: target.line } : undefined)
+      : false
+    if (reused) {
+      if (phone) {
+        setPhoneFilesTab('files')
+        setPhoneFilesOpen(true)
+      } else if (!hasWorkbenchSidebar) {
+        setModalFileOpen(true)
+      }
+    } else {
+      handleOpenChatFile({
+        path: target.path,
+        ...(target.line !== undefined ? { line: target.line } : {}),
+        ...(existing
+          ? (existing.deviceId ? { deviceId: existing.deviceId } : {})
+          : (target.deviceId ? { deviceId: target.deviceId } : {})),
+      })
+    }
     jumpFlashSeqRef.current += 1
     setJumpFlash({
       seq: jumpFlashSeqRef.current,
@@ -8753,8 +8881,9 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       ...(target.page !== undefined ? { page: target.page } : {}),
       ...(target.quote ? { quote: target.quote } : {}),
       ...(target.deviceId ? { deviceId: target.deviceId } : {}),
+      ...(target.anchorId ? { anchorId: target.anchorId } : {}),
     })
-  }, [handleOpenChatFile])
+  }, [inspector.files, inspector.focusOpenFile, phone, hasWorkbenchSidebar, setModalFileOpen, handleOpenChatFile])
   const requestOpenStagedPopover = useCallback(() => {
     setPopoverOpenTick((n) => n + 1)
   }, [])
@@ -8770,14 +8899,32 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         out.push({ turnId: n.id, comments: n.reviewComments })
       }
     }
+    if (showPendingBubble && sendMark?.reviewComments?.length) {
+      out.push({ turnId: `pending:${sendMark.at}`, comments: sendMark.reviewComments })
+    }
     return out
-  }, [viewNodes])
+  }, [viewNodes, showPendingBubble, sendMark])
+  const sentQuoteRefs = useMemo(() => {
+    const out: MessageQuoteRef[] = []
+    for (const n of viewNodes) {
+      if (n.k === 'user' && n.quoteRefs?.length) {
+        out.push(...n.quoteRefs)
+      }
+    }
+    if (showPendingBubble && sendMark?.quoteRefs?.length) {
+      out.push(...sendMark.quoteRefs)
+    }
+    return out
+  }, [viewNodes, showPendingBubble, sendMark])
   const reviewAnnotationCtx = useMemo<ReviewAnnotationContextValue>(() => ({
     sessionId: sid,
     readOnly: isArchived,
     stagedComments: stagedReviewComments,
     quoteRefs: stagedQuoteRefs,
     sentBatches: sentReviewBatches,
+    sentQuoteRefs,
+    pdfAnchors,
+    pdfFingerprints,
     popoverOpenTick,
     jumpFlash,
     addReviewComment,
@@ -8785,6 +8932,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     removeReviewComment,
     addQuoteRef,
     removeQuoteRef,
+    reportPdfDocumentLoaded,
     jumpToAnnotation,
     requestOpenStagedPopover,
     openSentCommentsModal,
@@ -8794,6 +8942,9 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     stagedReviewComments,
     stagedQuoteRefs,
     sentReviewBatches,
+    sentQuoteRefs,
+    pdfAnchors,
+    pdfFingerprints,
     popoverOpenTick,
     jumpFlash,
     addReviewComment,
@@ -8801,10 +8952,39 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     removeReviewComment,
     addQuoteRef,
     removeQuoteRef,
+    reportPdfDocumentLoaded,
     jumpToAnnotation,
     requestOpenStagedPopover,
     openSentCommentsModal,
   ])
+  const isTranscriptLoading = liveOn ? ls.loading : loading
+  const transcriptLoadingEl = useMemo(() => (isTranscriptLoading ? (
+    <div className="chat-msgs cx-load-skel" role="status" aria-label={t('common.loading')} data-testid="chat-loading-skeleton">
+      <div className="cx-skel-row is-you"><Skeleton w="54%" h={34} /></div>
+      <div className="cx-skel-row is-agent">
+        <Skeleton w="78%" h={15} />
+        <Skeleton w="92%" h={15} />
+        <Skeleton w="62%" h={15} />
+      </div>
+      <div className="cx-skel-row is-you"><Skeleton w="40%" h={30} /></div>
+      <div className="cx-skel-row is-agent">
+        <Skeleton w="84%" h={15} />
+        <Skeleton w="50%" h={15} />
+      </div>
+    </div>
+  ) : null), [isTranscriptLoading, t])
+  const transcriptEmptyEl = useMemo(() => (awaitingChiefModel ? (
+    <ChiefModelSetupCard
+      canOpenQuickModal={canOpenChiefQuickApi}
+      onConfigure={handleChiefModelSetup}
+      onOpenSettings={() => go('settings', 'agents')}
+      readyLocalAgents={readyChiefLocalAgents}
+      activatingAgentKey={activatingChiefKey}
+      onUseLocalAgent={onUseLocalChief}
+    />
+  ) : (
+    <EmptyState icon={CornerDownRight} title={t('chat.empty.title2')} body={t('chat.empty.body2', { name: agent.name })} />
+  )), [awaitingChiefModel, canOpenChiefQuickApi, handleChiefModelSetup, go, readyChiefLocalAgents, activatingChiefKey, onUseLocalChief, t, agent.name])
   const botBreakerOpen = Boolean(liveOn && isBotAgent && isBotCircuitOpen(liveBotReg))
   const botBreakerDockEl = botBreakerOpen && liveBotReg ? (
     <BotCircuitBreakerBanner
@@ -8990,33 +9170,8 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         onOpenWorkSession={onOpenWorkSession}
         onOpenAcceptance={openAcceptanceInPlace}
         hasMoreHistory={liveOn ? ls.hasMoreHistory : false} loadingHistory={liveOn ? ls.loadingOlder : false} onLoadOlder={liveOn ? handleLoadOlder : undefined}
-        loading={(liveOn ? ls.loading : loading) ? (
-          <div className="chat-msgs cx-load-skel" role="status" aria-label={t('common.loading')} data-testid="chat-loading-skeleton">
-            <div className="cx-skel-row is-you"><Skeleton w="54%" h={34} /></div>
-            <div className="cx-skel-row is-agent">
-              <Skeleton w="78%" h={15} />
-              <Skeleton w="92%" h={15} />
-              <Skeleton w="62%" h={15} />
-            </div>
-            <div className="cx-skel-row is-you"><Skeleton w="40%" h={30} /></div>
-            <div className="cx-skel-row is-agent">
-              <Skeleton w="84%" h={15} />
-              <Skeleton w="50%" h={15} />
-            </div>
-          </div>
-        ) : null}
-        empty={awaitingChiefModel ? (
-          <ChiefModelSetupCard
-            canOpenQuickModal={canOpenChiefQuickApi}
-            onConfigure={handleChiefModelSetup}
-            onOpenSettings={() => go('settings', 'agents')}
-            readyLocalAgents={readyChiefLocalAgents}
-            activatingAgentKey={activatingChiefKey}
-            onUseLocalAgent={onUseLocalChief}
-          />
-        ) : (
-          <EmptyState icon={CornerDownRight} title={t('chat.empty.title2')} body={t('chat.empty.body2', { name: agent.name })} />
-        )} />
+        loading={transcriptLoadingEl}
+        empty={transcriptEmptyEl} />
       </PageActiveProvider>
       {pending.length > 0 ? (
         <div className="chat-bottom-dock">

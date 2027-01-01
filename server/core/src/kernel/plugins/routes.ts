@@ -866,8 +866,21 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
     }
     const { sessionIds, primarySessionId: sessionId } = extractAllSessionIdsFromPluginRequest(req, subPath)
     const sessionPrivacy = await assertPluginSessionPrivacyAllowed(p, id, sessionIds, 'api')
+    const rawBodyObj = (req.body && typeof req.body === 'object' && !Array.isArray(req.body))
+      ? (req.body as Record<string, unknown>)
+      : undefined
+    const verifiedHumanDecisionId =
+      (p.kind === 'admin' || (p.kind === 'token' && p.agent !== true))
+      && typeof rawBodyObj?.['humanDecisionId'] === 'string'
+      && rawBodyObj['humanDecisionId'].trim().length > 0
+      && rawBodyObj['humanDecisionId'].trim().length <= 128
+        ? rawBodyObj['humanDecisionId'].trim()
+        : undefined
     const safeQuery = (sanitizeCapabilityPayload(req.query ?? {}) ?? {}) as Record<string, unknown>
     const safeBody = (sanitizeCapabilityPayload(req.body ?? {}) ?? {}) as Record<string, unknown>
+    if (verifiedHumanDecisionId) {
+      safeBody['humanDecisionId'] = verifiedHumanDecisionId
+    }
     const verifiedCtx = freezeVerifiedContext({
       callerActor: `plugin:${id}`,
       ...(sessionId ? { sessionId } : {}),

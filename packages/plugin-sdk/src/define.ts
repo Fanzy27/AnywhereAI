@@ -59,6 +59,7 @@ export function definePlugin(def: PluginDefinition): DefinedPlugin {
     mobileWidgets: Object.freeze({ ...(def.mobileWidgets ?? {}) }),
     ...(def.sessionHooks ? { sessionHooks: Object.freeze({ ...def.sessionHooks }) } : {}),
     ...(def.migration ? { migration: Object.freeze({ ...def.migration }) } : {}),
+    ...(def.onEvent ? { onEvent: def.onEvent } : {}),
     ...(def.onEnable ? { onEnable: def.onEnable } : {}),
     ...(def.onDisable ? { onDisable: def.onDisable } : {}),
     ...(def.onConfigUpdated ? { onConfigUpdated: def.onConfigUpdated } : {}),

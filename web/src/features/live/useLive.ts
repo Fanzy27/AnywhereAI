@@ -24,6 +24,14 @@ import { reconnectAll } from './reconnect'
 import { onNativeAppState } from '../../lib/native'
 import { ensureOpeningBlock, ensureSnapshot, hydrateFromCache, revealOlder, storeEnsure, storeGet, storeOptimisticQueue, storeSetMeta, storeSetQueue, storeView, subscribeSession } from './sessionStore'
 import { applySessionRefMeta, markSessionRefDeleted } from '../chat/sessionRefStore'
+import {
+  formatClientFallbackReviewContext,
+  getHubReviewAnnotationsSupport,
+  invalidateLegacyHubReviewAnnotationsSupport,
+  removeSentReviewOverlay,
+  saveSentReviewOverlay,
+  setHubReviewAnnotationsSupport,
+} from '../chat/reviewComments'
 import { usePluginEnabled } from '../../kernel/uiRegistry'
 
 const REFRESH_DEGRADED_MS = 15_000
@@ -236,42 +244,72 @@ export interface RecheckAgentResult {
     loginHint?: string
     loginCommand?: string
     resumeCommand?: string
+    engine?: HubAgent['engine']
     capabilities?: HubAgent['capabilities']
   }
 }
 
-/** Trigger an immediate CLI sign-in / readiness re-probe on the agent's device and sync the agents cache. */
-export async function recheckAgentAuth(agentId: string, deviceId?: string | null): Promise<RecheckAgentResult> {
+/** Trigger an immediate CLI sign-in / readiness / version compatibility re-probe on the agent's device and sync the agents cache. */
+export async function recheckAgentAuth(
+  agentId: string,
+  deviceId?: string | null,
+  opts?: { force?: boolean },
+): Promise<RecheckAgentResult> {
   const wire = deviceId ? wireAgentId(deviceId, agentId) : (agentId.includes(':') ? agentId.slice(agentId.indexOf(':') + 1) : agentId)
   const qs = deviceId ? `?deviceId=${encodeURIComponent(deviceId)}` : ''
   const res = await hubClient.post<RecheckAgentResult>(
     `/api/v1/agents/${encodeURIComponent(wire)}/recheck${qs}`,
-    {},
+    opts?.force ? { force: true } : {},
     { timeoutMs: 25_000, retries: 0 },
   )
-  if (res.changed || res.agent?.state === 'ready') {
+  if (opts?.force || res.changed || res.agent?.state === 'ready') {
     invalidateAgentCatalog(wire, res.deviceId ?? deviceId)
+    if (res.agentId && res.agentId !== wire) {
+      invalidateAgentCatalog(res.agentId, res.deviceId ?? deviceId)
+    }
   }
   const hub = getHub()
   if (hub && res.agent) {
     const key = `live:${hubKey(hub)}:agents`
-    const cur = snapshot<HubAgent[]>(key)
+    const persistKey = `live:${stableHubKey(hub)}:agents`
+    const cur = snapshot<HubAgent[]>(key, persistKey)
     if (cur) {
       const targetDevice = res.deviceId ?? deviceId ?? undefined
+      const resolvedAgentId = res.agentId || wire
       let touched = false
       const next = cur.value.map((row) => {
-        if (row.id !== wire || (targetDevice && row.deviceId !== targetDevice)) return row
+        const isDirect = row.id === wire || row.id === resolvedAgentId
+        const isBoundBot = Boolean(
+          row.botId
+          && row.hostAgentId === resolvedAgentId
+          && row.executorKind !== 'dsh-builtin'
+          && row.executorKind !== 'external-mcp',
+        )
+        if ((!isDirect && !isBoundBot) || (targetDevice && row.deviceId !== targetDevice)) return row
         touched = true
+        const nextEngine: HubAgent['engine'] = res.agent!.engine
+          ? {
+              ...(row.engine?.runtime ? { runtime: row.engine.runtime } : {}),
+              ...(row.engine?.model ? { model: row.engine.model } : {}),
+              ...res.agent!.engine,
+              ...(isBoundBot && row.engine?.runtime ? { runtime: row.engine.runtime } : {}),
+              ...(isBoundBot && row.engine?.model ? { model: row.engine.model } : {}),
+            }
+          : row.engine
+        const preserveBotState = Boolean(
+          row.botId && (row.botStatus === 'disabled' || row.runtimeHealth === 'circuit_open'),
+        )
         return {
           ...row,
-          state: res.agent!.state,
+          state: preserveBotState ? row.state : res.agent!.state,
           ...(res.agent!.loginHint ? { loginHint: res.agent!.loginHint } : {}),
           ...(res.agent!.loginCommand ? { loginCommand: res.agent!.loginCommand } : {}),
           ...(res.agent!.resumeCommand ? { resumeCommand: res.agent!.resumeCommand } : {}),
+          ...(nextEngine ? { engine: nextEngine } : {}),
           ...(res.agent!.capabilities ? { capabilities: res.agent!.capabilities } : {}),
         }
       })
-      if (touched) put(key, next)
+      if (touched) put(key, next, persistKey)
     }
   }
   return res
@@ -678,6 +716,83 @@ const pendingQueueEdits = new Map<string, { text: string; seq: number }>()
 const latestQueueEditSeq = new Map<string, number>()
 /** Monotonic watermark per (hub, session, inputId): any edit with `seq <= watermark` was superseded by steer/withdraw. */
 const supersededQueueEditSeq = new Map<string, number>()
+const hubReviewAnnotationsProbeInflight = new Map<string, Promise<boolean | null>>()
+let legacyCapInvalidatorInstalled = false
+
+function ensureLegacyCapReconnectInvalidator(): void {
+  if (legacyCapInvalidatorInstalled || typeof window === 'undefined') return
+  legacyCapInvalidatorInstalled = true
+  try {
+    const cs = clientStream()
+    let prev = cs.state
+    cs.onState((st) => {
+      if (st === 'live' && prev !== 'live') {
+        invalidateLegacyHubReviewAnnotationsSupport()
+      }
+      prev = st
+    })
+    cs.subscribeReset(() => {
+      invalidateLegacyHubReviewAnnotationsSupport()
+    })
+  } catch { /* ignore in test stubs */ }
+}
+
+async function ensureHubReviewAnnotationsSupport(hubScopeKey: string): Promise<boolean | null> {
+  if (!hubScopeKey) return null
+  ensureLegacyCapReconnectInvalidator()
+  const cached = getHubReviewAnnotationsSupport(hubScopeKey)
+  if (cached !== null) return cached
+  const inflight = hubReviewAnnotationsProbeInflight.get(hubScopeKey)
+  if (inflight) return inflight
+  const p = (async (): Promise<boolean | null> => {
+    let sawHttpResponse = false
+    try {
+      const res = await hubClient.get<{ version?: string; capabilities?: { reviewAnnotations?: boolean } }>(
+        '/api/v1/server/version',
+        { retries: 0, timeoutMs: 2_500 },
+      )
+      sawHttpResponse = true
+      const capFlag = typeof res?.capabilities?.reviewAnnotations === 'boolean'
+        ? res.capabilities.reviewAnnotations
+        : undefined
+      const ver = typeof res?.version === 'string' && res.version.trim() ? res.version.trim() : null
+      if (capFlag !== undefined || ver) {
+        setHubReviewAnnotationsSupport(hubScopeKey, {
+          ...(capFlag !== undefined ? { capabilityFlag: capFlag } : {}),
+          ...(ver ? { version: ver } : {}),
+        })
+        return getHubReviewAnnotationsSupport(hubScopeKey)
+      }
+    } catch (err) {
+      if (isApiError(err) && (err.status === 404 || err.status === 405)) {
+        sawHttpResponse = true
+      }
+    }
+    try {
+      const res = await hubClient.get<{ version?: string }>(
+        '/api/v1/healthz',
+        { retries: 0, timeoutMs: 1_500, auth: false },
+      )
+      sawHttpResponse = true
+      const ver = typeof res?.version === 'string' && res.version.trim() ? res.version.trim() : null
+      if (ver) {
+        setHubReviewAnnotationsSupport(hubScopeKey, { version: ver })
+        return getHubReviewAnnotationsSupport(hubScopeKey)
+      }
+    } catch { /* keep unknown unless we already received a definitive HTTP response */ }
+    if (sawHttpResponse) {
+      setHubReviewAnnotationsSupport(hubScopeKey, { capabilityFlag: false })
+      return false
+    }
+    return null
+  })().finally(() => {
+    if (hubReviewAnnotationsProbeInflight.get(hubScopeKey) === p) {
+      hubReviewAnnotationsProbeInflight.delete(hubScopeKey)
+    }
+  })
+  hubReviewAnnotationsProbeInflight.set(hubScopeKey, p)
+  return p
+}
 
 function queueSessionKey(hk: string | null | undefined, sid: string): string {
   return `${hk ?? ''}\u0000${sid}`
@@ -878,6 +993,8 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
     // inputId (uuid) + clientMessageId make a retry of the same logical message idempotent on the hub
     const inputId = providedInputId ?? crypto.randomUUID()
     const itemKey = queueItemKey(hk, id, inputId)
+    const hubScope = stableHubKey(hub)
+    const hasAnnotations = Boolean(opts?.reviewComments?.length || opts?.quoteRefs?.length)
     const isQueueIntent = when === 'after_turn' || when === 'when_idle' || opts?.mode === 'queue'
     const optimisticPreview = (() => {
       const trimmed = text.trim()
@@ -899,7 +1016,9 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
       when,
       preview: optimisticPreview,
       ...(text.length >= 200 && text.length <= 40_000 ? { text } : {}),
-      ...(text.length > 40_000 || (text.trim() === '' && Boolean(opts?.reviewComments?.length || opts?.quoteRefs?.length)) ? { textTruncated: true } : {}),
+      ...(text.length > 40_000 || (text.trim() === '' && hasAnnotations) ? { textTruncated: true } : {}),
+      ...(opts?.reviewComments?.length ? { reviewComments: opts.reviewComments } : {}),
+      ...(opts?.quoteRefs?.length ? { quoteRefs: opts.quoteRefs } : {}),
       origin: { kind: 'user' as const },
       cancellable: true,
       enqueuedAt: Date.now(),
@@ -911,8 +1030,26 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
             : [...items, buildOptimisticItem(items.length)]
         ))
       : null
+    let wireText = text
+    if (hasAnnotations) {
+      // Persist client-side overlay synchronously BEFORE POST so an SSE echo arriving prior to the HTTP reply
+      // never loses reviewComments/quoteRefs on an older Hub (e.g. 0.2.0-dev.3) that strips unknown fields.
+      saveSentReviewOverlay(hubScope, id, inputId, {
+        ...(opts?.reviewComments?.length ? { reviewComments: opts.reviewComments } : {}),
+        ...(opts?.quoteRefs?.length ? { quoteRefs: opts.quoteRefs } : {}),
+      })
+      const hubSupportsAnnotations = await ensureHubReviewAnnotationsSupport(hubScope)
+      // Inject client fallback pre-turn context whenever Hub is known-legacy or probe was inconclusive;
+      // modern 0.2.0-dev.5+ Hubs strip any redundant client fallback prefix server-side so double-injection cannot occur.
+      if (hubSupportsAnnotations !== true) {
+        const fallbackPrefix = formatClientFallbackReviewContext(opts?.reviewComments, opts?.quoteRefs)
+        if (fallbackPrefix) {
+          wireText = text.trim() === '' ? fallbackPrefix : `${fallbackPrefix}\n\n${text}`
+        }
+      }
+    }
     const req = hubClient.post<DeliverResult>(`/api/v1/sessions/${encodeURIComponent(id)}/messages`, {
-      text,
+      text: wireText,
       when,
       ...(opts?.mode ? { mode: opts.mode } : {}),
       ...(opts?.stopAndSend === true ? { stopAndSend: true } : {}),
@@ -939,6 +1076,9 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
     }
     try {
       const r = await req
+      if (r.landed === 'rejected' && hasAnnotations) {
+        removeSentReviewOverlay(hubScope, id, inputId)
+      }
       if (optimistic) {
         if (r.landed === 'queue') {
           // On older nodes that omit inline `DeliverResult.queue`, patch a synthetic same-revision queue so the
@@ -956,10 +1096,11 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
       }
       return r
     } catch (e) {
+      if (hasAnnotations) removeSentReviewOverlay(hubScope, id, inputId)
       optimistic?.rollback()
       throw e
     }
-  }, [hk, id])
+  }, [hk, hub, id])
   const ask = useCallback(async (question: string, mode: 'auto' | 'fork' | 'snapshot' | 'digest' = 'auto') => {
     if (!id) throw new ApiError('E_SESSION_NOT_FOUND', 'no session')
     return hubClient.post<SessionAskResponse>(`/api/v1/sessions/${encodeURIComponent(id)}/ask`, {
@@ -984,6 +1125,7 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
           return
         }
         const r = await hubClient.delete<{ ok?: boolean; withdrawn?: boolean; inputId?: string; queue?: SessionQueueState }>(`/api/v1/sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(inputId)}`)
+        removeSentReviewOverlay(stableHubKey(hub), id, inputId)
         if (optimistic) {
           const resolvedQueue = r?.queue ?? (hk ? fallbackPatchedQueue(hk, id, (items) => items.filter((x) => x.inputId !== inputId)) : undefined)
           optimistic.commit(resolvedQueue)
@@ -993,7 +1135,7 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
       optimistic?.rollback()
       throw e
     }
-  }, [hk, id])
+  }, [hk, hub, id])
   const editQueued = useCallback(async (inputId: string, text: string) => {
     if (!id) throw new ApiError('E_SESSION_NOT_FOUND', 'no session')
     const laneKey = queueSessionKey(hk, id)

@@ -14,7 +14,8 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import type { AgentCapabilities, AgentModeDecl, AskMode } from '@anywhereai/protocol'
-import { findExecutable } from './env.ts'
+import { mergeOpenCodeConfigJson } from './cli-specs.ts'
+import { findExecutable, stripAnsiAndCr } from './env.ts'
 import type { AcpAgentSpec, AcpDialectHooks, AcpPermissionModes } from './acp-dialects.ts'
 
 export const AGENT_PROFILES_FILENAME = 'agent-profiles.json'
@@ -89,6 +90,10 @@ export interface AgentProfilePatch {
   args?: string[]
   extraArgs?: string[]
   fullModeArgs?: string[]
+  /** Alternative launch args tried once if the primary args cause an immediate unknown-flag startup exit. */
+  fallbackArgs?: string[]
+  /** Prefix/override args passed before `--version` (e.g. `['acp']` for Hermes so bare `--version` skips network update checks). */
+  versionArgs?: string[]
   env?: Record<string, string>
   modelDiscovery?: 'initialize' | 'command' | 'session' | 'none'
   fallbackSessionDiscovery?: boolean
@@ -98,13 +103,26 @@ export interface AgentProfilePatch {
   loginCommand?: string
   resumeCommand?: string
   installHint?: string
+  /** Optional minimum supported CLI version floor override (semver string, e.g. `"1.5.5"`). */
+  minimumVersion?: string
+  /** Optional multi-release-line minimum version floors (e.g. `["1.18.31", "2.0.14"]`). */
+  minimumVersions?: string[]
+  /** Optional regex with 1 capture group to extract a version token from bespoke `--version` output. */
+  versionPattern?: string
+  /** Opt out of minimum-version launch refusal for power users running custom/patched builds. */
+  ignoreMinimumVersion?: boolean
+  /** Enforce hard pre-launch refusal when the installed CLI version is below `minimumVersion` (default: seamless-adapt with warning + upgrade error on startup failure). */
+  enforceMinimumVersion?: boolean
   permissionModes?: AcpPermissionModes
   fullAccessMode?: DeclarativeFullAccessMode
   defaultModes?: AgentModeDecl[]
   withheldCommands?: string[]
   compactCommand?: string
+  effortConfigId?: string
   supportsResume?: boolean
   autoApproveInFullMode?: boolean
+  autoApproveReadTools?: boolean
+  keepsEverySession?: boolean
   clientCapabilities?: Record<string, unknown>
   capabilities?: AgentCapabilityOverrides
 }
@@ -132,10 +150,24 @@ export interface ResolvedStructuredProfile {
   readonly baseRuntime: 'claude' | 'codex'
   readonly name?: string
   readonly command?: string
+  readonly commands?: readonly string[]
+  readonly args?: readonly string[]
+  readonly extraArgs?: readonly string[]
+  readonly fullModeArgs?: readonly string[]
+  readonly fallbackArgs?: readonly string[]
+  readonly versionArgs?: readonly string[]
   readonly env?: Record<string, string>
+  readonly authCheck?: DeclarativeAuthCheck
   readonly loginHint?: string
   readonly loginCommand?: string
   readonly resumeCommand?: string
+  readonly installHint?: string
+  readonly minimumVersion?: string
+  readonly minimumVersions?: readonly string[]
+  readonly versionPattern?: string
+  readonly ignoreMinimumVersion?: boolean
+  readonly enforceMinimumVersion?: boolean
+  readonly withheldCommands?: readonly string[]
   readonly defaultModes?: readonly AgentModeDecl[]
   readonly capabilityOverrides?: AgentCapabilityOverrides
   readonly profile: AgentProfileConfig
@@ -210,31 +242,52 @@ function parsePrerelease(raw: string | undefined): readonly (string | number)[] 
   return raw.split('.').filter(Boolean).map((part) => (/^\d+$/.test(part) ? Number.parseInt(part, 10) : part))
 }
 
+const CLI_WARNING_LINE_RE = /^(?:\(node:\d+\)|node:internal|warning:|deprecationwarning|experimentalwarning|update available|new version available|checking for updates|hint:|tip:)/i
+const PARSE_FULL_VER_RE = /(?<![\w.]|(?<![A-Za-z][A-Za-z0-9]{0,32})-)v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?![\w%+-]|\.\w)/
+const PARSE_TWO_PART_VER_RE = /(?<![\w.]|(?<![A-Za-z][A-Za-z0-9]{0,32})-)v?(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?![\w%+-]|\.\w)/
+
 /** Extract a semver-like version tuple from arbitrary CLI `--version` output (e.g. `agy 1.5.25`, `2026.12.01-beta.2`, `v2.184`). */
 export function parseCliVersion(raw: string | undefined): ParsedCliVersion | undefined {
   if (!raw || typeof raw !== 'string') return undefined
-  const s = raw.trim()
-  if (!s) return undefined
+  const clean = stripAnsiAndCr(raw).trim()
+  if (!clean) return undefined
 
-  const full = /(?:^|[^0-9.])v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?(?=$|[^0-9.])/.exec(s)
-  if (full) {
-    return {
-      major: Number.parseInt(full[1]!, 10),
-      minor: Number.parseInt(full[2]!, 10),
-      patch: Number.parseInt(full[3]!, 10),
-      prerelease: parsePrerelease(full[4]),
-      raw: s,
+  const lines = clean
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+  if (lines.length === 0) return undefined
+
+  const nonWarning = lines.filter((l) => !CLI_WARNING_LINE_RE.test(l))
+  const searchOrder = nonWarning.length > 0 ? [nonWarning, lines] : [lines]
+
+  for (const pool of searchOrder) {
+    for (const line of pool) {
+      const full = PARSE_FULL_VER_RE.exec(line)
+      if (full) {
+        return {
+          major: Number.parseInt(full[1]!, 10),
+          minor: Number.parseInt(full[2]!, 10),
+          patch: Number.parseInt(full[3]!, 10),
+          prerelease: parsePrerelease(full[4]),
+          raw: clean,
+        }
+      }
     }
   }
 
-  const twoPart = /(?:^|[^0-9.])v?(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?=$|[^0-9.])/.exec(s)
-  if (twoPart) {
-    return {
-      major: Number.parseInt(twoPart[1]!, 10),
-      minor: Number.parseInt(twoPart[2]!, 10),
-      patch: 0,
-      prerelease: parsePrerelease(twoPart[3]),
-      raw: s,
+  for (const pool of searchOrder) {
+    for (const line of pool) {
+      const twoPart = PARSE_TWO_PART_VER_RE.exec(line)
+      if (twoPart) {
+        return {
+          major: Number.parseInt(twoPart[1]!, 10),
+          minor: Number.parseInt(twoPart[2]!, 10),
+          patch: 0,
+          prerelease: parsePrerelease(twoPart[3]),
+          raw: clean,
+        }
+      }
     }
   }
   return undefined
@@ -303,7 +356,9 @@ function parseVersionRangeClauses(range: string): ParsedComparator[][] | undefin
   const orParts = trimmed.split('||')
   const clauses: ParsedComparator[][] = []
   for (const part of orParts) {
-    const tokens = part.trim().split(/[\s,]+/).filter(Boolean)
+    // Allow optional whitespace between comparator operator and version (e.g. ">= 1.5.0 < 2.0.0", "^ 1.0.0").
+    const normalized = part.trim().replace(/(>=|<=|==|>|<|=|\^|~)\s+/g, '$1')
+    const tokens = normalized.split(/[\s,]+/).filter(Boolean)
     if (tokens.length === 0) return undefined
     const comps: ParsedComparator[] = []
     for (const tok of tokens) {
@@ -329,16 +384,35 @@ function matchesComparator(v: ParsedCliVersion, c: ParsedComparator): boolean {
     case '>=':
       return cmp >= 0
     case '>':
+      if (!c.hasMinor && target.prerelease.length === 0) {
+        const lower: ParsedCliVersion = { major: target.major + 1, minor: 0, patch: 0, prerelease: [0], raw: '' }
+        return compareCliVersions(v, lower) >= 0
+      }
+      if (!c.hasPatch && target.prerelease.length === 0) {
+        const lower: ParsedCliVersion = { major: target.major, minor: target.minor + 1, patch: 0, prerelease: [0], raw: '' }
+        return compareCliVersions(v, lower) >= 0
+      }
       return cmp > 0
     case '<':
+      // Standard npm SemVer range semantics: pre-releases of the exact upper bound
+      // (e.g. `2.0.0-rc.1` vs `<2.0.0`) belong to the target release line and do NOT satisfy `<2.0.0`.
+      if (
+        target.prerelease.length === 0 &&
+        v.prerelease.length > 0 &&
+        v.major === target.major &&
+        v.minor === target.minor &&
+        v.patch === target.patch
+      ) {
+        return false
+      }
       return cmp < 0
     case '<=':
       if (!c.hasMinor && target.prerelease.length === 0) {
-        const upper: ParsedCliVersion = { major: target.major + 1, minor: 0, patch: 0, prerelease: [], raw: '' }
+        const upper: ParsedCliVersion = { major: target.major + 1, minor: 0, patch: 0, prerelease: [0], raw: '' }
         return compareCliVersions(v, upper) < 0
       }
       if (!c.hasPatch && target.prerelease.length === 0) {
-        const upper: ParsedCliVersion = { major: target.major, minor: target.minor + 1, patch: 0, prerelease: [], raw: '' }
+        const upper: ParsedCliVersion = { major: target.major, minor: target.minor + 1, patch: 0, prerelease: [0], raw: '' }
         return compareCliVersions(v, upper) < 0
       }
       return cmp <= 0
@@ -353,17 +427,19 @@ function matchesComparator(v: ParsedCliVersion, c: ParsedComparator): boolean {
     case '^': {
       if (cmp < 0) return false
       const upper: ParsedCliVersion = target.major > 0
-        ? { major: target.major + 1, minor: 0, patch: 0, prerelease: [], raw: '' }
-        : target.minor > 0
-          ? { major: 0, minor: target.minor + 1, patch: 0, prerelease: [], raw: '' }
-          : { major: 0, minor: 0, patch: target.patch + 1, prerelease: [], raw: '' }
+        ? { major: target.major + 1, minor: 0, patch: 0, prerelease: [0], raw: '' }
+        : !c.hasMinor
+          ? { major: 1, minor: 0, patch: 0, prerelease: [0], raw: '' }
+          : target.minor > 0 || !c.hasPatch
+            ? { major: 0, minor: target.minor + 1, patch: 0, prerelease: [0], raw: '' }
+            : { major: 0, minor: 0, patch: target.patch + 1, prerelease: [0], raw: '' }
       return compareCliVersions(v, upper) < 0
     }
     case '~': {
       if (cmp < 0) return false
       const upper: ParsedCliVersion = !c.hasMinor
-        ? { major: target.major + 1, minor: 0, patch: 0, prerelease: [], raw: '' }
-        : { major: target.major, minor: target.minor + 1, patch: 0, prerelease: [], raw: '' }
+        ? { major: target.major + 1, minor: 0, patch: 0, prerelease: [0], raw: '' }
+        : { major: target.major, minor: target.minor + 1, patch: 0, prerelease: [0], raw: '' }
       return compareCliVersions(v, upper) < 0
     }
   }
@@ -604,6 +680,10 @@ export function validateAgentProfilePatch(raw: Record<string, unknown>, inherite
   if (extraArgs !== undefined) out.extraArgs = extraArgs
   const fullModeArgs = validateStringArgList(raw['fullModeArgs'], 'fullModeArgs', 32)
   if (fullModeArgs !== undefined) out.fullModeArgs = fullModeArgs
+  const fallbackArgs = validateStringArgList(raw['fallbackArgs'], 'fallbackArgs', 64)
+  if (fallbackArgs !== undefined) out.fallbackArgs = fallbackArgs
+  const versionArgs = validateStringArgList(raw['versionArgs'], 'versionArgs', 16)
+  if (versionArgs !== undefined) out.versionArgs = versionArgs
 
   if (raw['modelDiscovery'] !== undefined) {
     if (typeof raw['modelDiscovery'] !== 'string' || !VALID_MODEL_DISCOVERY.has(raw['modelDiscovery'])) {
@@ -631,6 +711,49 @@ export function validateAgentProfilePatch(raw: Record<string, unknown>, inherite
   if (resumeCommand) out.resumeCommand = resumeCommand
   const installHint = validateOptionalShortText(raw['installHint'], 'installHint', 300)
   if (installHint) out.installHint = installHint
+  if (raw['minimumVersion'] !== undefined) {
+    const minVer = validateOptionalShortText(raw['minimumVersion'], 'minimumVersion', 64)
+    if (!minVer || !parseCliVersion(minVer)) {
+      throw validationError(`Invalid minimumVersion: ${String(raw['minimumVersion'])}`)
+    }
+    out.minimumVersion = minVer
+  }
+  if (raw['minimumVersions'] !== undefined) {
+    if (!Array.isArray(raw['minimumVersions']) || raw['minimumVersions'].length === 0 || raw['minimumVersions'].length > 8) {
+      throw validationError('minimumVersions must be a non-empty array of up to 8 version strings')
+    }
+    const floors: string[] = []
+    for (const entry of raw['minimumVersions']) {
+      const clean = validateOptionalShortText(entry, 'minimumVersions[]', 64)
+      if (!clean || !parseCliVersion(clean)) {
+        throw validationError(`Invalid minimumVersions entry: ${String(entry)}`)
+      }
+      if (!floors.includes(clean)) floors.push(clean)
+    }
+    out.minimumVersions = floors
+  }
+  if (raw['versionPattern'] !== undefined) {
+    const pat = validateOptionalShortText(raw['versionPattern'], 'versionPattern', 240)
+    if (!pat) throw validationError('versionPattern must be a non-empty regex string')
+    try {
+      new RegExp(pat, 'i')
+    } catch {
+      throw validationError(`Invalid versionPattern regex: ${pat}`)
+    }
+    out.versionPattern = pat
+  }
+  if (raw['ignoreMinimumVersion'] !== undefined) {
+    if (typeof raw['ignoreMinimumVersion'] !== 'boolean') {
+      throw validationError('ignoreMinimumVersion must be a boolean')
+    }
+    out.ignoreMinimumVersion = raw['ignoreMinimumVersion']
+  }
+  if (raw['enforceMinimumVersion'] !== undefined) {
+    if (typeof raw['enforceMinimumVersion'] !== 'boolean') {
+      throw validationError('enforceMinimumVersion must be a boolean')
+    }
+    out.enforceMinimumVersion = raw['enforceMinimumVersion']
+  }
 
   const permissionModes = validatePermissionModes(raw['permissionModes'])
   if (permissionModes) out.permissionModes = permissionModes
@@ -670,6 +793,8 @@ export function validateAgentProfilePatch(raw: Record<string, unknown>, inherite
 
   const compactCommand = validateOptionalShortText(raw['compactCommand'], 'compactCommand', 120)
   if (compactCommand) out.compactCommand = compactCommand
+  const effortConfigId = validateOptionalShortText(raw['effortConfigId'], 'effortConfigId', 120)
+  if (effortConfigId) out.effortConfigId = effortConfigId
 
   if (raw['supportsResume'] !== undefined) {
     if (typeof raw['supportsResume'] !== 'boolean') throw validationError('supportsResume must be a boolean')
@@ -678,6 +803,14 @@ export function validateAgentProfilePatch(raw: Record<string, unknown>, inherite
   if (raw['autoApproveInFullMode'] !== undefined) {
     if (typeof raw['autoApproveInFullMode'] !== 'boolean') throw validationError('autoApproveInFullMode must be a boolean')
     out.autoApproveInFullMode = raw['autoApproveInFullMode']
+  }
+  if (raw['autoApproveReadTools'] !== undefined) {
+    if (typeof raw['autoApproveReadTools'] !== 'boolean') throw validationError('autoApproveReadTools must be a boolean')
+    out.autoApproveReadTools = raw['autoApproveReadTools']
+  }
+  if (raw['keepsEverySession'] !== undefined) {
+    if (typeof raw['keepsEverySession'] !== 'boolean') throw validationError('keepsEverySession must be a boolean')
+    out.keepsEverySession = raw['keepsEverySession']
   }
 
   if (raw['clientCapabilities'] !== undefined) {
@@ -780,20 +913,20 @@ export function resolveAgentProfilesPath(opts: {
 }
 
 interface ProfilesCacheEntry {
-  mtimeMs: number
-  size: number
+  statSig: string
   profiles: readonly AgentProfileConfig[]
 }
 
+const MAX_PROFILES_CACHE = 64
 const profilesCache = new Map<string, ProfilesCacheEntry>()
 
-/** Clear the mtime cache (primarily for tests). */
+/** Clear the stat cache (primarily for tests). */
 export function clearAgentProfilesCache(): void {
   profilesCache.clear()
 }
 
 /**
- * Load and validate `agent-profiles.json` safely with mtime caching.
+ * Load and validate `agent-profiles.json` safely with BigInt inode/ctime/mtime stat caching.
  * Missing files return `[]`; malformed files or individual invalid entries warn via `onWarn` and never crash startup.
  */
 export function loadAgentProfilesFile(opts: {
@@ -806,22 +939,28 @@ export function loadAgentProfilesFile(opts: {
   onWarn?: (message: string) => void
 } = {}): AgentProfileConfig[] {
   const path = resolveAgentProfilesPath(opts)
+  const baseIdsKey = opts.knownBaseIds ? [...opts.knownBaseIds].sort().join(',') : '*'
+  const cacheKey = `${path}|${opts.includeDisabled ? 'all' : 'enabled'}|${baseIdsKey}`
   if (!existsSync(path)) {
-    profilesCache.delete(path)
+    profilesCache.delete(cacheKey)
     return []
   }
 
-  let st: { mtimeMs: number; size: number }
+  let statSig: string
   try {
-    st = statSync(path)
+    const st = statSync(path, { bigint: true })
+    statSig = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`
   } catch (err) {
+    profilesCache.delete(cacheKey)
     opts.onWarn?.(`Could not stat agent profiles at ${path}: ${err instanceof Error ? err.message : String(err)}`)
     return []
   }
 
-  const cacheKey = `${path}|${opts.includeDisabled ? 'all' : 'enabled'}`
   const cached = profilesCache.get(cacheKey)
-  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+  if (cached && cached.statSig === statSig) {
+    // Refresh LRU order on cache hit.
+    profilesCache.delete(cacheKey)
+    profilesCache.set(cacheKey, cached)
     return [...cached.profiles]
   }
 
@@ -829,6 +968,7 @@ export function loadAgentProfilesFile(opts: {
   try {
     parsed = JSON.parse(readFileSync(path, 'utf8'))
   } catch (err) {
+    profilesCache.delete(cacheKey)
     opts.onWarn?.(`Invalid JSON in agent profiles (${path}): ${err instanceof Error ? err.message : String(err)}`)
     return []
   }
@@ -839,6 +979,7 @@ export function loadAgentProfilesFile(opts: {
       ? parsed['profiles']
       : []
   if (!Array.isArray(parsed) && !(isRec(parsed) && Array.isArray(parsed['profiles']))) {
+    profilesCache.delete(cacheKey)
     opts.onWarn?.(`Agent profiles (${path}) must be a JSON array or {"profiles": [...]}`)
     return []
   }
@@ -860,22 +1001,16 @@ export function loadAgentProfilesFile(opts: {
     }
   }
 
-  profilesCache.set(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, profiles: out })
+  if (profilesCache.has(cacheKey)) profilesCache.delete(cacheKey)
+  profilesCache.set(cacheKey, { statSig, profiles: out })
+  if (profilesCache.size > MAX_PROFILES_CACHE) {
+    const oldest = profilesCache.keys().next().value
+    if (oldest !== undefined) profilesCache.delete(oldest)
+  }
   return [...out]
 }
 
 // ── Runtime application helpers ─────────────────────────────────────────────────────────────────────────────────
-
-function stripAnsiSimple(text: string): string {
-  const withoutAnsi = text.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
-  return withoutAnsi
-    .split('\n')
-    .map((line) => {
-      const cr = line.lastIndexOf('\r')
-      return cr >= 0 ? line.slice(cr + 1) : line
-    })
-    .join('\n')
-}
 
 /** Compile a declarative `authCheck` entry into an `AcpAgentSpec.parseAuthStatus` function. */
 export function buildDeclarativeAuthParser(
@@ -890,8 +1025,8 @@ export function buildDeclarativeAuthParser(
     for (const key of envKeys) {
       if (res.env?.[key]?.trim()) return 'yes'
     }
-    const cleanOut = stripAnsiSimple(res.stdout).trim()
-    const cleanErr = stripAnsiSimple(res.stderr).trim()
+    const cleanOut = stripAnsiAndCr(res.stdout).trim()
+    const cleanErr = stripAnsiAndCr(res.stderr).trim()
     const combined = `${cleanOut}\n${cleanErr}`.trim()
     if (signedOutRe && combined && signedOutRe.test(combined)) return 'no'
     if (res.code !== 0 && combined && transientRe.test(combined)) return 'unknown'
@@ -974,8 +1109,10 @@ function mergeDialectHooks(base: AcpDialectHooks | undefined, patch: AgentProfil
     || patch.defaultModes !== undefined
     || patch.withheldCommands !== undefined
     || patch.compactCommand !== undefined
+    || patch.effortConfigId !== undefined
     || patch.supportsResume !== undefined
     || patch.autoApproveInFullMode !== undefined
+    || patch.autoApproveReadTools !== undefined
     || patch.clientCapabilities !== undefined
   if (!hasDialectOverride) return base
 
@@ -1015,14 +1152,147 @@ function mergeDialectHooks(base: AcpDialectHooks | undefined, patch: AgentProfil
     ...(patch.defaultModes ? { defaultModes: patch.defaultModes.map((m) => ({ ...m })) } : {}),
     ...(patch.withheldCommands ? { withheldCommands: [...patch.withheldCommands] } : {}),
     ...(patch.compactCommand ? { compactCommand: patch.compactCommand } : {}),
+    ...(patch.effortConfigId ? { effortConfigId: patch.effortConfigId } : {}),
     ...(patch.supportsResume !== undefined ? { supportsResume: patch.supportsResume } : {}),
     ...(patch.autoApproveInFullMode !== undefined ? { autoApproveInFullMode: patch.autoApproveInFullMode } : {}),
+    ...(patch.autoApproveReadTools !== undefined ? { autoApproveReadTools: patch.autoApproveReadTools } : {}),
     ...(mergedClientCaps ? { clientCapabilities: mergedClientCaps } : {}),
   }
 }
 
-/** Layer a single declarative patch onto an `AcpAgentSpec`, preserving inherited dialect hooks, parsers, and cleanup routines. */
-export function applyPatchToAcpSpec(
+const PROFILE_LAYERS_SYMBOL: unique symbol = Symbol.for('anywhereai.acpSpecProfileLayers')
+const ARGS_STATE_SYMBOL: unique symbol = Symbol.for('anywhereai.acpSpecArgsState')
+
+interface AcpSpecArgsState {
+  readonly coreArgsFn: AcpAgentSpec['args']
+  readonly extraArgs: readonly string[]
+  readonly fullModeArgs: readonly string[] | undefined
+}
+
+interface AcpSpecLayerMeta {
+  readonly id?: string
+  readonly name?: string
+  readonly custom?: boolean
+  readonly extendsId?: string
+}
+
+interface AcpSpecProfileLayer {
+  readonly patch: AgentProfilePatch
+  readonly meta?: AcpSpecLayerMeta
+  readonly versionRules?: readonly AgentProfileVersionRule[]
+}
+
+interface AcpSpecLayerStack {
+  readonly root: AcpAgentSpec
+  readonly overlays: readonly AcpSpecProfileLayer[]
+}
+
+type SpecWithInternals = AcpAgentSpec & {
+  [PROFILE_LAYERS_SYMBOL]?: AcpSpecLayerStack
+  [ARGS_STATE_SYMBOL]?: AcpSpecArgsState
+}
+
+function getLayerStack(spec: AcpAgentSpec): AcpSpecLayerStack {
+  const existing = (spec as SpecWithInternals)[PROFILE_LAYERS_SYMBOL]
+  return existing ?? { root: spec, overlays: [] }
+}
+
+function attachSpecInternals(
+  spec: AcpAgentSpec,
+  stack: AcpSpecLayerStack | undefined,
+  argsState: AcpSpecArgsState | undefined,
+): AcpAgentSpec {
+  if (stack !== undefined) {
+    Object.defineProperty(spec, PROFILE_LAYERS_SYMBOL, {
+      value: stack,
+      enumerable: false,
+      configurable: true,
+    })
+  }
+  if (argsState !== undefined) {
+    Object.defineProperty(spec, ARGS_STATE_SYMBOL, {
+      value: argsState,
+      enumerable: false,
+      configurable: true,
+    })
+  }
+  return spec
+}
+
+const versionPatternCache = new Map<string, (raw: string) => string | undefined>()
+const MAX_VERSION_PATTERN_CACHE = 64
+
+/**
+ * Compile and cache a declarative `versionPattern` regex parser (stable function reference so
+ * `probeCliVersion`'s WeakMap `customParserIds` cache never busts across repeated spec resolutions).
+ */
+export function compileVersionPattern(pattern: string | undefined): ((raw: string) => string | undefined) | undefined {
+  if (!pattern || typeof pattern !== 'string') return undefined
+  const trimmed = pattern.trim()
+  if (!trimmed) return undefined
+  const cached = versionPatternCache.get(trimmed)
+  if (cached) return cached
+  let re: RegExp
+  try {
+    re = new RegExp(trimmed, 'i')
+  } catch {
+    return undefined
+  }
+  const fn = (raw: string): string | undefined => {
+    const m = re.exec(stripAnsiAndCr(raw))
+    const captured = (m?.[1] ?? m?.[0])?.trim()
+    return captured || undefined
+  }
+  if (versionPatternCache.size >= MAX_VERSION_PATTERN_CACHE) {
+    const oldest = versionPatternCache.keys().next()
+    if (!oldest.done) versionPatternCache.delete(oldest.value)
+  }
+  versionPatternCache.set(trimmed, fn)
+  return fn
+}
+
+/**
+ * Reconcile a structured profile's `minimumVersions` / `minimumVersion` overrides with the built-in
+ * `StructuredCliSpec` floor policy (preserving multi-major release lines when only one major line is overridden).
+ */
+export function resolveStructuredMinimumPolicy(
+  profile: Pick<ResolvedStructuredProfile, 'minimumVersion' | 'minimumVersions'> | undefined,
+  baseMinimumVersions?: readonly string[] | undefined,
+): readonly string[] | undefined {
+  if (profile?.minimumVersions && profile.minimumVersions.length > 0) {
+    return profile.minimumVersions
+  }
+  if (profile?.minimumVersion) {
+    if (baseMinimumVersions && baseMinimumVersions.length > 1) {
+      const patchedParsed = parseCliVersion(profile.minimumVersion)
+      if (patchedParsed) {
+        const updated = baseMinimumVersions.filter((f) => parseCliVersion(f)?.major !== patchedParsed.major)
+        updated.push(profile.minimumVersion)
+        return updated
+      }
+    }
+    return [profile.minimumVersion]
+  }
+  return baseMinimumVersions
+}
+
+function mergeEnvRecords(
+  baseEnv: Record<string, string> | undefined,
+  patchEnv: Record<string, string> | undefined,
+): Record<string, string> | undefined {
+  if (!baseEnv && !patchEnv) return undefined
+  const merged: Record<string, string> = { ...(baseEnv ?? {}), ...(patchEnv ?? {}) }
+  if (baseEnv?.['OPENCODE_CONFIG_CONTENT'] !== undefined && patchEnv?.['OPENCODE_CONFIG_CONTENT'] !== undefined) {
+    merged['OPENCODE_CONFIG_CONTENT'] = mergeOpenCodeConfigJson(
+      baseEnv['OPENCODE_CONFIG_CONTENT'],
+      patchEnv['OPENCODE_CONFIG_CONTENT'],
+      { mode: 'override' },
+    )
+  }
+  return merged
+}
+
+function applySinglePatchToAcpSpec(
   base: AcpAgentSpec,
   patch: AgentProfilePatch,
   meta?: {
@@ -1039,24 +1309,49 @@ export function applyPatchToAcpSpec(
     : patch.command
       ? [patch.command]
       : base.commands
-  const baseArgsFn = base.args
-  const argsFn: AcpAgentSpec['args'] = (
-    patch.args !== undefined || (patch.extraArgs && patch.extraArgs.length > 0) || (patch.fullModeArgs && patch.fullModeArgs.length > 0)
-  )
-    ? (opts) => {
-        const core = patch.args !== undefined ? [...patch.args] : [...baseArgsFn(opts)]
-        if (patch.extraArgs && patch.extraArgs.length > 0) core.push(...patch.extraArgs)
-        if (opts.mode === 'full' && patch.fullModeArgs && patch.fullModeArgs.length > 0) core.push(...patch.fullModeArgs)
-        return core
-      }
-    : baseArgsFn
 
-  const env = base.env || patch.env ? { ...(base.env ?? {}), ...(patch.env ?? {}) } : undefined
+  const prevArgsState: AcpSpecArgsState = (base as SpecWithInternals)[ARGS_STATE_SYMBOL] ?? {
+    coreArgsFn: base.args,
+    extraArgs: [],
+    fullModeArgs: undefined,
+  }
+  let nextArgsState: AcpSpecArgsState | undefined = (base as SpecWithInternals)[ARGS_STATE_SYMBOL]
+  let argsFn: AcpAgentSpec['args'] = base.args
+
+  if (patch.args !== undefined || patch.extraArgs !== undefined || patch.fullModeArgs !== undefined) {
+    let coreArgsFn = prevArgsState.coreArgsFn
+    let extraArgs = [...prevArgsState.extraArgs]
+    let fullModeArgs = prevArgsState.fullModeArgs ? [...prevArgsState.fullModeArgs] : undefined
+    if (patch.args !== undefined) {
+      const fixedArgs = [...patch.args]
+      coreArgsFn = () => [...fixedArgs]
+      extraArgs = []
+      fullModeArgs = undefined
+    }
+    if (patch.extraArgs !== undefined && patch.extraArgs.length > 0) {
+      extraArgs = [...extraArgs, ...patch.extraArgs]
+    }
+    if (patch.fullModeArgs !== undefined) {
+      fullModeArgs = [...patch.fullModeArgs]
+    }
+    nextArgsState = { coreArgsFn, extraArgs, fullModeArgs }
+    argsFn = (opts) => {
+      const coreOpts = fullModeArgs !== undefined && opts.mode === 'full'
+        ? { ...opts, mode: 'write' as const }
+        : opts
+      const out = [...coreArgsFn(coreOpts)]
+      if (extraArgs.length > 0) out.push(...extraArgs)
+      if (opts.mode === 'full' && fullModeArgs && fullModeArgs.length > 0) out.push(...fullModeArgs)
+      return out
+    }
+  }
+
+  const env = mergeEnvRecords(base.env, patch.env)
   const dialect = mergeDialectHooks(base.dialect, patch)
   const capabilityOverrides = mergeCapabilityOverrides(base.capabilityOverrides, patch.capabilities)
   const nextRules = meta?.versionRules !== undefined ? meta.versionRules : base.versionRules
 
-  return {
+  const next: AcpAgentSpec = {
     ...base,
     id: meta?.id ?? base.id,
     name: meta?.name ?? base.name,
@@ -1078,45 +1373,189 @@ export function applyPatchToAcpSpec(
     ...(patch.loginCommand !== undefined ? { loginCommand: patch.loginCommand } : {}),
     ...(patch.resumeCommand !== undefined ? { resumeCommand: patch.resumeCommand } : {}),
     ...(patch.installHint !== undefined ? { installHint: patch.installHint } : {}),
+    ...(patch.fallbackArgs !== undefined ? { fallbackArgs: () => [...patch.fallbackArgs!] } : {}),
+    ...(patch.versionArgs !== undefined ? { versionArgs: [...patch.versionArgs] } : {}),
+    ...(patch.versionPattern !== undefined
+      ? (() => {
+          const compiled = compileVersionPattern(patch.versionPattern)
+          return compiled ? { parseVersion: compiled } : {}
+        })()
+      : {}),
+    ...(patch.minimumVersions !== undefined
+      ? { minimumVersions: [...patch.minimumVersions] }
+      : patch.minimumVersion !== undefined
+        ? {
+            minimumVersions: typeof base.minimumVersions === 'function'
+              ? (() => {
+                  const baseFn = base.minimumVersions
+                  const patchedParsed = parseCliVersion(patch.minimumVersion!)
+                  if (!patchedParsed) return [patch.minimumVersion!]
+                  return (v: string): string | null => {
+                    const p = parseCliVersion(v)
+                    if (p && p.major === patchedParsed.major) return patch.minimumVersion!
+                    return baseFn(v)
+                  }
+                })()
+              : Array.isArray(base.minimumVersions) && base.minimumVersions.length > 1
+                ? (() => {
+                    const patchedParsed = parseCliVersion(patch.minimumVersion!)
+                    if (!patchedParsed) return [patch.minimumVersion!]
+                    const updated = base.minimumVersions.filter((f) => parseCliVersion(f)?.major !== patchedParsed.major)
+                    updated.push(patch.minimumVersion!)
+                    return updated
+                  })()
+                : [patch.minimumVersion],
+          }
+        : {}),
+    ...(patch.ignoreMinimumVersion !== undefined ? { ignoreMinimumVersion: patch.ignoreMinimumVersion } : {}),
+    ...(patch.enforceMinimumVersion !== undefined ? { enforceMinimumVersion: patch.enforceMinimumVersion } : {}),
+    ...(patch.keepsEverySession !== undefined ? { keepsEverySession: patch.keepsEverySession } : {}),
     ...(dialect ? { dialect } : {}),
     ...(capabilityOverrides ? { capabilityOverrides } : {}),
     ...(meta?.custom !== undefined ? { custom: meta.custom } : {}),
     ...(meta?.extendsId !== undefined ? { extendsId: meta.extendsId } : base.extendsId ? { extendsId: base.extendsId } : {}),
     ...(nextRules && nextRules.length > 0 ? { versionRules: nextRules } : {}),
   }
+  return attachSpecInternals(next, undefined, nextArgsState)
 }
 
-/** Apply a full `AgentProfileConfig` onto a base `AcpAgentSpec`, preserving `versionRules` for runtime version evaluation. */
+function collectCombinedVersionRules(stack: AcpSpecLayerStack): readonly AgentProfileVersionRule[] {
+  const combined: AgentProfileVersionRule[] = []
+  if (stack.root.versionRules) combined.push(...stack.root.versionRules)
+  for (const overlay of stack.overlays) {
+    if (overlay.versionRules) combined.push(...overlay.versionRules)
+  }
+  return combined
+}
+
+/**
+ * Evaluate a preserved `AcpSpecLayerStack` in strict precedence order:
+ *   1. `root` (built-in)
+ *   2. `root.versionRules` (built-in version rules)
+ *   3. Each overlay's top-level `patch` (user/custom overrides — never clobbered by built-in rules)
+ *   4. Each overlay's `versionRules` (user/custom version rules)
+ *
+ * Always idempotent: calling `resolveVersionedAcpSpec` repeatedly re-evaluates from `root`
+ * and never doubles `extraArgs` or `fullModeArgs`. Also evaluates `whenVersion: "*"` rules
+ * even when `detectedVersion === undefined`.
+ */
+function evaluateLayerStack(stack: AcpSpecLayerStack, detectedVersion?: string): AcpAgentSpec {
+  const combinedRules = collectCombinedVersionRules(stack)
+  let current: AcpAgentSpec = stack.root
+  let mutated = false
+
+  if (stack.root.versionRules && stack.root.versionRules.length > 0) {
+    for (const rule of stack.root.versionRules) {
+      if (!matchesVersionRange(detectedVersion, rule.whenVersion)) continue
+      mutated = true
+      current = applySinglePatchToAcpSpec(current, rule)
+    }
+  }
+
+  for (const overlay of stack.overlays) {
+    mutated = true
+    current = applySinglePatchToAcpSpec(current, overlay.patch, overlay.meta)
+    if (overlay.versionRules && overlay.versionRules.length > 0) {
+      for (const rule of overlay.versionRules) {
+        if (!matchesVersionRange(detectedVersion, rule.whenVersion)) continue
+        current = applySinglePatchToAcpSpec(current, rule)
+      }
+    }
+  }
+
+  if (!mutated) {
+    // No built-in rule matched and no overlays exist; still preserve original spec reference when untouched.
+    return stack.root
+  }
+
+  const finalSpec: AcpAgentSpec = combinedRules.length > 0
+    ? { ...current, versionRules: combinedRules }
+    : current
+  return attachSpecInternals(finalSpec, stack, (current as SpecWithInternals)[ARGS_STATE_SYMBOL])
+}
+
+function extractOverlayVersionRules(
+  baseRules: readonly AgentProfileVersionRule[] | undefined,
+  metaRules: readonly AgentProfileVersionRule[] | undefined,
+): readonly AgentProfileVersionRule[] | undefined {
+  if (!metaRules || metaRules.length === 0) return undefined
+  if (!baseRules || baseRules.length === 0) return metaRules
+  if (metaRules.length >= baseRules.length && baseRules.every((r, idx) => metaRules[idx] === r)) {
+    const extra = metaRules.slice(baseRules.length)
+    return extra.length > 0 ? extra : undefined
+  }
+  return metaRules
+}
+
+/** Layer a single declarative patch onto an `AcpAgentSpec`, preserving inherited dialect hooks, parsers, and cleanup routines. */
+export function applyPatchToAcpSpec(
+  base: AcpAgentSpec,
+  patch: AgentProfilePatch,
+  meta?: {
+    id?: string
+    name?: string
+    custom?: boolean
+    extendsId?: string
+    versionRules?: readonly AgentProfileVersionRule[]
+  },
+): AcpAgentSpec {
+  const baseStack = getLayerStack(base)
+  const overlayRules = extractOverlayVersionRules(base.versionRules, meta?.versionRules)
+  const layerMeta: AcpSpecLayerMeta | undefined = meta
+    ? {
+        ...(meta.id !== undefined ? { id: meta.id } : {}),
+        ...(meta.name !== undefined ? { name: meta.name } : {}),
+        ...(meta.custom !== undefined ? { custom: meta.custom } : {}),
+        ...(meta.extendsId !== undefined ? { extendsId: meta.extendsId } : {}),
+      }
+    : undefined
+  const nextStack: AcpSpecLayerStack = {
+    root: baseStack.root,
+    overlays: [
+      ...baseStack.overlays,
+      {
+        patch,
+        ...(layerMeta && Object.keys(layerMeta).length > 0 ? { meta: layerMeta } : {}),
+        ...(overlayRules ? { versionRules: overlayRules } : {}),
+      },
+    ],
+  }
+  const patched = applySinglePatchToAcpSpec(base, patch, meta)
+  return attachSpecInternals(patched, nextStack, (patched as SpecWithInternals)[ARGS_STATE_SYMBOL])
+}
+
+/** Apply a full `AgentProfileConfig` onto a base `AcpAgentSpec`, preserving layer provenance and `versionRules` for idempotent runtime version evaluation. */
 export function applyProfileToAcpSpec(
   base: AcpAgentSpec,
   profile: AgentProfileConfig,
   detectedVersion?: string,
 ): AcpAgentSpec {
-  const combinedRules = [
-    ...(base.versionRules ?? []),
-    ...(profile.versionRules ?? []),
-  ]
-  const layered = applyPatchToAcpSpec(base, profile, {
+  const baseStack = getLayerStack(base)
+  const layerMeta: AcpSpecLayerMeta = {
     id: profile.id,
     ...(profile.name ? { name: profile.name } : {}),
     ...(profile.id !== base.id ? { custom: true, extendsId: profile.extends ?? base.id } : {}),
-    ...(combinedRules.length > 0 ? { versionRules: combinedRules } : {}),
-  })
-  return detectedVersion ? resolveVersionedAcpSpec(layered, detectedVersion) : layered
+  }
+  const nextStack: AcpSpecLayerStack = {
+    root: baseStack.root,
+    overlays: [
+      ...baseStack.overlays,
+      {
+        patch: profile,
+        meta: layerMeta,
+        ...(profile.versionRules && profile.versionRules.length > 0 ? { versionRules: profile.versionRules } : {}),
+      },
+    ],
+  }
+  return evaluateLayerStack(nextStack, detectedVersion)
 }
 
-/** Evaluate any `versionRules` attached to an `AcpAgentSpec` against `detectedVersion` (in order; later matches override earlier ones). */
+/** Evaluate any `versionRules` attached to an `AcpAgentSpec` against `detectedVersion` (idempotent, strict layer precedence, evaluates `whenVersion: "*"` even when version is unknown). */
 export function resolveVersionedAcpSpec(spec: AcpAgentSpec, detectedVersion?: string): AcpAgentSpec {
-  const rules = spec.versionRules
-  if (!rules || rules.length === 0 || !detectedVersion) return spec
-  let current = spec
-  let matchedAny = false
-  for (const rule of rules) {
-    if (!matchesVersionRange(detectedVersion, rule.whenVersion)) continue
-    matchedAny = true
-    current = applyPatchToAcpSpec(current, rule)
-  }
-  return matchedAny ? current : spec
+  const stack = getLayerStack(spec)
+  const combinedRules = collectCombinedVersionRules(stack)
+  if (combinedRules.length === 0 && stack.overlays.length === 0) return spec
+  return evaluateLayerStack(stack, detectedVersion)
 }
 
 /** Merge declarative overrides (and matching `versionRules`) for structured adapters (`claude`, `codex`, or profiles extending them). */
@@ -1137,24 +1576,74 @@ export function resolveStructuredProfile(
   if (!baseRuntime) return undefined
 
   let command = profile.command ?? profile.commands?.[0]
+  let commands = profile.commands ? [...profile.commands] : (command ? [command] : undefined)
+  let args = profile.args ? [...profile.args] : undefined
+  let extraArgs = profile.extraArgs ? [...profile.extraArgs] : undefined
+  let fullModeArgs = profile.fullModeArgs ? [...profile.fullModeArgs] : undefined
+  let fallbackArgs = profile.fallbackArgs ? [...profile.fallbackArgs] : undefined
+  let versionArgs = profile.versionArgs ? [...profile.versionArgs] : undefined
   let env: Record<string, string> | undefined = profile.env ? { ...profile.env } : undefined
+  let authCheck = profile.authCheck
   let loginHint = profile.loginHint
   let loginCommand = profile.loginCommand
   let resumeCommand = profile.resumeCommand
+  let installHint = profile.installHint
+  let minimumVersion = profile.minimumVersion
+  let minimumVersions = profile.minimumVersions ? [...profile.minimumVersions] : undefined
+  let versionPattern = profile.versionPattern
+  let ignoreMinimumVersion = profile.ignoreMinimumVersion
+  let enforceMinimumVersion = profile.enforceMinimumVersion
+  let withheldCommands = profile.withheldCommands ? [...profile.withheldCommands] : undefined
   let defaultModes: readonly AgentModeDecl[] | undefined = profile.defaultModes
   let capabilityOverrides: AgentCapabilityOverrides | undefined = profile.capabilities
     ? { ...profile.capabilities, ...(profile.capabilities.ask ? { ask: [...profile.capabilities.ask] } : {}) }
     : undefined
 
-  if (detectedVersion && profile.versionRules) {
+  if (profile.versionRules && profile.versionRules.length > 0) {
     for (const rule of profile.versionRules) {
       if (!matchesVersionRange(detectedVersion, rule.whenVersion)) continue
       if (rule.command) command = rule.command
       else if (rule.commands?.[0]) command = rule.commands[0]
-      if (rule.env) env = { ...(env ?? {}), ...rule.env }
+      if (rule.commands) commands = [...rule.commands]
+      else if (rule.command) commands = [rule.command]
+      if (rule.args !== undefined) {
+        args = [...rule.args]
+        extraArgs = undefined
+        fullModeArgs = undefined
+      }
+      if (rule.extraArgs !== undefined) extraArgs = [...(extraArgs ?? []), ...rule.extraArgs]
+      if (rule.fullModeArgs !== undefined) fullModeArgs = [...rule.fullModeArgs]
+      if (rule.fallbackArgs !== undefined) fallbackArgs = [...rule.fallbackArgs]
+      if (rule.versionArgs !== undefined) versionArgs = [...rule.versionArgs]
+      if (rule.env) env = mergeEnvRecords(env, rule.env)
+      if (rule.authCheck !== undefined) authCheck = rule.authCheck
       if (rule.loginHint !== undefined) loginHint = rule.loginHint
       if (rule.loginCommand !== undefined) loginCommand = rule.loginCommand
       if (rule.resumeCommand !== undefined) resumeCommand = rule.resumeCommand
+      if (rule.installHint !== undefined) installHint = rule.installHint
+      if (rule.minimumVersions !== undefined) {
+        minimumVersions = [...rule.minimumVersions]
+        minimumVersion = undefined
+      } else if (rule.minimumVersion !== undefined) {
+        if (minimumVersions && minimumVersions.length > 1) {
+          const patchedParsed = parseCliVersion(rule.minimumVersion)
+          if (patchedParsed) {
+            const updated = minimumVersions.filter((f) => parseCliVersion(f)?.major !== patchedParsed.major)
+            updated.push(rule.minimumVersion)
+            minimumVersions = updated
+          } else {
+            minimumVersions = [rule.minimumVersion]
+          }
+          minimumVersion = undefined
+        } else {
+          minimumVersion = rule.minimumVersion
+          minimumVersions = undefined
+        }
+      }
+      if (rule.versionPattern !== undefined) versionPattern = rule.versionPattern
+      if (rule.ignoreMinimumVersion !== undefined) ignoreMinimumVersion = rule.ignoreMinimumVersion
+      if (rule.enforceMinimumVersion !== undefined) enforceMinimumVersion = rule.enforceMinimumVersion
+      if (rule.withheldCommands !== undefined) withheldCommands = [...rule.withheldCommands]
       if (rule.defaultModes !== undefined) defaultModes = rule.defaultModes
       if (rule.capabilities) capabilityOverrides = mergeCapabilityOverrides(capabilityOverrides, rule.capabilities)
     }
@@ -1165,10 +1654,24 @@ export function resolveStructuredProfile(
     baseRuntime,
     ...(profile.name ? { name: profile.name } : {}),
     ...(command ? { command } : {}),
+    ...(commands && commands.length > 0 ? { commands } : {}),
+    ...(args !== undefined ? { args } : {}),
+    ...(extraArgs && extraArgs.length > 0 ? { extraArgs } : {}),
+    ...(fullModeArgs && fullModeArgs.length > 0 ? { fullModeArgs } : {}),
+    ...(fallbackArgs !== undefined ? { fallbackArgs } : {}),
+    ...(versionArgs && versionArgs.length > 0 ? { versionArgs } : {}),
     ...(env ? { env } : {}),
+    ...(authCheck ? { authCheck } : {}),
     ...(loginHint ? { loginHint } : {}),
     ...(loginCommand ? { loginCommand } : {}),
     ...(resumeCommand ? { resumeCommand } : {}),
+    ...(installHint ? { installHint } : {}),
+    ...(minimumVersion ? { minimumVersion } : {}),
+    ...(minimumVersions && minimumVersions.length > 0 ? { minimumVersions } : {}),
+    ...(versionPattern ? { versionPattern } : {}),
+    ...(ignoreMinimumVersion !== undefined ? { ignoreMinimumVersion } : {}),
+    ...(enforceMinimumVersion !== undefined ? { enforceMinimumVersion } : {}),
+    ...(withheldCommands && withheldCommands.length > 0 ? { withheldCommands } : {}),
     ...(defaultModes ? { defaultModes } : {}),
     ...(capabilityOverrides ? { capabilityOverrides } : {}),
     profile,

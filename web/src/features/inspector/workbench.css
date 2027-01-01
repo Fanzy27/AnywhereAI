@@ -1758,6 +1758,144 @@ body > .orca-preview-overlay.is-fullscreen ~ :is(.modal, .sheet) {
   padding: 0 4px;
 }
 
+/* Direct editable page-number input in PDF bottom bar */
+.orca-pdf-page-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.orca-pdf-page-input {
+  width: 34px;
+  height: 20px;
+  padding: 0 4px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  outline: none;
+  transition: border-color 110ms, background 110ms, color 110ms;
+}
+.orca-pdf-page-input:hover {
+  border-color: var(--line-strong);
+  background: var(--surface-2);
+}
+.orca-pdf-page-input:focus {
+  border-color: var(--aa-rc-blue, #2563eb);
+  background: var(--surface);
+  color: var(--text);
+}
+
+/* Zoom- & scroll-native per-page marks layer mounted directly inside each `.page[data-page-number]`.
+ * Deliberately omits `z-index` so it does not form an isolated stacking context and `.orca-pdf-mark-rect`'s
+ * `mix-blend-mode: multiply` blends directly against the white PDF canvas underneath. */
+.orca-pdf-marks-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+.orca-pdf-mark-group {
+  display: contents;
+}
+/* Always render with `multiply` because PDF paper canvas is white in both light and dark themes */
+.orca-pdf-mark-rect {
+  position: absolute;
+  border-radius: 2px;
+  pointer-events: none;
+  mix-blend-mode: multiply;
+}
+.orca-pdf-mark-rect.is-comment.is-staged {
+  background: rgba(37, 99, 235, 0.20);
+  border-bottom: 1.5px solid rgba(37, 99, 235, 0.68);
+}
+.orca-pdf-mark-rect.is-comment.is-sent {
+  background: rgba(37, 99, 235, 0.08);
+  border-bottom: 1.5px dashed rgba(37, 99, 235, 0.56);
+}
+.orca-pdf-mark-rect.is-quote.is-staged {
+  background: rgba(217, 119, 6, 0.16);
+  border-bottom: 1.5px solid rgba(217, 119, 6, 0.62);
+}
+.orca-pdf-mark-rect.is-quote.is-sent {
+  background: rgba(14, 116, 144, 0.09);
+  border-bottom: 1.5px dashed rgba(14, 116, 144, 0.52);
+}
+.orca-pdf-pending-rect {
+  position: absolute;
+  background: rgba(37, 99, 235, 0.28);
+  border-radius: 2px;
+  box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.55);
+  mix-blend-mode: multiply;
+  pointer-events: none;
+}
+.orca-pdf-mark-pill {
+  position: absolute;
+  right: 4px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-family: var(--font);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+  pointer-events: auto;
+  z-index: 5;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.16);
+  transition: background 110ms, opacity 110ms, border-color 110ms;
+}
+.orca-pdf-mark-pill.is-staged {
+  background: #eff6ff;
+  border: 1px solid rgba(37, 99, 235, 0.55);
+  color: #1d4ed8;
+}
+.orca-pdf-mark-pill.is-staged:hover {
+  background: #dbeafe;
+}
+.orca-pdf-mark-pill.is-sent {
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px dashed rgba(37, 99, 235, 0.48);
+  color: #3b5998;
+  opacity: 0.85;
+}
+.orca-pdf-mark-pill.is-sent:hover {
+  opacity: 1;
+  background: #eff6ff;
+  border-style: solid;
+}
+.orca-pdf-jump-flash-rect {
+  position: absolute;
+  border-radius: 3px;
+  pointer-events: none;
+  mix-blend-mode: multiply;
+  animation: orcaPdfJumpFlash 1.5s var(--ease, cubic-bezier(0.2, 0.7, 0.2, 1));
+}
+.orca-pdf-jump-flash-page {
+  position: absolute;
+  inset: 0;
+  border: 2.5px solid rgba(37, 99, 235, 0.72);
+  border-radius: 2px;
+  pointer-events: none;
+  animation: orcaPdfJumpPageFlash 1.5s var(--ease, cubic-bezier(0.2, 0.7, 0.2, 1));
+}
+@keyframes orcaPdfJumpFlash {
+  0% { background: rgba(37, 99, 235, 0.42); box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.65); }
+  45% { background: rgba(37, 99, 235, 0.24); box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.35); }
+  100% { background: transparent; box-shadow: none; }
+}
+@keyframes orcaPdfJumpPageFlash {
+  0% { border-color: rgba(37, 99, 235, 0.82); box-shadow: inset 0 0 0 3px rgba(37, 99, 235, 0.18); }
+  55% { border-color: rgba(37, 99, 235, 0.42); box-shadow: inset 0 0 0 2px rgba(37, 99, 235, 0.08); }
+  100% { border-color: transparent; box-shadow: none; }
+}
+
 /* Image & SVG & Mermaid Viewer */
 .orca-img-shell {
   display: flex;

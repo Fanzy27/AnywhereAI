@@ -19,6 +19,19 @@ const DROP_EXACT = new Set([
 ])
 const DROP_PREFIX = ['DS_BOT_', 'DSH_', 'ANTIGRAVITY_', 'AGY_', 'DEEPSEEK_', 'AA_']
 
+/**
+ * Env overrides injected on background CLI version/help probes so lazy tool managers (mise, aqua)
+ * never trigger silent binary downloads or long network stalls while probing installed CLIs.
+ * Adapted from Orca's `src/main/lib/background-probe-no-install-env.ts` (MIT).
+ */
+export const BACKGROUND_PROBE_NO_INSTALL_ENV: Readonly<Record<string, string>> = Object.freeze({
+  MISE_OFFLINE: '1',
+  MISE_AUTO_INSTALL: '0',
+  MISE_EXEC_AUTO_INSTALL: '0',
+  MISE_NOT_FOUND_AUTO_INSTALL: '0',
+  AQUA_DISABLE_LAZY_INSTALL: 'true',
+})
+
 const REFRESH_TTL_MS = 60_000
 const SHELL_PROBE_TIMEOUT_MS = 3_500
 const PATH_SENTINEL_START = '__AA_PATH_S__'
@@ -106,6 +119,7 @@ export function getCommonSearchDirs(
     const appData = Object.entries(env).find(([k]) => k.toUpperCase() === 'APPDATA')?.[1]?.trim() || join(home, 'AppData', 'Roaming')
     const localAppData = Object.entries(env).find(([k]) => k.toUpperCase() === 'LOCALAPPDATA')?.[1]?.trim() || join(home, 'AppData', 'Local')
     const programFiles = Object.entries(env).find(([k]) => k.toUpperCase() === 'PROGRAMFILES')?.[1]?.trim() || 'C:\\Program Files'
+    const programFilesX86 = Object.entries(env).find(([k]) => k.toUpperCase() === 'PROGRAMFILES(X86)')?.[1]?.trim() || 'C:\\Program Files (x86)'
     candidates.push(
       join(home, '.local', 'bin'),
       join(home, '.gemini', 'bin'),
@@ -122,6 +136,8 @@ export function getCommonSearchDirs(
       join(home, '.hermes', 'bin'),
       join(appData, 'npm'),
       join(localAppData, 'pnpm'),
+      join(localAppData, 'mise', 'shims'),
+      join(localAppData, 'Programs', 'OpenAI', 'Codex', 'bin'),
       join(home, '.volta', 'bin'),
       join(home, '.bun', 'bin'),
       join(home, '.cargo', 'bin'),
@@ -129,6 +145,7 @@ export function getCommonSearchDirs(
       join(home, 'go', 'bin'),
       join(home, 'bin'),
       join(programFiles, 'nodejs'),
+      join(programFilesX86, 'nodejs'),
     )
   } else {
     const pnpmHome = env['PNPM_HOME']?.trim()
@@ -287,6 +304,13 @@ export function extractSentinelPath(stdout: string | undefined): string[] {
   return splitPathList(lastMatch, ':').filter((p) => p.startsWith('/') && !/[\r\n\0]/.test(p))
 }
 
+export function buildShellPathProbeCommand(shellName: string): string {
+  if (shellName.toLowerCase() === 'fish') {
+    return `printf "${PATH_SENTINEL_START}%s${PATH_SENTINEL_END}" (string join : $PATH)`
+  }
+  return `printf "${PATH_SENTINEL_START}%s${PATH_SENTINEL_END}" "$PATH"`
+}
+
 /**
  * Probe the user's login shell PATH (including `.zshrc`/`.bashrc` for zsh/bash) and `npm prefix -g`
  * in the background with strict timeouts and a 60 s cache. Safe to call on every `scanAgents()`
@@ -306,7 +330,7 @@ export function refreshSearchDirs(opts: { force?: boolean; timeoutMs?: number } 
   const envShell = process.env['SHELL']?.trim()
   const shell = envShell && envShell.startsWith('/') && existsSync(envShell) ? envShell : '/bin/sh'
   const shellName = basename(shell).toLowerCase()
-  const probeCmd = `printf "${PATH_SENTINEL_START}%s${PATH_SENTINEL_END}" "$PATH"`
+  const probeCmd = buildShellPathProbeCommand(shellName)
   const probeEnv: NodeJS.ProcessEnv = { ...process.env }
   delete probeEnv['ELECTRON_RUN_AS_NODE']
 
@@ -373,26 +397,73 @@ export function getSearchDirs(
   ])
 }
 
-export function cleanEnv(base: NodeJS.ProcessEnv = process.env, extra: Record<string, string> = {}): Record<string, string> {
+function setEnvCaseAware(
+  target: Record<string, string>,
+  overrides: Readonly<Record<string, string>>,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  if (platform === 'win32') {
+    for (const [k, v] of Object.entries(overrides)) {
+      const upper = k.toUpperCase()
+      for (const existing of Object.keys(target)) {
+        if (existing !== k && existing.toUpperCase() === upper) {
+          delete target[existing]
+        }
+      }
+      target[k] = v
+    }
+  } else {
+    Object.assign(target, overrides)
+  }
+}
+
+export function cleanEnv(
+  base: NodeJS.ProcessEnv = process.env,
+  extra: Record<string, string> = {},
+  platform: NodeJS.Platform = process.platform,
+): Record<string, string> {
   const env: Record<string, string> = {}
+  const isWin = platform === 'win32'
+  const pathSep = isWin ? ';' : ':'
+  const winKeyByUpper = isWin ? new Map<string, string>() : undefined
   for (const [k, v] of Object.entries(base)) {
     if (v === undefined) continue
-    if (DROP_EXACT.has(k) || DROP_PREFIX.some((p) => k.startsWith(p))) continue
+    const checkKey = isWin ? k.toUpperCase() : k
+    if (DROP_EXACT.has(checkKey) || DROP_PREFIX.some((p) => checkKey.startsWith(p))) continue
+    if (winKeyByUpper) {
+      const prev = winKeyByUpper.get(checkKey)
+      if (prev !== undefined && prev !== k) {
+        if (checkKey === 'PATH') {
+          const merged = dedupeStrings([...splitPathList(env[prev], pathSep), ...splitPathList(v, pathSep)])
+          delete env[prev]
+          env[k] = merged.join(pathSep)
+          winKeyByUpper.set(checkKey, k)
+          continue
+        }
+        delete env[prev]
+      }
+      winKeyByUpper.set(checkKey, k)
+    }
     env[k] = v
   }
   // A CLI discovered outside a sparse GUI PATH (e.g. a `#!/usr/bin/env node` script in nvm/homebrew/
   // ~/.local/node*/bin) needs the same runtime folders in PATH to find its own interpreter.
-  const pathKey = Object.keys(env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH'
-  const baseDirs = splitPathList(env[pathKey])
+  const pathKey = winKeyByUpper
+    ? (winKeyByUpper.get('PATH') ?? 'PATH')
+    : (Object.keys(env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH')
+  const baseDirs = splitPathList(env[pathKey], pathSep)
   const enrichedDirs = dedupeStrings([
     ...baseDirs,
-    ...cachedShellDirs.dirs,
-    ...getCommonSearchDirs(homedir(), base, process.platform, { existingOnly: true }),
+    ...(isWin ? [] : cachedShellDirs.dirs),
+    ...getCommonSearchDirs(homedir(), base, platform, { existingOnly: true }),
   ])
   if (enrichedDirs.length > 0) {
-    env[pathKey] = enrichedDirs.join(delimiter)
+    env[pathKey] = enrichedDirs.join(pathSep)
   }
-  return { ...env, ...extra }
+  if (Object.keys(extra).length > 0) {
+    setEnvCaseAware(env, extra, platform)
+  }
+  return env
 }
 
 function isExecutableFile(p: string): boolean {
@@ -438,7 +509,14 @@ export function findExecutable(
   }
   const expanded = expandTilde(name)
   if (expanded.includes('/') || expanded.includes('\\')) {
-    return isExecutableFile(expanded) && !isExcluded(expanded) ? expanded : undefined
+    if (isExecutableFile(expanded) && !isExcluded(expanded)) return expanded
+    if (process.platform === 'win32' && !/\.(?:exe|cmd|bat)$/i.test(expanded)) {
+      for (const ext of ['.exe', '.cmd', '.bat']) {
+        const p = expanded + ext
+        if (isExecutableFile(p) && !isExcluded(p)) return p
+      }
+    }
+    return undefined
   }
   const dirs = searchPath === undefined
     ? getSearchDirs(homedir(), { extraDirs, includeShellPath: true, existingOnly: false })
@@ -528,18 +606,16 @@ function parseShimInvocation(line: string): ParsedShimInvocation | undefined {
   return undefined
 }
 
-function quoteCmdToken(arg: string, isExecutable: boolean): string {
-  const needsQuotes = isExecutable
-    ? (arg === '' || /[ (),=]/.test(arg))
-    : (arg === '' || /[ (),]/.test(arg))
+function quoteCmdToken(arg: string, _isExecutable: boolean): string {
+  const needsQuotes = arg === '' || /[ (),=]/.test(arg)
   return needsQuotes ? `"${arg}"` : arg
 }
 
 function unwrapWindowsShim(
   shimContent: string,
   dir: string,
-  deps: { exists: (p: string) => boolean; find: (name: string) => string | undefined },
-): { file: string; script?: string } | undefined {
+  deps: { exists: (p: string) => boolean; find: (name: string) => string | undefined; electronExecPath?: string | undefined },
+): { file: string; script?: string; env?: Record<string, string> } | undefined {
   const lines = shimContent.replace(/^\uFEFF/u, '').split(/\r?\n/u)
   const invocations: ParsedShimInvocation[] = []
 
@@ -565,23 +641,31 @@ function unwrapWindowsShim(
   if (expandedTargets.some((t) => !t || t.toLowerCase() !== target.toLowerCase())) return undefined
   if (!deps.exists(target)) return undefined
 
+  const resolveRunner = (programRaw: string): { file: string; env?: Record<string, string> } | undefined => {
+    const program = programRaw.replace(/\.exe$/iu, '')
+    const localRunner = win32.join(dir, `${program}.exe`)
+    const found = deps.exists(localRunner) ? localRunner : deps.find(program)
+    if (found !== undefined && /\.exe$/iu.test(found)) return { file: found }
+    if (program.toLowerCase() === 'node' && deps.electronExecPath && /\.exe$/iu.test(deps.electronExecPath)) {
+      return { file: deps.electronExecPath, env: { ELECTRON_RUN_AS_NODE: '1' } }
+    }
+    return undefined
+  }
+
   if (invocations.length === 1) {
     const inv = invocations[0]!
     if (inv.kind === 'exe') {
       return /\.exe$/iu.test(target) ? { file: target } : undefined
     }
     if (inv.kind === 'bare-runner') {
-      const program = inv.program.replace(/\.exe$/iu, '')
-      const localRunner = win32.join(dir, `${program}.exe`)
-      const runner = deps.exists(localRunner) ? localRunner : deps.find(program)
-      return runner !== undefined && /\.exe$/iu.test(runner) ? { file: runner, script: target } : undefined
+      const runner = resolveRunner(inv.program)
+      return runner ? { file: runner.file, script: target, ...(runner.env ? { env: runner.env } : {}) } : undefined
     }
     if (inv.runnerRaw.toLowerCase() === '%_prog%') {
       const match = SHIM_PROGRAM.exec(shimContent)
       const program = match?.[1] ?? match?.[2] ?? 'node'
-      const localRunner = win32.join(dir, `${program}.exe`)
-      const runner = deps.exists(localRunner) ? localRunner : deps.find(program)
-      return runner !== undefined && /\.exe$/iu.test(runner) ? { file: runner, script: target } : undefined
+      const runner = resolveRunner(program)
+      return runner ? { file: runner.file, script: target, ...(runner.env ? { env: runner.env } : {}) } : undefined
     }
     const named = expandStaticShimPath(inv.runnerRaw, dir)
     return named !== undefined && /\.exe$/iu.test(named) && deps.exists(named)
@@ -596,8 +680,8 @@ function unwrapWindowsShim(
   const localRunner = win32.join(dir, `${program}.exe`)
   const firstRunner = expandStaticShimPath(first.runnerRaw, dir)
   if (!firstRunner || firstRunner.toLowerCase() !== localRunner.toLowerCase()) return undefined
-  const runner = deps.exists(localRunner) ? localRunner : deps.find(program)
-  return runner !== undefined && /\.exe$/iu.test(runner) ? { file: runner, script: target } : undefined
+  const runner = resolveRunner(program)
+  return runner ? { file: runner.file, script: target, ...(runner.env ? { env: runner.env } : {}) } : undefined
 }
 
 export function resolveSpawnLaunch(
@@ -609,6 +693,7 @@ export function resolveSpawnLaunch(
     exists?: (p: string) => boolean
     find?: (name: string) => string | undefined
     comSpec?: string
+    electronExecPath?: string
   } = {},
 ): ResolvedSpawnLaunch {
   const platform = deps.platform ?? process.platform
@@ -618,13 +703,15 @@ export function resolveSpawnLaunch(
   const readFile = deps.readFile ?? ((p: string, enc: BufferEncoding) => readFileSync(p, enc))
   const exists = deps.exists ?? existsSync
   const find = deps.find ?? ((n: string) => findExecutable(n))
+  const electronExecPath = deps.electronExecPath ?? (process.versions['electron'] ? process.execPath : undefined)
   let shim = ''
   try { shim = readFile(executable, 'utf8') } catch { /* fallback to cmd.exe */ }
-  const unwrapped = unwrapWindowsShim(shim, win32.dirname(executable), { exists, find })
+  const unwrapped = unwrapWindowsShim(shim, win32.dirname(executable), { exists, find, electronExecPath })
   if (unwrapped !== undefined) {
     return {
       file: unwrapped.file,
       args: unwrapped.script === undefined ? [...args] : [unwrapped.script, ...args],
+      ...(unwrapped.env ? { env: unwrapped.env } : {}),
     }
   }
   if (![executable, ...args].every((arg) => CMD_SAFE.test(arg))) {
@@ -651,12 +738,110 @@ export function terminateChild(child: ChildProcess | undefined, graceMs = 5_000)
   })
 }
 
+export type ProbeVersionStatus = 'ok' | 'refused' | 'missing' | 'timeout' | 'cwd_access_denied' | 'output_limit'
+
 export interface ProbeVersionResult {
   ok: boolean
+  /** Structured probe outcome (distinguishes clean refusal vs missing binary vs timeout vs cwd permission error). */
+  status: ProbeVersionStatus
+  /** Sanitized version string ONLY populated when `ok === true`. Never populated with error output on failure. */
   version?: string
+  /** Full bounded combined stdout+stderr (ANSI-intact) for specialized multi-line parsers or failure diagnostics. */
+  rawOutput?: string
+  stdout?: string
+  stderr?: string
   exitCode?: number | null
   spawnErrorCode?: string
   timedOut?: boolean
+  outputTruncated?: boolean
+}
+
+export interface ProbeVersionOptions {
+  cwd?: string
+  maxOutputBytes?: number
+  killOnOutputLimit?: boolean
+  noAutoInstall?: boolean
+}
+
+/**
+ * Strip ANSI CSI/OSC/escape sequences, normalize Windows CRLF (`\r\n` -> `\n`), strip trailing
+ * carriage returns per line, and collapse terminal spinner `\r` overwrites without wiping CRLF text.
+ */
+export function stripAnsiAndCr(text: string): string {
+  const withoutAnsi = text.replace(
+    /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b[()][0-2AB]|\u001b[=>78cDEHM]/g,
+    '',
+  )
+  return withoutAnsi
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => {
+      const trimmedTrailingCr = line.replace(/\r+$/, '')
+      const cr = trimmedTrailingCr.lastIndexOf('\r')
+      return cr >= 0 ? trimmedTrailingCr.slice(cr + 1) : trimmedTrailingCr
+    })
+    .join('\n')
+}
+
+const PROBE_WARNING_LINE_RE = /^(?:\(node:\d+\)|node:internal|warning:|deprecationwarning|experimentalwarning|update available|new version available|checking for updates|hint:|tip:)/i
+const PROBE_SEMVER3_RE = /(?<![\w.]|(?<![A-Za-z][A-Za-z0-9]{0,32})-)v?\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?![\w%+-]|\.\w)/
+const PROBE_SEMVER2_RE = /(?<![\w.]|(?<![A-Za-z][A-Za-z0-9]{0,32})-)v?\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?![\w%+-]|\.\w)(?!\s*(?:ms|ns|us|µs|s|sec|secs|min|hr|kb|mb|gb|tb|kib|mib|gib|hz|khz|mhz|ghz)\b|\s*%)/i
+
+function pickBestVersionLine(stdout: string, stderr: string): string | undefined {
+  const combined = stripAnsiAndCr(`${stdout}\n${stderr}`)
+  const lines = combined
+    .split(/\r?\n/)
+    .map((l) => l.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim())
+    .filter(Boolean)
+  if (lines.length === 0) return undefined
+  const nonWarning = lines.filter((l) => !PROBE_WARNING_LINE_RE.test(l))
+  const pool = nonWarning.length > 0 ? nonWarning : lines
+  // Prefer the first line carrying a real 3-part SemVer (ignoring IPv4 and unit-suffixed floats),
+  // then a 2-part version tuple, before falling back to the first non-warning line.
+  const withSemver3 = pool.find((l) => PROBE_SEMVER3_RE.test(l))
+  if (withSemver3) return withSemver3.slice(0, 200)
+  const withSemver2 = pool.find((l) => PROBE_SEMVER2_RE.test(l))
+  return (withSemver2 ?? pool[0])?.slice(0, 200)
+}
+
+function decodeTruncatedUtf8(chunks: readonly Buffer[], truncated: boolean): string {
+  if (chunks.length === 0) return ''
+  const buf = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks)
+  if (!truncated || buf.length === 0) return buf.toString('utf8')
+  // Drop any incomplete trailing multi-byte UTF-8 sequence created by byte-boundary truncation.
+  let end = buf.length
+  let cont = 0
+  while (end > 0 && cont < 3 && (buf[end - 1]! & 0xc0) === 0x80) {
+    end--
+    cont++
+  }
+  if (end > 0) {
+    const lead = buf[end - 1]!
+    let expectedLen = 1
+    if ((lead & 0xe0) === 0xc0) expectedLen = 2
+    else if ((lead & 0xf0) === 0xe0) expectedLen = 3
+    else if ((lead & 0xf8) === 0xf0) expectedLen = 4
+    if (expectedLen > 1 && cont + 1 < expectedLen) {
+      end--
+    } else {
+      end = buf.length
+    }
+  } else {
+    end = buf.length
+  }
+  return buf.subarray(0, end).toString('utf8')
+}
+
+function checkCwdAccessDenied(cwd: string | undefined, err: NodeJS.ErrnoException): boolean {
+  if (!cwd) return false
+  if (err.code !== 'EACCES' && err.code !== 'EPERM') return false
+  try {
+    accessSync(cwd, fsConstants.X_OK)
+    return false
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException | undefined)?.code
+    return code === 'EACCES' || code === 'EPERM'
+  }
 }
 
 /** One bounded `--version` call; used for detection (never starts an interactive session). */
@@ -665,24 +850,95 @@ export function probeVersion(
   args: readonly string[] = ['--version'],
   env: Record<string, string> = cleanEnv(),
   timeoutMs = 8_000,
+  opts: ProbeVersionOptions = {},
 ): Promise<ProbeVersionResult> {
   return new Promise((resolve) => {
     let settled = false
     let timedOut = false
-    let stdout = ''
-    let stderr = ''
+    let outputTruncated = false
+    let killedForOutputLimit = false
+    let stdoutTruncated = false
+    let stderrTruncated = false
+    const stdoutChunks: Buffer[] = []
+    const stderrChunks: Buffer[] = []
+    let totalBytes = 0
     let child: ChildProcess
+    let postExitTimer: NodeJS.Timeout | undefined
+    let killGraceTimer: NodeJS.Timeout | undefined
+    const maxOutputBytes = opts.maxOutputBytes ?? 8_192
+    const killOnOutputLimit = opts.killOnOutputLimit ?? true
+
+    const decodeOutputs = () => {
+      const stdout = decodeTruncatedUtf8(stdoutChunks, stdoutTruncated)
+      const stderr = decodeTruncatedUtf8(stderrChunks, stderrTruncated)
+      const rawOutput = `${stdout}\n${stderr}`.trim()
+      return { stdout, stderr, rawOutput }
+    }
 
     const finish = (result: ProbeVersionResult) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      if (postExitTimer) { clearTimeout(postExitTimer); postExitTimer = undefined }
+      if (killGraceTimer) { clearTimeout(killGraceTimer); killGraceTimer = undefined }
       resolve(result)
     }
 
-    // Ensure the executable's own directory is on PATH (e.g. a node CLI placed beside its own node binary).
+    const settleExit = (code: number | null) => {
+      const { stdout, stderr, rawOutput } = decodeOutputs()
+      if (timedOut) {
+        finish({ ok: false, status: 'timeout', exitCode: code, timedOut: true, ...(rawOutput ? { rawOutput, stdout, stderr } : {}) })
+        return
+      }
+      if (killedForOutputLimit || (killOnOutputLimit && outputTruncated)) {
+        finish({ ok: false, status: 'output_limit', exitCode: code, outputTruncated: true, ...(rawOutput ? { rawOutput, stdout, stderr } : {}) })
+        return
+      }
+      if (code === 0) {
+        const version = pickBestVersionLine(stdout, stderr)
+        finish({
+          ok: true,
+          status: 'ok',
+          exitCode: code,
+          ...(version !== undefined ? { version } : {}),
+          ...(outputTruncated ? { outputTruncated: true } : {}),
+          ...(rawOutput ? { rawOutput, stdout, stderr } : {}),
+        })
+        return
+      }
+      // 126, 127, 9009 (cmd.exe), and Windows STATUS_NO_MEMORY (0xC0000017 = 3221225495) are launch/env failures,
+      // whereas other non-zero exit codes indicate the binary ran and refused the flag (useful for namesake walking).
+      const fatalShellExit = code === null || code === 126 || code === 127 || code === 9009 || code === 3221225495
+      finish({
+        ok: false,
+        status: fatalShellExit ? 'missing' : 'refused',
+        exitCode: code,
+        ...(outputTruncated ? { outputTruncated: true } : {}),
+        ...(rawOutput ? { rawOutput, stdout, stderr } : {}),
+      })
+    }
+
+    const triggerOutputLimitKill = () => {
+      if (killedForOutputLimit) return
+      killedForOutputLimit = true
+      try { child.kill('SIGKILL') } catch { /* ignore */ }
+      if (!killGraceTimer) {
+        killGraceTimer = setTimeout(() => {
+          try { child.stdout?.destroy() } catch { /* ignore */ }
+          try { child.stderr?.destroy() } catch { /* ignore */ }
+          settleExit(child.exitCode)
+        }, 200)
+        killGraceTimer.unref?.()
+      }
+    }
+
+    // Apply caller env FIRST, then enforce BACKGROUND_PROBE_NO_INSTALL_ENV so lazy tool managers
+    // (mise, aqua) cannot override auto-install suppression via ambient env vars.
     const execDir = dirname(executable)
     const runEnv: Record<string, string> = { ...env }
+    if (opts.noAutoInstall !== false) {
+      setEnvCaseAware(runEnv, BACKGROUND_PROBE_NO_INSTALL_ENV)
+    }
     const pathKey = Object.keys(runEnv).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH'
     const currentPathDirs = splitPathList(runEnv[pathKey])
     if (execDir && execDir !== '.' && !currentPathDirs.includes(execDir)) {
@@ -691,45 +947,88 @@ export function probeVersion(
 
     let launch: ResolvedSpawnLaunch
     try {
-      launch = resolveSpawnLaunch(executable, args)
+      const runPath = runEnv[pathKey]
+      launch = resolveSpawnLaunch(executable, args, {
+        find: (n) => (runPath !== undefined ? findExecutable(n, runPath) : findExecutable(n)),
+      })
+      const spawnEnv = launch.env ? (() => { const m = { ...runEnv }; setEnvCaseAware(m, launch.env); return m })() : runEnv
       child = spawn(launch.file, launch.args, {
-        env: launch.env ? { ...runEnv, ...launch.env } : runEnv,
+        ...(opts.cwd ? { cwd: opts.cwd } : {}),
+        env: spawnEnv,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
         ...(launch.options ?? {}),
       })
     } catch (err) {
-      const code = (err as NodeJS.ErrnoException | undefined)?.code
-      resolve({ ok: false, ...(code ? { spawnErrorCode: code } : {}) })
+      const e = err as NodeJS.ErrnoException
+      const cwdDenied = checkCwdAccessDenied(opts.cwd, e)
+      resolve({
+        ok: false,
+        status: cwdDenied ? 'cwd_access_denied' : 'missing',
+        ...(e?.code ? { spawnErrorCode: e.code } : {}),
+      })
       return
     }
 
     const timer = setTimeout(() => {
       timedOut = true
       try { child.kill('SIGKILL') } catch { /* ignore */ }
-      finish({ ok: false, timedOut: true })
+      try { child.stdout?.destroy() } catch { /* ignore */ }
+      try { child.stderr?.destroy() } catch { /* ignore */ }
+      const { stdout, stderr, rawOutput } = decodeOutputs()
+      finish({ ok: false, status: 'timeout', timedOut: true, ...(rawOutput ? { rawOutput, stdout, stderr } : {}) })
     }, timeoutMs)
     timer.unref?.()
 
-    child.stdout?.setEncoding('utf8')
-    child.stderr?.setEncoding('utf8')
-    child.stdout?.on('data', (chunk: string) => {
-      if (stdout.length < 16_384) stdout += chunk
-    })
-    child.stderr?.on('data', (chunk: string) => {
-      if (stderr.length < 16_384) stderr += chunk
-    })
+    const appendChunk = (raw: Buffer | string, target: 'stdout' | 'stderr') => {
+      if (outputTruncated) return
+      const chunk = typeof raw === 'string' ? Buffer.from(raw, 'utf8') : raw
+      const remaining = maxOutputBytes - totalBytes
+      if (remaining <= 0) {
+        outputTruncated = true
+        if (killOnOutputLimit) triggerOutputLimitKill()
+        return
+      }
+      const exceeded = chunk.length > remaining
+      const slice = exceeded ? chunk.subarray(0, remaining) : chunk
+      totalBytes += slice.length
+      if (target === 'stdout') {
+        stdoutChunks.push(slice)
+        if (exceeded) stdoutTruncated = true
+      } else {
+        stderrChunks.push(slice)
+        if (exceeded) stderrTruncated = true
+      }
+      if (exceeded) {
+        outputTruncated = true
+        if (killOnOutputLimit) triggerOutputLimitKill()
+      }
+    }
+
+    child.stdout?.on('data', (chunk: Buffer) => appendChunk(chunk, 'stdout'))
+    child.stderr?.on('data', (chunk: Buffer) => appendChunk(chunk, 'stderr'))
     child.once('error', (err: NodeJS.ErrnoException) => {
-      finish({ ok: false, ...(err.code ? { spawnErrorCode: err.code } : {}) })
+      const cwdDenied = checkCwdAccessDenied(opts.cwd, err)
+      finish({
+        ok: false,
+        status: cwdDenied ? 'cwd_access_denied' : 'missing',
+        ...(err.code ? { spawnErrorCode: err.code } : {}),
+      })
+    })
+    child.once('exit', (code) => {
+      if (settled || postExitTimer) return
+      // Allow a brief window for normal pipe flush, then settle even if an inherited grandchild
+      // keeps stdout/stderr open so we never stall until timeoutMs and misclassify as 'timeout'.
+      const graceMs = killedForOutputLimit ? 50 : 200
+      postExitTimer = setTimeout(() => {
+        try { child.stdout?.destroy() } catch { /* ignore */ }
+        try { child.stderr?.destroy() } catch { /* ignore */ }
+        settleExit(code)
+      }, graceMs)
+      postExitTimer.unref?.()
     })
     child.once('close', (code) => {
-      const text = `${stdout}\n${stderr}`.split(/\r?\n/).map((l) => l.trim()).find(Boolean)
-      finish({
-        ok: code === 0 && !timedOut,
-        exitCode: code,
-        ...(timedOut ? { timedOut: true } : {}),
-        ...(text !== undefined ? { version: text } : {}),
-      })
+      settleExit(code)
     })
   })
 }

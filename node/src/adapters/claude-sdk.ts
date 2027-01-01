@@ -37,21 +37,53 @@ import {
   DEFAULT_TOOL_OUTPUT_MAX_BYTES,
   formatAttachmentMediaError,
   isNativePermissionMode,
+  ProtocolError,
   subagentCallOf,
   tierForNativeMode,
   type InputOrigin,
   type SessionEventDraft,
   type SlashCommandDecl,
 } from '@anywhereai/protocol'
-import { cleanEnv, findExecutable } from './env.ts'
+import { cleanEnv } from './env.ts'
+import { STRUCTURED_CLI_SPECS, type CliDiagnosticsCollector } from './cli-specs.ts'
+import { hasReachedCliVersion, parseClaudeCliVersion } from './cli-version.ts'
+import { compileVersionPattern, type ResolvedStructuredProfile } from './agent-profiles.ts'
+import {
+  CLAUDE_CLI_FEATURE_FLOORS,
+  ClaudeCliCapabilities,
+  computeEnterpriseBotDisallowedTools,
+  extractLeadingRunnerArgs,
+  isRunningAsRoot,
+  isSdkCliMismatchError,
+  resolveClaudeLocalBin,
+  sanitizeClaudeConfigDir,
+  selectMainThreadContextWindow,
+  stripRejectedClaudeApiKey,
+} from './claude-capabilities.ts'
+import {
+  CLAUDE_READ_TOOLS,
+  applyClaudeAutoUpdaterSuppression,
+  applyClaudePermissionModeWithLadder,
+  createClaudePermissionLadderState,
+  extractControlErrorCode,
+  filterRefusedOptionalArgs,
+  isClaudePermissionMode,
+  isTransientControlError,
+  isUnsupportedControlError,
+  mapClaudeModelEntries,
+  mapPermissionTierToClaudeMode,
+  onChildClosedAfterExit,
+  resetClaudePermissionLadderOnModelChange,
+  resolveLaunchWithEffectivePath,
+} from './claude-shared.ts'
 import { DraftEmitter } from './emitter.ts'
 import { ClaudeStreamProjection } from './claude-stream.ts'
 import { claudeQuestions, claudeQuestionInput } from './claude-questions.ts'
-import { CLAUDE_MODES, discoverClaudeFilesystemCommands, mergeClaudeCommands, type RawClaudeSdkCommand } from './claude-commands.ts'
+import { CLAUDE_MODES, discoverClaudeFilesystemCommands, mergeClaudeCommands, parseClaudeCommandsChanged, reconcileClaudeInitSkills, type RawClaudeSdkCommand } from './claude-commands.ts'
 import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
 import type { AdapterSession, AdapterSessionState, AnswerInput, CommandListResult, ExecuteCommandOptions, ExecuteCommandResult, ForkOptions, LaunchSpec, LiveCapabilitySnapshot, LocalAttachment, ModelInfo, OpenOptions, PermissionTier, RemoteSpawnTransport, SubagentListOutcome } from './types.ts'
-import { CLAUDE_STEWARD_DISALLOWED_TOOLS, evaluateBotToolPermission, extractNonMcpNativeTools, isBotRuntimeReadOnlyClamped, resolveBotWorkingDir, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
+import { CLAUDE_STEWARD_DISALLOWED_TOOLS, evaluateBotToolPermission, extractNonMcpNativeTools, isBotRuntimeReadOnlyClamped, isBotRuntimeReadOnlyLocked, isHeadlessBotRuntime, resolveBotWorkingDir, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
 import { stripLocalAttachments } from '../attachments.ts'
 import { resolveVerifiedBase64ImageMime } from '../image-normalize.ts'
 import { clampChars } from '../link/sanitize.ts'
@@ -173,10 +205,8 @@ export function classifyClaudeTaskFrame(msg: Record<string, unknown>): ClaudeTas
 /** Tools that MUST always reach the user even when permission mode is `full` (Orca safety invariant). */
 export const NEVER_AUTO_APPROVE_TOOLS: ReadonlySet<string> = new Set(['AskUserQuestion', 'ExitPlanMode'])
 
-/** Read-only Claude tools that do not mutate files or execute commands. */
-export const CLAUDE_SDK_READ_TOOLS: ReadonlySet<string> = new Set([
-  'Read', 'Glob', 'Grep', 'LS', 'WebFetch', 'WebSearch', 'TodoWrite', 'NotebookRead',
-])
+/** Read-only Claude tools that do not mutate files or execute commands (single source of truth in `claude-shared.ts`). */
+export const CLAUDE_SDK_READ_TOOLS: ReadonlySet<string> = CLAUDE_READ_TOOLS
 
 let cachedSdkModule: Promise<typeof ClaudeSdkModule> | null = null
 export function loadClaudeAgentSdk(): Promise<typeof ClaudeSdkModule> {
@@ -184,11 +214,7 @@ export function loadClaudeAgentSdk(): Promise<typeof ClaudeSdkModule> {
   return cachedSdkModule
 }
 
-export function mapPermissionTierToClaudeMode(tier: PermissionTier | undefined): ClaudePermissionMode {
-  if (tier === 'full') return 'bypassPermissions'
-  if (tier === 'read') return 'plan'
-  return 'acceptEdits'
-}
+export { mapPermissionTierToClaudeMode }
 
 interface PendingPermission {
   resolve(res: PermissionResult): void
@@ -266,6 +292,13 @@ export interface ClaudeSdkSessionDeps {
   ownership?: ProviderOwnershipJournal
   queryImpl?: typeof ClaudeSdkModule.query
   onToolsUpdated?: ((tools: readonly string[]) => void) | undefined
+  capabilities?: ClaudeCliCapabilities | undefined
+  profile?: ResolvedStructuredProfile | undefined
+  onVersionObserved?: ((version: string, binKey?: string) => void) | undefined
+  extraSearchDirs?: readonly string[] | undefined
+  diagnostics?: CliDiagnosticsCollector | undefined
+  /** True when `spec.args` already includes `profile.args` (prevents duplicate args in `spawnClaudeCodeProcess`). */
+  specIncludesProfileArgs?: boolean | undefined
 }
 
 export function claudeConfigDirFor(spec: LaunchSpec, claudeRoot?: string): string {
@@ -805,6 +838,7 @@ export class ClaudeSdkSession implements AdapterSession {
   private readonly emitter: DraftEmitter
   private readonly stream = new ClaudeStreamProjection()
   private readonly deps: ClaudeSdkSessionDeps
+  private readonly caps: ClaudeCliCapabilities
   private readonly inbox = new UserMessageQueue()
   private readonly pending = new Map<string, PendingPermission>()
   private readonly activeTaskIds = new Set<string>()
@@ -823,11 +857,31 @@ export class ClaudeSdkSession implements AdapterSession {
   private supervised: SupervisedProcess | undefined
   private ownershipHandle: OwnershipHandle | undefined
   private engineId: string | undefined
+  private binKey: string | undefined
+  private configDir: string | undefined
   private mode: PermissionTier = 'full'
   private planMode = false
   private modeId = 'acceptEdits'
   private lastNonPlanModeId: ClaudePermissionMode = 'acceptEdits'
+  private currentModelId: string | undefined
+  private initModel: string | undefined
+  private lastRootResponseModel: string | undefined
+  private observedCliVersion: string | undefined
   private effort: string | undefined
+  private deferredEffort: string | undefined
+  private compacting = false
+  private flagSettingsUnsupported = false
+  private contextUsageUnsupported = false
+  private contextUsageSummaryUnsupported = false
+  private readonly permissionLadder = createClaudePermissionLadderState()
+  private sawFirstFrame = false
+  private awaitingStartup = true
+  private stderrTail = ''
+  private childClosedPromise: Promise<void> | undefined
+  private resolveFirstFrame: (() => void) | undefined
+  private resolveEarlyFailure: ((err: Error) => void) | undefined
+  private startupMismatchError: Error | undefined
+  private startupError: Error | undefined
   private cwd = ''
   private discoveredCommands: SlashCommandDecl[] = []
   private sdkCommands: RawClaudeSdkCommand[] = []
@@ -838,8 +892,17 @@ export class ClaudeSdkSession implements AdapterSession {
   private running = false
   private lastTurnAttachments: readonly LocalAttachment[] | undefined
   private steeredPending = false
+  private steeredViaCompactionNext = false
+  private sawPostCompactSteerActivity = false
   private awaitingLateSteerTurn = false
   private cancelRequested = false
+  private startupRequestedBypass = false
+  private permissionModeSeq = 0
+  private deferredIdleTimer: ReturnType<typeof setTimeout> | undefined
+  private idleSettledPendingResult = false
+  private idleSettledAt = 0
+  private currentTurnHasActivity = false
+  private cleanupCloseWatcher: (() => void) | undefined
   private dead = false
   private idleTimer: ReturnType<typeof setTimeout> | undefined
   private contextWindow: number | undefined
@@ -851,11 +914,14 @@ export class ClaudeSdkSession implements AdapterSession {
   constructor(sessionId: string, deps: ClaudeSdkSessionDeps) {
     this.sessionId = sessionId
     this.deps = deps
-    this.emitter = new DraftEmitter(sessionId)
+    this.caps = deps.capabilities ?? new ClaudeCliCapabilities()
+    this.emitter = new DraftEmitter(sessionId, Date.now, { bufferEarly: true })
   }
 
   isPlanMode(): boolean { return this.planMode }
   currentModeId(): string { return this.modeId }
+  currentModel(): string | undefined { return this.currentModelId }
+  currentEffort(): string | undefined { return this.effort }
 
   engineRef(): string | undefined { return this.engineId }
   whenEngineRef(): Promise<string | undefined> {
@@ -868,33 +934,144 @@ export class ClaudeSdkSession implements AdapterSession {
   pendingRequests(): number { return this.pending.size }
   onEvent(cb: (draft: SessionEventDraft) => void): () => void { return this.emitter.onEvent(cb) }
 
+  private attachStderrDetail(err: unknown): string {
+    const base = err instanceof Error ? err.message : String(err ?? '')
+    const tail = this.stderrTail.trim().split('\n').slice(-3).join(' ').trim()
+    if (tail && !base.includes(tail)) {
+      return base ? `${base}: ${tail}` : tail
+    }
+    return base
+  }
+
+  private async waitForChildStderrFlush(maxMs = 200): Promise<void> {
+    const closed = this.childClosedPromise
+    if (!closed) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        closed,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, maxMs)
+          timer.unref?.()
+        }),
+      ])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
+
   async start(opts: OpenOptions): Promise<void> {
+    this.awaitingStartup = true
+    this.startupMismatchError = undefined
+    this.startupError = undefined
     this.botRuntime = opts.botRuntime
     this.sessionAttachmentDir = opts.sessionAttachmentDir
     this.mode = opts.botRuntime ? (opts.botRuntime.permissionMode ?? 'full') : (opts.mode ?? 'full')
     this.cwd = opts.botRuntime ? resolveBotWorkingDir(opts.botRuntime, opts.cwd) : opts.cwd
-    this.effort = opts.effort
+    this.effort = undefined
+    this.deferredEffort = undefined
     this.planMode = opts.botRuntime ? false : (opts.planMode === true || opts.modeId === 'plan' || this.mode === 'read')
-    const bin = findExecutable(this.deps.spec.command)
+    const mergedSpecEnv: Record<string, string> = {
+      ...(this.deps.profile?.env ?? {}),
+      ...(this.deps.spec.env ?? {}),
+    }
+    const bin = resolveClaudeLocalBin(this.deps.spec.command, mergedSpecEnv, this.deps.extraSearchDirs)
     if (!bin && !this.deps.queryImpl) {
       throw Object.assign(new Error(`${this.deps.spec.command}: not found`), { code: 'NOT_FOUND' })
     }
     if (opts.engineRef) this.resolveEngineId(opts.engineRef)
 
     const queryFn = this.deps.queryImpl ?? (await loadClaudeAgentSdk()).query
-    const env = opts.botRuntime
-      ? { ...opts.botRuntime.isolatedEnv }
-      : cleanEnv(process.env, this.deps.spec.env ?? {})
-    const validSdkModes = new Set(['default', 'acceptEdits', 'bypassPermissions', 'dontAsk', 'auto', 'plan'])
-    const permMode: ClaudePermissionMode = opts.botRuntime
+    if (this.dead) return
+    const explicitEnvKeys = new Set(Object.keys(mergedSpecEnv))
+    const env: Record<string, string> = opts.botRuntime
+      ? applyClaudeAutoUpdaterSuppression(
+          { CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1', ...opts.botRuntime.isolatedEnv },
+          opts.botRuntime.isolatedEnv,
+        )
+      : applyClaudeAutoUpdaterSuppression(
+          {
+            CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1',
+            ...sanitizeClaudeConfigDir(stripRejectedClaudeApiKey(cleanEnv(process.env, mergedSpecEnv), { explicitKeys: explicitEnvKeys })),
+          },
+          mergedSpecEnv,
+        )
+    this.configDir = opts.botRuntime
+      ? opts.botRuntime.configDir
+      : (env['CLAUDE_CONFIG_DIR'] ?? claudeConfigDirFor(this.deps.spec, this.deps.claudeRoot))
+    const leadingRunnerArgs = extractLeadingRunnerArgs(this.deps.spec.args)
+    const versionArgs = this.deps.profile?.versionArgs
+    const customParser = compileVersionPattern(this.deps.profile?.versionPattern)
+    this.binKey = await this.caps.resolveBinKey({
+      binPath: bin,
+      command: this.deps.spec.command,
+      prefixArgs: leadingRunnerArgs,
+      versionArgs,
+      ...(customParser ? { customParser } : {}),
+      cwd: this.cwd,
+      env,
+    })
+    if (this.dead) return
+    const capTarget = {
+      binKey: this.binKey,
+      binPath: bin,
+      command: this.deps.spec.command,
+      prefixArgs: leadingRunnerArgs,
+      versionArgs,
+      ...(customParser ? { customParser } : {}),
+      configDir: this.configDir,
+      hostKey: 'local',
+      cwd: this.cwd,
+      env,
+      startProbe: this.deps.queryImpl === undefined && (!leadingRunnerArgs || leadingRunnerArgs.length === 0),
+      ...(this.deps.diagnostics ? { diagnostics: this.deps.diagnostics } : {}),
+    }
+    const allowDangerSupport = await this.caps.checkFeature('allowDangerouslySkipPermissions', capTarget)
+    if (this.dead) return
+    const effortSupport = opts.effort ? await this.caps.checkFeature('effortFlag', capTarget) : 'unknown'
+    if (this.dead) return
+    const thinkingDisplaySupport = await this.caps.checkFeature('thinkingDisplay', capTarget)
+    if (this.dead) return
+    const mcpConfigRefused = this.caps.isFlagRefused(this.binKey, '--mcp-config', this.configDir, 'local')
+    if (opts.botRuntime && mcpConfigRefused) {
+      throw Object.assign(
+        new Error('Enterprise policy (disableSideloadFlags) blocks --mcp-config required for isolated Bot MCP servers'),
+        { code: 'E_CLAUDE_ENTERPRISE_POLICY' },
+      )
+    }
+    if (
+      opts.botRuntime?.systemContract
+      && this.caps.isFlagRefused(this.binKey, '--append-system-prompt', this.configDir, 'local')
+    ) {
+      const msg = 'Claude Code CLI refused --append-system-prompt, which is required to enforce the isolated Bot system contract. Upgrade Claude Code CLI to a version supporting --append-system-prompt.'
+      this.deps.diagnostics?.record('claude_bot_system_contract_refused', 'error', msg, { flag: '--append-system-prompt' })
+      const installedVersion = this.observedCliVersion ?? (this.binKey ? this.caps.getCachedVersion(this.binKey) : undefined)
+      throw new ProtocolError('E_CLI_VERSION_UNSUPPORTED', msg, {
+        agent: 'claude',
+        flag: '--append-system-prompt',
+        ...(installedVersion ? { installedVersion } : {}),
+        upgradeHint: this.deps.profile?.installHint ?? STRUCTURED_CLI_SPECS.claude.installHint,
+      })
+    }
+
+    if (!opts.botRuntime && !this.planMode && opts.modeId && !isClaudePermissionMode(opts.modeId)) {
+      this.emitter.emit({
+        kind: 'notice',
+        tone: 'warn',
+        code: 'E_CLAUDE_MODE_UNKNOWN',
+        text: `Claude Code has no permission mode "${opts.modeId}"; starting in ${mapPermissionTierToClaudeMode(this.mode)} (the "${this.mode}" tier) instead.`,
+      })
+    }
+    let permMode: ClaudePermissionMode = opts.botRuntime
       ? 'default'
       : this.planMode
         ? 'plan'
-        : opts.modeId && validSdkModes.has(opts.modeId)
+        : opts.modeId && isClaudePermissionMode(opts.modeId)
           ? (opts.modeId as ClaudePermissionMode)
           : mapPermissionTierToClaudeMode(this.mode)
+    let useRawDangerousBypass = false
     if (opts.botRuntime) {
-      const isClampedReadOnly = isBotRuntimeReadOnlyClamped(opts.botRuntime)
+      const isClampedReadOnly = isBotRuntimeReadOnlyClamped(opts.botRuntime) || isBotRuntimeReadOnlyLocked(opts.botRuntime)
       if (isClampedReadOnly) {
         this.mode = 'read'
         this.planMode = true
@@ -902,7 +1079,7 @@ export class ClaudeSdkSession implements AdapterSession {
         this.lastNonPlanModeId = 'default'
       } else {
         const requestedBotModeId = opts.botRuntime.permissionModeId ?? opts.modeId
-        const logicalMode: ClaudePermissionMode = requestedBotModeId && validSdkModes.has(requestedBotModeId)
+        const logicalMode: ClaudePermissionMode = requestedBotModeId && isClaudePermissionMode(requestedBotModeId)
           ? (requestedBotModeId as ClaudePermissionMode)
           : mapPermissionTierToClaudeMode(this.mode)
         this.planMode = logicalMode === 'plan' || opts.planMode === true
@@ -915,33 +1092,145 @@ export class ClaudeSdkSession implements AdapterSession {
           : mapPermissionTierToClaudeMode(this.mode === 'read' ? 'full' : this.mode)
       }
     } else {
-      this.modeId = permMode
-      if (!this.planMode) {
-        const impliedTier = tierForNativeMode('claude', permMode)
-        if (impliedTier !== undefined) this.mode = impliedTier
+      const rootBlocked = isRunningAsRoot() || this.caps.isRootBypassRefused('local')
+      if (permMode === 'bypassPermissions') {
+        if (rootBlocked) {
+          permMode = 'acceptEdits'
+          this.mode = 'write'
+          this.planMode = false
+          this.modeId = 'acceptEdits'
+          this.lastNonPlanModeId = 'acceptEdits'
+          this.emitter.emit({
+            kind: 'notice',
+            tone: 'warn',
+            code: 'E_CLAUDE_ROOT_BYPASS_DEGRADED',
+            text: 'Claude Code does not allow bypassPermissions as root; starting in acceptEdits instead.',
+          })
+        } else {
+          this.modeId = 'bypassPermissions'
+          this.mode = 'full'
+          this.lastNonPlanModeId = 'bypassPermissions'
+          this.startupRequestedBypass = true
+          if (allowDangerSupport === 'unsupported' || (allowDangerSupport === 'unknown' && this.deps.queryImpl === undefined)) {
+            useRawDangerousBypass = true
+          }
+        }
+      } else {
+        this.modeId = permMode
+        if (!this.planMode) {
+          const impliedTier = tierForNativeMode('claude', permMode)
+          if (impliedTier !== undefined) this.mode = impliedTier
+        }
+        this.lastNonPlanModeId = permMode !== 'plan'
+          ? permMode
+          : (this.mode === 'read' ? 'default' : mapPermissionTierToClaudeMode(this.mode))
       }
-      this.lastNonPlanModeId = permMode !== 'plan'
-        ? permMode
-        : (this.mode === 'read' ? 'default' : mapPermissionTierToClaudeMode(this.mode))
+    }
+
+    // NOTE: `@anthropic-ai/claude-agent-sdk/sdk.mjs` defaults an omitted `permissionMode` to `"default"`
+    // (`permissionMode: f_ = "default"`), which causes the SDK to pass `--permission-mode default` alongside
+    // `extraArgs['dangerously-skip-permissions']`. On Claude 1.x CLIs (which lack `--allow-dangerously-skip-permissions`),
+    // combining `--permission-mode default` with `--dangerously-skip-permissions` conflicts — so fall back cleanly
+    // to the `stream-json` transport (which passes `--dangerously-skip-permissions` alone).
+    if (useRawDangerousBypass) {
+      const cliVer = this.observedCliVersion ?? (this.binKey ? this.caps.getCachedVersion(this.binKey) : undefined)
+      throw new Error(
+        `Claude CLI (${cliVer ?? 'unknown'}) does not support --allow-dangerously-skip-permissions (unknown option '--allow-dangerously-skip-permissions'); falling back to stream-json.`,
+      )
+    }
+
+    const sdkExtraArgs: Record<string, string | null> = {}
+    const hasExplicitThinkingDisplay = [...(this.deps.spec.args ?? []), ...(this.deps.profile?.extraArgs ?? [])]
+      .some((a) => a === '--thinking-display' || a.startsWith('--thinking-display='))
+    if (thinkingDisplaySupport === 'supported' && !hasExplicitThinkingDisplay) {
+      sdkExtraArgs['thinking-display'] = 'summarized'
     }
 
     const canUseTool: CanUseTool = (toolName, input, ctx) => this.handleCanUseTool(toolName, input, ctx)
+
+    const filteredExtra = this.deps.profile?.extraArgs && this.deps.profile.extraArgs.length > 0
+      ? filterRefusedOptionalArgs(
+          this.deps.profile.extraArgs,
+          (flag) => this.caps.isFlagRefused(this.binKey, flag, this.configDir, 'local'),
+        )
+      : { args: [] as string[], dropped: [] as string[] }
+    if (filteredExtra.dropped.length > 0) {
+      this.deps.diagnostics?.record(
+        'claude_extra_args_dropped',
+        'warn',
+        `Omitted refused profile extraArgs: ${filteredExtra.dropped.join(', ')}`,
+        { dropped: filteredExtra.dropped },
+      )
+    }
+
+    const profileArgs = [
+      ...(this.deps.specIncludesProfileArgs ? [] : (this.deps.profile?.args ?? [])),
+      ...filteredExtra.args,
+      ...(!opts.botRuntime && this.mode === 'full' ? (this.deps.profile?.fullModeArgs ?? []) : []),
+    ]
 
     const spawnClaudeCodeProcess = (spawnOpts: SpawnOptions): SpawnedProcess => {
       const mergedEnv: NodeJS.ProcessEnv = opts.botRuntime
         ? { ...env }
         : { ...env, ...spawnOpts.env }
-      const cmd = bin ?? spawnOpts.command
-      const args = [...(this.deps.spec.args ?? []), ...spawnOpts.args]
+      // Orca `SGc` parity: preserve `spawnOpts.command` (e.g. `node`) when `spawnOpts.args[0]` is a `.js`/`.mjs`
+      // script entrypoint (whether the SDK's bundled `cli.js` or a JS `pathToClaudeCodeExecutable`), so
+      // `spec.args` are spliced AFTER the script path rather than passed as flags to the Node runtime itself.
+      const firstArg = spawnOpts.args[0]
+      const isJsScriptArg = Boolean(
+        firstArg && /\.(?:js|mjs|cjs|ts|tsx|jsx)$/i.test(firstArg),
+      )
+      const rawCmd = spawnOpts.command || bin || this.deps.spec.command
+      const specPrefix = this.deps.spec.args ?? []
+      const rawArgs: string[] = isJsScriptArg
+        ? [firstArg!, ...specPrefix, ...spawnOpts.args.slice(1), ...profileArgs]
+        : [...specPrefix, ...spawnOpts.args, ...profileArgs]
+      const launch = resolveLaunchWithEffectivePath(rawCmd, rawArgs, mergedEnv)
       const proc = spawnSupervisedProcess({
-        command: cmd,
-        args,
+        command: launch.file,
+        args: launch.args,
         cwd: opts.botRuntime ? this.cwd : (spawnOpts.cwd ?? opts.cwd),
-        env: mergedEnv,
+        env: launch.env ? { ...mergedEnv, ...launch.env } : mergedEnv,
+        ...(launch.env && Object.keys(launch.env).length > 0 ? { preserveEnv: launch.env } : {}),
+        ...(launch.options?.windowsVerbatimArguments !== undefined
+          ? { windowsVerbatimArguments: launch.options.windowsVerbatimArguments }
+          : {}),
         lifetime: 'session',
         closeRequest: 'stdin-end-and-sigterm',
       })
       this.supervised = proc
+      this.stderrTail = ''
+      proc.child.stderr?.setEncoding('utf8')
+      proc.child.stderr?.on('data', (chunk: string) => {
+        this.stderrTail = `${this.stderrTail}${chunk}`.slice(-4_000)
+      })
+      this.cleanupCloseWatcher?.()
+      this.childClosedPromise = new Promise<void>((resolveClosed) => {
+        this.cleanupCloseWatcher = onChildClosedAfterExit(proc.child, (code, signal) => {
+          resolveClosed()
+          if (this.dead) return
+          if (code !== 0 && this.stderrTail) {
+            this.caps.observeExit(this.stderrTail, {
+              binKey: this.binKey,
+              configDir: this.configDir,
+              hostKey: 'local',
+            })
+          }
+          if (this.awaitingStartup && code !== 0) {
+            const tail = this.stderrTail.trim().split('\n').slice(-3).join(' ').trim()
+            const detail = tail
+              || (signal
+                ? `Claude Code process killed by signal ${signal} during startup`
+                : `Claude Code process exited during startup with code ${String(code)}`)
+            const err = new Error(detail)
+            if (isSdkCliMismatchError(detail)) {
+              this.startupMismatchError = err
+            }
+            this.startupError ??= err
+            this.resolveEarlyFailure?.(err)
+          }
+        })
+      })
       if (this.deps.ownership) {
         void proc.pgid.then((pgid) => {
           if (pgid && !this.dead) {
@@ -963,7 +1252,24 @@ export class ClaudeSdkSession implements AdapterSession {
       return proc.child as unknown as SpawnedProcess
     }
 
-    const pluginGatewayEntry = opts.pluginMcp
+    if (opts.pluginMcp && mcpConfigRefused && !opts.botRuntime) {
+      const serverName = opts.pluginMcp.serverName || 'aa'
+      this.emitter.emit({
+        kind: 'notice',
+        tone: 'warn',
+        code: 'E_CLAUDE_SIDELOAD_REFUSED',
+        text: `Organization managed settings (disableSideloadFlags) blocked --mcp-config; plugin MCP server "${serverName}" was not mounted.`,
+        details: { serverName },
+      })
+      this.deps.diagnostics?.record(
+        'claude_sideload_refused',
+        'warn',
+        `Plugin MCP server "${serverName}" omitted due to disableSideloadFlags`,
+        { serverName },
+      )
+    }
+
+    const pluginGatewayEntry = opts.pluginMcp && !mcpConfigRefused
       ? {
           [opts.pluginMcp.serverName || 'aa']: {
             type: 'http' as const,
@@ -984,27 +1290,81 @@ export class ClaudeSdkSession implements AdapterSession {
     const effectiveSystem = opts.botRuntime ? opts.botRuntime.systemContract : opts.system
 
     const isDelegateOnly = opts.botRuntime?.executionStance === 'delegate_only'
+    const enterpriseManagedMcp = Boolean(opts.botRuntime && this.caps.isEnterpriseManagedMcpRefused('local'))
+    const enterpriseBotDisallowed = opts.botRuntime && enterpriseManagedMcp
+      ? computeEnterpriseBotDisallowedTools(this.caps.managedMcpFilePath(), opts.botRuntime.allowedMcpServerNames)
+      : []
+    const disallowedToolsList = [
+      ...(isDelegateOnly ? CLAUDE_STEWARD_DISALLOWED_TOOLS : []),
+      ...enterpriseBotDisallowed,
+    ]
+    const dedupedDisallowedTools = disallowedToolsList.length > 0 ? [...new Set(disallowedToolsList)] : undefined
+    const rootBlocked = isRunningAsRoot() || this.caps.isRootBypassRefused('local')
+    const allowDangerFlag = !opts.botRuntime && !rootBlocked && (
+      permMode === 'bypassPermissions'
+        ? true
+        : (allowDangerSupport === 'supported' || (this.deps.queryImpl !== undefined && allowDangerSupport !== 'unsupported'))
+    )
+    const passEffortAtSpawn = Boolean(
+      opts.effort && (
+        effortSupport === 'supported'
+        || (this.deps.queryImpl !== undefined && effortSupport !== 'unsupported')
+      ),
+    )
+    if (opts.effort) {
+      if (passEffortAtSpawn) {
+        this.effort = opts.effort
+        this.deferredEffort = undefined
+      } else if (effortSupport === 'unknown') {
+        this.effort = undefined
+        this.deferredEffort = opts.effort
+      } else {
+        this.effort = undefined
+        this.deferredEffort = undefined
+        this.emitter.emit({
+          kind: 'notice',
+          tone: 'warn',
+          code: 'E_EFFORT_UNSUPPORTED',
+          text: `Claude Code CLI does not support reasoning effort "${opts.effort}"; starting with default effort.`,
+          details: { effort: opts.effort },
+        })
+        this.deps.diagnostics?.record(
+          'claude_effort_unsupported',
+          'warn',
+          `Ignored startup effort "${opts.effort}" (unsupported by installed Claude CLI)`,
+          { effort: opts.effort },
+        )
+      }
+    }
+
+    const settingSourcesSupport = this.caps.checkFeatureSync('settingSources', this.binKey, this.configDir, 'local')
+    const omitSettingSources = !opts.botRuntime && settingSourcesSupport === 'unsupported'
+
     const sdkOptions: ClaudeSdkOptions = {
       cwd: this.cwd,
       env,
       includePartialMessages: true,
       permissionMode: permMode,
+      ...(Object.keys(sdkExtraArgs).length > 0 ? { extraArgs: sdkExtraArgs } : {}),
       // Ordinary user sessions (Spike S1): keep `settingSources: ['user','project','local']` + `strictMcpConfig: false`
-      // so user `.mcp.json` is preserved while incrementally mounting the `aa` plugin MCP gateway.
-      settingSources: opts.botRuntime ? [] : ['user', 'project', 'local'],
+      // so user `.mcp.json` is preserved while incrementally mounting the `aa` plugin MCP gateway;
+      // omit `settingSources` on 1.x CLIs where `--setting-sources` is unsupported.
       ...(opts.botRuntime
-        ? { strictMcpConfig: true, mcpServers: botMcpServers }
+        ? { settingSources: [] as ClaudeSdkOptions['settingSources'] }
+        : omitSettingSources
+          ? {}
+          : { settingSources: ['user', 'project', 'local'] as ClaudeSdkOptions['settingSources'] }),
+      ...(opts.botRuntime
+        ? { strictMcpConfig: !enterpriseManagedMcp, mcpServers: botMcpServers }
         : {
             strictMcpConfig: false,
             skills: 'all',
             ...(pluginGatewayEntry ? { mcpServers: pluginGatewayEntry } : {}),
           }),
-      ...(isDelegateOnly ? { disallowedTools: [...CLAUDE_STEWARD_DISALLOWED_TOOLS] } : {}),
-      // Enables `bypassPermissions` as an available target for live `setPermissionMode()` switches
-      // without activating it until `permissionMode` is explicitly `bypassPermissions`.
-      allowDangerouslySkipPermissions: true,
+      ...(dedupedDisallowedTools ? { disallowedTools: dedupedDisallowedTools } : {}),
+      ...(allowDangerFlag ? { allowDangerouslySkipPermissions: true } : {}),
       ...(effectiveModel && effectiveModel !== 'default' ? { model: effectiveModel } : {}),
-      ...(opts.effort ? { effort: opts.effort as ClaudeSdkOptions['effort'] } : {}),
+      ...(passEffortAtSpawn && opts.effort ? { effort: opts.effort as ClaudeSdkOptions['effort'] } : {}),
       ...(opts.engineRef ? { resume: opts.engineRef } : {}),
       ...(effectiveSystem ? { systemPrompt: { type: 'preset', preset: 'claude_code', append: effectiveSystem } } : {}),
       ...(bin ? { pathToClaudeCodeExecutable: bin } : {}),
@@ -1012,13 +1372,124 @@ export class ClaudeSdkSession implements AdapterSession {
       spawnClaudeCodeProcess,
     }
 
-    this.queryHandle = queryFn({
-      prompt: this.inbox,
-      options: sdkOptions,
+    if (this.dead) return
+    // Save/restore process.env.CLAUDE_AGENT_SDK_VERSION around query() so SDK never leaks it globally.
+    const previousSdkVersion = process.env['CLAUDE_AGENT_SDK_VERSION']
+    try {
+      this.queryHandle = queryFn({
+        prompt: this.inbox,
+        options: sdkOptions,
+      })
+    } catch (err) {
+      this.awaitingStartup = false
+      this.caps.observeExit(err instanceof Error ? err : String(err), {
+        binKey: this.binKey,
+        configDir: this.configDir,
+        hostKey: 'local',
+      })
+      await this.teardownRuntime(true)
+      throw err
+    } finally {
+      if (previousSdkVersion === undefined) delete process.env['CLAUDE_AGENT_SDK_VERSION']
+      else process.env['CLAUDE_AGENT_SDK_VERSION'] = previousSdkVersion
+    }
+
+    if (this.dead) {
+      this.awaitingStartup = false
+      await this.teardownRuntime(true)
+      return
+    }
+
+    const q = this.queryHandle
+    const qWithInit = q as unknown as {
+      initializationResult?: () => Promise<{ commands?: RawClaudeSdkCommand[]; current_permission_mode?: string }>
+    }
+    const initResultPromise = typeof qWithInit.initializationResult === 'function'
+      ? qWithInit.initializationResult()
+      : undefined
+    // Prevent unhandled rejection if startup settles via another branch before refreshSdkCommands attaches.
+    initResultPromise?.catch(() => undefined)
+
+    const firstFramePromise = new Promise<'frame'>((resolve) => {
+      this.resolveFirstFrame = () => resolve('frame')
+    })
+    const earlyFailurePromise = new Promise<Error>((resolve) => {
+      this.resolveEarlyFailure = (err) => resolve(err)
     })
 
-    void this.pumpStream(this.queryHandle)
-    void this.refreshSdkCommands()
+    void this.pumpStream(q)
+    void this.refreshSdkCommands(3_000, initResultPromise)
+
+    try {
+      if (this.startupMismatchError || this.startupError) {
+        const err = (this.startupMismatchError ?? this.startupError)!
+        await this.close()
+        throw err
+      }
+      if (this.supervised || initResultPromise !== undefined) {
+        const initReadyPromise: Promise<'ready' | Error> = initResultPromise !== undefined
+          ? initResultPromise.then(
+              () => 'ready' as const,
+              async (err: unknown) => {
+                if (!isSdkCliMismatchError(this.attachStderrDetail(err))) {
+                  await this.waitForChildStderrFlush(200)
+                }
+                const detailed = this.attachStderrDetail(err)
+                this.caps.observeExit(detailed, {
+                  binKey: this.binKey,
+                  configDir: this.configDir,
+                  hostKey: 'local',
+                })
+                const startupErr = new Error(detailed || 'Claude SDK initialization failed')
+                if (isSdkCliMismatchError(detailed)) {
+                  this.startupMismatchError = startupErr
+                  return startupErr
+                }
+                this.startupError ??= startupErr
+                return this.startupMismatchError ?? startupErr
+              },
+            )
+          : firstFramePromise.then(() => 'ready' as const)
+
+        const capMs = this.supervised ? 2_000 : 100
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const startupCapTimer = new Promise<'cap'>((resolve) => {
+          timer = setTimeout(() => resolve('cap'), capMs)
+          timer.unref?.()
+        })
+        try {
+          const outcome = await Promise.race([
+            initReadyPromise,
+            earlyFailurePromise,
+            startupCapTimer,
+          ])
+          const fatalErr = this.startupMismatchError
+            ?? (outcome instanceof Error ? outcome : this.startupError)
+          if (fatalErr) {
+            await this.close()
+            throw fatalErr
+          }
+          if (this.dead && this.supervised) {
+            const detail = this.attachStderrDetail('Claude Code process exited unexpectedly during startup')
+            await this.close()
+            throw new Error(detail)
+          }
+        } finally {
+          if (timer !== undefined) clearTimeout(timer)
+        }
+      } else {
+        await Promise.resolve()
+        const fatalErr = this.startupMismatchError ?? this.startupError
+        if (fatalErr) {
+          await this.close()
+          throw fatalErr
+        }
+      }
+    } finally {
+      this.awaitingStartup = false
+      this.resolveEarlyFailure = undefined
+      this.resolveFirstFrame = undefined
+    }
     this.bumpIdle()
   }
 
@@ -1031,20 +1502,32 @@ export class ClaudeSdkSession implements AdapterSession {
       decisionReason?: string
       toolUseID: string
       agentID?: string
+      requiresUserInteraction?: boolean
+      requires_user_interaction?: boolean
+      serverPolicyAskOnly?: boolean
+      matchedAskRule?: unknown
     },
   ): Promise<PermissionResult> {
     const path = ctx.agentID ? [ctx.agentID] : []
-    const mustAsk = NEVER_AUTO_APPROVE_TOOLS.has(toolName)
+    const mustAsk =
+      NEVER_AUTO_APPROVE_TOOLS.has(toolName)
+      || ctx.requiresUserInteraction === true
+      || ctx.requires_user_interaction === true
+      || ctx.serverPolicyAskOnly === true
+      || Boolean(ctx.matchedAskRule)
 
     if (ctx.signal.aborted) {
       return { behavior: 'deny', message: 'Turn cancelled', interrupt: false, toolUseID: ctx.toolUseID }
     }
+    if (this.running) {
+      this.currentTurnHasActivity = true
+      this.idleSettledPendingResult = false
+      if (!ctx.agentID && this.steeredViaCompactionNext) {
+        this.sawPostCompactSteerActivity = true
+      }
+    }
 
-    const isHeadlessWorkerBot = this.botRuntime?.botKind === 'monitor'
-      || this.botRuntime?.botKind === 'reporter'
-      || this.botRuntime?.headless === true
-      || this.botRuntime?.nativeToolPolicy === 'deny_all'
-      || this.botRuntime?.nativeToolPolicy === 'readonly_sandbox'
+    const isHeadlessWorkerBot = isHeadlessBotRuntime(this.botRuntime)
     if (this.botRuntime && (!mustAsk || isHeadlessWorkerBot)) {
       const decision = evaluateBotToolPermission(toolName, input, {
         allowedMcpServerNames: this.botRuntime.allowedMcpServerNames,
@@ -1076,7 +1559,14 @@ export class ClaudeSdkSession implements AdapterSession {
       }
     }
 
-    if (!this.botRuntime && !mustAsk && ((this.mode === 'full' && !this.planMode) || ((this.mode === 'read' || this.planMode) && CLAUDE_SDK_READ_TOOLS.has(toolName)))) {
+    if (
+      !this.botRuntime
+      && !mustAsk
+      && (
+        (this.modeId === 'bypassPermissions' && !this.planMode)
+        || (this.planMode && this.mode === 'full' && CLAUDE_SDK_READ_TOOLS.has(toolName))
+      )
+    ) {
       return { behavior: 'allow', updatedInput: input, toolUseID: ctx.toolUseID }
     }
 
@@ -1160,8 +1650,25 @@ export class ClaudeSdkSession implements AdapterSession {
       }
     } catch (err) {
       if (!this.dead) {
-        const message = err instanceof Error ? err.message : String(err)
-        this.finishDead(1, message)
+        if (this.awaitingStartup && !isSdkCliMismatchError(this.attachStderrDetail(err))) {
+          await this.waitForChildStderrFlush(200)
+        }
+        const detailedMessage = this.attachStderrDetail(err)
+        this.caps.observeExit(detailedMessage, {
+          binKey: this.binKey,
+          configDir: this.configDir,
+          hostKey: 'local',
+        })
+        if (this.awaitingStartup) {
+          const startupErr = new Error(detailedMessage || 'Claude SDK process failed during startup')
+          if (isSdkCliMismatchError(detailedMessage)) {
+            this.startupMismatchError = startupErr
+          }
+          this.startupError ??= startupErr
+          this.resolveEarlyFailure?.(startupErr)
+          return
+        }
+        this.finishDead(1, detailedMessage)
       }
     }
   }
@@ -1191,6 +1698,9 @@ export class ClaudeSdkSession implements AdapterSession {
     if (path.length > 0 || this.running || !this.awaitingLateSteerTurn) return
     this.awaitingLateSteerTurn = false
     clearTimeout(this.idleTimer)
+    this.currentTurnHasActivity = false
+    this.idleSettledPendingResult = false
+    this.idleSettledAt = 0
     this.running = true
     this.emitter.emit({ kind: 'turn_started' })
   }
@@ -1273,7 +1783,50 @@ export class ClaudeSdkSession implements AdapterSession {
     }
   }
 
+  private clearDeferredIdleTimer(): void {
+    if (this.deferredIdleTimer !== undefined) {
+      clearTimeout(this.deferredIdleTimer)
+      this.deferredIdleTimer = undefined
+    }
+  }
+
+  private settleTurnFromIdleState(opts?: { skipContextRefresh?: boolean; allowWhenDead?: boolean }): void {
+    this.clearDeferredIdleTimer()
+    if ((!opts?.allowWhenDead && this.dead) || !this.running) return
+    this.compacting = false
+    this.stream.reset()
+    this.toolCallDescriptions.clear()
+    this.streamedToolInput.clear()
+    this.fgTaskIds.clear()
+    const aborted = this.cancelRequested
+    this.settleForegroundSubagents(aborted ? 'stopped' : 'done')
+    if (this.activeTaskIds.size === 0) this.toolParents.clear()
+    else this.pruneToolParents(512)
+    this.steeredPending = false
+    this.steeredViaCompactionNext = false
+    this.sawPostCompactSteerActivity = false
+    this.cancelRequested = false
+    this.awaitingLateSteerTurn = false
+    this.lastTurnAttachments = undefined
+    this.running = false
+    this.idleSettledPendingResult = !this.dead
+    this.idleSettledAt = Date.now()
+    this.currentTurnHasActivity = false
+    this.emitter.emit({ kind: 'turn_ended', outcome: aborted ? { kind: 'aborted' } : { kind: 'completed' } })
+    this.notifyIdle()
+    if (!this.dead) {
+      this.bumpIdle()
+    }
+    if (!opts?.skipContextRefresh && !this.dead) {
+      void this.refreshContextUsage()
+    }
+  }
+
   private onSdkMessage(msg: Record<string, unknown>): void {
+    if (!this.sawFirstFrame) {
+      this.sawFirstFrame = true
+      this.resolveFirstFrame?.()
+    }
     const type = typeof msg['type'] === 'string' ? msg['type'] : ''
     const parentId = typeof msg['parent_tool_use_id'] === 'string' && msg['parent_tool_use_id'] ? msg['parent_tool_use_id'] : undefined
     const path = this.pathOfParent(parentId)
@@ -1286,7 +1839,26 @@ export class ClaudeSdkSession implements AdapterSession {
     }
 
     if (type === 'stream_event' || type === 'assistant') {
+      if (path.length === 0) this.clearDeferredIdleTimer()
       this.resumeLateSteerTurnIfNeeded(path)
+      if (this.running) {
+        this.currentTurnHasActivity = true
+        this.idleSettledPendingResult = false
+        if (path.length === 0 && !this.compacting && this.steeredViaCompactionNext) {
+          this.sawPostCompactSteerActivity = true
+        }
+      }
+      if (path.length === 0) {
+        const directMsg = isRec(msg['message']) ? msg['message'] : undefined
+        const streamEv = isRec(msg['event']) ? msg['event'] : undefined
+        const streamMsg = streamEv && isRec(streamEv['message']) ? streamEv['message'] : undefined
+        const respModel = typeof directMsg?.['model'] === 'string' && directMsg['model'].trim()
+          ? directMsg['model'].trim()
+          : typeof streamMsg?.['model'] === 'string' && streamMsg['model'].trim()
+            ? streamMsg['model'].trim()
+            : undefined
+        if (respModel) this.lastRootResponseModel = respModel
+      }
       for (const body of this.stream.project(msg, path)) {
         if (body.kind === 'tool_call_started' && typeof body.callId === 'string') {
           this.recordToolParent(body.callId, path)
@@ -1333,6 +1905,15 @@ export class ClaudeSdkSession implements AdapterSession {
             const subFallback = desc ?? subagentCallOf('Agent', body.input)?.role ?? subagentCallOf('Agent', body.input)?.prompt
             if (subFallback) subRec.name = subFallback
           }
+        } else if (body.kind === 'tool_call_ended' && typeof body.callId === 'string') {
+          this.streamedToolInput.delete(body.callId)
+          const subRec = this.subagentCatalog.get(body.callId)
+          if (subRec && subRec.status === 'running' && !this.activeTaskIds.has(subRec.taskId)) {
+            subRec.status = body.result === 'failed' ? 'failed' : 'done'
+          }
+          if (!subRec || (subRec.status !== 'running' && !this.activeTaskIds.has(subRec.taskId))) {
+            this.toolParents.delete(body.callId)
+          }
         }
         this.emitter.emit(body, path)
       }
@@ -1347,6 +1928,10 @@ export class ClaudeSdkSession implements AdapterSession {
         if (!rawBlock || typeof rawBlock !== 'object') continue
         const block = rawBlock as Record<string, unknown>
         if (block['type'] !== 'tool_result' || typeof block['tool_use_id'] !== 'string') continue
+        if (this.running) {
+          this.currentTurnHasActivity = true
+          this.idleSettledPendingResult = false
+        }
         const callId = block['tool_use_id']
         this.streamedToolInput.delete(callId)
         const subRec = this.subagentCatalog.get(callId)
@@ -1372,7 +1957,43 @@ export class ClaudeSdkSession implements AdapterSession {
       const sub = typeof msg['subtype'] === 'string' ? msg['subtype'] : ''
       if (sub === 'init') {
         if (typeof msg['session_id'] === 'string' && msg['session_id']) this.resolveEngineId(msg['session_id'])
-        if (typeof msg['model'] === 'string' && msg['model']) this.emitter.emit({ kind: 'model', model: msg['model'] })
+        if (typeof msg['model'] === 'string' && msg['model']) {
+          if (this.initModel !== undefined && this.initModel !== msg['model']) {
+            resetClaudePermissionLadderOnModelChange(this.permissionLadder)
+          }
+          this.initModel = msg['model']
+          this.currentModelId = msg['model']
+          this.emitter.emit({ kind: 'model', model: msg['model'] })
+        }
+        if (typeof msg['claude_code_version'] === 'string' && msg['claude_code_version'].trim()) {
+          const parsedVer = parseClaudeCliVersion(msg['claude_code_version'])
+          if (parsedVer) {
+            this.observedCliVersion = parsedVer
+            if (this.binKey) this.caps.recordObservedVersion(this.binKey, parsedVer)
+            this.deps.onVersionObserved?.(parsedVer, this.binKey)
+          }
+        }
+        if (this.deferredEffort !== undefined) {
+          const deferred = this.deferredEffort
+          this.deferredEffort = undefined
+          if (this.caps.checkFeatureSync('applyFlagSettings', this.binKey, this.configDir) !== 'unsupported') {
+            void this.setEffort(deferred).catch(() => undefined)
+          } else {
+            this.emitter.emit({
+              kind: 'notice',
+              tone: 'warn',
+              code: 'E_EFFORT_UNSUPPORTED',
+              text: `Claude Code CLI does not support reasoning effort "${deferred}"; using default effort.`,
+              details: { effort: deferred },
+            })
+            this.deps.diagnostics?.record(
+              'claude_effort_unsupported',
+              'warn',
+              `Deferred effort "${deferred}" skipped (apply_flag_settings unsupported)`,
+              { effort: deferred },
+            )
+          }
+        }
         const hasSlash = Array.isArray(msg['slash_commands'])
         const hasSkills = Array.isArray(msg['skills'])
         if (hasSlash) {
@@ -1399,20 +2020,53 @@ export class ClaudeSdkSession implements AdapterSession {
             .filter((s) => s.name !== '')
         }
         if (!this.botRuntime && typeof msg['permissionMode'] === 'string' && msg['permissionMode'] !== '') {
-          const perm = msg['permissionMode']
-          const nextPlan = perm === 'plan'
-          if (!nextPlan) this.lastNonPlanModeId = perm as ClaudePermissionMode
-          if (perm !== this.modeId || nextPlan !== this.planMode) {
-            this.modeId = perm
-            this.planMode = nextPlan
-            const tier = nextPlan ? undefined : tierForNativeMode('claude', perm)
-            if (tier !== undefined) this.mode = tier
-            this.emitter.emit({ kind: 'mode_changed', planMode: nextPlan, modeId: perm, ...(tier !== undefined ? { permissionMode: tier } : {}) })
+          this.handleReportedStartupPermissionMode(msg['permissionMode'])
+        }
+      } else if (sub === 'commands_changed') {
+        if (Array.isArray(msg['commands'])) {
+          const parsedCmds = parseClaudeCommandsChanged(msg['commands'])
+          this.sdkCommands = parsedCmds.sdkCommands
+          this.initSlashCommands = parsedCmds.slashNames
+          this.initSkills = reconcileClaudeInitSkills(this.initSkills, parsedCmds, msg['skills'])
+          this.rebuildCommands(true, true)
+        }
+      } else if (sub === 'session_state_changed') {
+        const stateVal = typeof msg['state'] === 'string' ? msg['state'].trim().toLowerCase() : ''
+        if (stateVal === 'running') {
+          if (path.length === 0) this.clearDeferredIdleTimer()
+          this.resumeLateSteerTurnIfNeeded(path)
+          if (path.length === 0 && this.running) {
+            this.currentTurnHasActivity = true
+            this.idleSettledPendingResult = false
+          }
+        } else if (stateVal === 'idle' && path.length === 0 && this.running) {
+          // Never settle a turn on session_state_changed:idle while a mid-turn steer preemption is pending,
+          // except when a compaction-next steer already emitted post-compaction activity in this turn.
+          if (this.steeredPending && !(this.steeredViaCompactionNext && this.sawPostCompactSteerActivity)) return
+          // Defer idle fallback briefly so an immediately following `result` frame (especially `is_error: true`)
+          // remains the authoritative turn ender; if no `result` arrives, the timer settles cleanly.
+          if (this.deferredIdleTimer === undefined) {
+            this.deferredIdleTimer = setTimeout(() => {
+              this.settleTurnFromIdleState()
+            }, 200)
+            this.deferredIdleTimer.unref?.()
           }
         }
       } else if (sub === 'status') {
-        if (msg['status'] === 'requesting') this.resumeLateSteerTurnIfNeeded(path)
-        if (msg['status'] === 'compacting') this.emitter.emit({ kind: 'compaction_started' })
+        if (msg['status'] === 'requesting') {
+          if (path.length === 0) this.clearDeferredIdleTimer()
+          this.resumeLateSteerTurnIfNeeded(path)
+          if (path.length === 0 && this.running) {
+            this.currentTurnHasActivity = true
+            this.idleSettledPendingResult = false
+          }
+        }
+        if (msg['status'] === 'compacting') {
+          this.compacting = true
+          this.emitter.emit({ kind: 'compaction_started' })
+        } else if ('status' in msg) {
+          this.compacting = false
+        }
         if (!this.botRuntime && typeof msg['permissionMode'] === 'string' && msg['permissionMode'] !== '') {
           const perm = msg['permissionMode']
           const nextPlan = perm === 'plan'
@@ -1431,6 +2085,12 @@ export class ClaudeSdkSession implements AdapterSession {
           else this.emitter.emit({ kind: 'notice', tone: 'info', text: msg['content'].slice(0, 2_000) })
         }
       } else if (sub === 'compact_boundary') {
+        this.compacting = false
+        if (this.steeredViaCompactionNext) {
+          // Keep `steeredPending = true` across `compact_boundary` so when the pre-compaction turn's
+          // `result` arrives, `awaitingLateSteerTurn` arms cleanly for the steered follow-up turn.
+          this.sawPostCompactSteerActivity = false
+        }
         this.emitter.emit({ kind: 'compaction_ended', outcome: 'completed' })
       } else if (sub === 'task_started' && typeof msg['task_id'] === 'string') {
         const taskId = msg['task_id']
@@ -1596,14 +2256,44 @@ export class ClaudeSdkSession implements AdapterSession {
     }
 
     if (type === 'result') {
+      this.clearDeferredIdleTimer()
+      const sub = typeof msg['subtype'] === 'string' ? msg['subtype'] : ''
+      const isErrFrame = msg['is_error'] === true || (sub !== '' && sub !== 'success')
+      if (this.running && this.idleSettledPendingResult && !this.currentTurnHasActivity) {
+        // Delayed Turn 1 result arriving after Turn 1 settled via `session_state_changed: 'idle'`.
+        // Only swallow a non-error frame within 2s before Turn 2 emits activity; error results or
+        // frames arriving after 2s belong to Turn 2 and fall through to normal active-turn settlement.
+        this.idleSettledPendingResult = false
+        if (!isErrFrame && Date.now() - this.idleSettledAt <= 2_000) {
+          return
+        }
+      }
+      this.compacting = false
       this.stream.reset()
       this.toolCallDescriptions.clear()
       this.streamedToolInput.clear()
       this.fgTaskIds.clear()
       this.emitResultUsage(msg)
-      const isErr = msg['is_error'] === true
-      const sub = typeof msg['subtype'] === 'string' ? msg['subtype'] : ''
-      const isSuccess = !isErr && sub === 'success'
+      if (!this.running) {
+        const wasIdleSettled = this.idleSettledPendingResult
+        this.idleSettledPendingResult = false
+        if (wasIdleSettled && isErrFrame) {
+          const lateErrText = clampChars(
+            extractResultError(msg) || sub || 'Claude turn failed',
+            2_000,
+          )
+          this.emitter.emit({
+            kind: 'notice',
+            tone: 'error',
+            code: 'E_CLAUDE_LATE_TURN_ERROR',
+            text: lateErrText,
+          })
+          this.deps.diagnostics?.record('claude_late_turn_error', 'error', `Late error result arrived after idle settlement: ${lateErrText.slice(0, 200)}`)
+        }
+        return
+      }
+      const isErr = isErrFrame
+      const isSuccess = !isErr && (sub === 'success' || sub === '')
       const errText = extractResultError(msg)
       const terminalReason = typeof msg['terminal_reason'] === 'string' ? msg['terminal_reason'] : ''
       const aborted = /^aborted(?:_|$)/i.test(terminalReason)
@@ -1623,6 +2313,8 @@ export class ClaudeSdkSession implements AdapterSession {
         // and immediately executes the coalesced steered message(s). Keep `running = true`
         // and suppress premature `turn_ended` until the steered continuation finishes.
         this.steeredPending = false
+        this.steeredViaCompactionNext = false
+        this.sawPostCompactSteerActivity = false
         return
       }
       this.settleForegroundSubagents(!isErr ? 'done' : aborted ? 'stopped' : 'failed')
@@ -1633,6 +2325,8 @@ export class ClaudeSdkSession implements AdapterSession {
       }
       const hadSteeredPending = this.steeredPending
       this.steeredPending = false
+      this.steeredViaCompactionNext = false
+      this.sawPostCompactSteerActivity = false
       this.cancelRequested = false
       this.awaitingLateSteerTurn = hadSteeredPending && isSuccess && !aborted
       const mediaErr = (!isSuccess && !aborted)
@@ -1646,6 +2340,8 @@ export class ClaudeSdkSession implements AdapterSession {
           : mediaErr
             ? { kind: 'failed' as const, failure: 'invalid_request' as const, reason: formatAttachmentMediaError(mediaErr) }
             : { kind: 'failed' as const, failure: classifyFailure(errText), reason: clampChars(errText || sub || 'Claude turn failed', 8_000) }
+      this.idleSettledPendingResult = false
+      this.currentTurnHasActivity = false
       this.running = false
       this.emitter.emit({ kind: 'turn_ended', outcome })
       this.notifyIdle()
@@ -1657,14 +2353,13 @@ export class ClaudeSdkSession implements AdapterSession {
 
   private emitResultUsage(msg: Record<string, unknown>): void {
     const usage = msg['usage'] as Record<string, unknown> | undefined
-    const modelUsage = msg['modelUsage'] as Record<string, Record<string, unknown>> | undefined
-    if (modelUsage) {
-      for (const entry of Object.values(modelUsage)) {
-        if (typeof entry?.['contextWindow'] === 'number' && entry['contextWindow'] > 0) {
-          this.contextWindow = entry['contextWindow']
-          break
-        }
-      }
+    const modelUsage = msg['modelUsage'] as Record<string, unknown> | undefined
+    const selectedWin = selectMainThreadContextWindow(modelUsage, {
+      initModel: this.initModel,
+      responseModel: this.lastRootResponseModel,
+    })
+    if (selectedWin !== undefined) {
+      this.contextWindow = selectedWin
     }
     if (!usage) return
     const input = num(usage['input_tokens']) ?? 0
@@ -1689,29 +2384,61 @@ export class ClaudeSdkSession implements AdapterSession {
   }
 
   private async refreshContextUsage(): Promise<void> {
-    if (!this.queryHandle || this.dead) return
+    if (!this.queryHandle || this.dead || this.contextUsageUnsupported) return
+    const fn = (this.queryHandle as unknown as { getContextUsage?: (opts?: { detail?: 'summary' | 'full' }) => Promise<Record<string, unknown>> }).getContextUsage
+    if (typeof fn !== 'function') return
+    const summarySupported = !this.contextUsageSummaryUnsupported && (
+      (this.observedCliVersion !== undefined
+        && hasReachedCliVersion(this.observedCliVersion, CLAUDE_CLI_FEATURE_FLOORS.contextUsageSummary))
+      || this.caps.checkFeatureSync('contextUsageSummary', this.binKey, this.configDir, 'local') === 'supported'
+    )
+    const invoke = (withSummary: boolean): Promise<Record<string, unknown>> =>
+      withControlTimeout(
+        withSummary ? fn.call(this.queryHandle, { detail: 'summary' }) : fn.call(this.queryHandle),
+        'get_context_usage',
+        10_000,
+      )
+    let res: Record<string, unknown> | undefined
     try {
-      const fn = (this.queryHandle as unknown as { getContextUsage?: () => Promise<Record<string, unknown>> }).getContextUsage
-      if (typeof fn !== 'function') return
-      const res = await fn.call(this.queryHandle)
-      const total = num(res?.['totalTokens'])
-      const max = num(res?.['maxTokens'])
-      const pct = num(res?.['percentage'])
-      if (max && max > 0) this.contextWindow = max
-      if (total !== undefined && max !== undefined && max > 0) {
-        this.emitter.emit({
-          kind: 'usage',
-          usage: {
-            context: { tokens: total, contextWindow: max, percent: pct ?? Math.round((total / max) * 1000) / 10 },
-          },
-        })
+      res = await invoke(summarySupported)
+    } catch (err) {
+      if (isTransientControlError(err)) return
+      if (summarySupported) {
+        // Fall back ONCE to bare `getContextUsage()` before latching `contextUsageUnsupported = true`.
+        this.contextUsageSummaryUnsupported = true
+        try {
+          res = await invoke(false)
+        } catch (bareErr) {
+          if (!isTransientControlError(bareErr)) {
+            this.contextUsageUnsupported = true
+          }
+          return
+        }
+      } else {
+        this.contextUsageUnsupported = true
+        return
       }
-    } catch { /* older CLI may not implement get_context_usage */ }
+    }
+    if (this.dead) return
+    const total = num(res?.['totalTokens'])
+    const max = positiveNum(res?.['rawMaxTokens']) ?? positiveNum(res?.['maxTokens'])
+    const pct = num(res?.['percentage'])
+    if (max !== undefined && max > 0) this.contextWindow = Math.round(max)
+    if (total !== undefined && max !== undefined && max > 0) {
+      const roundedMax = Math.round(max)
+      this.emitter.emit({
+        kind: 'usage',
+        usage: {
+          context: { tokens: Math.round(total), contextWindow: roundedMax, percent: pct ?? Math.round((total / roundedMax) * 1000) / 10 },
+        },
+      })
+    }
   }
 
   async prompt(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<void> {
     if (this.dead) throw new Error('Claude SDK session is closed')
     clearTimeout(this.idleTimer)
+    this.clearDeferredIdleTimer()
     const trimmed = text.trim()
     const planMatch = /^\/plan(?:\s+([\s\S]+))?$/i.exec(trimmed)
     if (planMatch) {
@@ -1719,6 +2446,8 @@ export class ClaudeSdkSession implements AdapterSession {
       const wireAtts = stripLocalAttachments(attachments)
       if (!arg || /^(on|off|enter|exit|true|false)$/i.test(arg)) {
         const nextPlan = !arg ? !this.planMode : /^(on|enter|true)$/i.test(arg)
+        this.idleSettledPendingResult = false
+        this.idleSettledAt = 0
         this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
         this.emitter.emit({ kind: 'turn_started' })
         await this.setPlanMode(nextPlan)
@@ -1729,8 +2458,10 @@ export class ClaudeSdkSession implements AdapterSession {
       }
       await this.setPlanMode(true)
       this.steeredPending = false
+      this.steeredViaCompactionNext = false
       this.awaitingLateSteerTurn = false
       this.cancelRequested = false
+      this.currentTurnHasActivity = false
       this.running = true
       this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
       this.emitter.emit({ kind: 'turn_started' })
@@ -1738,16 +2469,22 @@ export class ClaudeSdkSession implements AdapterSession {
       return
     }
     this.steeredPending = false
+    this.steeredViaCompactionNext = false
     this.awaitingLateSteerTurn = false
     this.cancelRequested = false
+    this.currentTurnHasActivity = false
     this.running = true
     const wireAtts = stripLocalAttachments(attachments)
     const firstMediaError = attachments?.find((a) => a.imageError)?.imageError
     if (firstMediaError) {
       const msg = formatAttachmentMediaError({ ...firstMediaError, executor: 'Claude' })
+      this.running = false
+      this.idleSettledPendingResult = false
+      this.idleSettledAt = 0
       this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
       this.emitter.emit({ kind: 'turn_started' })
       this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'failed', failure: 'invalid_request', reason: msg } })
+      this.notifyIdle()
       this.bumpIdle()
       return
     }
@@ -1760,17 +2497,29 @@ export class ClaudeSdkSession implements AdapterSession {
   async steer(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<boolean> {
     if (!this.running || this.dead) return false
     if (/^\/compact(?:\s|$)/i.test(text.trim())) return false
+    this.clearDeferredIdleTimer()
     this.steeredPending = true
     this.cancelRequested = false
     const wireAtts = stripLocalAttachments(attachments)
+    const canUseNext = this.compacting && (
+      (this.observedCliVersion !== undefined && hasReachedCliVersion(this.observedCliVersion, CLAUDE_CLI_FEATURE_FLOORS.compactionSteerNext))
+      || this.caps.checkFeatureSync('compactionSteerNext', this.binKey, this.configDir) === 'supported'
+    )
+    const priority: 'now' | 'next' = canUseNext ? 'next' : 'now'
+    this.steeredViaCompactionNext = priority === 'next'
+    this.sawPostCompactSteerActivity = false
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
-    this.inbox.push(buildClaudeUserContent(text, attachments, { includeAttachmentId: this.botRuntime !== undefined }), { priority: 'now', ...(this.engineId ? { sessionId: this.engineId } : {}) })
+    this.inbox.push(buildClaudeUserContent(text, attachments, { includeAttachmentId: this.botRuntime !== undefined }), { priority, ...(this.engineId ? { sessionId: this.engineId } : {}) })
     return true
   }
 
   async cancel(): Promise<void> {
+    const hadDeferredIdle = this.deferredIdleTimer !== undefined
+    this.clearDeferredIdleTimer()
     this.cancelRequested = true
     this.steeredPending = false
+    this.steeredViaCompactionNext = false
+    this.sawPostCompactSteerActivity = false
     this.awaitingLateSteerTurn = false
     // Immediately unblock any pending `canUseTool` permission/question prompts before interrupting, so the CLI
     // does not stall waiting for a permission response before honoring the interrupt control request.
@@ -1780,6 +2529,12 @@ export class ClaudeSdkSession implements AdapterSession {
         this.emitter.emit({ kind: 'app_request_cancelled', requestId: reqId }, p.path)
         p.resolve({ behavior: 'deny', message: 'Turn cancelled by user.', interrupt: true })
       }
+    }
+    if (hadDeferredIdle && this.running && !this.dead) {
+      // CLI already reported `session_state_changed: 'idle'`; settle immediately as aborted
+      // instead of waiting on an `interrupt` RPC that will never finish.
+      this.settleTurnFromIdleState()
+      return
     }
     if (!this.queryHandle || this.dead) return
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -1851,42 +2606,180 @@ export class ClaudeSdkSession implements AdapterSession {
     return true
   }
 
-  /** Live model switching without restarting the underlying Claude CLI process. */
-  async setModel(model: string | null | undefined): Promise<void> {
-    if (!this.queryHandle || this.dead) return
-    await this.queryHandle.setModel(model && model !== 'default' ? model : undefined)
+  /** Live model switching without restarting the underlying Claude CLI process. Never emits optimistically on rejection. */
+  async setModel(model: string | null | undefined): Promise<boolean> {
+    if (!this.queryHandle || this.dead) return false
+    const fn = this.queryHandle.setModel
+    if (typeof fn !== 'function') return false
+    const target = model && model !== 'default' ? model : undefined
+    try {
+      await withControlTimeout(fn.call(this.queryHandle, target), 'set_model', 10_000)
+    } catch (err) {
+      if (!isTransientControlError(err)) {
+        const reason = err instanceof Error ? err.message : String(err)
+        this.emitter.emit({
+          kind: 'notice',
+          tone: 'warn',
+          code: 'E_CLAUDE_CONTROL_REJECTED',
+          text: `Claude Code refused model switch to "${model ?? 'default'}": ${reason.slice(0, 300)}`,
+        })
+      }
+      return false
+    }
+    this.currentModelId = model ?? undefined
+    resetClaudePermissionLadderOnModelChange(this.permissionLadder)
     if (model) this.emitter.emit({ kind: 'model', model })
+    return true
+  }
+
+  private handleReportedStartupPermissionMode(perm: string): void {
+    const hadStartupBypass = this.startupRequestedBypass
+    this.startupRequestedBypass = false
+    const nextPlan = perm === 'plan'
+    if (!nextPlan) this.lastNonPlanModeId = perm as ClaudePermissionMode
+    if (perm !== this.modeId || nextPlan !== this.planMode) {
+      this.modeId = perm
+      this.planMode = nextPlan
+      const tier = nextPlan ? undefined : tierForNativeMode('claude', perm)
+      if (tier !== undefined) this.mode = tier
+      this.emitter.emit({
+        kind: 'mode_changed',
+        planMode: nextPlan,
+        modeId: perm,
+        ...(tier !== undefined ? { permissionMode: tier } : {}),
+      })
+    }
+    // Orca EG/Ntd parity: if enterprise settings silently downgraded startup bypassPermissions
+    // (reported either via initializationResult().current_permission_mode or system/init),
+    // latch bypassDisabled and silently probe auto -> default without racing user mode switches.
+    if (hadStartupBypass && !nextPlan && perm !== 'bypassPermissions') {
+      this.permissionLadder.bypassDisabled = true
+      if (perm === 'default') {
+        void this.applySdkPermissionMode('auto', { allowLadder: true, silent: true }).catch(() => undefined)
+      }
+    }
+  }
+
+  private async applySdkPermissionMode(
+    target: ClaudePermissionMode,
+    opts?: { allowLadder?: boolean; silent?: boolean },
+  ): Promise<boolean> {
+    if (!this.queryHandle || this.dead) return false
+    const fn = this.queryHandle.setPermissionMode
+    if (typeof fn !== 'function') return false
+    const seq = ++this.permissionModeSeq
+    const prevMode = this.mode
+    const prevPlan = this.planMode
+    const prevModeId = this.modeId
+    const prevLastNonPlan = this.lastNonPlanModeId
+
+    const commitMode = (accepted: ClaudePermissionMode): void => {
+      if (seq !== this.permissionModeSeq) return
+      this.planMode = accepted === 'plan'
+      this.modeId = accepted
+      if (!this.planMode) this.lastNonPlanModeId = accepted
+      const tier = this.planMode ? undefined : tierForNativeMode('claude', accepted)
+      const effectiveTier = this.planMode ? undefined : (tier ?? 'write')
+      if (effectiveTier !== undefined) this.mode = effectiveTier
+      this.emitter.emit({
+        kind: 'mode_changed',
+        planMode: this.planMode,
+        modeId: accepted,
+        ...(effectiveTier !== undefined ? { permissionMode: effectiveTier } : {}),
+      })
+    }
+
+    const outcome = await applyClaudePermissionModeWithLadder({
+      target,
+      state: this.permissionLadder,
+      allowLadder: opts?.allowLadder,
+      sendMode: async (mode) => {
+        try {
+          await withControlTimeout(fn.call(this.queryHandle!, mode as ClaudePermissionMode), 'set_permission_mode', 10_000)
+          return { ok: true }
+        } catch (err) {
+          const errorCode = extractControlErrorCode(err)
+          return {
+            ok: false,
+            transient: isTransientControlError(err),
+            error: err instanceof Error ? err.message : String(err),
+            ...(errorCode ? { errorCode } : {}),
+          }
+        }
+      },
+    })
+
+    if (seq !== this.permissionModeSeq) {
+      return false
+    }
+
+    if (outcome.ok) {
+      commitMode(outcome.mode as ClaudePermissionMode)
+      if (outcome.downgradedFromBypass && !opts?.silent) {
+        this.emitter.emit({
+          kind: 'notice',
+          tone: 'warn',
+          code: 'E_CLAUDE_MODE_REJECTED',
+          text: `Claude Code refused permission mode "bypassPermissions" (${outcome.downgradedFromBypass.refusalKind}); switched to "${outcome.mode}".`,
+        })
+      }
+      return true
+    }
+
+    this.mode = prevMode
+    this.planMode = prevPlan
+    this.modeId = prevModeId
+    this.lastNonPlanModeId = prevLastNonPlan
+    if (outcome.transient || opts?.silent) {
+      return false
+    }
+
+    const tier = prevPlan ? undefined : tierForNativeMode('claude', prevModeId)
+    this.emitter.emit({
+      kind: 'notice',
+      tone: 'warn',
+      code: 'E_CLAUDE_MODE_REJECTED',
+      text: `Claude Code refused permission mode "${target}": ${outcome.error.slice(0, 300)}. Still running ${prevModeId}.`,
+    })
+    this.emitter.emit({
+      kind: 'mode_changed',
+      planMode: prevPlan,
+      modeId: prevModeId,
+      ...(tier !== undefined ? { permissionMode: tier } : {}),
+    })
+    return false
   }
 
   /** Live permission tier switching without restarting the process. */
-  async setPermissionTier(tier: PermissionTier): Promise<void> {
+  async setPermissionTier(tier: PermissionTier): Promise<boolean> {
     if (this.botRuntime) {
+      if (isBotRuntimeReadOnlyLocked(this.botRuntime) && tier !== 'read') {
+        throw new Error('E_FORBIDDEN: cannot escalate permissions on a read-only locked Bot session')
+      }
       // Keep wire permissionMode at 'default' so canUseTool always inspects sensitive host paths & personal MCPs.
       this.mode = tier
-      this.planMode = false
-      const target = mapPermissionTierToClaudeMode(tier)
+      this.planMode = tier === 'read'
+      const target = tier === 'read' ? 'plan' : mapPermissionTierToClaudeMode(tier)
       this.modeId = target
-      this.lastNonPlanModeId = target
-      this.emitter.emit({ kind: 'mode_changed', planMode: false, modeId: target, permissionMode: tier })
-      return
+      if (tier !== 'read') this.lastNonPlanModeId = target
+      this.emitter.emit({ kind: 'mode_changed', planMode: this.planMode, modeId: target, permissionMode: tier })
+      return true
     }
     const prevMode = this.mode
-    this.mode = tier
-    if (tier !== 'read') this.lastNonPlanModeId = mapPermissionTierToClaudeMode(tier)
     if (tier === 'read') {
-      await this.setPlanMode(true)
-      return
+      const ok = await this.setPlanMode(true)
+      if (ok) this.mode = 'read'
+      return ok
     }
     // Switching an explicit read-only session to write/full exits plan mode; an already-writable session that was
     // toggled into plan mode keeps plan mode until explicitly left.
-    if (this.planMode && prevMode !== 'read') return
-    const target = mapPermissionTierToClaudeMode(tier)
-    if (this.queryHandle && !this.dead && typeof this.queryHandle.setPermissionMode === 'function') {
-      await this.queryHandle.setPermissionMode(target)
+    if (this.planMode && prevMode !== 'read') {
+      this.mode = tier
+      this.lastNonPlanModeId = mapPermissionTierToClaudeMode(tier)
+      return true
     }
-    this.planMode = false
-    this.modeId = target
-    this.emitter.emit({ kind: 'mode_changed', planMode: false, modeId: target, permissionMode: tier })
+    const target = mapPermissionTierToClaudeMode(tier)
+    return this.applySdkPermissionMode(target, { allowLadder: true })
   }
 
   /** Live MCP server & tool introspection via SDK `queryHandle.mcpServerStatus()` + `system/init` tools. */
@@ -1915,7 +2808,12 @@ export class ClaudeSdkSession implements AdapterSession {
         return st === 'pending' || st === 'connecting' || st === 'starting' || st === 'initializing'
       }
       while (!this.dead && Date.now() < deadline) {
-        list = await q.mcpServerStatus().catch(() => [])
+        let errored = false
+        list = await q.mcpServerStatus().catch(() => {
+          errored = true
+          return [] as Array<Record<string, unknown>>
+        })
+        if (errored) break
         const anyPending = list.some((s) => isPendingMcp(s['status']))
         if (list.length > 0 && !anyPending) break
         // Avoid spinning the full 12s deadline when no MCP servers exist. For isolated Bot sessions, never
@@ -1998,8 +2896,11 @@ export class ClaudeSdkSession implements AdapterSession {
   }
 
   /** Live plan mode toggle without dropping the session or write lease. */
-  async setPlanMode(enabled: boolean): Promise<void> {
+  async setPlanMode(enabled: boolean): Promise<boolean> {
     if (this.botRuntime) {
+      if (!enabled && isBotRuntimeReadOnlyLocked(this.botRuntime)) {
+        throw new Error('E_FORBIDDEN: cannot exit read-only plan mode on a read-only locked Bot session')
+      }
       // Keep wire permissionMode at 'default' so canUseTool always inspects sensitive host paths & personal MCPs.
       this.planMode = enabled
       const target: ClaudePermissionMode = enabled ? 'plan' : (this.lastNonPlanModeId || mapPermissionTierToClaudeMode(this.mode))
@@ -2007,33 +2908,23 @@ export class ClaudeSdkSession implements AdapterSession {
       const tier = enabled ? undefined : tierForNativeMode('claude', target)
       if (tier !== undefined) this.mode = tier
       this.emitter.emit({ kind: 'mode_changed', planMode: enabled, modeId: target, ...(enabled ? {} : { permissionMode: this.mode }) })
-      return
+      return true
     }
     const target: ClaudePermissionMode = enabled ? 'plan' : this.lastNonPlanModeId
-    if (this.queryHandle && !this.dead && typeof this.queryHandle.setPermissionMode === 'function') {
-      await this.queryHandle.setPermissionMode(target)
-    }
-    this.planMode = enabled
-    this.modeId = target
-    const tier = enabled ? undefined : tierForNativeMode('claude', target)
-    if (tier !== undefined) this.mode = tier
-    this.emitter.emit({ kind: 'mode_changed', planMode: enabled, modeId: target, ...(tier !== undefined ? { permissionMode: tier } : {}) })
+    return this.applySdkPermissionMode(target, { allowLadder: !enabled })
   }
 
   /** Live Claude permissionMode switch by mode id (`plan`, `acceptEdits`, `default`, `bypassPermissions`, ...). */
-  async setModeId(modeId: string | null): Promise<void> {
+  async setModeId(modeId: string | null): Promise<boolean> {
     if (this.botRuntime) {
-      if (modeId === 'plan') {
-        await this.setPlanMode(true)
-        return
-      }
-      if (modeId === null) {
-        await this.setPlanMode(false)
-        return
+      if (modeId === 'plan') return this.setPlanMode(true)
+      if (modeId === null) return this.setPlanMode(false)
+      if (isBotRuntimeReadOnlyLocked(this.botRuntime)) {
+        throw new Error('E_FORBIDDEN: cannot escalate permissions on a read-only locked Bot session')
       }
       if (!isNativePermissionMode('claude', modeId) && modeId !== 'dontAsk' && modeId !== 'auto') {
         this.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_CLAUDE_MODE_UNKNOWN', text: `Claude Code has no permission mode "${modeId}"; keeping ${this.modeId}.` })
-        return
+        return false
       }
       this.planMode = false
       this.modeId = modeId
@@ -2041,51 +2932,87 @@ export class ClaudeSdkSession implements AdapterSession {
       const tier = tierForNativeMode('claude', modeId) ?? (modeId === 'auto' || modeId === 'dontAsk' ? 'write' : this.mode)
       this.mode = tier
       this.emitter.emit({ kind: 'mode_changed', planMode: false, modeId, permissionMode: tier })
-      return
+      return true
     }
-    if (modeId === 'plan') {
-      await this.setPlanMode(true)
-      return
-    }
-    if (modeId === null) {
-      await this.setPlanMode(false)
-      return
-    }
+    if (modeId === 'plan') return this.setPlanMode(true)
+    if (modeId === null) return this.setPlanMode(false)
     if (!isNativePermissionMode('claude', modeId) && modeId !== 'dontAsk' && modeId !== 'auto') {
       this.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_CLAUDE_MODE_UNKNOWN', text: `Claude Code has no permission mode "${modeId}"; keeping ${this.modeId}.` })
-      return
+      return false
     }
-    if (this.queryHandle && !this.dead && typeof this.queryHandle.setPermissionMode === 'function') {
-      await this.queryHandle.setPermissionMode(modeId as ClaudePermissionMode)
-    }
-    this.planMode = false
-    this.modeId = modeId
-    this.lastNonPlanModeId = modeId as ClaudePermissionMode
-    const tier = tierForNativeMode('claude', modeId)
-    if (tier !== undefined) this.mode = tier
-    this.emitter.emit({ kind: 'mode_changed', planMode: false, modeId, ...(tier !== undefined ? { permissionMode: tier } : {}) })
+    return this.applySdkPermissionMode(modeId as ClaudePermissionMode, { allowLadder: true })
   }
 
-  /** Live reasoning effort switch via `applyFlagSettings({ effortLevel })`. */
-  async setEffort(effort: string | null | undefined): Promise<void> {
-    this.effort = effort ?? undefined
+  /** Live reasoning effort switch via `applyFlagSettings({ effortLevel })` (gated >= 2.1.50, latches unsupported on non-transient error). */
+  async setEffort(effort: string | null | undefined): Promise<boolean> {
+    if (this.dead) return false
+    if (this.flagSettingsUnsupported || this.caps.checkFeatureSync('applyFlagSettings', this.binKey, this.configDir, 'local') === 'unsupported') {
+      this.emitter.emit({
+        kind: 'notice',
+        tone: 'warn',
+        code: 'E_EFFORT_UNSUPPORTED',
+        text: `Claude Code CLI does not support live effort switching ("${effort ?? 'default'}").`,
+        details: { effort: effort ?? null },
+      })
+      this.deps.diagnostics?.record(
+        'claude_effort_unsupported',
+        'warn',
+        `Live effort switch "${effort ?? 'default'}" unsupported by installed Claude CLI`,
+      )
+      return false
+    }
     const q = this.queryHandle as unknown as { applyFlagSettings?: (settings: { effortLevel?: string | null }) => Promise<void> } | undefined
-    if (q && !this.dead && typeof q.applyFlagSettings === 'function') {
-      await q.applyFlagSettings({ effortLevel: effort ?? null })
+    if (!q || typeof q.applyFlagSettings !== 'function') {
+      this.emitter.emit({
+        kind: 'notice',
+        tone: 'warn',
+        code: 'E_EFFORT_UNSUPPORTED',
+        text: `Claude Agent SDK runtime does not expose applyFlagSettings for effort "${effort ?? 'default'}".`,
+        details: { effort: effort ?? null },
+      })
+      return false
     }
+    try {
+      await withControlTimeout(q.applyFlagSettings({ effortLevel: effort ?? null }), 'apply_flag_settings', 10_000)
+    } catch (err) {
+      if (!isTransientControlError(err)) {
+        const unsupported = isUnsupportedControlError(err)
+        if (unsupported) {
+          this.flagSettingsUnsupported = true
+          this.caps.recordFlagRefusal(this.binKey, 'apply_flag_settings')
+        }
+        const reason = err instanceof Error ? err.message : String(err)
+        this.emitter.emit({
+          kind: 'notice',
+          tone: 'warn',
+          code: unsupported ? 'E_EFFORT_UNSUPPORTED' : 'E_CLAUDE_CONTROL_REJECTED',
+          text: `Claude Code refused effort switch to "${effort ?? 'default'}": ${reason.slice(0, 300)}`,
+          details: { effort: effort ?? null, reason: reason.slice(0, 300) },
+        })
+        this.deps.diagnostics?.record(
+          unsupported ? 'claude_effort_unsupported' : 'claude_effort_rejected',
+          'warn',
+          `Claude Code rejected effort "${effort ?? 'default'}": ${reason.slice(0, 200)}`,
+        )
+      }
+      return false
+    }
+    this.effort = effort ?? undefined
     if (effort) this.emitter.emit({ kind: 'effort', effort })
+    return true
   }
 
-  private rebuildCommands(emitIfChanged: boolean): void {
+  private rebuildCommands(emitIfChanged: boolean, forceEmit = false): void {
     const merged = mergeClaudeCommands({
       sdkCommands: this.sdkCommands,
       initSlashCommands: this.initSlashCommands,
       initSkills: this.initSkills,
       fsCommands: this.fsCommands,
+      withheldCommands: this.deps.profile?.withheldCommands,
     })
     this.discoveredCommands = merged
     if (!emitIfChanged) return
-    const hasRuntimeDiscovery = this.sdkCommands.length > 0 || this.fsCommands.length > 0 || this.initSlashCommands.length > 0 || this.initSkills.length > 0
+    const hasRuntimeDiscovery = forceEmit || this.sdkCommands.length > 0 || this.fsCommands.length > 0 || this.initSlashCommands.length > 0 || this.initSkills.length > 0
     if (!hasRuntimeDiscovery) return
     const key = JSON.stringify(merged.map((c) => [c.name, c.source, c.scope, c.description]))
     if (key !== this.lastCommandsKey) {
@@ -2094,7 +3021,10 @@ export class ClaudeSdkSession implements AdapterSession {
     }
   }
 
-  private async refreshSdkCommands(timeoutMs = 3_000): Promise<void> {
+  private async refreshSdkCommands(
+    timeoutMs = 3_000,
+    sharedInitPromise?: Promise<{ commands?: RawClaudeSdkCommand[]; current_permission_mode?: string }>,
+  ): Promise<void> {
     if (this.dead) return
     const q = this.queryHandle as unknown as {
       initializationResult?: () => Promise<{ commands?: RawClaudeSdkCommand[]; current_permission_mode?: string }>
@@ -2102,11 +3032,22 @@ export class ClaudeSdkSession implements AdapterSession {
     } | undefined
     const withTimeout = <T>(p: Promise<T>): Promise<T | undefined> =>
       Promise.race([p.catch(() => undefined), new Promise<undefined>((r) => { const t = setTimeout(() => r(undefined), timeoutMs); t.unref() })])
+    const discoveryEnv = this.deps.profile?.env || this.deps.spec.env
+      ? { ...(this.deps.profile?.env ?? {}), ...(this.deps.spec.env ?? {}) }
+      : undefined
 
     const [initRes, supCmds, fsCmds] = await Promise.all([
-      q && typeof q.initializationResult === 'function' ? withTimeout(q.initializationResult()) : Promise.resolve(undefined),
+      sharedInitPromise
+        ? withTimeout(sharedInitPromise)
+        : q && typeof q.initializationResult === 'function'
+          ? withTimeout(q.initializationResult())
+          : Promise.resolve(undefined),
       q && typeof q.supportedCommands === 'function' ? withTimeout(q.supportedCommands()) : Promise.resolve(undefined),
-      discoverClaudeFilesystemCommands({ claudeConfigDir: this.deps.claudeRoot ?? claudeConfigDirFor(this.deps.spec), cwd: this.cwd }).catch(() => [] as SlashCommandDecl[]),
+      discoverClaudeFilesystemCommands({
+        claudeConfigDir: this.deps.claudeRoot ?? claudeConfigDirFor(this.deps.spec),
+        cwd: this.cwd,
+        env: discoveryEnv,
+      }).catch(() => [] as SlashCommandDecl[]),
     ])
     if (this.dead) return
     if (Array.isArray(supCmds) && supCmds.length > 0) {
@@ -2116,15 +3057,7 @@ export class ClaudeSdkSession implements AdapterSession {
     }
     this.fsCommands = fsCmds
     if (!this.botRuntime && typeof initRes?.current_permission_mode === 'string' && initRes.current_permission_mode !== '') {
-      const perm = initRes.current_permission_mode
-      const nextPlan = perm === 'plan'
-      if (!nextPlan) this.lastNonPlanModeId = perm as ClaudePermissionMode
-      if (perm !== this.modeId || nextPlan !== this.planMode) {
-        this.modeId = perm
-        this.planMode = nextPlan
-        const tier = nextPlan ? undefined : tierForNativeMode('claude', perm)
-        if (tier !== undefined) this.mode = tier
-      }
+      this.handleReportedStartupPermissionMode(initRes.current_permission_mode)
     }
     this.rebuildCommands(true)
   }
@@ -2181,13 +3114,17 @@ export class ClaudeSdkSession implements AdapterSession {
     }
 
     if (cmd === 'model' && cleanArgs !== '') {
-      await this.setModel(cleanArgs)
-      return { ok: true, handled: true, output: `Switched model to ${cleanArgs}` }
+      const ok = await this.setModel(cleanArgs)
+      return ok
+        ? { ok: true, handled: true, output: `Switched model to ${cleanArgs}` }
+        : { ok: false, error: `Failed to switch model to ${cleanArgs}` }
     }
 
     if (cmd === 'effort' && cleanArgs !== '') {
-      await this.setEffort(cleanArgs)
-      return { ok: true, handled: true, output: `Effort set to ${cleanArgs}` }
+      const ok = await this.setEffort(cleanArgs)
+      return ok
+        ? { ok: true, handled: true, output: `Effort set to ${cleanArgs}` }
+        : { ok: false, error: `Effort switching is not supported by this Claude Code version` }
     }
 
     const slashText = cleanArgs ? `/${cmd} ${cleanArgs}` : `/${cmd}`
@@ -2272,15 +3209,38 @@ export class ClaudeSdkSession implements AdapterSession {
     })
   }
 
+  private async teardownRuntime(immediate = false): Promise<void> {
+    this.inbox.close()
+    try { this.queryHandle?.close() } catch { /* ignore */ }
+    this.queryHandle = undefined
+    const sup = this.supervised
+    this.supervised = undefined
+    if (sup) await sup.stop(immediate ? { immediate: true } : undefined).catch(() => undefined)
+    this.ownershipHandle?.remove()
+    this.ownershipHandle = undefined
+  }
+
   async close(): Promise<void> {
-    if (this.dead) return
+    if (this.dead) {
+      await this.teardownRuntime(true)
+      return
+    }
     clearTimeout(this.idleTimer)
+    this.clearDeferredIdleTimer()
+    this.cleanupCloseWatcher?.()
+    this.cleanupCloseWatcher = undefined
     const wasRunning = this.running
     this.dead = true
     this.running = false
+    this.idleSettledPendingResult = false
+    this.idleSettledAt = 0
+    this.currentTurnHasActivity = false
+    this.steeredPending = false
+    this.steeredViaCompactionNext = false
+    this.sawPostCompactSteerActivity = false
     this.resolveEngineId(undefined)
     for (const [reqId, p] of this.pending) {
-      this.emitter.emit({ kind: 'app_request_cancelled', requestId: reqId })
+      this.emitter.emit({ kind: 'app_request_cancelled', requestId: reqId }, p.path)
       p.resolve({ behavior: 'deny', message: 'Session closed' })
     }
     this.pending.clear()
@@ -2292,24 +3252,33 @@ export class ClaudeSdkSession implements AdapterSession {
     if (wasRunning) {
       this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'aborted' } })
     }
-    this.inbox.close()
-    try { this.queryHandle?.close() } catch { /* ignore */ }
-    this.queryHandle = undefined
-    const sup = this.supervised
-    this.supervised = undefined
-    if (sup) await sup.stop().catch(() => undefined)
-    this.ownershipHandle?.remove()
-    this.ownershipHandle = undefined
+    await this.teardownRuntime(false)
     this.notifyIdle()
   }
 
   private finishDead(code: number | null, reason?: string): void {
-    if (this.dead) return
+    if (this.dead) {
+      void this.teardownRuntime(true)
+      return
+    }
+    const hadDeferredIdle = this.deferredIdleTimer !== undefined
+    this.clearDeferredIdleTimer()
+    this.cleanupCloseWatcher?.()
+    this.cleanupCloseWatcher = undefined
     clearTimeout(this.idleTimer)
     this.dead = true
+    if (hadDeferredIdle && code === 0 && this.running) {
+      this.settleTurnFromIdleState({ skipContextRefresh: true, allowWhenDead: true })
+    }
+    this.idleSettledPendingResult = false
+    this.idleSettledAt = 0
+    this.currentTurnHasActivity = false
+    this.steeredPending = false
+    this.steeredViaCompactionNext = false
+    this.sawPostCompactSteerActivity = false
     this.resolveEngineId(undefined)
     for (const [reqId, p] of this.pending) {
-      this.emitter.emit({ kind: 'app_request_cancelled', requestId: reqId })
+      this.emitter.emit({ kind: 'app_request_cancelled', requestId: reqId }, p.path)
       p.resolve({ behavior: 'deny', message: 'Runtime exited' })
     }
     this.pending.clear()
@@ -2328,8 +3297,7 @@ export class ClaudeSdkSession implements AdapterSession {
       })
     }
     this.emitter.emit({ kind: 'exited', code, ...(reason ? { reason: clampChars(reason, 2_000) } : {}) })
-    this.ownershipHandle?.remove()
-    this.ownershipHandle = undefined
+    void this.teardownRuntime(true)
     this.notifyIdle()
   }
 
@@ -2372,27 +3340,25 @@ export class ClaudeSdkSession implements AdapterSession {
   }
 }
 
-export function mapSdkModels(raw: ReadonlyArray<{ value?: unknown; displayName?: unknown; description?: unknown; supportedEffortLevels?: unknown; supportsEffort?: unknown }>): ModelInfo[] {
-  const out: ModelInfo[] = []
-  const seen = new Set<string>()
-  for (const m of raw) {
-    const id = typeof m.value === 'string' ? m.value : undefined
-    if (!id || seen.has(id)) continue
-    seen.add(id)
-    const name = typeof m.displayName === 'string' && m.displayName ? m.displayName : id
-    const efforts = m.supportsEffort === false
-      ? undefined
-      : Array.isArray(m.supportedEffortLevels)
-        ? m.supportedEffortLevels.filter((x): x is string => typeof x === 'string')
-        : undefined
-    out.push({
-      id,
-      name,
-      ...(efforts && efforts.length > 0 ? { efforts } : {}),
-      ...(id === 'default' ? { default: true } : {}),
-    })
+export const mapSdkModels = mapClaudeModelEntries
+
+async function withControlTimeout<T>(pending: Promise<T>, subtype: string, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      pending,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Claude ${subtype} control request timed out`)), timeoutMs)
+        timer.unref?.()
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
   }
-  return out
+}
+
+function positiveNum(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : undefined
 }
 
 function extractToolResultText(content: unknown): string | undefined {

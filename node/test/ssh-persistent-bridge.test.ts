@@ -624,7 +624,9 @@ rl.on('line', (line) => {
     writeFileSync(
       drop255Ssh,
       `#!${process.execPath}
-const cmd = process.argv[process.argv.length - 1] || '';
+const rawCmd = process.argv[process.argv.length - 1] || '';
+const b64Match = /printf %s ([A-Za-z0-9+/=]+)/.exec(rawCmd);
+const cmd = b64Match ? Buffer.from(b64Match[1], 'base64').toString('utf8') : rawCmd;
 if (cmd.includes('command -v')) {
   process.stdout.write('/usr/local/bin/fake-agy\\n');
   process.exit(0);

@@ -32,7 +32,7 @@ import {
   toneHex,
   type BotAvatarSpec,
 } from '../../ui'
-import { useT } from '../../lib/i18n'
+import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { isApiError } from '../../lib/api/client'
 import { EMPTY_CATALOG_TTL_MS, effortsOf, invalidateAgentCatalog, useAgentCatalog } from '../../lib/api/catalog'
@@ -101,19 +101,31 @@ export function BotSettingsModal({
   onClose: () => void
 }) {
   const t = useT()
+  const lang = useLang()
   const { toast, updateDemoAgent } = useStore()
 
   const botId = useMemo(() => (agent ? botRegistryIdOf(agent) : null), [agent])
   const isChief = agent?.kind === 'super' || botId === 'chief'
   const isWorker = agent ? isBuiltinWorkerBot(agent) : false
-  const isProjectKeeper = Boolean(project?.id || agent?.projectId || (agent && isProjectBotAgent(agent)))
-  const mcpEligible = live && Boolean(botId) && !isWorker
 
   const [tab, setTab] = useState<ActiveBotTab>(() => normalizeTab(initialTab))
   const [record, setRecord] = useState<BotRegistryRecordView | null>(null)
   const [loading, setLoading] = useState(false)
   const [loadError, setLoadError] = useState('')
   const [generalAdvOpen, setGeneralAdvOpen] = useState(false)
+
+  const isPluginWorker = Boolean(
+    record?.botTier === 'plugin_worker'
+    || agent?.botTier === 'plugin_worker'
+    || record?.templateId
+    || agent?.templateId,
+  )
+  const isProjectKeeper = !isPluginWorker && Boolean(project?.id || agent?.projectId || (agent && isProjectBotAgent(agent)))
+  const mcpEligible = live
+    && Boolean(botId)
+    && !isWorker
+    && !isPluginWorker
+    && record?.permissionProfile?.canAccessMcpRelay !== false
 
   // General form state
   const [name, setName] = useState('')
@@ -144,14 +156,16 @@ export function BotSettingsModal({
     setName(rec?.name ?? a.name ?? '')
     setRole(rec?.role ?? cleanBotDutyText(a.role, a) ?? '')
     setInstructions(rec?.instructions ?? a.instructions ?? '')
-    setReportsTo(rec?.reportsTo ?? 'chief')
+    const isPluginWorkerRec = rec?.botTier === 'plugin_worker' || Boolean(rec?.templateId) || a.botTier === 'plugin_worker' || Boolean(a.templateId)
+    // Preserve `reportsTo: null` for independent `plugin_worker` bots (`defaultReportsTo: 'none'`) instead of coercing to 'chief'.
+    setReportsTo(rec ? (rec.reportsTo ?? (isPluginWorkerRec ? '' : 'chief')) : (isPluginWorkerRec ? '' : 'chief'))
     setStatus(rec?.status === 'disabled' || a.botStatus === 'disabled' ? 'disabled' : 'active')
     setAvatar(resolveBotAvatar({ ...a, color: rec?.color ?? a.color }))
     const m = rec?.model ?? a.preferences?.model ?? ''
     const ef = rec?.effort ?? a.preferences?.effort ?? ''
     const perm = normalizeBotPermissionMode(rec?.permissionMode ?? a.permissionMode ?? a.defaultPermission)
     const modeId = (rec?.permissionModeId ?? a.permissionModeId ?? '').trim()
-    const inferredKind = rec?.kind ?? (a.kind === 'super' ? 'chief' : (project?.id || a.projectId || isProjectBotAgent(a) ? 'project' : 'custom'))
+    const inferredKind = rec?.kind ?? (a.kind === 'super' ? 'chief' : (!isPluginWorkerRec && (project?.id || a.projectId || isProjectBotAgent(a)) ? 'project' : 'custom'))
     const stance = normalizeInteractiveBotStance(
       rec?.executionStance ?? a.executionStance,
       defaultInteractiveBotStance(inferredKind),
@@ -284,6 +298,7 @@ export function BotSettingsModal({
     if (isChief) return []
     const seen = new Set<string>(['chief'])
     const list: Array<{ id: string; label: string }> = [
+      ...(isPluginWorker ? [{ id: '', label: lang === 'zh' ? '独立运行（无固定上级）' : 'Independent (no supervisor)' }] : []),
       { id: 'chief', label: allAgents.find((a) => a.kind === 'super')?.name || 'Anywhere' },
     ]
     for (const a of allAgents) {
@@ -294,11 +309,24 @@ export function BotSettingsModal({
       list.push({ id, label: a.name })
     }
     return list
-  }, [allAgents, botId, isChief])
+  }, [allAgents, botId, isChief, isPluginWorker, lang])
 
   const effectiveExecutorKind = draftExecutor?.executorKind ?? record?.executorKind ?? agent?.executorKind
-  const canConfigureStance = !isWorker
+  const stanceLockedByTier = Boolean(
+    isWorker
+    || isPluginWorker
+    || record?.executionStance === 'scoped_mcp_only'
+    || agent?.executionStance === 'scoped_mcp_only'
+    || (Array.isArray(record?.allowedStances) && record.allowedStances.length <= 1),
+  )
+  const canConfigureStance = !stanceLockedByTier
+  const permissionLockedReadOnly = Boolean(
+    record?.permissionProfile?.readOnly === true
+    || record?.nativeToolPolicy === 'deny_all'
+    || record?.nativeToolPolicy === 'readonly_sandbox',
+  )
   const canConfigurePermission = !isWorker
+    && !permissionLockedReadOnly
     && effectiveExecutorKind !== 'external-mcp'
     && (!isProjectKeeper || effectiveExecutorKind === 'local-cli' || effectiveExecutorKind === 'acp')
 
@@ -421,7 +449,9 @@ export function BotSettingsModal({
           role: role.trim() || null,
           instructions: instructions.trim() || null,
           ...(!isChief && nextColor ? { color: nextColor } : {}),
-          ...(!isChief && reportsTo ? { reportsTo } : {}),
+          ...(!isChief && (reportsTo !== (record?.reportsTo ?? (isPluginWorker ? '' : 'chief')))
+            ? { reportsTo: reportsTo || null }
+            : {}),
           ...(!isChief && !isProjectKeeper ? { status } : {}),
         }
         const res = await updateBotRegistry(botId, patch)

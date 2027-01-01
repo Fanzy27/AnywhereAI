@@ -190,8 +190,26 @@ async function handleHttp(params) {
           ? { deviceId: binding.deviceId, limit: 30 }
           : { sessionId: sid, limit: 30 }
       const allocListRes = await callHost('host.workspaces.listAllocations', listFilter).catch(() => null)
+      const sessionRepoRoot = alloc?.repoRoot || binding?.cwd || ''
       if (Array.isArray(allocListRes?.allocations)) {
         worktrees = allocListRes.allocations
+          .filter((a) => {
+            if (!a || a.status === 'released') return false
+            if (binding?.projectId) return a.projectId === binding.projectId || (alloc?.id && a.id === alloc.id)
+            // Projectless sessions may ONLY view allocations matching their own allocation or repository root!
+            return (alloc?.id && a.id === alloc.id) || (sessionRepoRoot && a.repoRoot === sessionRepoRoot)
+          })
+          .map((a) => ({
+            id: a.id,
+            allocationId: a.id,
+            branch: a.branchName,
+            branchName: a.branchName,
+            worktreePath: a.worktreePath,
+            status: a.status,
+            baseRef: a.baseRef,
+            refcount: a.refcount,
+            dirty: Boolean(a.meta?.dirty),
+          }))
       }
       const inspectDevice = binding?.deviceId || alloc?.deviceId
       const inspectCwd = alloc?.worktreePath || binding?.cwd
@@ -199,11 +217,13 @@ async function handleHttp(params) {
         const inspected = await callHost('host.device.callVerb', {
           deviceId: inspectDevice,
           projectId: binding?.projectId ?? null,
-          params: { verb: 'git.inspect', cwd: inspectCwd },
+          ...(alloc?.id ? { allocationId: alloc.id } : {}),
+          params: { verb: 'git.status', repoPath: inspectCwd },
         }).catch(() => null)
         if (inspected && typeof inspected === 'object') {
           if (typeof inspected.branch === 'string' && inspected.branch) branch = inspected.branch
-          if (Array.isArray(inspected.changedFiles)) changedCount = String(inspected.changedFiles.length)
+          if (Array.isArray(inspected.files)) changedCount = String(inspected.files.length)
+          else if (Array.isArray(inspected.changedFiles)) changedCount = String(inspected.changedFiles.length)
           else if (typeof inspected.changedCount === 'number') changedCount = String(inspected.changedCount)
           if (typeof inspected.ahead === 'number' || typeof inspected.behind === 'number') {
             aheadBehind = `+${Number(inspected.ahead || 0)} / -${Number(inspected.behind || 0)}`
@@ -212,7 +232,8 @@ async function handleHttp(params) {
         const diffRes = await callHost('host.device.callVerb', {
           deviceId: inspectDevice,
           projectId: binding?.projectId ?? null,
-          params: { verb: 'git.diff', cwd: inspectCwd },
+          ...(alloc?.id ? { allocationId: alloc.id } : {}),
+          params: { verb: 'git.diff', repoPath: inspectCwd },
         }).catch(() => null)
         if (diffRes && typeof diffRes.diff === 'string') {
           unifiedDiff = diffRes.diff
@@ -263,11 +284,31 @@ async function handleHttp(params) {
     const allocId = decodeSegment(mRemoveWt[2])
     if (!sid || !allocId) return { ok: false, code: 'E_VALIDATION', message: 'invalid sessionId or allocationId' }
     if (!HOST_BRIDGE) return { ok: false, code: 'E_UNSUPPORTED_METHOD', message: 'workspace release requires Core Host RPC bridge' }
+    const binding = await callHost('host.workspaces.getSessionBinding', { sessionId: sid }).catch(() => null)
+    if (!binding?.deviceId) return { ok: false, code: 'E_FORBIDDEN', message: 'session has no active device binding' }
+    const ownedList = await callHost('host.workspaces.listAllocations', {
+      deviceId: binding.deviceId,
+      ...(binding.projectId ? { projectId: binding.projectId } : {}),
+      limit: 100,
+    }).catch(() => null)
+    const sessionRepoRoot = binding.allocation?.repoRoot || binding.cwd || ''
+    const ownedAlloc = Array.isArray(ownedList?.allocations)
+      ? ownedList.allocations.find((a) => {
+          if (!a || a.id !== allocId) return false
+          if (binding.projectId) return a.projectId === binding.projectId || (binding.allocation?.id && a.id === binding.allocation.id)
+          return (binding.allocation?.id && a.id === binding.allocation.id) || (sessionRepoRoot && a.repoRoot === sessionRepoRoot)
+        })
+      : undefined
+    if (!ownedAlloc) {
+      return { ok: false, code: 'E_FORBIDDEN', message: `worktree allocation "${allocId}" does not belong to this session's project/device` }
+    }
     const out = await callHost('host.workspaces.release', {
       allocationId: allocId,
       deleteBranch: body.deleteBranch === true,
-      confirmDestructive: body.confirmDestructive === true,
       force: body.force === true,
+      ...(typeof body.humanDecisionId === 'string' && body.humanDecisionId.trim()
+        ? { humanDecisionId: body.humanDecisionId.trim() }
+        : {}),
     })
     return { ok: true, ...out }
   }
@@ -285,10 +326,12 @@ async function handleHttp(params) {
     return callHost('host.device.callVerb', {
       deviceId: binding.deviceId,
       projectId: binding.projectId ?? null,
+      ...(binding.allocation?.id ? { allocationId: binding.allocation.id } : {}),
       params: {
         verb: 'git.commit',
-        cwd,
+        repoPath: cwd,
         message,
+        stageAll: body.stageAll !== false,
         ...(Array.isArray(body.paths) ? { paths: body.paths } : {}),
       },
     })
@@ -302,14 +345,31 @@ async function handleHttp(params) {
     const binding = await callHost('host.workspaces.getSessionBinding', { sessionId: sid })
     const cwd = binding?.allocation?.worktreePath || binding?.cwd
     if (!binding?.deviceId || !cwd) return { ok: false, code: 'E_VALIDATION', message: 'session has no active workspace' }
+    const remoteUrl = typeof body.remoteUrl === 'string' ? body.remoteUrl.trim() : ''
+    const branchName = typeof body.branchName === 'string' && body.branchName.trim()
+      ? body.branchName.trim()
+      : String(binding.allocation?.branchName ?? '').trim()
+    if (!remoteUrl || !branchName) {
+      return { ok: false, code: 'E_VALIDATION', message: 'remoteUrl and branchName are required to push' }
+    }
+    if (binding.allocation?.branchName && branchName !== binding.allocation.branchName) {
+      return { ok: false, code: 'E_FORBIDDEN', message: `push branch "${branchName}" does not match bound worktree branch "${binding.allocation.branchName}"` }
+    }
     return callHost('host.device.callVerb', {
       deviceId: binding.deviceId,
       projectId: binding.projectId ?? null,
+      ...(binding.allocation?.id ? { allocationId: binding.allocation.id } : {}),
+      sessionId: sid,
+      ...(typeof body.humanDecisionId === 'string' && body.humanDecisionId.trim()
+        ? { humanDecisionId: body.humanDecisionId.trim() }
+        : {}),
       params: {
         verb: 'git.push',
-        cwd,
-        ...(typeof body.remoteUrl === 'string' && body.remoteUrl.trim() ? { remoteUrl: body.remoteUrl.trim() } : {}),
+        repoPath: cwd,
+        remoteUrl,
+        branchName,
         ...(typeof body.remoteBranch === 'string' && body.remoteBranch.trim() ? { remoteBranch: body.remoteBranch.trim() } : {}),
+        setUpstream: body.setUpstream === true,
       },
     })
   }
@@ -320,18 +380,42 @@ async function handleHttp(params) {
     if (!sid) return { ok: false, code: 'E_VALIDATION', message: 'invalid sessionId' }
     const title = String(body.title ?? '').trim().slice(0, 200)
     if (!title) return { ok: false, code: 'E_VALIDATION', message: 'PR title is required' }
+    const baseRef = String(body.baseRef ?? 'main').trim().slice(0, 128) || 'main'
+    let prepared = null
+    if (HOST_BRIDGE) {
+      const binding = await callHost('host.workspaces.getSessionBinding', { sessionId: sid }).catch(() => null)
+      const cwd = binding?.allocation?.worktreePath || binding?.cwd
+      if (binding?.deviceId && cwd) {
+        prepared = await callHost('host.device.callVerb', {
+          deviceId: binding.deviceId,
+          projectId: binding.projectId ?? null,
+          ...(binding.allocation?.id ? { allocationId: binding.allocation.id } : {}),
+          params: {
+            verb: 'git.pr.prepare',
+            repoPath: cwd,
+            baseRef,
+            ...(binding.allocation?.branchName ? { headBranch: binding.allocation.branchName } : {}),
+          },
+        }).catch(() => null)
+      }
+    }
     const existing = await listCollection('created_prs', memCreatedPrs)
     const pr = {
       id: `pr_${Date.now()}_${existing.length + 1}`,
       sessionId: sid,
       title,
-      baseRef: String(body.baseRef ?? 'main').slice(0, 128),
+      baseRef: prepared?.baseRef || baseRef,
+      ...(prepared?.headBranch ? { headBranch: prepared.headBranch } : {}),
+      ...(prepared?.headSha ? { headSha: prepared.headSha } : {}),
+      ...(typeof prepared?.ahead === 'number' ? { ahead: prepared.ahead } : {}),
+      ...(typeof prepared?.behind === 'number' ? { behind: prepared.behind } : {}),
+      ...(prepared?.stat ? { stat: prepared.stat } : {}),
       body: String(body.body ?? '').slice(0, 4000),
       status: 'prepared',
       createdAt: Date.now(),
     }
     await putCollectionItem('created_prs', pr.id, pr, memCreatedPrs)
-    return { ok: true, pr }
+    return { ok: true, pr, ...(prepared ? { prepared } : {}) }
   }
 
   return { ok: false, code: 'E_NOT_FOUND', message: `unhandled route ${method} /${path}` }
@@ -467,6 +551,70 @@ rl.on('line', (raw) => {
           return await handleToolsCall(msg.params)
         case 'http.handle':
           return await handleHttp(msg.params)
+        case 'capabilities/invoke': {
+          const cp = msg.params && typeof msg.params === 'object' ? msg.params : {}
+          const capId = String(cp.capabilityId ?? '')
+          const capMethod = String(cp.method ?? '')
+          const payload = cp.payload && typeof cp.payload === 'object' ? cp.payload : {}
+          if (capId !== 'git.devops') {
+            throw Object.assign(new Error(`Unknown capability: ${capId}`), { rpcCode: -32601 })
+          }
+          if (!HOST_BRIDGE) return { ok: false, code: 'E_UNSUPPORTED_METHOD', message: 'Host bridge unavailable' }
+          if (capMethod === 'listWorktrees') {
+            const res = await callHost('host.workspaces.listAllocations', {
+              ...(typeof payload.projectId === 'string' ? { projectId: payload.projectId } : {}),
+              ...(typeof payload.deviceId === 'string' ? { deviceId: payload.deviceId } : {}),
+              limit: 50,
+            })
+            return { worktrees: Array.isArray(res?.allocations) ? res.allocations.filter((a) => a.status !== 'released') : [] }
+          }
+          if (capMethod === 'getSessionBranch') {
+            const sid = String(payload.sessionId ?? cp._verifiedContext?.sessionId ?? '').trim()
+            if (!sid) throw new Error('sessionId is required')
+            const binding = await callHost('host.workspaces.getSessionBinding', { sessionId: sid })
+            return {
+              sessionId: sid,
+              branchName: binding?.allocation?.branchName ?? null,
+              worktreePath: binding?.allocation?.worktreePath ?? binding?.cwd ?? null,
+              allocationId: binding?.allocation?.id ?? null,
+            }
+          }
+          if (capMethod === 'preparePr') {
+            const sid = String(payload.sessionId ?? cp._verifiedContext?.sessionId ?? '').trim()
+            if (!sid) throw new Error('sessionId is required')
+            const binding = await callHost('host.workspaces.getSessionBinding', { sessionId: sid })
+            const cwd = binding?.allocation?.worktreePath || binding?.cwd
+            if (!binding?.deviceId || !cwd) throw new Error('session has no bound workspace')
+            return callHost('host.device.callVerb', {
+              deviceId: binding.deviceId,
+              projectId: binding.projectId ?? null,
+              ...(binding.allocation?.id ? { allocationId: binding.allocation.id } : {}),
+              params: {
+                verb: 'git.pr.prepare',
+                repoPath: cwd,
+                baseRef: typeof payload.baseRef === 'string' && payload.baseRef.trim() ? payload.baseRef.trim() : 'main',
+                ...(binding.allocation?.branchName ? { headBranch: binding.allocation.branchName } : {}),
+              },
+            })
+          }
+          throw Object.assign(new Error(`Unknown capability method: ${capId}.${capMethod}`), { rpcCode: -32601 })
+        }
+        case 'session.beforeOpen': {
+          const p = msg.params && typeof msg.params === 'object' ? msg.params : {}
+          const opts = p.options && typeof p.options === 'object' ? p.options : {}
+          if (opts.useWorktree !== true || !HOST_BRIDGE) return {}
+          const allocated = await callHost('host.workspaces.allocate', {
+            deviceId: String(p.deviceId ?? ''),
+            projectId: p.projectId ?? null,
+            repoRoot: typeof p.cwd === 'string' ? p.cwd : undefined,
+            ...(typeof opts.branchName === 'string' && opts.branchName.trim() ? { branchName: opts.branchName.trim() } : {}),
+            ...(typeof opts.baseRef === 'string' && opts.baseRef.trim() ? { baseRef: opts.baseRef.trim() } : {}),
+            ...(opts.forkDirty === true ? { forkDirty: true } : {}),
+            meta: { requestedFrom: 'draft_session_options' },
+          })
+          const allocId = allocated?.allocation?.id
+          return typeof allocId === 'string' && allocId ? { workspaceAllocationId: allocId } : {}
+        }
         case 'migration.export':
           return await handleMigrationExport()
         case 'migration.import':

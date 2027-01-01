@@ -16,6 +16,7 @@ import { Maintenance } from './maint/timers.ts'
 import { loadDefaultTokenizer, type Tokenizer } from './docs/tokenize.ts'
 import { DocEmbedder, embeddingClientFromConfig, type EmbeddingClient } from './docs/embeddings.ts'
 import { ChiefService } from './chief/service.ts'
+import { onDocCommitted } from './docs/commit.ts'
 import { MarkdownVault } from './docs/vault.ts'
 import { DocAssetStore } from './docs/assets.ts'
 import { MemoryAtlasMaintainer } from './docs/memory.ts'
@@ -59,6 +60,7 @@ import {
   BUNDLED_FEATURED_PLUGINS,
   loadDevPluginsFromDirs,
   loadFeaturedManifestFromDir,
+  PluginEventDispatcher,
   PluginSchedulerService,
   resolveFeaturedPluginDir,
   type PluginManager,
@@ -140,8 +142,8 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
     sseReplay: { retentionHours: cfg.AA_SSE_REPLAY_RETENTION_HOURS, maxRows: cfg.AA_SSE_REPLAY_MAX_ROWS },
     reconcileIntervalMs: Math.min(120_000, cfg.AA_MAINT_INTERVAL_MS),
   })
-  await maint.runAll()
-  maint.start()
+  // Deferred until after `pluginEventDispatcher.init()/start()` and `plugins.bootstrap()` so outbox pruning
+  // never marks unregistered consumer cursors as `expired` on boot.
   const tokenize = opts.tokenizer === false ? undefined : (opts.tokenizer ?? loadDefaultTokenizer(log))
   const embedder = opts.embedder ?? embeddingClientFromConfig(cfg)
   const docEmbedder = new DocEmbedder({ db, embedder, pgvectorEnabled: cfg.AA_PGVECTOR, log })
@@ -196,16 +198,86 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
     })
     return { ok: true, id }
   }
+  hub.pluginWakeSink = async (input) => {
+    const res = await hub.wakes!.enqueueWithResult({
+      kind: 'plugin_signal',
+      targetAgentId: input.targetBotId,
+      dedupeKey: input.dedupeKey,
+      text: input.text,
+      priority: input.priority ?? 65,
+      hidden: true,
+      payload: { ...(input.payload ?? {}), sourcePluginId: input.pluginId, taintLevel: input.taintLevel },
+      taintLevel: input.taintLevel,
+      sourcePluginId: input.pluginId,
+      ...(input.correlationId ? { correlationId: input.correlationId } : {}),
+      cascadeDepth: input.cascadeDepth,
+    })
+    return {
+      ok: res.id !== undefined,
+      ...(res.id !== undefined ? { wakeId: res.id } : {}),
+      ...(res.skippedReason ? { skippedReason: res.skippedReason } : {}),
+    }
+  }
   const pluginScheduler = new PluginSchedulerService({
     plugins: hub.plugins,
+    db,
     log,
     ...(opts.chiefNow ? { now: opts.chiefNow } : {}),
+    getTimezone: async () => {
+      if (!hub.proactivity) return 'Asia/Shanghai'
+      const s = await hub.proactivity.get().catch(() => null)
+      return s?.timezone || 'Asia/Shanghai'
+    },
     isQuietHours: async () => {
       if (!hub.proactivity) return false
       const s = await hub.proactivity.get().catch(() => null)
       if (!s) return false
       return hub.proactivity.evaluateQuiet(s, opts.chiefNow?.() ?? Date.now()).silenced
     },
+    wakeTemplateBot: async (input) => hub.pluginWakeSink!(input),
+  })
+  const pluginEventDispatcher = new PluginEventDispatcher({
+    db,
+    outbox: hub.outbox,
+    plugins: hub.plugins,
+    rules: hub.rules,
+    enqueueWake: (input) => hub.wakes!.enqueueWithResult(input),
+    log,
+    ...(opts.chiefNow ? { now: opts.chiefNow } : {}),
+  })
+  await pluginEventDispatcher.init()
+  pluginEventDispatcher.start()
+  const offDocCommitted = onDocCommitted(db, (paths) => {
+    const publicPaths = paths.filter((p) => {
+      const lower = p.toLowerCase()
+      return lower !== 'sealed' && !lower.startsWith('sealed/')
+    })
+    if (publicPaths.length === 0) return
+    void (async () => {
+      const liveRes = await db.query<{ path: string }>(
+        `SELECT path FROM documents WHERE path = ANY($1::text[]) AND agent_access IN ('open', 'read')`,
+        [publicPaths],
+      )
+      const visible = new Set(liveRes.rows.map((r) => r.path))
+      const missing = publicPaths.filter((p) => !visible.has(p))
+      if (missing.length > 0) {
+        const delRes = await db.query<{ path: string; change_type: string; agent_access: string }>(
+          `SELECT DISTINCT ON (path) path, change_type, agent_access
+             FROM document_revisions
+            WHERE path = ANY($1::text[])
+            ORDER BY path, revision DESC`,
+          [missing],
+        ).catch(() => ({ rows: [] as Array<{ path: string; change_type: string; agent_access: string }> }))
+        for (const r of delRes.rows) {
+          if (r.change_type === 'delete' && (r.agent_access === 'open' || r.agent_access === 'read')) {
+            visible.add(r.path)
+          }
+        }
+      }
+      const list = [...visible]
+      if (list.length === 0) return
+      await hub.outbox.emit('docs.committed', { paths: list }, { aggregateKind: 'docs', aggregateId: list[0] })
+    })().catch(() => undefined)
   })
   const reports = new PeriodicReportRunner({ db, hub, cfg, wakes: hub.wakes!, log, ...(hub.proactivity ? { policy: hub.proactivity } : {}), ...(hub.dailyDigest ? { daily: hub.dailyDigest } : {}), ...(opts.chiefNow ? { now: opts.chiefNow } : {}) })
   hub.reports = reports
@@ -471,6 +543,8 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   await hub.outbox.drainMatchingConsumers().catch((err: unknown) => {
     log.warn({ err: err instanceof Error ? err.message : String(err) }, 'startup kernel outbox drain failed')
   })
+  await maint.runAll()
+  maint.start()
   if (cfg.AA_PLUGIN_DEV_DIRS) {
     await loadDevPluginsFromDirs({
       rawDirs: cfg.AA_PLUGIN_DEV_DIRS,
@@ -542,6 +616,8 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
       stopped = true
       speech.stop()
       pluginScheduler.stop()
+      pluginEventDispatcher.stop()
+      offDocCommitted()
       hub.pluginRegistry.stop()
       offMcpOnline()
       offPluginFanout()
@@ -549,6 +625,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
       projects.stop()
       mcpSync.beginClose()
       hub.proactive?.stop()
+      await withStopBudget(watchers.stop(), 2_000)
       monitor.stop()
       maint.stop()
       docEmbedder.stop()

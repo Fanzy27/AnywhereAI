@@ -340,7 +340,15 @@ export class DshProjector {
       const anywhereKind = typeof message.source?.anywhereKind === 'string' ? message.source.anywhereKind : undefined
       // Hidden Anywhere context/digest/kickoff/update/handoff injections (even when carried as `source.kind === 'bot'` for ds-bot part-switch safety)
       // must never appear as user prompts in the transcript.
-      if (anywhereKind === 'anywhere-daily-digest' || anywhereKind === 'anywhere-vault-feedback' || anywhereKind === 'anywhere-digest' || anywhereKind === 'anywhere-vault' || anywhereKind === 'anywhere-memory' || anywhereKind === 'anywhere-time' || anywhereKind === 'anywhere-bot-kickoff' || anywhereKind === 'anywhere-bot-update') return
+      if (anywhereKind === 'anywhere-daily-digest' || anywhereKind === 'anywhere-vault-feedback' || anywhereKind === 'anywhere-digest' || anywhereKind === 'anywhere-vault' || anywhereKind === 'anywhere-memory' || anywhereKind === 'anywhere-time' || anywhereKind === 'anywhere-bot-kickoff' || anywhereKind === 'anywhere-bot-update') {
+        // Hidden queued wakes (`anywhere-daily-digest`) still carry `anywhereInputId` and must emit
+        // `input_handled` so Core's Two-Phase Queue Ack confirms turn start without leaking a visible user message.
+        if (anywhereKind === 'anywhere-daily-digest' && typeof message.source?.anywhereInputId === 'string' && message.source.anywhereInputId.trim() !== '') {
+          const iid = message.source.anywhereInputId.trim().slice(0, 200)
+          this.emit({ kind: 'input_handled', requestId: iid, inputId: iid })
+        }
+        return
+      }
       if (source === 'bot' && (message.source?.role === 'kickoff' || message.source?.role === 'update' || message.source?.role === 'handoff' || message.source?.handoff === true)) return
       if (isSilentBotRelayMessage(message)) return
       // Board/time/guide injections are context, never another human prompt.

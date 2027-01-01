@@ -62,6 +62,8 @@ export interface HubLinkOptions {
   staleConnectMs?: number
   /** Consecutive `E_UNAUTHENTICATED` hello errors required before clearing local credentials (explicit `E_TOKEN_REVOKED` / `node.auth.revoked` still revoke immediately). Default 5. */
   unauthRevokeThreshold?: number
+  /** Whether this node/host enforces `bot.templates.v1` nativeToolPolicy / headless isolation. Defaults to true. */
+  supportsBotTemplatesV1?: boolean
 }
 
 interface Pending { method: string; ws: WebSocket; resolve: (v: unknown) => void; reject: (e: unknown) => void; timer: NodeJS.Timeout | undefined; sideEffects: boolean }
@@ -437,7 +439,7 @@ export class HubLink {
           FEATURES.idempotency,
           FEATURES.queueSteerText,
           FEATURES.pluginsV1,
-          FEATURES.botTemplatesV1,
+          ...(this.o.supportsBotTemplatesV1 !== false ? [FEATURES.botTemplatesV1] : []),
           FEATURES.deviceVerbsGitV1,
         ], node,
       })

@@ -328,7 +328,7 @@ export function createAgentEventProjector(): AgentEventProjector {
       case 'plan': out.push({ t: 'plan', entries: e.entries, ...base }); break
       case 'message': out.push({ t: 'message', id: e.id, role: e.role, text: e.text, ...(e.agentId ? { agentId: e.agentId } : {}), ...(e.from ? { from: e.from } : {}), ...(e.result !== undefined ? { result: e.result } : {}), ...(e.card !== undefined ? { card: e.card } : {}), ...(e.executedOn !== undefined ? { executedOn: e.executedOn } : {}), ...base }); break
       case 'result_marked': out.push({ t: 'result', messageId: e.messageId, on: e.on, ...base }); break
-      case 'notice': out.push({ t: 'notice', tone: e.tone, ...(e.code ? { code: e.code } : {}), ...(e.text ? { text: e.text } : {}), ...base }); break
+      case 'notice': out.push({ t: 'notice', tone: e.tone, ...(e.code ? { code: e.code } : {}), ...(e.text ? { text: e.text } : {}), ...(e.details !== undefined ? { details: e.details } : {}), ...base }); break
       case 'doc_written': out.push({ t: 'doc.write', path: e.path, revision: e.revision, changesetId: e.changesetId, change: e.change, ...(e.session ? { session: e.session } : {}), ...base }); break
       case 'commands_updated': out.push({ t: 'commands.updated', commands: e.commands, ...(e.modes ? { modes: e.modes } : {}), ...base }); break
       case 'mode_changed': out.push({ t: 'mode.changed', ...(e.planMode !== undefined ? { planMode: e.planMode } : {}), ...(e.modeId !== undefined ? { modeId: e.modeId } : {}), ...(e.permissionMode !== undefined ? { permissionMode: e.permissionMode } : {}), ...(e.reason !== undefined ? { reason: e.reason } : {}), ...base }); break
@@ -421,7 +421,7 @@ export function fromAgentEvent(a: AgentEvent, ctx: FromAgentEventContext): Sessi
       ...(a.model ? one({ kind: 'model', model: a.model }) : []), ...(a.effort ? one({ kind: 'effort', effort: a.effort }) : []),
       ...(a.serviceTier ? one({ kind: 'service_tier', serviceTier: a.serviceTier }) : []), ...(a.goal !== undefined ? one({ kind: 'goal_changed', goal: a.goal }) : []),
     ]
-    case 'notice': return one({ kind: 'notice', tone: a.tone === 'stopped' ? 'info' : a.tone === 'overflow' ? 'warn' : a.tone, ...(a.code ? { code: a.code } : {}), ...(a.text ? { text: a.text } : {}) })
+    case 'notice': return one({ kind: 'notice', tone: a.tone === 'stopped' ? 'info' : a.tone === 'overflow' ? 'warn' : a.tone, ...(a.code ? { code: a.code } : {}), ...(a.text ? { text: a.text } : {}), ...(a.details !== undefined ? { details: a.details } : {}) })
     case 'commands.updated': return one({ kind: 'commands_updated', commands: a.commands, ...(a.modes ? { modes: a.modes } : {}) })
     case 'mode.changed': return one({ kind: 'mode_changed', ...(a.planMode !== undefined ? { planMode: a.planMode } : {}), ...(a.modeId !== undefined ? { modeId: a.modeId } : {}), ...(a.permissionMode !== undefined ? { permissionMode: a.permissionMode } : {}), ...(a.reason !== undefined ? { reason: a.reason } : {}) })
     case 'command.result': return one({ kind: 'command_result', command: a.command, ...(a.args !== undefined ? { args: a.args } : {}), ok: a.ok, ...(a.output !== undefined ? { output: a.output } : {}), ...(a.error !== undefined ? { error: a.error } : {}), ...(a.planMode !== undefined ? { planMode: a.planMode } : {}), ...(a.modeId !== undefined ? { modeId: a.modeId } : {}) })

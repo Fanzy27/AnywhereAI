@@ -289,6 +289,8 @@ export default {
   "wb.rc.stagedAria": "待发送评论列表",
   "wb.rc.stagedHint": "悬停或点击查看 / 编辑",
   "wb.rc.editComment": "编辑评论",
+  "wb.rc.saveComment": "保存评论",
+  "wb.rc.viewComment": "查看评论",
   "wb.rc.deleteComment": "删除评论",
   "wb.rc.deleteShort": "删除",
   "wb.rc.quotesAria": "已引用文件片段",

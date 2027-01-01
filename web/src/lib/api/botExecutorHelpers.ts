@@ -8,7 +8,17 @@ export type BotExecutionMode = 'server' | 'local'
 export type BotExecutorKind = 'dsh-builtin' | 'local-cli' | 'acp' | 'external-mcp'
 export type BotExecutorEngine = 'dsh' | 'claude' | 'codex' | 'antigravity' | 'external' | 'other'
 export type BotPermissionMode = 'read' | 'write' | 'full'
-export type BotExecutionStance = 'delegate_only' | 'hands_on' | 'readonly_mcp' | 'vault_mcp_only'
+export type BotExecutionStance = 'delegate_only' | 'hands_on' | 'readonly_mcp' | 'vault_mcp_only' | 'scoped_mcp_only'
+export type BotTier = 'chief' | 'project_keeper' | 'plugin_worker' | 'custom_specialist'
+export type BotUiVisibility = 'sidebar' | 'project_drawer' | 'worker_drawer'
+export type BotSessionMode = 'persistent' | 'ephemeral_worker'
+export interface BotWakePolicyView {
+  maxWakesPerDay?: number
+  maxModelTurnsPerDay?: number
+  quietHoursMode?: 'respect' | 'digest' | 'drop' | 'bypass_urgent'
+  maxCascadeDepth?: number
+  autoCreateSession?: boolean
+}
 export type InteractiveBotStance = 'delegate_only' | 'hands_on'
 
 export function defaultInteractiveBotStance(kind: 'chief' | 'project' | 'custom' | string | undefined): InteractiveBotStance {
@@ -175,6 +185,17 @@ export interface BotExecutorAuthSummary {
 export interface BotRegistryRecordView {
   id: string
   kind: 'chief' | 'project' | 'custom' | 'monitor' | 'reporter' | 'external'
+  botTier?: BotTier
+  uiVisibility?: BotUiVisibility
+  sessionMode?: BotSessionMode
+  wakePolicy?: BotWakePolicyView | null
+  allowedStances?: BotExecutionStance[]
+  nativeToolPolicy?: 'deny_all' | 'readonly_sandbox' | 'project_scoped' | 'full'
+  headless?: boolean
+  permissionProfile?: {
+    canAccessMcpRelay?: boolean
+    readOnly?: boolean
+  }
   name: string
   role?: string | null
   instructions?: string | null
@@ -218,6 +239,7 @@ export interface BotUpdatePatch {
   permissionMode?: BotPermissionMode
   permissionModeId?: string | null
   executionStance?: BotExecutionStance
+  wakePolicy?: BotWakePolicyView | null
   reportsTo?: string | null
   status?: 'active' | 'disabled'
 }

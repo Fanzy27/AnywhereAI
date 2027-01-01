@@ -397,6 +397,9 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
       arch: process.arch,
       migrationCount,
       latestMigration,
+      capabilities: {
+        reviewAnnotations: true,
+      },
       ...(selfUpgrade ? { selfUpgrade } : {}),
     }
   })
@@ -799,6 +802,14 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
     }
     return hub.setDeviceEnabledAgents(id, b)
   })
+  app.post('/api/v1/devices/:id/agents/recheck', async (req) => {
+    await clientAuth(req)
+    const { id } = parse(IdParam, req.params)
+    const q = (req.query as Record<string, string | undefined> | undefined) ?? {}
+    const b = parse(z.object({ force: z.boolean().optional() }), req.body ?? {})
+    const force = b.force !== undefined ? b.force : (q['force'] === '1' || q['force'] === 'true')
+    return hub.recheckDeviceAgents(id, force ? { force: true } : undefined)
+  })
   app.get('/api/v1/devices/:id/external-sessions', async (req) => {
     await clientAuth(req)
     const { id } = parse(IdParam, req.params)
@@ -1161,12 +1172,31 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
           ? (reg.role !== null && reg.role !== undefined ? reg.role : (orgRoleById.get(aid) ?? declaredRole))
           : (kind === 'server-bot' && aid ? (orgRoleById.get(aid) ?? declaredRole) : declaredRole)
         const baseEngine = a['engine'] && typeof a['engine'] === 'object' ? (a['engine'] as Record<string, unknown>) : undefined
+        const effDeclEngine = effDecl?.['engine'] && typeof effDecl['engine'] === 'object'
+          ? (effDecl['engine'] as Record<string, unknown>)
+          : undefined
+        const inheritedCliCompat: Record<string, unknown> = {}
+        if (effDeclEngine) {
+          for (const k of ['version', 'compatStatus', 'minimumVersion', 'compatWarning', 'upgradeHint', 'probeStatus', 'diagnostics'] as const) {
+            if (effDeclEngine[k] !== undefined) inheritedCliCompat[k] = effDeclEngine[k]
+          }
+        }
+        const isNonDshOverlay = Boolean(reg && (isExternal || reg.executorKind !== 'dsh-builtin'))
+        const nonDshModel = reg && isNonDshOverlay
+          ? (reg.model || (!isExternal && typeof effDeclEngine?.['model'] === 'string' && effDeclEngine['model'] ? effDeclEngine['model'] : undefined))
+          : undefined
         const mergedEngine = reg
-          ? {
-              ...(baseEngine ?? {}),
-              ...(reg.executorEngine ? { runtime: reg.executorEngine } : (isExternal ? { runtime: 'external' } : {})),
-              ...(reg.model ? { model: reg.model } : {}),
-            }
+          ? (isNonDshOverlay
+              ? {
+                  ...inheritedCliCompat,
+                  runtime: reg.executorEngine ?? (isExternal ? 'external' : 'dsh'),
+                  ...(nonDshModel ? { model: nonDshModel } : {}),
+                }
+              : {
+                  ...(baseEngine ?? {}),
+                  ...(reg.executorEngine ? { runtime: reg.executorEngine } : {}),
+                  ...(reg.model ? { model: reg.model } : {}),
+                })
           : baseEngine
         out.push({
           ...a,
@@ -1188,6 +1218,9 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
             ...(reg.executionStance ? { executionStance: reg.executionStance } : {}),
             ...(reg.projectId ? { projectId: reg.projectId } : {}),
             ...(reg.templateId ? { templateId: reg.templateId } : {}),
+            ...(reg.botTier ? { botTier: reg.botTier } : {}),
+            ...(reg.uiVisibility ? { uiVisibility: reg.uiVisibility } : {}),
+            ...(reg.sessionMode ? { sessionMode: reg.sessionMode } : {}),
             ...(reg.runtimeHealth ? { runtimeHealth: reg.runtimeHealth } : {}),
             ...(reg.circuitBreaker ? { circuitBreaker: reg.circuitBreaker } : {}),
             ...(reg.followChiefConfig !== undefined ? { followChiefConfig: reg.followChiefConfig } : {}),
@@ -1218,8 +1251,9 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
     // including built-in system worker bots (`monitor` / `reporter`) once a host device (e.g. Chief's or a custom CLI/ACP host) is bound.
     for (const reg of regBots) {
       const isSystemWorker = reg.kind === 'monitor' || reg.kind === 'reporter'
+      const isPluginWorker = reg.botTier === 'plugin_worker' || Boolean(reg.templateId)
       if (seenBotIds.has(reg.id) || reg.kind === 'external') continue
-      if (!reg.primarySessionId && !(isSystemWorker && Boolean(reg.hostDeviceId))) continue
+      if (!reg.primarySessionId && !((isSystemWorker || isPluginWorker) && Boolean(reg.hostDeviceId))) continue
       const isExternal = reg.executorKind === 'external-mcp'
       const effDeviceId = isExternal ? '' : (reg.hostDeviceId ?? '')
       const effDeviceRow = effDeviceId ? devRowById.get(effDeviceId) : undefined
@@ -1245,12 +1279,28 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
           : !effOnline
             ? 'offline'
             : (effDeclState === 'needs_login' && reg.executorAuth?.configured === true ? 'ready' : (effDeclState ?? 'ready'))
+      const isNonDshBot = !isExternal && reg.executorKind !== 'dsh-builtin'
       const pref = effDeviceId
-        ? (prefByKey.get(`${effDeviceId}\u0000${reg.id}`) ?? prefByKey.get(`${effDeviceId}\u0000${reg.hostAgentId ?? reg.id}`))
+        ? (isNonDshBot
+            ? (prefByKey.get(`${effDeviceId}\u0000${reg.hostAgentId ?? reg.id}`) ?? prefByKey.get(`${effDeviceId}\u0000${reg.id}`))
+            : (prefByKey.get(`${effDeviceId}\u0000${reg.id}`) ?? prefByKey.get(`${effDeviceId}\u0000${reg.hostAgentId ?? reg.id}`)))
         : undefined
       const mergedModel = reg.model ?? pref?.model
       const mergedEffort = reg.effort ?? pref?.effort
       const hasPref = Boolean(mergedModel || mergedEffort)
+      const effDeclEngine = effDecl?.['engine'] && typeof effDecl['engine'] === 'object'
+        ? (effDecl['engine'] as Record<string, unknown>)
+        : undefined
+      const engineModel = mergedModel
+        ?? (isNonDshBot && typeof effDeclEngine?.['model'] === 'string' && effDeclEngine['model']
+          ? effDeclEngine['model']
+          : undefined)
+      const inheritedCliCompat: Record<string, unknown> = {}
+      if (effDeclEngine) {
+        for (const k of ['version', 'compatStatus', 'minimumVersion', 'compatWarning', 'upgradeHint', 'probeStatus', 'diagnostics'] as const) {
+          if (effDeclEngine[k] !== undefined) inheritedCliCompat[k] = effDeclEngine[k]
+        }
+      }
       out.push({
         id: reg.id,
         botId: reg.id,
@@ -1272,12 +1322,19 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
         defaultPermission: reg.permissionMode ?? 'full',
         ...(reg.projectId ? { projectId: reg.projectId } : {}),
         ...(reg.templateId ? { templateId: reg.templateId } : {}),
+        ...(reg.botTier ? { botTier: reg.botTier } : {}),
+        ...(reg.uiVisibility ? { uiVisibility: reg.uiVisibility } : {}),
+        ...(reg.sessionMode ? { sessionMode: reg.sessionMode } : {}),
         ...(reg.runtimeHealth ? { runtimeHealth: reg.runtimeHealth } : {}),
         ...(reg.circuitBreaker ? { circuitBreaker: reg.circuitBreaker } : {}),
         ...(reg.followChiefConfig !== undefined ? { followChiefConfig: reg.followChiefConfig } : {}),
         ...(reg.inheritedFromChief !== undefined ? { inheritedFromChief: reg.inheritedFromChief } : {}),
         state: effState,
-        engine: { runtime: reg.executorEngine ?? (isExternal ? 'external' : 'dsh'), ...(mergedModel ? { model: mergedModel } : {}) },
+        engine: {
+          ...inheritedCliCompat,
+          runtime: reg.executorEngine ?? (isExternal ? 'external' : 'dsh'),
+          ...(engineModel ? { model: engineModel } : {}),
+        },
         capabilities: effCaps,
         delivery: deliveryCapabilitiesOf(effCaps),
         ...(hasPref ? {
@@ -1321,12 +1378,16 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const q = parse(CatalogQuery, req.query)
     return { catalog: await hub.agentCatalog(id, q.deviceId) }
   })
-  /** Re-probe CLI sign-in / readiness on the agent's device and publish updated state immediately. */
+  /** Re-probe CLI sign-in / readiness / version compatibility on the agent's device and publish updated state immediately. */
   app.post('/api/v1/agents/:id/recheck', async (req) => {
     await clientAuth(req)
     const { id } = parse(IdParam, req.params)
+    const rawQ = (req.query as Record<string, string | undefined> | undefined) ?? {}
     const q = parse(CatalogQuery, req.query)
-    return hub.recheckAgent(id, q.deviceId)
+    const b = parse(z.object({ force: z.boolean().optional(), deviceId: Id.optional() }), req.body ?? {})
+    const deviceId = b.deviceId ?? q.deviceId
+    const force = b.force !== undefined ? b.force : (rawQ['force'] === '1' || rawQ['force'] === 'true')
+    return hub.recheckAgent(id, deviceId, force ? { force: true } : undefined)
   })
   /** Adaptive `/` commands and modes exposed by one agent (cached 60 s per device + agent + cwd). */
   app.get('/api/v1/agents/:id/commands', async (req) => {

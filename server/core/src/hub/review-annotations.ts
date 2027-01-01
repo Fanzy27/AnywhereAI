@@ -218,3 +218,22 @@ export function formatReviewAnnotationsContext(
 
   return parts.join('\n\n')
 }
+
+const CLIENT_FALLBACK_ENVELOPE_RE = /^\s*\[Anywhere Pre-Turn Context\]\r?\n([\s\S]*?)\r?\n\[\/Anywhere Pre-Turn Context\](?:\r?\n)*/
+const REVIEW_FALLBACK_SECTION_RE = /\[(?:File Review Comments|Referenced File Excerpts)\]/
+
+/**
+ * Strip a leading client-fallback `[Anywhere Pre-Turn Context]` block containing review/quote
+ * sections when the request ALSO carries structured `reviewComments`/`quoteRefs` (e.g. a tab
+ * with a stale legacy capability cache sending to a Hub that upgraded in-place to 0.2.0-dev.5+).
+ * Prevents double pre-turn injection and keeps stored user text clean.
+ */
+export function stripRedundantClientFallbackReviewContext(text: string): string {
+  let out = text
+  while (true) {
+    const m = CLIENT_FALLBACK_ENVELOPE_RE.exec(out)
+    if (!m || !REVIEW_FALLBACK_SECTION_RE.test(m[1] ?? '')) break
+    out = out.slice(m[0].length)
+  }
+  return out
+}

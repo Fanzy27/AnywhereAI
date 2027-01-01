@@ -58,13 +58,133 @@ import { classifyFileKind, formatFileBytes, hasSourceToggle, isBinaryViewerKind 
 import { fetchSessionFileBytes, fileApiBase } from './viewers/fileLoader'
 import { RichFilePreview } from './viewers/RichFilePreview'
 import { InspectorAnnotationOverlay } from './InspectorAnnotationOverlay'
-import { useReviewAnnotationContext } from '../chat/reviewAnnotationContext'
+import { useReviewAnnotationContext, type ReviewAnnotationContextValue } from '../chat/reviewAnnotationContext'
+import {
+  isPdfAnchorValidForFile,
+  matchesAnnotationDevice,
+  type PdfNormalizedRect,
+  type PdfPageMark,
+} from '../chat/pdfAnnotationAnchors'
+import type { PdfRevealTarget } from './viewers/PdfViewer'
 import type { BinaryDownloadState } from './viewers/BinaryViewer'
 import { dirnameOfPath, resolveChatFilePath } from '../chat/fileLinks'
 import { fetchDocAssetDataUrl } from '../../lib/api/docAssets'
 import { imageMimeFromPath } from '../../kernel/docMedia'
 import { ChangesTab } from './ChangesTab'
 import type { FileHistoryEntry } from './workspaceTabs'
+
+function usePdfReviewMarks(
+  reviewCtx: ReviewAnnotationContextValue | null,
+  path: string | undefined,
+  deviceId: string | undefined,
+  isPdf: boolean,
+): {
+  pdfMarks: readonly PdfPageMark[]
+  pdfRevealTarget: PdfRevealTarget | null
+  onPdfDocumentLoaded: (info: { fingerprint: string; numPages: number }) => void
+  onPdfMarkClick: (mark: PdfPageMark) => void
+} {
+  const fpKey = path ? `${deviceId ?? ''}\0${path}` : ''
+  const currentFingerprint = isPdf && fpKey ? reviewCtx?.pdfFingerprints[fpKey] : undefined
+
+  const pdfMarks = useMemo<PdfPageMark[]>(() => {
+    if (!isPdf || !reviewCtx || !path || !currentFingerprint) return []
+    const out: PdfPageMark[] = []
+
+    // 1. Staged review comments (valid for current PDF content fingerprint only)
+    for (const cm of reviewCtx.stagedComments) {
+      const anchor = reviewCtx.pdfAnchors[cm.id]
+      if (!isPdfAnchorValidForFile(anchor, path, deviceId, currentFingerprint)) continue
+      out.push({
+        id: cm.id,
+        kind: 'comment',
+        status: 'staged',
+        page: anchor.page,
+        rects: anchor.rects,
+        count: 1,
+        tooltip: cm.comment,
+      })
+    }
+
+    // 2. Staged inline quotes (`引用 ⌘L`)
+    for (const qt of reviewCtx.quoteRefs) {
+      const anchor = reviewCtx.pdfAnchors[qt.id]
+      if (!isPdfAnchorValidForFile(anchor, path, deviceId, currentFingerprint)) continue
+      out.push({
+        id: qt.id,
+        kind: 'quote',
+        status: 'staged',
+        page: anchor.page,
+        rects: anchor.rects,
+        tooltip: qt.quote,
+      })
+    }
+
+    // 3. Already-sent review comments (still valid iff PDF file has NOT been updated!)
+    for (const batch of reviewCtx.sentBatches) {
+      for (const cm of batch.comments) {
+        const anchor = reviewCtx.pdfAnchors[cm.id]
+        if (!isPdfAnchorValidForFile(anchor, path, deviceId, currentFingerprint)) continue
+        out.push({
+          id: `${batch.turnId}:${cm.id}`,
+          kind: 'comment',
+          status: 'sent',
+          page: anchor.page,
+          rects: anchor.rects,
+          count: 1,
+          tooltip: cm.comment,
+          turnComments: batch.comments,
+        })
+      }
+    }
+
+    // 4. Already-sent inline quotes (still valid iff PDF file has NOT been updated!)
+    for (const qt of reviewCtx.sentQuoteRefs) {
+      const anchor = reviewCtx.pdfAnchors[qt.id]
+      if (!isPdfAnchorValidForFile(anchor, path, deviceId, currentFingerprint)) continue
+      out.push({
+        id: `sent-q:${qt.id}`,
+        kind: 'quote',
+        status: 'sent',
+        page: anchor.page,
+        rects: anchor.rects,
+        tooltip: qt.quote,
+      })
+    }
+
+    return out
+  }, [isPdf, reviewCtx, path, deviceId, currentFingerprint])
+
+  const pdfRevealTarget = useMemo<PdfRevealTarget | null>(() => {
+    const jf = reviewCtx?.jumpFlash
+    if (!isPdf || !jf || !path || jf.path !== path || jf.page === undefined) return null
+    if (!matchesAnnotationDevice(jf.deviceId, deviceId)) return null
+    const anchor = jf.anchorId ? reviewCtx.pdfAnchors[jf.anchorId] : undefined
+    const validAnchor = isPdfAnchorValidForFile(anchor, path, deviceId, currentFingerprint) ? anchor : undefined
+    return {
+      page: jf.page,
+      seq: jf.seq,
+      ...(jf.quote ? { quote: jf.quote } : {}),
+      ...(validAnchor ? { rect: validAnchor.rects[0], rects: validAnchor.rects } : {}),
+    }
+  }, [isPdf, reviewCtx, path, deviceId, currentFingerprint])
+
+  const onPdfDocumentLoaded = useCallback((info: { fingerprint: string; numPages: number }) => {
+    if (!path || !info.fingerprint) return
+    reviewCtx?.reportPdfDocumentLoaded(path, deviceId, info.fingerprint)
+  }, [reviewCtx, path, deviceId])
+
+  const onPdfMarkClick = useCallback((mark: PdfPageMark) => {
+    if (!reviewCtx) return
+    if (mark.status === 'staged') {
+      reviewCtx.requestOpenStagedPopover()
+    } else if (mark.turnComments && mark.turnComments.length > 0) {
+      reviewCtx.openSentCommentsModal(mark.turnComments)
+    }
+  }, [reviewCtx])
+
+  return { pdfMarks, pdfRevealTarget, onPdfDocumentLoaded, onPdfMarkClick }
+}
 
 const MAX_HTML_INLINE_IMG_BYTES = 4 * 1024 * 1024
 const MAX_HTML_INLINE_TEXT_BYTES = 2 * 1024 * 1024
@@ -850,7 +970,9 @@ export function OrcaFilePreviewPane({
   const [textFindOpen, setTextFindOpen] = useState(false)
   const [textFindTick, setTextFindTick] = useState(0)
   const [textFindLine, setTextFindLine] = useState<number | undefined>(undefined)
+  const [pendingPdfRects, setPendingPdfRects] = useState<readonly PdfNormalizedRect[]>([])
   const moreBtnRef = useRef<HTMLButtonElement>(null)
+  const pdfReview = usePdfReviewMarks(reviewCtx, file.path, effectiveDeviceId, ctrl.effectiveKind === 'pdf')
 
   const modalSearchMode = useMemo(
     () => resolvePreviewSearchMode({
@@ -869,7 +991,8 @@ export function OrcaFilePreviewPane({
     setPillMenu(null)
     setTextFindOpen(false)
     setTextFindLine(undefined)
-  }, [ctrl.fileKey])
+    setPendingPdfRects([])
+  }, [ctrl.fileKey, ctrl.effectiveKind])
 
   // Close inline text find bar if user switches a dual-mode file back from source to rich preview.
   useEffect(() => {
@@ -1124,9 +1247,11 @@ export function OrcaFilePreviewPane({
               rawText={file.text}
               viewerKind={ctrl.effectiveKind}
               viewMode={ctrl.viewMode}
-              deviceId={file.deviceId ?? sessionDeviceId}
+              deviceId={effectiveDeviceId}
+              onPendingPdfRectsChange={setPendingPdfRects}
               disabled={
-                ctrl.isBinary
+                (ctrl.isBinary && ctrl.effectiveKind !== 'pdf')
+                || (ctrl.effectiveKind === 'pdf' && Boolean(file.tooLarge || (!file.pdfBytes && !file.pdfRange)))
                 || ctrl.effectiveKind === 'image'
                 || ctrl.effectiveKind === 'audio'
                 || ctrl.effectiveKind === 'video'
@@ -1161,20 +1286,18 @@ export function OrcaFilePreviewPane({
                 })}
                 onOpenExternalUrl={browserAvailable() ? store.openUrl : undefined}
                 reloadVersion={file.reloadVersion}
+                fileVersionHint={file.etag ?? (file.mtimeMs ? String(file.mtimeMs) : undefined)}
+                pdfMarks={pdfReview.pdfMarks}
+                pdfPendingRects={pendingPdfRects}
+                onPdfDocumentLoaded={pdfReview.onPdfDocumentLoaded}
+                onPdfMarkClick={pdfReview.onPdfMarkClick}
                 imageTarget={ctrl.localImageTarget}
                 imageScopeKey={ctrl.localImageScopeKey}
                 resolveHtmlLocalImage={ctrl.resolveHtmlLocalImage}
                 resolveHtmlLocalText={ctrl.resolveHtmlLocalText}
                 onShowSource={ctrl.canToggleSource ? () => { if (ctrl.viewMode !== 'source') ctrl.toggleViewMode() } : undefined}
                 findTriggerTick={findTriggerTick}
-                pdfRevealTarget={
-                  reviewCtx?.jumpFlash
-                  && reviewCtx.jumpFlash.path === file.path
-                  && reviewCtx.jumpFlash.page !== undefined
-                  && (!reviewCtx.jumpFlash.deviceId || !effectiveDeviceId || reviewCtx.jumpFlash.deviceId === effectiveDeviceId)
-                    ? { page: reviewCtx.jumpFlash.page, seq: reviewCtx.jumpFlash.seq }
-                    : null
-                }
+                pdfRevealTarget={pdfReview.pdfRevealTarget}
               />
             </InspectorAnnotationOverlay>
           )}
@@ -1247,6 +1370,7 @@ export function FilesTab({
   const [textFindOpen, setTextFindOpen] = useState(false)
   const [textFindTick, setTextFindTick] = useState(0)
   const [textFindLine, setTextFindLine] = useState<number | undefined>(undefined)
+  const [pendingPdfRects, setPendingPdfRects] = useState<readonly PdfNormalizedRect[]>([])
   const fileReveal = useFileReveal({ deviceId, sessionId, baseDir: rootPath })
   const reviewCtx = useReviewAnnotationContext()
   const fileRevealRef = useRef(fileReveal)
@@ -1573,6 +1697,17 @@ export function FilesTab({
   }, [visible, entry, activeFile, store])
 
   const ctrl = useFilePreviewController(store, activeFile)
+  const activeAttachmentOnly = Boolean(activeFile?.attachmentId && !activeFile?.deviceId)
+  const activeEffectiveDeviceId = activeAttachmentOnly ? undefined : (activeFile?.deviceId ?? deviceId)
+  const pdfReview = usePdfReviewMarks(
+    reviewCtx,
+    activeFile?.path,
+    activeEffectiveDeviceId,
+    ctrl.effectiveKind === 'pdf',
+  )
+  useEffect(() => {
+    setPendingPdfRects([])
+  }, [ctrl.fileKey, ctrl.effectiveKind])
 
   // Tree rows for the directory drawer/split pane.
   const treeQuery = filterQuery.trim().toLowerCase()
@@ -2779,9 +2914,11 @@ export function FilesTab({
                       rawText={activeFile.text}
                       viewerKind={ctrl.effectiveKind}
                       viewMode={ctrl.viewMode}
-                      deviceId={activeFile.deviceId ?? deviceId}
+                      deviceId={activeEffectiveDeviceId}
+                      onPendingPdfRectsChange={setPendingPdfRects}
                       disabled={
-                        ctrl.isBinary
+                        (ctrl.isBinary && ctrl.effectiveKind !== 'pdf')
+                        || (ctrl.effectiveKind === 'pdf' && Boolean(activeFile.tooLarge || (!activeFile.pdfBytes && !activeFile.pdfRange)))
                         || ctrl.effectiveKind === 'image'
                         || ctrl.effectiveKind === 'audio'
                         || ctrl.effectiveKind === 'video'
@@ -2814,14 +2951,12 @@ export function FilesTab({
                         }}
                         revealLabel={fileReveal.label}
                         revealHint={fileReveal.hint}
-                        pdfRevealTarget={
-                          reviewCtx?.jumpFlash
-                          && reviewCtx.jumpFlash.path === activeFile.path
-                          && reviewCtx.jumpFlash.page !== undefined
-                          && (!reviewCtx.jumpFlash.deviceId || !(activeFile.deviceId ?? deviceId) || reviewCtx.jumpFlash.deviceId === (activeFile.deviceId ?? deviceId))
-                            ? { page: reviewCtx.jumpFlash.page, seq: reviewCtx.jumpFlash.seq }
-                            : null
-                        }
+                        pdfRevealTarget={pdfReview.pdfRevealTarget}
+                        fileVersionHint={activeFile.etag ?? (activeFile.mtimeMs ? String(activeFile.mtimeMs) : undefined)}
+                        pdfMarks={pdfReview.pdfMarks}
+                        pdfPendingRects={pendingPdfRects}
+                        onPdfDocumentLoaded={pdfReview.onPdfDocumentLoaded}
+                        onPdfMarkClick={pdfReview.onPdfMarkClick}
                         onOpenLinkedFile={(req) => triggerOpenFile({
                           ...req,
                           ...(activeFile.deviceId ? { deviceId: activeFile.deviceId } : {}),

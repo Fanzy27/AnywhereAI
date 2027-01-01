@@ -11,44 +11,7 @@ const PLUGIN_ID = 'community.literature'
 const PLUGIN_VERSION = '2.0.0'
 const HOST_BRIDGE = process.env['AA_PLUGIN_HOST_BRIDGE'] === '1'
 
-const SEED_PAPERS = [
-  {
-    id: 'chord-2025',
-    title: 'On-Policy RL Meets Off-Policy Experts: Harmonizing Supervised Fine-Tuning and Reinforcement Learning via Dynamic Weighting',
-    authors: 'Wenhao Zhang, Yuexiang Xie, Yuchang Sun, Yanxi Chen, Guoyin Wang, Yaliang Li, Bolin Ding, Jingren Zhou',
-    year: '2025',
-    venue: 'arXiv 2025',
-    arxiv: '2508.11408',
-    folder: 'RL & Post-Training',
-    pageCount: 4,
-    blobId: null,
-    abstract: 'We propose CHORD (Controlling Harmonization of Off-policy and On-policy RL via Dynamic Weighting), unifying off-policy SFT and on-policy RL via holistic step-level weighting (CHORD-μ) and granular token-level weighting (CHORD-φ = p_t(1 - p_t)).',
-    pages: {
-      1: 'Post-training of Large Language Models typically relies on Supervised Fine-Tuning (SFT) over off-policy expert demonstrations and on-policy RL such as PPO or GRPO.',
-      2: 'Rather than executing SFT and RL as disjoint sequential phases, CHORD embeds off-policy SFT directly inside the on-policy RL loop via a dynamic coefficient μ: L_CHORD = (1 - μ) L_RL + μ L_SFT.',
-      3: 'At the token level, CHORD-φ modulates each off-policy expert token gradient by φ(y_t*, π_θ) = p_t · (1 - p_t), concentrating learning capacity on uncertain decision boundaries.',
-      4: 'Across mathematical reasoning and complex alignment benchmarks, CHORD consistently outperforms sequential SFT -> RL pipelines and static multi-task mixing.',
-    },
-  },
-  {
-    id: 'attention-is-all-you-need',
-    title: 'Attention Is All You Need',
-    authors: 'Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit et al.',
-    year: '2017',
-    venue: 'NeurIPS 2017',
-    arxiv: '1706.03762',
-    folder: 'Attention',
-    pageCount: 15,
-    blobId: null,
-    abstract: 'We propose a new simple network architecture, the Transformer, based solely on attention mechanisms, dispensing with recurrence and convolutions entirely.',
-    pages: {
-      1: 'The dominant sequence transduction models are based on complex recurrent or convolutional neural networks.',
-      3: 'Scaled Dot-Product Attention computes dot products of the query with all keys, divides each by sqrt(d_k), and applies a softmax function.',
-    },
-  },
-]
-
-const papers = new Map(SEED_PAPERS.map((p) => [p.id, { ...p }]))
+const papers = new Map()
 const annotations = []
 
 let hostSeq = 0
@@ -84,17 +47,10 @@ async function ensureHydratedFromHost() {
       callHost('host.storage.collections.query', { collection: 'annotations', limit: 500 }),
     ])
     const storedPapers = Array.isArray(paperRes?.items) ? paperRes.items : []
-    if (storedPapers.length > 0) {
-      papers.clear()
-      for (const item of storedPapers) {
-        if (item?.doc && typeof item.doc.id === 'string') {
-          papers.set(item.doc.id, item.doc)
-        }
-      }
-    } else {
-      // First-time seed into durable Core storage
-      for (const p of SEED_PAPERS) {
-        await callHost('host.storage.collections.put', { collection: 'papers', docId: p.id, doc: p, sensitivity: 'public' }).catch(() => {})
+    papers.clear()
+    for (const item of storedPapers) {
+      if (item?.doc && typeof item.doc.id === 'string') {
+        papers.set(item.doc.id, item.doc)
       }
     }
     const storedAnns = Array.isArray(annRes?.items) ? annRes.items : []
@@ -561,7 +517,7 @@ async function handleHttp(params) {
       year: String(body.year ?? new Date().getFullYear()).slice(0, 16),
       venue: typeof body.venue === 'string' && body.venue.trim() ? body.venue.trim().slice(0, 160) : 'Preprint',
       ...(typeof body.arxiv === 'string' && body.arxiv.trim() ? { arxiv: body.arxiv.trim().slice(0, 64) } : {}),
-      folder: typeof body.folder === 'string' && body.folder.trim() ? body.folder.trim().slice(0, 120) : 'RL & Post-Training',
+      folder: typeof body.folder === 'string' && body.folder.trim() ? body.folder.trim().slice(0, 120) : 'General',
       pageCount: Math.max(1, Math.min(10000, Math.floor(Number(body.pageCount) || 1))),
       blobId: typeof body.blobId === 'string' ? body.blobId : null,
       abstract: typeof body.abstract === 'string' ? body.abstract.slice(0, 8000) : '',

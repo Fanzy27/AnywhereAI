@@ -14,7 +14,7 @@ import type { PeriodicReportRunner } from '../reports/runner.ts'
 import type { PushService } from '../push/service.ts'
 import type { Notifications } from '../notifications/service.ts'
 import { sweepStaleAcceptances } from '../proposals/service.ts'
-import { isLastDayOfMonth, isoWeekKey, localParts, localDayStart, monthKey } from '../util/time.ts'
+import { isLastDayOfMonth, isoWeekKey, localDateTimeMs, localParts, localDayStart, monthKey, prevDate } from '../util/time.ts'
 import { fmValue } from '../docs/module.ts'
 import { AGENT_VISIBLE_DOC_SQL } from '../docs/query.ts'
 import { sessionNotChiefSql } from '../bots/session-identity.ts'
@@ -208,15 +208,15 @@ export class ProactiveScheduler {
     this.stopped = false
     this.timer = setInterval(() => {
       if (this.busy) return
-      void this.tick().catch((err: unknown) => this.log.warn({ err: (err as Error).message }, 'proactive tick failed'))
+      void this.tick({ background: true }).catch((err: unknown) => this.log.warn({ err: (err as Error).message }, 'proactive tick failed'))
     }, 30_000)
     this.timer.unref?.()
-    void this.tick().catch(() => undefined)
+    void this.tick({ background: true }).catch(() => undefined)
   }
   stop(): void { this.stopped = true; this.pendingRerun = false; if (this.timer !== undefined) { clearInterval(this.timer); this.timer = undefined } }
 
   /** Idempotent: dedupe keys make repeated ticks harmless; explicit calls while busy coalesce into one follow-up pass. */
-  async tick(): Promise<void> {
+  async tick(opts: { background?: boolean | undefined } = {}): Promise<void> {
     if (this.stopped) return
     if (this.inflight) {
       this.pendingRerun = true
@@ -228,7 +228,7 @@ export class ProactiveScheduler {
       try {
         do {
           this.pendingRerun = false
-          await this.runOnce()
+          await this.runOnce(opts)
         } while (this.pendingRerun && !this.stopped)
       } finally {
         this.busy = false
@@ -239,7 +239,7 @@ export class ProactiveScheduler {
     await loop
   }
 
-  private async runOnce(): Promise<void> {
+  private async runOnce(opts: { background?: boolean | undefined } = {}): Promise<void> {
     if (this.stopped) return
     const settings = await this.policy?.get()
       if (this.stopped) return
@@ -253,12 +253,12 @@ export class ProactiveScheduler {
       if (this.isDailyEnabled?.() !== false) {
         await this.remindersTick()
         if (this.stopped) return
-        if (this.isDocsEnabled?.() !== false) {
-          await this.todosTick(today, tz, settings)
-          if (this.stopped) return
-          await this.calendarTick(tz, settings)
-          if (this.stopped) return
-        }
+        // Phase 3 SQL-SSOT: `todosTick` & `calendarTick` run whenever `anywhere.daily` is active,
+        // querying `daily_todos` / `daily_events` even when `anywhere.docs` is disabled!
+        await this.todosTick(today, tz, settings)
+        if (this.stopped) return
+        await this.calendarTick(tz, settings)
+        if (this.stopped) return
       }
       await this.approvalTick(settings)
       if (this.stopped) return
@@ -300,30 +300,48 @@ export class ProactiveScheduler {
       if (this.reports && this.isReportsEnabled?.() !== false) await this.reports.sweep(this.now())
       if (this.stopped) return
       if (this.rules) {
-        for (const a of await this.rules.fireDue(this.now(), tz, { lookbackMs: 120_000 })) {
-          await this.wakes.enqueue({ ...a, hidden: true })
-          if (a.payload.actionKind !== 'ignore' && !a.targetAgentId) {
+        // Enqueue-before-side-effect invariant: only mark rule fired & push AFTER `wakes.enqueue` succeeds.
+        const dueSchedules = await this.rules.dueSchedules(this.now(), tz, { lookbackMs: 120_000 })
+        for (const d of dueSchedules) {
+          const action = this.rules.actionFor(d.rule, { at: d.scheduledAt })
+          if (!action) {
+            // `ignore` action: mark fired without enqueuing or pushing.
+            await this.rules.markFired(d.rule.id, d.scheduledAt).catch(() => undefined)
+            continue
+          }
+          const enq = await this.wakes.enqueueWithResult({ ...action, hidden: true })
+          if (enq.id !== undefined || enq.skippedReason === 'duplicate') {
+            await this.rules.markFired(d.rule.id, d.scheduledAt).catch(() => undefined)
+          }
+          if (enq.id !== undefined && action.payload.actionKind !== 'ignore' && !action.targetAgentId) {
             this.push?.dispatchAsync({
               payload: {
-                title: `定时提醒：${a.payload.ruleName}`.slice(0, 120),
-                body: a.text.slice(0, 180),
+                title: `定时提醒：${action.payload.ruleName}`.slice(0, 120),
+                body: action.text.slice(0, 180),
                 kind: 'reminder_due',
-                tag: `rule:${a.payload.ruleId}`,
+                tag: `rule:${action.payload.ruleId}`,
                 url: '#/chat',
-                priority: a.priority,
+                priority: action.priority,
                 ts: this.now(),
               },
-              dedupeKey: `push:${a.dedupeKey}`,
-              urgency: a.priority >= 80 ? 'high' : 'normal',
+              dedupeKey: `push:${action.dedupeKey}`,
+              urgency: action.priority >= 80 ? 'high' : 'normal',
             })
           }
         }
       }
       if (this.stopped) return
       if (this.watchers) {
-        await this.watchers.tick().catch((err: unknown) => {
+        const runWatchers = this.watchers.tick().catch((err: unknown) => {
           this.log.warn({ err: err instanceof Error ? err.message : String(err) }, 'watchers tick failed')
         })
+        // Never let slow outbound watcher HTTP checks stall the 30s background proactive tick;
+        // explicit `proactive.tick()` callers still await completion deterministically.
+        if (!opts.background) {
+          await runWatchers
+        } else {
+          void runWatchers
+        }
       }
   }
 
@@ -360,14 +378,14 @@ export class ProactiveScheduler {
       for (const row of rows) {
         const dueAt = Number(row.due_at)
         const targetAgentId = row.agent_id && row.agent_id.trim() !== '' && row.agent_id !== 'chief' ? row.agent_id : null
-        await this.wakes.enqueue({
+        const wakeId = await this.wakes.enqueue({
           kind: 'reminder_due', priority: 85, dedupeKey: `reminder:${row.id}`, hidden: true,
           ...(targetAgentId ? { targetAgentId } : {}),
           expiresAt: Math.max(this.now(), dueAt) + 2 * 3_600_000,
           text: `提醒到期：${row.title}${row.body ? `｜${row.body}` : ''}。请用自然简洁的一两句话直接提醒用户，不要在回复中出现内部编号或系统说明。`,
           payload: { reminderId: row.id, title: row.title, body: row.body || null, dueAt, ...(targetAgentId ? { targetAgentId } : {}) },
         })
-        if (!targetAgentId) {
+        if (wakeId !== undefined && !targetAgentId) {
           this.push?.dispatchAsync({
             payload: {
               title: `提醒到期：${row.title}`.slice(0, 120),
@@ -571,7 +589,90 @@ export class ProactiveScheduler {
 
   private async calendarTick(tz: string, settings?: import('./proactivity.ts').ProactivityData): Promise<void> {
     const now = this.now()
-    // Fetch only lightweight (path, revision) headers every 30s; only read full bodies for docs whose revision changed.
+    const docsEnabled = this.isDocsEnabled?.() !== false
+    const lead = Math.max(1, settings?.kinds['calendar_soon']?.leadMin ?? 15)
+    const seenEventDedupe = new Set<string>()
+
+    // 1) Phase 3 SQL-SSOT (`daily_events`): always checked when `anywhere.daily` is active, even if `anywhere.docs` is disabled.
+    const todayStr = localParts(now, tz).date
+    const lowerBoundDate = prevDate(todayStr)
+    const sqlEvents = (await this.db.query<{
+      id: string
+      title: string
+      start_at: string
+      timezone: string | null
+      all_day: boolean
+      location: string | null
+      attendees_json: unknown
+      project_id: string | null
+      remind_minutes: number | null
+      status: string
+      source_doc_path: string | null
+      legacy_event_id: string | null
+    }>(
+      `SELECT id, title, start_at, timezone, all_day, location, attendees_json, project_id, remind_minutes, status, source_doc_path, legacy_event_id
+         FROM daily_events
+        WHERE status <> 'cancelled'
+          AND all_day = FALSE
+          AND sensitivity = 'public'
+          AND start_at >= $1
+        ORDER BY start_at ASC
+        LIMIT 300`,
+      [lowerBoundDate],
+    ).catch(() => ({ rows: [] as Array<{
+      id: string; title: string; start_at: string; timezone: string | null; all_day: boolean; location: string | null; attendees_json: unknown; project_id: string | null; remind_minutes: number | null; status: string; source_doc_path: string | null; legacy_event_id: string | null
+    }> }))).rows
+
+    for (const ev of sqlEvents) {
+      let start: number
+      if (/(?:Z|[+-]\d{2}:\d{2})$/i.test(ev.start_at.trim())) {
+        const parsed = Date.parse(ev.start_at.trim())
+        if (!Number.isFinite(parsed)) continue
+        start = parsed
+      } else {
+        const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})/.exec(ev.start_at)
+        if (m === null) continue
+        const evTz = (typeof ev.timezone === 'string' && ev.timezone.trim()) ? ev.timezone.trim() : tz
+        try {
+          start = localDateTimeMs(m[1]!, Number(m[2]), Number(m[3]), evTz)
+        } catch {
+          start = localDateTimeMs(m[1]!, Number(m[2]), Number(m[3]), tz)
+        }
+      }
+      const minutes = Math.round((start - now) / 60_000)
+      const evLead = typeof ev.remind_minutes === 'number' && ev.remind_minutes > 0 ? ev.remind_minutes : lead
+      if (minutes < 0 || minutes > evLead) continue
+      const dedupeKey = ev.source_doc_path && ev.legacy_event_id
+        ? `calendar:${ev.source_doc_path}:${ev.legacy_event_id}:${ev.start_at}`
+        : `calendar:sql:${ev.id}:${ev.start_at}`
+      seenEventDedupe.add(dedupeKey)
+      const people = Array.isArray(ev.attendees_json)
+        ? (ev.attendees_json as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim() !== '')
+        : []
+      const peopleStr = people.length > 0 ? `｜参与人 ${people.join('、')}` : ''
+      await this.wakes.enqueue({
+        kind: 'calendar_soon', priority: 82, hidden: true,
+        dedupeKey,
+        expiresAt: start + 5 * 60_000,
+        text: `日程即将开始：${ev.title}｜时间 ${ev.start_at.slice(11, 16)}${ev.location ? `｜地点 ${ev.location}` : ''}${ev.project_id ? `｜相关项目 ${ev.project_id}` : ''}${peopleStr}（还有约 ${minutes} 分钟）。\n请用简洁友好的一两句话提醒用户做好准备，不要暴露内部编号。`,
+        payload: {
+          path: ev.source_doc_path ?? null,
+          eventId: ev.id,
+          title: ev.title,
+          start: ev.start_at,
+          location: ev.location ?? null,
+          minutes,
+          timezone: tz,
+          project: ev.project_id ?? null,
+          people,
+          linkedDocs: [],
+        },
+      })
+    }
+
+    if (!docsEnabled) return
+
+    // 2) Markdown Vault fallback/enrichment when `anywhere.docs` is active.
     const metaRows = (await this.db.query<{ path: string; revision: number }>(
       `SELECT path, revision FROM documents WHERE (body LIKE '%<!-- event:%' OR body LIKE '%@event%' OR path LIKE 'calendar/%') AND ${AGENT_VISIBLE_DOC_SQL} ORDER BY updated_at DESC LIMIT 300`)).rows
     const livePaths = new Set<string>()
@@ -605,12 +706,19 @@ export class ProactiveScheduler {
       for (const ev of events) {
         if (ev.status === 'cancelled') continue
         if (ev.allDay) continue
-        const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})/.exec(ev.start)
-        if (m === null) continue
-        const start = localDayStart(m[1]!, tz) + Number(m[2]) * 3_600_000 + Number(m[3]) * 60_000
+        const rawStart = ev.start.trim()
+        let start = Number.NaN
+        if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(rawStart)) {
+          start = Date.parse(rawStart)
+        } else {
+          const m = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})/.exec(rawStart)
+          if (m !== null) start = localDateTimeMs(m[1]!, Number(m[2]), Number(m[3]), tz)
+        }
+        if (!Number.isFinite(start)) continue
         const minutes = Math.round((start - now) / 60_000)
-        const lead = Math.max(1, settings?.kinds['calendar_soon']?.leadMin ?? 15)
         if (minutes < 0 || minutes > lead) continue
+        const dedupeKey = `calendar:${r.path}:${ev.id}:${ev.start}`
+        if (seenEventDedupe.has(dedupeKey)) continue
         if (contextDocs === undefined) {
           contextDocs = (await this.db.query<{ path: string; body: string }>(
             `SELECT path, body FROM documents WHERE (path LIKE 'projects/%' OR path LIKE 'people/%') AND ${AGENT_VISIBLE_DOC_SQL} ORDER BY updated_at DESC LIMIT 300`,
@@ -624,7 +732,7 @@ export class ProactiveScheduler {
         const contextBlock = contextLines.length > 0 ? `\n相关背景：\n${contextLines.join('\n')}` : ''
         await this.wakes.enqueue({
           kind: 'calendar_soon', priority: 82, hidden: true,
-          dedupeKey: `calendar:${r.path}:${ev.id}:${ev.start}`,
+          dedupeKey,
           expiresAt: start + 5 * 60_000,
           text: `日程即将开始：${ev.title}｜时间 ${ev.start.slice(11, 16)}${ev.location ? `｜地点 ${ev.location}` : ''}${ev.project ? `｜相关项目 ${ev.project}` : ''}${peopleStr}（还有约 ${minutes} 分钟）。${contextBlock}\n请用简洁友好的一两句话提醒用户做好准备（可带出相关项目/人物重点与 [[路径|标题]] 链接），不要暴露裸文件路径或内部编号。`,
           payload: {
@@ -668,20 +776,58 @@ export class ProactiveScheduler {
       return
     }
 
-    // Markdown is the source of truth; bound the scan to docs that carry a due tag and have changed recently.
-    const rows = (await this.db.query<{ path: string; body: string }>(
-      `SELECT path, body FROM documents WHERE body LIKE '%@due(%' AND ${AGENT_VISIBLE_DOC_SQL} ORDER BY updated_at DESC LIMIT 500`)).rows
+    const docsEnabled = this.isDocsEnabled?.() !== false
     const leadDays = Math.max(0, Math.ceil((settings?.kinds['todo_due']?.leadMin ?? 1440) / 1440))
     const upcomingCutoff = new Date(Date.parse(today + 'T00:00:00Z') + leadDays * 86_400_000).toISOString().slice(0, 10)
     const overdue: Array<{ text: string; due: string; path: string; project?: string }> = []
     const dueToday: Array<{ text: string; due: string; path: string; project?: string }> = []
     const upcoming: Array<{ text: string; due: string; path: string; project?: string }> = []
-    for (const d of rows) {
-      for (const todo of parseTodos(d.path, d.body)) {
-        if (todo.done || !todo.due) continue
-        if (todo.due < today) overdue.push({ text: todo.text, due: todo.due, path: d.path, ...(todo.project ? { project: todo.project } : {}) })
-        else if (todo.due === today) dueToday.push({ text: todo.text, due: todo.due, path: d.path, ...(todo.project ? { project: todo.project } : {}) })
-        else if (leadDays > 0 && todo.due > today && todo.due <= upcomingCutoff) upcoming.push({ text: todo.text, due: todo.due, path: d.path, ...(todo.project ? { project: todo.project } : {}) })
+    const seenKeys = new Set<string>()
+    const addTodo = (item: { text: string; due: string; path: string; project?: string }) => {
+      const k = `${item.due}\u0000${item.text.trim().toLowerCase()}`
+      if (seenKeys.has(k)) return
+      seenKeys.add(k)
+      if (item.due < today) overdue.push(item)
+      else if (item.due === today) dueToday.push(item)
+      else if (leadDays > 0 && item.due > today && item.due <= upcomingCutoff) upcoming.push(item)
+    }
+
+    // 1) Phase 3 SQL-SSOT (`daily_todos`): works even when `anywhere.docs` is disabled!
+    const sqlTodos = (await this.db.query<{
+      title: string
+      due_date: string
+      source_doc_path: string | null
+      project_id: string | null
+    }>(
+      `SELECT title, due_date, source_doc_path, project_id
+         FROM daily_todos
+        WHERE done = FALSE
+          AND state NOT IN ('done', 'cancelled')
+          AND sensitivity = 'public'
+          AND due_date IS NOT NULL
+          AND due_date <= $1
+        ORDER BY due_date ASC, updated_at DESC
+        LIMIT 500`,
+      [upcomingCutoff],
+    ).catch(() => ({ rows: [] as Array<{ title: string; due_date: string; source_doc_path: string | null; project_id: string | null }> }))).rows
+    for (const row of sqlTodos) {
+      addTodo({
+        text: row.title,
+        due: row.due_date,
+        path: row.source_doc_path ?? 'daily_todos',
+        ...(row.project_id ? { project: row.project_id } : {}),
+      })
+    }
+
+    // 2) Markdown Vault scan when `anywhere.docs` is active.
+    if (docsEnabled) {
+      const rows = (await this.db.query<{ path: string; body: string }>(
+        `SELECT path, body FROM documents WHERE body LIKE '%@due(%' AND ${AGENT_VISIBLE_DOC_SQL} ORDER BY updated_at DESC LIMIT 500`)).rows
+      for (const d of rows) {
+        for (const todo of parseTodos(d.path, d.body)) {
+          if (todo.done || !todo.due) continue
+          addTodo({ text: todo.text, due: todo.due, path: d.path, ...(todo.project ? { project: todo.project } : {}) })
+        }
       }
     }
     const total = overdue.length + dueToday.length + upcoming.length

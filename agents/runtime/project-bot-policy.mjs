@@ -20,6 +20,7 @@ import {
   attachGlobalToolRestriction,
   attachPromptAssemblyFilter,
   checkManagerProjectWritePolicy,
+  checkShellCommandSensitiveAccess,
   isAdaptivelyExcludedMcpTool,
   isMarkdownFilePath,
   isUserMcpToolName,
@@ -30,10 +31,13 @@ import {
 } from './policy-core.mjs'
 import {
   ATTACHMENT_FILE_READ_TOOLS,
+  DIRECTORY_SEARCH_READ_TOOLS,
   checkSensitiveHostPath,
+  isVaultAncestorOrRoot,
   extractNativeToolPaths,
   isAllowedReadAttachmentPath,
   resolveCandidatePath,
+  validateBotVaultReadScope,
   validateBotVaultWriteScope,
   vaultRelativePosix,
 } from './path-guard.mjs'
@@ -342,7 +346,7 @@ export function enforceProjectBotPolicy({
       existing.setApprovalPolicy(agent, 'never')
       existing.approvalPolicy = 'never'
     }
-    if (surfaceChanged && typeof existing.reapplyRestriction === 'function') {
+    if ((surfaceChanged || policyChanged) && typeof existing.reapplyRestriction === 'function') {
       existing.reapplyRestriction()
     }
     if (promptChanged) {
@@ -393,6 +397,8 @@ export function enforceProjectBotPolicy({
     isUserMcpTool: state.isUserMcpTool,
     browserPlugin: state.browserPlugin,
     executionStance: state.executionStance,
+    codeWritePolicy: resolveEffectiveCodeWritePolicy(state),
+    docsEnabled: state.docsEnabled,
     nativeCapabilities: state.nativeCapabilities,
     excludedMcpTools: state.excludedMcpTools,
     omittedAdaptiveTools: state.omittedAdaptiveTools,
@@ -440,10 +446,14 @@ export function enforceProjectBotPolicy({
               reason: '当前项目写权限策略已锁定为「严格只读」（read_only：文档库插件已停用，原 vault_only 严禁放宽）：禁止执行本机 shell 命令（bash/pwsh）。',
             }
           }
+          const shellCheck = checkShellCommandSensitiveAccess(extractExecArgs(exec), { isChief: false, botId: state.botId })
+          if (!shellCheck.ok) return { kind: 'deny', reason: shellCheck.reason }
         }
       }
       if (PROJECT_BOT_NATIVE_READ_TOOLS.has(name)) {
-        const targets = extractNativeToolPaths(name, rawArgs, 'read')
+        const isDirSearch = DIRECTORY_SEARCH_READ_TOOLS.has(String(name ?? '').toLowerCase())
+        const extracted = extractNativeToolPaths(name, rawArgs, 'read')
+        const targets = isDirSearch && extracted.length === 0 ? [baseDir] : extracted
         const allowAttachmentRead = ATTACHMENT_FILE_READ_TOOLS.has(name)
         const dyn = allowAttachmentRead && typeof state.resolveSessionAttachmentAccess === 'function'
           ? (state.resolveSessionAttachmentAccess(agent) ?? {})
@@ -476,7 +486,22 @@ export function enforceProjectBotPolicy({
             ...(isSessionAttachmentRead ? attachmentAccess : {}),
           })
           if (!hostCheck.ok) return { kind: 'deny', reason: hostCheck.reason }
+          if (isDirSearch && state.vault && isVaultAncestorOrRoot(resolved, state.vault)) {
+            return {
+              kind: 'deny',
+              reason: '禁止在 Vault 根目录或其上级目录执行递归目录检索（请指定具体项目或文档子目录，避免越过 bots/ 与 sealed/ 隔离边界）。',
+            }
+          }
           const vaultRel = state.vault ? vaultRelativePosix(resolved, state.vault) : null
+          if (vaultRel !== null) {
+            const readScope = validateBotVaultReadScope({
+              relPosix: vaultRel,
+              role: 'project_bot',
+              botId: state.botId,
+              isDirectorySearch: isDirSearch,
+            })
+            if (!readScope.ok) return { kind: 'deny', reason: readScope.reason }
+          }
           if (state.executionStance === 'delegate_only' && state.vault && vaultRel === null && !isSessionAttachmentRead) {
             return {
               kind: 'deny',
@@ -492,7 +517,7 @@ export function enforceProjectBotPolicy({
         const effectivePolicy = resolveEffectiveCodeWritePolicy(state)
         for (const t of targets) {
           const resolved = resolveCandidatePath(t, baseDir)
-          const hostCheck = checkSensitiveHostPath(resolved, { mode: 'write', vaultRoot: state.vault })
+          const hostCheck = checkSensitiveHostPath(resolved, { mode: 'write', vaultRoot: state.vault, rawPath: t })
           if (!hostCheck.ok) return { kind: 'deny', reason: hostCheck.reason }
           if (effectivePolicy === 'read_only') {
             return {

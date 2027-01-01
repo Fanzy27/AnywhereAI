@@ -6,6 +6,12 @@
  */
 import { z } from 'zod'
 import { looseObject, Id, EpochMs, LongText } from './common.ts'
+import {
+  BotSessionModeSchema,
+  BotTierSchema,
+  BotUiVisibilitySchema,
+  BotWakePolicySchema,
+} from './bot-policy.ts'
 
 /** Canonical Bot kinds matching cryptographic `device_tokens.bot_kind` (Migration 0076). */
 export const BotKindSchema = z.enum(['chief', 'monitor', 'reporter', 'project', 'custom', 'external'])
@@ -465,6 +471,16 @@ export type CapabilityParityReport = z.infer<typeof CapabilityParityReportSchema
 export const BotRegistryRecordSchema = looseObject({
   id: Id,
   kind: BotKindSchema,
+  /** Canonical 4-tier authority classification (`chief | project_keeper | plugin_worker | custom_specialist`). */
+  botTier: BotTierSchema.optional(),
+  /** Orthogonal UI placement (`sidebar | project_drawer | worker_drawer`). */
+  uiVisibility: BotUiVisibilitySchema.optional(),
+  /** Session lifecycle mode (`persistent | ephemeral_worker`). */
+  sessionMode: BotSessionModeSchema.optional(),
+  /** Per-Bot wake quotas, quiet-hours override, and cascade depth policy. */
+  wakePolicy: BotWakePolicySchema.optional(),
+  /** Legal behavioral stances allowed by the kernel policy compiler for this Bot. */
+  allowedStances: z.array(BotExecutionStanceSchema).max(8).optional(),
   name: z.string().min(1).max(120),
   role: z.string().max(300).nullable().optional(),
   instructions: LongText.nullable().optional(),

@@ -8,19 +8,24 @@ import { join, isAbsolute, basename, dirname, resolve, sep } from 'node:path'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, watch, type Dirent, type FSWatcher } from 'node:fs'
 import { z } from 'zod'
 import {
-  ProtocolError, classifyFailure, cleanSessionTitle, deriveSessionTitle, isUntitledPlaceholder, nativeQuestionReply, tierForNativeMode, utf8ByteLength, deliveryCapabilitiesOf, isUserQueueOrigin, type NodeHello, type SessionEventDraft, type SessionMeta, type SessionTitleAttachment, type ToolDecl, type AgentDecl, type DeviceInfo,
+  ProtocolError, classifyFailure, cleanSessionTitle, deriveSessionTitle, isUntitledPlaceholder, nativeQuestionReply, resolveTierForNativeMode, tierForNativeMode, utf8ByteLength, deliveryCapabilitiesOf, isUserQueueOrigin, type NodeHello, type SessionEventDraft, type SessionMeta, type SessionTitleAttachment, type ToolDecl, type AgentDecl, type DeviceInfo,
   type ParamsOf, type ResultOf, type AgentCatalog, type Presence, type SessionQueueState, QUEUE_LIMIT, LIMITS, isKnownErrorCode,
   type SlashCommandDecl, type AgentModeDecl,
   type LiveSessionReport, type SessionStatusReport,
   NodeMcpSyncParamsSchema, NodeMcpSyncResultSchema, isSuperAgentEligibleForMcp, isBuiltinWorkerBotName,
   BUILTIN_MONITOR_AGENT_ID, BUILTIN_REPORTER_AGENT_ID, BUILTIN_MONITOR_BOT_NAME, BUILTIN_REPORTER_BOT_NAME,
   type NodeMcpSyncParams, type NodeMcpSyncResult, type EffectiveMcpMount, type ScannedDeviceAgent,
+  type CliDiagnostic, type CliProbeStatus,
 } from '@anywhereai/protocol'
 import { HubLink, type LinkState } from './link/client.ts'
 import { Outbox } from './link/outbox.ts'
 import type { TokenStore } from './link/token-store.ts'
-import type { AgentAdapter, AdapterSession, CatalogInfo, ConfigureSessionOptions, ConfigureSessionResult, CommandListResult, ForkOptions, LocalAttachment, PluginMcpMountConfig } from './adapters/types.ts'
+import type { AgentAdapter, AdapterSession, CatalogInfo, ConfigureSessionOptions, ConfigureSessionResult, CommandListResult, DetectResult, ForkOptions, LocalAttachment, PluginMcpMountConfig, RemoteSpawnTransport } from './adapters/types.ts'
 import { getAcpAgentSpec } from './adapters/acp-dialects.ts'
+import { clearAgentProfilesCache } from './adapters/agent-profiles.ts'
+import { CliDiagnosticsCollector, UNKNOWN_CLI_FLAG_RE, redactDiagnosticText, sanitizeCliDiagnostics } from './adapters/cli-specs.ts'
+import { clearCliVersionCaches, sanitizeEngineVersion } from './adapters/cli-version.ts'
+import { refreshSearchDirs } from './adapters/env.ts'
 import { DraftEmitter } from './adapters/emitter.ts'
 import { LeaseStore } from './leases.ts'
 import { SessionQueue, effectiveQueueText, type QueueEntry } from './queue.ts'
@@ -29,6 +34,7 @@ import { deriveHubHttpBase, extractNonMcpNativeTools, isBotRuntimeReadOnlyClampe
 import {
   buildDynamicCliAgent,
   buildHostCliSearchDirs,
+  clampScannedDeviceAgent,
   isReservedBuiltinAgentId,
   readPersistedCliAgents,
   scanHostCliAgents,
@@ -245,6 +251,8 @@ export interface DeviceNodeOptions {
   capabilities?: string[]
   /** Extra non-secret metadata merged into `node.hello.meta` (e.g. `{ transport: 'ssh-relay', relayedBy, sshHost }`). */
   nodeMeta?: Record<string, unknown>
+  /** Optional remote spawn transport for relayed virtual devices (used to invalidate cached `which` lookups on forced recheck). */
+  remoteTransport?: RemoteSpawnTransport
   /** Optional remote filesystem bridge for relayed virtual devices (e.g. SSH stdio relay). */
   remoteFs?: RemoteFsBridge
   /** Callback invoked when Core pushes plugin enable/disable state (`node.plugin.sync`), e.g. toggling `VaultReplica` for `anywhere.docs`. */
@@ -355,6 +363,8 @@ interface Rec {
   }>
   /** True once an imported external (`startedBy === 'device'`) session has run a live turn in AnywhereAI (stops auto-sync retry loops because Hub skips auto-import after live turns). */
   liveTakenOver?: boolean
+  /** True when a write lease was pre-acquired for a deferred in-place permission upgrade whose mode_changed flush has not committed yet. */
+  pendingDeferredWriteLease?: boolean
 }
 
 /** Accumulates one turn for the digest ledger: the query, the FINAL reply (text after the last top-level tool call), timings. */
@@ -504,6 +514,18 @@ function fitCommandsAndModesBudget(
   return { commands: trimmed, ...(modes !== undefined ? { modes } : {}) }
 }
 
+function resolveAgentNativeModeTier(
+  agent: Pick<AgentEntry, 'kind' | 'adapter'>,
+  modeId: string | undefined,
+  opts?: { isBuiltinDshBot?: boolean },
+): 'read' | 'write' | 'full' | undefined {
+  if (!modeId) return undefined
+  const primary = opts?.isBuiltinDshBot ? 'dsh' : agent.kind
+  return tierForNativeMode(primary, modeId)
+    ?? tierForNativeMode(agent.adapter.kind, modeId)
+    ?? resolveTierForNativeMode(primary ?? agent.adapter.kind, modeId)
+}
+
 const persistedShape = (r: Rec) => ({ id: r.meta.id, agentId: r.meta.agentId, cwd: r.meta.cwd, noProject:r.meta.noProject, engineRef: r.meta.engineRef, title: r.meta.title, titleSource: r.meta.titleSource, model: r.meta.model, effort: r.meta.effort, writes: r.meta.writes, permissionMode: r.meta.permissionMode, planMode: r.meta.planMode, modeId: r.meta.modeId, state: r.meta.state, startedBy: r.meta.startedBy, lastAt: r.meta.lastAt, worker: r.meta.worker, ...(r.liveTakenOver ? { liveTakenOver: true } : {}), ...(r.botIsolationRequired ? { botIsolationRequired: true } : {}), ...(r.botId ? { botId: r.botId } : {}) })
 const WorkspaceState = z.object({ permissionMode: z.enum(['read', 'write', 'full']), recentProjects: z.array(z.string().min(1).max(4096)).max(20) })
 const AppliedPrefsState = z.object({
@@ -542,9 +564,10 @@ function isRuntimeAuthFailure(err: unknown): boolean {
 }
 
 function defaultLoginHintForAgent(a: AgentEntry): string | undefined {
-  if (a.loginHint?.trim()) return a.loginHint.trim().slice(0, 300)
+  // Prefer dynamic adapter metadata (updated by versionRules after detect/initialize) over static AgentEntry.loginHint.
   const fromMeta = a.adapter.metadata?.()?.loginHint?.trim()
   if (fromMeta) return fromMeta.slice(0, 300)
+  if (a.loginHint?.trim()) return a.loginHint.trim().slice(0, 300)
   const runtime = a.adapter.kind.startsWith('acp:') ? a.adapter.kind.slice(4) : a.adapter.kind
   if (a.id === 'claude' || runtime === 'claude') return 'Run `claude login` in terminal'
   if (a.id === 'codex' || runtime === 'codex') return 'Run `codex login` in terminal'
@@ -907,6 +930,11 @@ export class DeviceNode {
     if (!force && this.cliScanCache && now - this.cliScanCache.at < 30_000) {
       rawAgents = this.cliScanCache.agents
     } else {
+      if (force) {
+        clearCliVersionCaches()
+        clearAgentProfilesCache()
+        this.o.remoteTransport?.invalidateWhichCache?.()
+      }
       const persisted = readPersistedCliAgents(this.cliAgentsPersistPath())
       const scanOpts: HostCliScanOptions = {
         homeDir: this.cliHomeDir(),
@@ -916,18 +944,20 @@ export class DeviceNode {
         selectedIds: enabledIds,
         customSpecs: persisted.customAcpAgents,
         includeMissing: true,
+        force,
       }
       rawAgents = await (cfg.scanImpl ?? scanHostCliAgents)(scanOpts)
       this.cliScanCache = { at: Date.now(), agents: rawAgents }
     }
 
     const view = rawAgents
-      .map((a) => ({ ...a, selected: enabledSet.has(a.id) }))
+      .map((a) => clampScannedDeviceAgent({ ...a, selected: enabledSet.has(a.id) }))
       .filter((a) => includeMissing || a.installed)
+      .slice(0, 120)
 
     return {
       agents: view,
-      enabledIds,
+      enabledIds: enabledIds.slice(0, 100),
       cliHomeDir: this.cliHomeDir(),
       scannedAt: this.cliScanCache?.at ?? now,
     }
@@ -1013,12 +1043,37 @@ export class DeviceNode {
     }
 
     // 1. Hot-detach removed dynamic CLI agents without disturbing Chief / server-bots / other CLIs.
+    //    First close/abort any open sessions for the removed agent and release their write-leases so no
+    //    detached session or orphaned write-lease remains in `this.recs` / `this.leases`.
+    let detachedSessions = false
     for (const id of removedIds) {
+      for (const r of [...this.recs.values()]) {
+        if (r.agent.id !== id) continue
+        detachedSessions = true
+        // Close the live session BEFORE detaching `r.off` so `app_request_cancelled` and
+        // `turn_ended{aborted}` reach the Hub cleanly without leaving dangling turns/cards.
+        if (r.session) {
+          const s = r.session
+          r.session = undefined
+          await s.close().catch(() => undefined)
+        }
+        try { r.off?.() } catch { /* ignore */ }
+        r.off = undefined
+        r.gate.settleAborted(true)
+        this.leases.releaseBySession(r.meta.id)
+        r.meta.writes = false
+        r.pendingDeferredWriteLease = false
+        if (r.meta.state !== 'archived') {
+          this.setState(r, 'idle', undefined)
+        }
+      }
       const idx = this.o.agents.findIndex((a) => a.id === id)
       if (idx >= 0) {
         const [removed] = this.o.agents.splice(idx, 1)
         this.dynamicCliIds.delete(id)
         this.clearAgentCaches(id)
+        this.agentProbeDiags.delete(id)
+        this.agentDetectDiags.delete(id)
         if (removed) {
           await removed.adapter.dispose().catch(() => undefined)
         }
@@ -1026,6 +1081,7 @@ export class DeviceNode {
         this.dynamicCliIds.delete(id)
       }
     }
+    if (detachedSessions) this.persist()
 
     // 2. Hot-attach newly enabled CLI agents.
     const newlyCreated: AgentEntry[] = []
@@ -1109,6 +1165,42 @@ export class DeviceNode {
 
   private deviceInfo(): DeviceInfo { return { ...this.o.device, id: this.o.store.load()?.deviceId ?? this.localId } as DeviceInfo }
 
+  private readonly agentProbeDiags = new Map<string, CliDiagnosticsCollector>()
+  private readonly agentDetectDiags = new Map<string, readonly CliDiagnostic[]>()
+
+  private setAgentDetectDiagnostics(agentId: string, diags?: readonly CliDiagnostic[]): void {
+    if (diags && diags.length > 0) this.agentDetectDiags.set(agentId, [...diags])
+    else this.agentDetectDiags.delete(agentId)
+  }
+
+  private recordAgentProbeError(agentId: string, code: string, stage: string, err: unknown): void {
+    const rawMsg = err instanceof Error ? err.message : typeof err === 'string' ? err : String(err ?? 'unknown error')
+    const clean = redactDiagnosticText(rawMsg, 300)
+    let collector = this.agentProbeDiags.get(agentId)
+    if (!collector) {
+      collector = new CliDiagnosticsCollector()
+      this.agentProbeDiags.set(agentId, collector)
+    }
+    collector.record(code, 'warn', `${stage} failed: ${clean || 'unknown error'}`.slice(0, 300), { stage })
+    this.o.log?.('warn', `agent ${stage} failed`, { agentId, code, error: clean.slice(0, 200) })
+  }
+
+  private clearAgentProbeError(agentId: string, code: string): void {
+    this.agentProbeDiags.get(agentId)?.delete(code)
+  }
+
+  private collectAgentDiagnostics(
+    a: AgentEntry,
+    detectDiags?: readonly CliDiagnostic[],
+  ): CliDiagnostic[] | undefined {
+    const combined: CliDiagnostic[] = [
+      ...(detectDiags ?? this.agentDetectDiags.get(a.id) ?? []),
+      ...(a.adapter.diagnostics?.() ?? []),
+      ...(this.agentProbeDiags.get(a.id)?.snapshot() ?? []),
+    ]
+    return sanitizeCliDiagnostics(combined, 16)
+  }
+
   // ── hello ───────────────────────────────────────────────────────────────────────────────────────────────────────
   private capabilitiesForAgent(a: AgentEntry): AgentDecl['capabilities'] {
     const raw = a.adapter.capabilities()
@@ -1116,19 +1208,58 @@ export class DeviceNode {
   }
 
   private async declareAgent(a: AgentEntry, opts: { fast?: boolean } = {}): Promise<AgentDecl> {
-    const d = await a.adapter.detect().catch(() => ({ found: false, signedIn: 'unknown' as const }))
+    let d: DetectResult
+    try {
+      d = await a.adapter.detect()
+      this.clearAgentProbeError(a.id, 'probe_detect_failed')
+      this.setAgentDetectDiagnostics(a.id, d.diagnostics)
+    } catch (err) {
+      this.recordAgentProbeError(a.id, 'probe_detect_failed', 'detect', err)
+      d = { found: false, signedIn: 'unknown', probeStatus: 'unprobed' }
+    }
     let engineModel = a.model
     if (!opts.fast && d.found && d.signedIn !== 'no') {
-      await a.adapter.probeCapabilities?.().catch(() => undefined) // fork/ask probe is best effort; capabilities() reports what it learned
+      if (a.adapter.probeCapabilities) {
+        try {
+          await a.adapter.probeCapabilities()
+          this.clearAgentProbeError(a.id, 'probe_capabilities_failed')
+        } catch (err) {
+          this.recordAgentProbeError(a.id, 'probe_capabilities_failed', 'probeCapabilities', err)
+        }
+      }
       // The agent's default model is a real device fact (the catalogue's default), not a configured placeholder.
-      const cat = await this.agentCatalog(a.id).catch(() => undefined)
+      let cat: AgentCatalog | undefined
+      try {
+        cat = await this.agentCatalog(a.id)
+      } catch (err) {
+        this.recordAgentProbeError(a.id, 'probe_catalog_failed', 'catalog', err)
+      }
       engineModel = cat?.model ?? cat?.models[0]?.id ?? a.model
     }
     const metaFields = agentDeclMetadataFields(a)
+    const rawVer = d.found ? ((typeof d.version === 'string' ? d.version : undefined) ?? a.adapter.version?.()) : undefined
+    const cleanVer = sanitizeEngineVersion(rawVer, 100)
+    const compat = a.adapter.compatibility?.()
+    const compatStatus = d.found ? (d.compatStatus ?? compat?.status) : undefined
+    const minimumVersion = d.found ? (d.minimumVersion ?? compat?.minimumVersion) : undefined
+    const compatWarning = d.found ? (d.compatWarning ?? compat?.warning) : undefined
+    const upgradeHint = (d.upgradeHint ?? compat?.upgradeHint)?.trim().slice(0, 300) || undefined
+    const probeStatus: CliProbeStatus | undefined = d.probeStatus ?? compat?.probeStatus ?? (d.found ? 'ok' : undefined)
+    const diagnostics = this.collectAgentDiagnostics(a, d.diagnostics)
     return {
       id: a.id, kind: a.kind ?? 'cli', name: a.name ?? a.id,
       ...(a.role ? { role: a.role } : {}),
-      engine: { runtime: a.adapter.kind, ...(engineModel ? { model: engineModel } : {}), ...('version' in d && d.version ? { version: d.version } : {}) },
+      engine: {
+        runtime: a.adapter.kind,
+        ...(engineModel ? { model: engineModel } : {}),
+        ...(cleanVer ? { version: cleanVer } : {}),
+        ...(compatStatus ? { compatStatus } : {}),
+        ...(minimumVersion ? { minimumVersion: minimumVersion.slice(0, 100) } : {}),
+        ...(compatWarning ? { compatWarning: compatWarning.slice(0, 500) } : {}),
+        ...(upgradeHint ? { upgradeHint } : {}),
+        ...(probeStatus ? { probeStatus } : {}),
+        ...(diagnostics ? { diagnostics } : {}),
+      },
       state: d.found ? (d.signedIn === 'no' ? 'needs_login' : 'ready') : 'unavailable',
       ...metaFields,
       capabilities: this.capabilitiesForAgent(a),
@@ -1151,10 +1282,22 @@ export class DeviceNode {
       if (!readyIds.has(a.id)) continue
       void (async () => {
         if (this.stopped || this.startEpoch !== epoch) return
-        await a.adapter.probeCapabilities?.().catch(() => undefined)
+        if (a.adapter.probeCapabilities) {
+          try {
+            await a.adapter.probeCapabilities()
+            this.clearAgentProbeError(a.id, 'probe_capabilities_failed')
+          } catch (err) {
+            this.recordAgentProbeError(a.id, 'probe_capabilities_failed', 'probeCapabilities', err)
+          }
+        }
         if (this.stopped || this.startEpoch !== epoch) return
         this.syncAgentCapabilities(a.id)
-        await this.agentCatalog(a.id).catch(() => undefined)
+        try {
+          await this.agentCatalog(a.id, { background: true })
+        } catch (err) {
+          this.recordAgentProbeError(a.id, 'probe_catalog_failed', 'catalog', err)
+          this.syncAgentCapabilities(a.id)
+        }
       })()
     }
   }
@@ -1165,7 +1308,7 @@ export class DeviceNode {
    * options). The current model/effort is the last value an adapter actually applied (a runtime fact), else the
    * catalogue's own default.
    */
-  async agentCatalog(agentId: string, opts: { bypassCache?: boolean; timeoutMs?: number } = {}): Promise<AgentCatalog> {
+  async agentCatalog(agentId: string, opts: { bypassCache?: boolean; timeoutMs?: number; background?: boolean } = {}): Promise<AgentCatalog> {
     const cached = this.catalogCache.get(agentId)
     const ttlMs = cached !== undefined && cached.catalog.models.length === 0 ? 5_000 : 60_000
     if (!opts.bypassCache && cached !== undefined && Date.now() - cached.at < ttlMs) return cached.catalog
@@ -1194,12 +1337,25 @@ export class DeviceNode {
       })
       let info: CatalogInfo
       try {
+        const catalogOpts = opts.background || opts.bypassCache
+          ? {
+              ...(opts.background ? { background: true } : {}),
+              ...(opts.bypassCache ? { bypassCache: true } : {}),
+            }
+          : undefined
         const probe = a.adapter.catalog !== undefined
-          ? a.adapter.catalog()
+          ? a.adapter.catalog(catalogOpts)
           : a.adapter.listModels().then((models): CatalogInfo => ({ models, canSwitch: true, source: 'static' }))
         info = await Promise.race([probe, timeout])
-      } catch {
+        if (timedOut) {
+          this.recordAgentProbeError(agentId, 'probe_catalog_timeout', 'catalog', `timed out after ${timeoutMs}ms`)
+        } else {
+          this.clearAgentProbeError(agentId, 'probe_catalog_failed')
+          this.clearAgentProbeError(agentId, 'probe_catalog_timeout')
+        }
+      } catch (err) {
         failed = true
+        this.recordAgentProbeError(agentId, 'probe_catalog_failed', 'catalog', err)
         info = degraded
       } finally {
         clearTimeout(timer)
@@ -1215,6 +1371,7 @@ export class DeviceNode {
         if (this.catalogGen.get(agentId) === gen && !this.stopped && this.startEpoch === epoch) {
           // Hold a brief 10 s grace window before allowing the next background refresh attempt.
           this.catalogCache.set(agentId, { at: Date.now() - 50_000, catalog: preserved })
+          this.syncAgentCapabilities(agentId)
         }
         return preserved
       }
@@ -1311,11 +1468,44 @@ export class DeviceNode {
     const nextCaps = this.capabilitiesForAgent(a)
     const metaFields = agentDeclMetadataFields(a)
     const nextModel = opts.model ?? prev.engine.model
-    const nextVersion = opts.version ?? prev.engine.version
+    const isUnavailable = prev.state === 'unavailable' && opts.version === undefined
+    const compat = isUnavailable ? undefined : a.adapter.compatibility?.()
+    const observedVersion = isUnavailable ? undefined : sanitizeEngineVersion(opts.version ?? a.adapter.version?.(), 100)
+    const nextVersion = isUnavailable
+      ? undefined
+      : observedVersion !== undefined
+        ? observedVersion
+        : compat?.status === 'unknown'
+          ? undefined
+          : sanitizeEngineVersion(prev.engine.version, 100)
+    const nextCompatStatus = isUnavailable ? undefined : (compat?.status ?? prev.engine.compatStatus)
+    const nextMinVersion = isUnavailable
+      ? undefined
+      : compat !== undefined
+        ? (compat.minimumVersion ? compat.minimumVersion.slice(0, 100) : undefined)
+        : prev.engine.minimumVersion
+    const nextCompatWarning = isUnavailable
+      ? undefined
+      : compat !== undefined
+        ? (compat.warning ? compat.warning.slice(0, 500) : undefined)
+        : prev.engine.compatWarning
+    const nextUpgradeHint = isUnavailable
+      ? prev.engine.upgradeHint
+      : compat !== undefined
+        ? (compat.upgradeHint ? compat.upgradeHint.slice(0, 300) : undefined)
+        : prev.engine.upgradeHint
+    const nextProbeStatus = compat?.probeStatus ?? prev.engine.probeStatus
+    const nextDiagnostics = this.collectAgentDiagnostics(a)
     const changed =
       JSON.stringify(nextCaps) !== JSON.stringify(prev.capabilities)
       || nextModel !== prev.engine.model
       || nextVersion !== prev.engine.version
+      || nextCompatStatus !== prev.engine.compatStatus
+      || nextMinVersion !== prev.engine.minimumVersion
+      || nextCompatWarning !== prev.engine.compatWarning
+      || nextUpgradeHint !== prev.engine.upgradeHint
+      || nextProbeStatus !== prev.engine.probeStatus
+      || JSON.stringify(nextDiagnostics ?? null) !== JSON.stringify(prev.engine.diagnostics ?? null)
       || metaFields.loginHint !== prev.loginHint
       || metaFields.loginCommand !== prev.loginCommand
       || metaFields.resumeCommand !== prev.resumeCommand
@@ -1323,13 +1513,20 @@ export class DeviceNode {
     if (!changed) return false
     this.agentDecls = this.agentDecls.map((d) => {
       if (d.id !== agentId) return d
+      const nextEngine: AgentDecl['engine'] = {
+        runtime: d.engine.runtime,
+        ...(nextModel ? { model: nextModel } : {}),
+        ...(nextVersion ? { version: nextVersion } : {}),
+        ...(nextCompatStatus ? { compatStatus: nextCompatStatus } : {}),
+        ...(nextMinVersion ? { minimumVersion: nextMinVersion } : {}),
+        ...(nextCompatWarning ? { compatWarning: nextCompatWarning } : {}),
+        ...(nextUpgradeHint ? { upgradeHint: nextUpgradeHint } : {}),
+        ...(nextProbeStatus ? { probeStatus: nextProbeStatus } : {}),
+        ...(nextDiagnostics ? { diagnostics: nextDiagnostics } : {}),
+      }
       const updated: AgentDecl = {
         ...d,
-        engine: {
-          ...d.engine,
-          ...(nextModel ? { model: nextModel } : {}),
-          ...(nextVersion ? { version: nextVersion } : {}),
-        },
+        engine: nextEngine,
         capabilities: nextCaps,
       }
       if (metaFields.loginHint) updated.loginHint = metaFields.loginHint
@@ -1357,12 +1554,58 @@ export class DeviceNode {
     const a = this.o.agents.find((x) => x.id === agentId)
     const nextCaps = a ? this.capabilitiesForAgent(a) : prev.capabilities
     const metaFields = a ? agentDeclMetadataFields(a) : undefined
-    this.agentDecls = this.agentDecls.map((d) => d.id !== agentId ? d : {
-      ...d,
-      state: 'ready',
-      ...(metaFields ?? {}),
-      capabilities: nextCaps,
-      ...(model ? { engine: { ...d.engine, model } } : {}),
+    const nextModel = model ?? prev.engine.model
+    const compat = a?.adapter.compatibility?.()
+    const observedVersion = a ? sanitizeEngineVersion(a.adapter.version?.(), 100) : undefined
+    const nextVersion = a
+      ? (observedVersion !== undefined
+          ? observedVersion
+          : compat?.status === 'unknown'
+            ? undefined
+            : sanitizeEngineVersion(prev.engine.version, 100))
+      : prev.engine.version
+    const nextCompatStatus = compat?.status ?? prev.engine.compatStatus
+    const nextMinVersion = compat !== undefined
+      ? (compat.minimumVersion ? compat.minimumVersion.slice(0, 100) : undefined)
+      : prev.engine.minimumVersion
+    const nextCompatWarning = compat !== undefined
+      ? (compat.warning ? compat.warning.slice(0, 500) : undefined)
+      : prev.engine.compatWarning
+    const nextUpgradeHint = compat !== undefined
+      ? (compat.upgradeHint ? compat.upgradeHint.slice(0, 300) : undefined)
+      : prev.engine.upgradeHint
+    const nextProbeStatus = compat?.probeStatus ?? prev.engine.probeStatus ?? 'ok'
+    const nextDiagnostics = a ? this.collectAgentDiagnostics(a) : prev.engine.diagnostics
+    this.agentDecls = this.agentDecls.map((d) => {
+      if (d.id !== agentId) return d
+      const nextEngine: AgentDecl['engine'] = {
+        runtime: d.engine.runtime,
+        ...(nextModel ? { model: nextModel } : {}),
+        ...(nextVersion ? { version: nextVersion } : {}),
+        ...(nextCompatStatus ? { compatStatus: nextCompatStatus } : {}),
+        ...(nextMinVersion ? { minimumVersion: nextMinVersion } : {}),
+        ...(nextCompatWarning ? { compatWarning: nextCompatWarning } : {}),
+        ...(nextUpgradeHint ? { upgradeHint: nextUpgradeHint } : {}),
+        ...(nextProbeStatus ? { probeStatus: nextProbeStatus } : {}),
+        ...(nextDiagnostics ? { diagnostics: nextDiagnostics } : {}),
+      }
+      const updated: AgentDecl = {
+        ...d,
+        state: 'ready',
+        engine: nextEngine,
+        capabilities: nextCaps,
+      }
+      if (metaFields) {
+        if (metaFields.loginHint) updated.loginHint = metaFields.loginHint
+        else delete updated.loginHint
+        if (metaFields.loginCommand) updated.loginCommand = metaFields.loginCommand
+        else delete updated.loginCommand
+        if (metaFields.resumeCommand) updated.resumeCommand = metaFields.resumeCommand
+        else delete updated.resumeCommand
+        if (metaFields.defaultModes) updated.defaultModes = metaFields.defaultModes
+        else delete updated.defaultModes
+      }
+      return updated
     })
     this.revision++
     this.syncAgentCapabilityListeners()
@@ -1381,10 +1624,23 @@ export class DeviceNode {
     const a = this.o.agents.find((x) => x.id === agentId)
     const metaFields = a ? agentDeclMetadataFields(a) : undefined
     this.clearAgentCaches(agentId)
-    this.agentDecls = this.agentDecls.map((d) => d.id !== agentId ? d : {
-      ...d,
-      state: 'needs_login',
-      ...(metaFields ?? {}),
+    this.agentDecls = this.agentDecls.map((d) => {
+      if (d.id !== agentId) return d
+      const updated: AgentDecl = {
+        ...d,
+        state: 'needs_login',
+      }
+      if (metaFields) {
+        if (metaFields.loginHint) updated.loginHint = metaFields.loginHint
+        else delete updated.loginHint
+        if (metaFields.loginCommand) updated.loginCommand = metaFields.loginCommand
+        else delete updated.loginCommand
+        if (metaFields.resumeCommand) updated.resumeCommand = metaFields.resumeCommand
+        else delete updated.resumeCommand
+        if (metaFields.defaultModes) updated.defaultModes = metaFields.defaultModes
+        else delete updated.defaultModes
+      }
+      return updated
     })
     this.revision++
     this.syncAgentCapabilityListeners()
@@ -1434,9 +1690,10 @@ export class DeviceNode {
   async recheckAgents(opts: {
     agentId?: string
     passive?: boolean
+    force?: boolean
     forceCatalogOnUnknown?: boolean
   } = {}): Promise<{ agents: AgentDecl[]; changed: boolean }> {
-    const key = opts.agentId ? `one:${opts.agentId}` : opts.passive ? 'passive' : 'all'
+    const key = opts.agentId ? `one:${opts.agentId}:${opts.force ? 'f' : ''}` : opts.force ? 'force' : opts.passive ? 'passive' : 'all'
     const inflight = this.recheckInFlight.get(key)
     if (inflight) return inflight
     const run = this.doRecheckAgents(opts).finally(() => {
@@ -1449,13 +1706,24 @@ export class DeviceNode {
   private async doRecheckAgents(opts: {
     agentId?: string
     passive?: boolean
+    force?: boolean
     forceCatalogOnUnknown?: boolean
   }): Promise<{ agents: AgentDecl[]; changed: boolean }> {
+    if (opts.force) {
+      this.cliScanCache = undefined
+      clearCliVersionCaches()
+      clearAgentProfilesCache()
+      if (!this.o.remoteTransport) {
+        await refreshSearchDirs({ force: true }).catch(() => undefined)
+      }
+      this.o.remoteTransport?.invalidateWhichCache?.()
+    }
     const targets = opts.agentId !== undefined
       ? [this.agent(opts.agentId)]
       : this.o.agents.filter((a) => {
           const decl = this.agentDecls.find((d) => d.id === a.id)
           if (!decl) return false
+          if (opts.force) return true
           return opts.passive ? decl.state === 'needs_login' : (decl.state === 'needs_login' || decl.state === 'unavailable')
         })
     if (targets.length === 0) {
@@ -1467,17 +1735,41 @@ export class DeviceNode {
     for (const a of targets) {
       const prev = this.agentDecls.find((d) => d.id === a.id)
       if (!prev) continue
-      let d: { found: boolean; signedIn: 'yes' | 'no' | 'unknown'; version?: string } | undefined
+      if (!opts.passive && (opts.force || opts.agentId !== undefined) && a.adapter.refreshVersion) {
+        try {
+          await a.adapter.refreshVersion()
+          this.clearAgentProbeError(a.id, 'probe_refresh_version_failed')
+        } catch (err) {
+          this.recordAgentProbeError(a.id, 'probe_refresh_version_failed', 'refreshVersion', err)
+        }
+      }
+      let d: DetectResult | undefined
       try {
         d = await a.adapter.detect()
-      } catch {
+        this.clearAgentProbeError(a.id, 'probe_detect_failed')
+        this.setAgentDetectDiagnostics(a.id, d.diagnostics)
+      } catch (err) {
         // Transient probe failure (e.g. SSH blip): preserve previous readiness to prevent flicker.
+        // Passive background polling must never emit spurious `core.node.update` frames on transient errors;
+        // explicit manual rechecks surface non-secret failure diagnostics so Hub/UI knows why recheck failed.
+        if (opts.passive) continue
+        this.recordAgentProbeError(a.id, 'probe_detect_failed', 'detect', err)
+        const nextDiags = this.collectAgentDiagnostics(a)
+        if (JSON.stringify(nextDiags ?? null) !== JSON.stringify(prev.engine.diagnostics ?? null)) {
+          this.agentDecls = this.agentDecls.map((item) => {
+            if (item.id !== a.id) return item
+            const nextEngine: AgentDecl['engine'] = { ...item.engine }
+            if (nextDiags) nextEngine.diagnostics = nextDiags
+            else delete nextEngine.diagnostics
+            return { ...item, engine: nextEngine }
+          })
+          changed = true
+        }
         continue
       }
 
       let nextState = prev.state
       let nextModel = prev.engine.model
-      let nextVersion = d.version ?? prev.engine.version
 
       if (!d.found) {
         if (!opts.passive) nextState = 'unavailable'
@@ -1492,7 +1784,12 @@ export class DeviceNode {
           nextState = 'ready'
         } else if (prev.state === 'needs_login' && opts.forceCatalogOnUnknown) {
           this.clearAgentCaches(a.id)
-          const cat = await this.agentCatalog(a.id, { bypassCache: true }).catch(() => undefined)
+          let cat: AgentCatalog | undefined
+          try {
+            cat = await this.agentCatalog(a.id, { bypassCache: true })
+          } catch (err) {
+            this.recordAgentProbeError(a.id, 'probe_catalog_failed', 'catalog', err)
+          }
           if (cat && cat.models.length > 0) {
             nextState = 'ready'
             nextModel = cat.model ?? cat.models[0]?.id ?? nextModel
@@ -1500,23 +1797,81 @@ export class DeviceNode {
         }
       }
 
+      let nextVersion: string | undefined
+      let nextCompatStatus: AgentDecl['engine']['compatStatus']
+      let nextMinVersion: string | undefined
+      let nextCompatWarning: string | undefined
+      let nextUpgradeHint: string | undefined
+      let nextProbeStatus: CliProbeStatus | undefined
+      const compat = a.adapter.compatibility?.()
+      if (!d.found && nextState === 'unavailable') {
+        // Binary is no longer present/runnable: clear stale version & compatibility metadata cleanly,
+        // while preserving actionable upgradeHint and probeStatus (`missing` / `timeout` / `refused`).
+        nextVersion = undefined
+        nextCompatStatus = undefined
+        nextMinVersion = undefined
+        nextCompatWarning = undefined
+        nextUpgradeHint = (d.upgradeHint ?? compat?.upgradeHint)?.trim().slice(0, 300) || undefined
+        nextProbeStatus = d.probeStatus ?? compat?.probeStatus
+      } else {
+        const hasCompatSource = d.compatStatus !== undefined || compat !== undefined
+        const freshCompatStatus = d.compatStatus ?? compat?.status
+        nextCompatStatus = freshCompatStatus ?? prev.engine.compatStatus
+        const observedVersion = sanitizeEngineVersion(d.version ?? a.adapter.version?.(), 100)
+        nextVersion = observedVersion !== undefined
+          ? observedVersion
+          : freshCompatStatus === 'unknown'
+            ? undefined
+            : sanitizeEngineVersion(prev.engine.version, 100)
+        nextMinVersion = hasCompatSource
+          ? ((d.minimumVersion ?? compat?.minimumVersion)?.slice(0, 100) || undefined)
+          : (d.minimumVersion !== undefined ? (d.minimumVersion.slice(0, 100) || undefined) : prev.engine.minimumVersion)
+        nextCompatWarning = hasCompatSource
+          ? ((d.compatWarning ?? compat?.warning)?.slice(0, 500) || undefined)
+          : (d.compatWarning !== undefined ? (d.compatWarning.slice(0, 500) || undefined) : prev.engine.compatWarning)
+        nextUpgradeHint = hasCompatSource || d.upgradeHint !== undefined
+          ? ((d.upgradeHint ?? compat?.upgradeHint)?.trim().slice(0, 300) || undefined)
+          : prev.engine.upgradeHint
+        nextProbeStatus = d.probeStatus ?? compat?.probeStatus ?? (d.found ? 'ok' : prev.engine.probeStatus)
+      }
+      const versionChanged = nextVersion !== prev.engine.version
+
       const shouldProbeCaps = (prev.state !== 'ready' && nextState === 'ready')
-        || (!opts.passive && opts.agentId !== undefined && d.found && nextState === 'ready')
+        || (!opts.passive && (opts.agentId !== undefined || opts.force || versionChanged) && d.found && nextState === 'ready')
       if (shouldProbeCaps) {
-        if (prev.state !== 'ready') this.clearAgentCaches(a.id)
-        await a.adapter.probeCapabilities?.().catch(() => undefined)
-        if (prev.state !== 'ready') {
-          const cat = await this.agentCatalog(a.id, { bypassCache: true }).catch(() => undefined)
+        if (prev.state !== 'ready' || versionChanged || opts.force) this.clearAgentCaches(a.id)
+        if (a.adapter.probeCapabilities) {
+          try {
+            await a.adapter.probeCapabilities()
+            this.clearAgentProbeError(a.id, 'probe_capabilities_failed')
+          } catch (err) {
+            this.recordAgentProbeError(a.id, 'probe_capabilities_failed', 'probeCapabilities', err)
+          }
+        }
+        if (prev.state !== 'ready' || versionChanged || opts.force) {
+          let cat: AgentCatalog | undefined
+          try {
+            cat = await this.agentCatalog(a.id, { bypassCache: true })
+          } catch (err) {
+            this.recordAgentProbeError(a.id, 'probe_catalog_failed', 'catalog', err)
+          }
           nextModel = cat?.model ?? cat?.models[0]?.id ?? nextModel
         }
       }
 
+      const nextDiagnostics = this.collectAgentDiagnostics(a, d.diagnostics)
       const metaFields = agentDeclMetadataFields(a)
       const nextCaps = this.capabilitiesForAgent(a)
       const declChanged =
         nextState !== prev.state
         || nextModel !== prev.engine.model
         || nextVersion !== prev.engine.version
+        || nextCompatStatus !== prev.engine.compatStatus
+        || nextMinVersion !== prev.engine.minimumVersion
+        || nextCompatWarning !== prev.engine.compatWarning
+        || nextUpgradeHint !== prev.engine.upgradeHint
+        || nextProbeStatus !== prev.engine.probeStatus
+        || JSON.stringify(nextDiagnostics ?? null) !== JSON.stringify(prev.engine.diagnostics ?? null)
         || metaFields.loginHint !== prev.loginHint
         || metaFields.loginCommand !== prev.loginCommand
         || metaFields.resumeCommand !== prev.resumeCommand
@@ -1525,14 +1880,21 @@ export class DeviceNode {
       if (declChanged) {
         this.agentDecls = this.agentDecls.map((item) => {
           if (item.id !== a.id) return item
+          const nextEngine: AgentDecl['engine'] = {
+            runtime: item.engine.runtime,
+            ...(nextModel ? { model: nextModel } : {}),
+            ...(nextVersion ? { version: nextVersion } : {}),
+            ...(nextCompatStatus ? { compatStatus: nextCompatStatus } : {}),
+            ...(nextMinVersion ? { minimumVersion: nextMinVersion } : {}),
+            ...(nextCompatWarning ? { compatWarning: nextCompatWarning } : {}),
+            ...(nextUpgradeHint ? { upgradeHint: nextUpgradeHint } : {}),
+            ...(nextProbeStatus ? { probeStatus: nextProbeStatus } : {}),
+            ...(nextDiagnostics ? { diagnostics: nextDiagnostics } : {}),
+          }
           const updated: AgentDecl = {
             ...item,
             state: nextState,
-            engine: {
-              ...item.engine,
-              ...(nextModel ? { model: nextModel } : {}),
-              ...(nextVersion ? { version: nextVersion } : {}),
-            },
+            engine: nextEngine,
             capabilities: nextCaps,
           }
           if (metaFields.loginHint) updated.loginHint = metaFields.loginHint
@@ -3142,6 +3504,7 @@ export class DeviceNode {
     await this.link.stop()
     await Promise.allSettled(
       [...this.recs.values()].map(async (r) => {
+        r.pendingDeferredWriteLease = false
         r.off?.()
         await r.session?.close().catch(() => undefined)
       }),
@@ -3222,9 +3585,10 @@ export class DeviceNode {
     this.staleLeasesExpired = true
     let n = 0
     for (const r of this.recs.values()) {
-      if (r.meta.writes && r.session?.state() !== 'running' && !r.gate.isHeld()) {
+      if ((r.meta.writes || r.pendingDeferredWriteLease) && r.session?.state() !== 'running' && !r.gate.isHeld()) {
         n += this.leases.releaseBySession(r.meta.id)
         r.meta.writes = false
+        r.pendingDeferredWriteLease = false
       }
     }
     // Also reclaim orphan leases whose session was never created (failed/timed-out open) or is already archived.
@@ -3980,6 +4344,15 @@ export class DeviceNode {
     }
     const prevPlanMode = r.meta.planMode
     const prevModeId = r.meta.modeId
+    // Resolve against the currently active `this.o.agents` list so a hot-detached agent is
+    // never resurrected on a disposed adapter, and a re-enabled agent seamlessly binds its fresh adapter.
+    const liveAgent = this.o.agents.find((a) => a.id === r.meta.agentId)
+    if (!liveAgent) {
+      throw new ProtocolError('E_AGENT_UNAVAILABLE', `agent "${r.meta.agentId}" is no longer enabled on this device`)
+    }
+    if (liveAgent !== r.agent) {
+      r.agent = liveAgent
+    }
     let s: AdapterSession
     try {
       s = await r.agent.adapter.open({
@@ -4153,6 +4526,7 @@ export class DeviceNode {
     e: unknown,
     fallbackCode: 'E_AGENT_UNAVAILABLE' | 'E_INTERNAL',
     fallbackMessage: string,
+    opts?: { op?: 'open' | 'configure' | 'send' },
   ): ProtocolError {
     if (e instanceof ProtocolError) return e
     const message = e instanceof Error && e.message ? e.message : fallbackMessage
@@ -4172,6 +4546,9 @@ export class DeviceNode {
     }
     if (rawCode === -32602) {
       return new ProtocolError('E_VALIDATION', message, { reason: 'invalid_params', ...(details ?? {}) } as never)
+    }
+    if (opts?.op === 'open' && (UNKNOWN_CLI_FLAG_RE.test(message) || /(?:^|\b)(?:error:\s*)?(?:unrecognized|invalid)\s+subcommand\b/i.test(message))) {
+      return new ProtocolError('E_CLI_FLAG_UNSUPPORTED', message, details as never)
     }
     const isUnavailableTransport =
       (e instanceof Error && e.name === 'AcpConnectionClosedError')
@@ -4351,11 +4728,109 @@ export class DeviceNode {
       } else if (d.kind === 'mode_changed') {
         const openTracker = this.openEventTrackers.get(r.meta.id)
         if (openTracker) openTracker.sawModeChanged = true
-        const planMode = typeof d.planMode === 'boolean' ? d.planMode : undefined
-        const mid = cleanModeId(d.modeId)
-        const perm = (d.permissionMode === 'read' || d.permissionMode === 'write' || d.permissionMode === 'full') ? d.permissionMode : undefined
+        let planMode = typeof d.planMode === 'boolean' ? d.planMode : undefined
+        let mid = cleanModeId(d.modeId)
+        let perm: 'read' | 'write' | 'full' | undefined =
+          (d.permissionMode === 'read' || d.permissionMode === 'write' || d.permissionMode === 'full') ? d.permissionMode : undefined
         const reason = typeof d.reason === 'string' && d.reason !== '' ? d.reason.slice(0, 2_000) : undefined
         const watcher = this.activeModeWatchers.get(r.meta.id)
+        const isBuiltinDshBot = r.agent.kind === 'super' || r.agent.kind === 'server-bot'
+        if (perm !== undefined && !isBuiltinDshBot) {
+          const cwd = r.meta.cwd ?? this.o.locations.workspace.path
+          if (perm !== 'read') {
+            const oldPerm = r.meta.permissionMode ?? (r.meta.writes ? 'write' : 'read')
+            const alreadyHeldDuringWatcher = Boolean(watcher && this.leases.get(cwd, r.meta.id))
+            if (!alreadyHeldDuringWatcher && (!r.meta.writes || oldPerm === 'read' || !this.leases.get(cwd, r.meta.id))) {
+              try {
+                this.leases.acquire(cwd, r.meta.id)
+                r.pendingDeferredWriteLease = false
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err)
+                this.o.log?.('warn', 'mode_changed write-lease acquire failed; reverting to read-only', {
+                  sessionId: r.meta.id,
+                  targetPermission: perm,
+                  error: msg.slice(0, 200),
+                })
+                this.leases.releaseBySession(r.meta.id)
+                r.meta.writes = false
+                r.pendingDeferredWriteLease = false
+                const targetSession = r.session
+                const closeUnleasedSession = (reasonText: string): void => {
+                  if (targetSession && r.session !== targetSession) return
+                  if (targetSession) {
+                    r.off?.()
+                    r.off = undefined
+                    r.session = undefined
+                  }
+                  r.meta.writes = false
+                  r.pendingDeferredWriteLease = false
+                  this.leases.releaseBySession(r.meta.id)
+                  this.persist()
+                  if (targetSession) {
+                    void targetSession.close().catch(() => undefined)
+                  }
+                  if (r.session === undefined) {
+                    this.setState(r, 'idle', undefined)
+                  }
+                  this.nodeEvent(r, {
+                    kind: 'notice',
+                    tone: 'error',
+                    code: 'E_LEASE_CONFLICT',
+                    text: reasonText,
+                  })
+                }
+                if (typeof r.agent.adapter.configure !== 'function') {
+                  closeUnleasedSession(
+                    'Could not acquire write lease for permission upgrade and adapter cannot revert to read-only; closed session to prevent unleased writes.',
+                  )
+                } else {
+                  let revertPromise: Promise<unknown> | undefined
+                  let syncRevertFailed = false
+                  try {
+                    revertPromise = r.agent.adapter.configure({ sessionId: r.meta.id, permissionMode: 'read' })
+                  } catch {
+                    syncRevertFailed = true
+                  }
+                  if (syncRevertFailed) {
+                    closeUnleasedSession(
+                      'Failed to revert unleased session to read-only after write-lease conflict; closed session.',
+                    )
+                  } else {
+                    this.nodeEvent(r, {
+                      kind: 'notice',
+                      tone: 'warn',
+                      code: 'E_LEASE_CONFLICT',
+                      text: 'Could not acquire write lease for permission upgrade; reverted session to read-only.',
+                    })
+                    void Promise.resolve(revertPromise).then(
+                      (res) => {
+                        const cfgRes = res as ConfigureSessionResult | undefined
+                        if (cfgRes && (cfgRes.hotSwitched === false || cfgRes.deferred === true)) {
+                          closeUnleasedSession(
+                            'Could not revert unleased session to read-only after write-lease conflict; closed session.',
+                          )
+                        }
+                      },
+                      () => {
+                        closeUnleasedSession(
+                          'Failed to revert unleased session to read-only after write-lease conflict; closed session.',
+                        )
+                      },
+                    )
+                  }
+                }
+                perm = 'read'
+                mid = r.meta.modeId
+                planMode = r.meta.planMode
+              }
+            } else {
+              r.pendingDeferredWriteLease = false
+            }
+          } else if ((r.meta.writes || r.pendingDeferredWriteLease) && !watcher) {
+            this.leases.releaseBySession(r.meta.id)
+            r.pendingDeferredWriteLease = false
+          }
+        }
         if (watcher) {
           watcher.sawModeChanged = true
           if (planMode !== undefined) watcher.planMode = planMode
@@ -4365,9 +4840,18 @@ export class DeviceNode {
         let changed = false
         if (planMode !== undefined && r.meta.planMode !== planMode) { r.meta.planMode = planMode; changed = true }
         if (mid !== undefined && r.meta.modeId !== mid) { r.meta.modeId = mid; changed = true }
-        if (perm !== undefined && r.meta.permissionMode !== perm) {
-          r.meta.permissionMode = perm
-          changed = true
+        if (perm !== undefined) {
+          if (r.meta.permissionMode !== perm) {
+            r.meta.permissionMode = perm
+            changed = true
+          }
+          if (!isBuiltinDshBot) {
+            const nextWrites = perm !== 'read'
+            if (r.meta.writes !== nextWrites) {
+              r.meta.writes = nextWrites
+              changed = true
+            }
+          }
         }
         if (changed) {
           this.persist()
@@ -4415,6 +4899,9 @@ export class DeviceNode {
     const bgTasks = r.gate.backgroundTasks()
     if (bgTasks.length > 0) r.meta.backgroundTasks = bgTasks
     else delete r.meta.backgroundTasks
+    if (d.kind === 'input_handled' && d.agentPath.length === 0 && typeof d.inputId === 'string' && d.inputId) {
+      r.displayInputs?.delete(d.inputId)
+    }
     if (d.kind === 'user_message' && d.agentPath.length === 0) {
       let dispKey = d.inputId
       let disp = dispKey ? r.displayInputs?.get(dispKey) : undefined
@@ -4435,6 +4922,11 @@ export class DeviceNode {
       if (disp !== undefined) {
         if (dispKey) r.displayInputs?.delete(dispKey)
         if (disp.hidden) {
+          // Belt-and-suspenders Two-Phase Queue Ack signal for hidden wakes on adapters that emit
+          // `user_message` (suppressed here so hidden prompts never leak into the visible transcript).
+          if (dispKey) {
+            this.nodeEvent(r, { kind: 'input_handled', requestId: dispKey, inputId: dispKey })
+          }
           this.setState(r, 'running', undefined)
           return
         }
@@ -4454,7 +4946,11 @@ export class DeviceNode {
     // Read the just-finished turn BEFORE the digest capture clears it (engine-model title fallback).
     if (d.kind === 'turn_ended') this.maybeGenerateTitle(r)
     this.captureDigest(r, d)
-    const queueOpts = { isTurnHeld: () => r.gate.isHeld(), onDequeued: () => this.pushQueue(r) }
+    const queueOpts = {
+      isTurnHeld: () => r.gate.isHeld(),
+      onDequeued: () => this.pushQueue(r),
+      onDequeueEntry: (entry: QueueEntry) => this.rememberQueuedDisplayInput(r, entry),
+    }
     switch (d.kind) {
       case 'user_message':
       case 'turn_started':
@@ -4494,9 +4990,10 @@ export class DeviceNode {
         }
         this.setState(r, r.session?.pendingRequests() ? 'waiting_user' : 'idle', r.gate.workingMode())
         this.syncNativeSession(r)
-        if (this.staleLeasesExpired && this.offlineSince !== undefined && r.meta.writes && r.session?.state() !== 'running' && !r.gate.isHeld()) {
-          if (this.leases.releaseBySession(r.meta.id) > 0) {
+        if (this.staleLeasesExpired && this.offlineSince !== undefined && (r.meta.writes || r.pendingDeferredWriteLease) && r.session?.state() !== 'running' && !r.gate.isHeld()) {
+          if (this.leases.releaseBySession(r.meta.id) > 0 || r.pendingDeferredWriteLease) {
             r.meta.writes = false
+            r.pendingDeferredWriteLease = false
             this.persist()
           }
         }
@@ -4542,9 +5039,14 @@ export class DeviceNode {
           const code = typeof d.code === 'number' ? d.code : null
           const reason = typeof d.reason === 'string' && d.reason.trim() !== '' ? d.reason.trim() : undefined
           r.lastCrashExit = code === 0 && reason === undefined ? undefined : { code, ...(reason ? { reason } : {}), at: Date.now() }
-          if (this.staleLeasesExpired && this.offlineSince !== undefined && r.meta.writes && !r.gate.isHeld()) {
-            if (this.leases.releaseBySession(r.meta.id) > 0) {
+          if (r.pendingDeferredWriteLease && !r.meta.writes) {
+            this.leases.releaseBySession(r.meta.id)
+            r.pendingDeferredWriteLease = false
+          }
+          if (this.staleLeasesExpired && this.offlineSince !== undefined && (r.meta.writes || r.pendingDeferredWriteLease) && !r.gate.isHeld()) {
+            if (this.leases.releaseBySession(r.meta.id) > 0 || r.pendingDeferredWriteLease) {
               r.meta.writes = false
+              r.pendingDeferredWriteLease = false
               this.persist()
             }
           }
@@ -4650,6 +5152,7 @@ export class DeviceNode {
       void r.queue.flush(s, (atts) => this.attachments.prepare(r.meta.id, atts), {
         isTurnHeld: () => r.gate.isHeld(),
         onDequeued: () => this.pushQueue(r),
+        onDequeueEntry: (entry: QueueEntry) => this.rememberQueuedDisplayInput(r, entry),
       }).then(() => {
         this.pushQueue(r)
         if (r.queue.size() === 0) {
@@ -4663,26 +5166,72 @@ export class DeviceNode {
     this.queueFlushTimers.set(r.meta.id, timer)
   }
 
+  /** Rehydrate `r.displayInputs` from a dequeued `QueueEntry` so evicted queue items never lose clean text or review annotations on echo. */
+  private rememberQueuedDisplayInput(r: Rec, entry: QueueEntry): void {
+    const needsTrack =
+      Boolean(entry.contextPrefix)
+      || entry.hidden === true
+      || (entry.reviewComments?.length ?? 0) > 0
+      || (entry.quoteRefs?.length ?? 0) > 0
+    if (!needsTrack) return
+    r.displayInputs ??= new Map()
+    if (!r.displayInputs.has(entry.inputId) && r.displayInputs.size >= 200) {
+      const oldest = r.displayInputs.keys().next().value
+      if (oldest !== undefined) r.displayInputs.delete(oldest)
+    }
+    r.displayInputs.set(entry.inputId, {
+      text: entry.text,
+      hidden: entry.hidden === true,
+      ...(entry.reviewComments?.length ? { reviewComments: entry.reviewComments } : {}),
+      ...(entry.quoteRefs?.length ? { quoteRefs: entry.quoteRefs } : {}),
+    })
+  }
+
   private queueSnapshot(r: Rec): SessionQueueState {
     return {
       sessionId: r.meta.id,
       revision: this.queueEpoch + r.queue.rev(),
-      items: r.queue.all().slice(0, QUEUE_LIMIT).map((q, position) => ({
-        inputId: q.inputId,
-        ...(q.clientMessageId ? { clientMessageId: q.clientMessageId } : {}),
-        status: 'queued',
-        position,
-        when: q.when,
-        ...(q.interruptRequested ? { interruptRequested: true } : {}),
-        ...(q.origin ? { origin: q.origin } : {}),
-        cancellable: true,
-        preview: (q.preview && q.preview.trim() !== ''
-          ? q.preview.trim()
-          : (q.text.trim() !== '' ? q.text : (q.attachments?.map((a) => `[${a.name}]`).join(' ') ?? ''))).slice(0, 200),
-        ...(isUserQueueOrigin(q.origin) && q.text.length >= 200 && q.text.length <= 40_000 ? { text: q.text } : {}),
-        ...(isUserQueueOrigin(q.origin) && q.text.length > 40_000 ? { textTruncated: true } : {}),
-        enqueuedAt: q.enqueuedAt,
-      })),
+      items: r.queue.all().slice(0, QUEUE_LIMIT).map((q, position) => {
+        const hasFallbackAnnContext = Boolean(
+          q.contextPrefix
+          && (q.contextPrefix.includes('[File Review Comments]') || q.contextPrefix.includes('[Referenced File Excerpts]')),
+        )
+        const hasAnnotations = Boolean(q.reviewComments?.length || q.quoteRefs?.length || hasFallbackAnnContext)
+        const fallbackAnnPreview = q.reviewComments?.length
+          ? (q.reviewComments.length === 1 ? '1 Comment' : `${q.reviewComments.length} Comments`)
+          : (q.quoteRefs?.length
+              ? `[${q.quoteRefs[0]!.fileName || q.quoteRefs[0]!.path.split('/').filter(Boolean).pop() || q.quoteRefs[0]!.path}] ${q.quoteRefs[0]!.quote.replace(/\s+/g, ' ').trim()}`
+              : (hasFallbackAnnContext && q.contextPrefix
+                  ? (() => {
+                      const cmMatch = /The user attached (\d+) review comment\(s\)/.exec(q.contextPrefix)
+                      if (cmMatch) {
+                        const n = Number(cmMatch[1])
+                        return n === 1 ? '1 Comment' : `${n} Comments`
+                      }
+                      return q.contextPrefix.includes('[File Review Comments]') ? '1 Comment' : 'Quoted file excerpt'
+                    })()
+                  : ''))
+        return {
+          inputId: q.inputId,
+          ...(q.clientMessageId ? { clientMessageId: q.clientMessageId } : {}),
+          status: 'queued',
+          position,
+          when: q.when,
+          ...(q.interruptRequested ? { interruptRequested: true } : {}),
+          ...(q.origin ? { origin: q.origin } : {}),
+          cancellable: true,
+          preview: (q.preview && q.preview.trim() !== ''
+            ? q.preview.trim()
+            : (q.text.trim() !== ''
+                ? q.text
+                : (fallbackAnnPreview || (q.attachments?.map((a) => `[${a.name}]`).join(' ') ?? '')))).slice(0, 200),
+          ...(isUserQueueOrigin(q.origin) && q.text.length >= 200 && q.text.length <= 40_000 ? { text: q.text } : {}),
+          ...(isUserQueueOrigin(q.origin) && (q.text.length > 40_000 || (q.text.trim() === '' && hasAnnotations)) ? { textTruncated: true } : {}),
+          ...(q.reviewComments?.length ? { reviewComments: q.reviewComments } : {}),
+          ...(q.quoteRefs?.length ? { quoteRefs: q.quoteRefs } : {}),
+          enqueuedAt: q.enqueuedAt,
+        }
+      }),
     }
   }
 
@@ -4746,7 +5295,11 @@ export class DeviceNode {
     L.handle('node.workspace.browse', (async (p: ParamsOf<'node.workspace.browse'>) => this.browseWorkspace(p)) as never)
     L.handle('node.agent.catalog', ((p: ParamsOf<'node.agent.catalog'>) => this.agentCatalog(p.agentId)) as never)
     L.handle('node.agent.recheck', ((p: ParamsOf<'node.agent.recheck'>) =>
-      this.recheckAgents({ ...(p.agentId !== undefined ? { agentId: p.agentId } : {}), forceCatalogOnUnknown: true })) as never)
+      this.recheckAgents({
+        ...(p.agentId !== undefined ? { agentId: p.agentId } : {}),
+        ...(p.force === true ? { force: true } : {}),
+        forceCatalogOnUnknown: true,
+      })) as never)
     L.handle('node.agent.scan', ((p: ParamsOf<'node.agent.scan'>) => this.scanCliAgents(p)) as never)
     L.handle('node.agent.set_enabled', ((p: ParamsOf<'node.agent.set_enabled'>) => this.setEnabledCliAgents(p)) as never)
     L.handle('node.agent.commands', (async (p: ParamsOf<'node.agent.commands'>) => {
@@ -4910,7 +5463,7 @@ export class DeviceNode {
       if (isSuper && (p.permissionMode !== undefined || p.cwd !== undefined || p.noProject !== undefined)) throw new ProtocolError('E_FORBIDDEN', 'Super Agent permissions and directory are configured on its host')
       if (r.botRuntime && isBotRuntimeReadOnlyClamped(r.botRuntime)) {
         const reqModeTier = p.modeId
-          ? (tierForNativeMode(r.agent.kind, cleanModeId(p.modeId) ?? '') ?? tierForNativeMode(r.agent.adapter.kind, cleanModeId(p.modeId) ?? ''))
+          ? resolveAgentNativeModeTier(r.agent, cleanModeId(p.modeId))
           : undefined
         if (
           (p.permissionMode !== undefined && p.permissionMode !== 'read')
@@ -4941,29 +5494,44 @@ export class DeviceNode {
       if (p.modeId !== undefined && p.modeId !== null && p.planMode === undefined) {
         nextPlanMode = isPlanModeId(nextModeId)
       }
+      const cancellingDeferredWrite = r.pendingDeferredWriteLease === true
+        && (p.permissionMode !== undefined || p.modeId !== undefined || p.planMode !== undefined)
       const changed = nextCwd !== oldCwd || nextPermission !== oldPermission || nextModel !== r.meta.model || nextEffort !== r.meta.effort || nextNoProject !== r.meta.noProject || nextPlanMode !== r.meta.planMode || nextModeId !== r.meta.modeId
-      if (!changed) return { session: r.meta, ...(r.meta.engineRef ? { engineRef: r.meta.engineRef } : {}) }
-      // Model / effort / cwd / mode switches run at turn boundaries. A running turn keeps what it started with:
-      // report a clear conflict instead of pretending the switch already took effect.
-      if (r.meta.state !== 'idle' || r.session?.state() === 'running' || (r.session?.pendingRequests() ?? 0) > 0) {
-        const field = nextModel !== r.meta.model
-          ? 'model'
-          : nextEffort !== r.meta.effort
-            ? 'effort'
-            : (nextCwd !== oldCwd || nextNoProject !== r.meta.noProject)
-              ? 'cwd'
-              : nextPermission !== oldPermission
-                ? 'permissionMode'
-                : (p.modeId !== undefined && p.modeId !== null && nextModeId !== r.meta.modeId)
-                  ? 'modeId'
-                  : nextPlanMode !== r.meta.planMode
-                    ? 'planMode'
-                    : 'modeId'
-        throw new ProtocolError('E_CONFLICT', 'finish the active turn before changing model, effort, permissions, mode or directory', { reason: 'turn_active', field } as never)
+      if (!changed && !cancellingDeferredWrite) return { session: r.meta, ...(r.meta.engineRef ? { engineRef: r.meta.engineRef } : {}) }
+      const isTurnActive = r.meta.state !== 'idle' || r.session?.state() === 'running' || (r.session?.pendingRequests() ?? 0) > 0
+      const activeConflictField = nextModel !== r.meta.model
+        ? 'model'
+        : nextEffort !== r.meta.effort
+          ? 'effort'
+          : (nextCwd !== oldCwd || nextNoProject !== r.meta.noProject)
+            ? 'cwd'
+            : nextPermission !== oldPermission
+              ? 'permissionMode'
+              : (p.modeId !== undefined && p.modeId !== null && nextModeId !== r.meta.modeId)
+                ? 'modeId'
+                : nextPlanMode !== r.meta.planMode
+                  ? 'planMode'
+                  : 'modeId'
+      // Model / effort / cwd switches run at turn boundaries. Mode/permission-only switches while running
+      // are allowed ONLY for ACP adapters so Hermes/ACP dialects can accept a deferred mode change (or
+      // lease-guarded live switch) without interrupting or reopening the running session, while non-ACP
+      // adapters preserve the strict active-turn busy guard.
+      const isAcpAdapter = r.agent.adapter.kind === 'acp' || r.agent.adapter.kind.startsWith('acp:')
+      const modeOnlyWhileRunning = isTurnActive
+        && isAcpAdapter
+        && nextModel === r.meta.model
+        && nextEffort === r.meta.effort
+        && nextCwd === oldCwd
+        && nextNoProject === r.meta.noProject
+        && (r.session?.pendingRequests() ?? 0) === 0
+        && typeof r.agent.adapter.configure === 'function'
+      if (isTurnActive && !modeOnlyWhileRunning) {
+        throw new ProtocolError('E_CONFLICT', 'finish the active turn before changing model, effort, permissions, mode or directory', { reason: 'turn_active', field: activeConflictField } as never)
       }
       const canInPlace = nextCwd === oldCwd && nextNoProject === r.meta.noProject && typeof r.agent.adapter.configure === 'function'
       const prevPlanMode = r.meta.planMode
       const prevModeId = r.meta.modeId
+      const oldWrites = r.meta.writes
       // A host or adapter that supports live configure() switches in place without reopening the session.
       if (canInPlace) {
         const cfgOpts: ConfigureSessionOptions = { sessionId: r.meta.id }
@@ -4974,35 +5542,130 @@ export class DeviceNode {
         if (p.permissionMode !== undefined) cfgOpts.permissionMode = nextPermission
         if (p.planMode !== undefined) cfgOpts.planMode = p.planMode
         if (p.modeId !== undefined) cfgOpts.modeId = p.modeId
+        const prospectiveImpliedTier = p.permissionMode === undefined && nextPlanMode !== true && nextModeId !== undefined
+          ? resolveAgentNativeModeTier(r.agent, nextModeId, { isBuiltinDshBot })
+          : undefined
+        const prospectivePermission = p.permissionMode ?? prospectiveImpliedTier ?? oldPermission
+        // Pre-acquire/validate the write lease BEFORE invoking adapter.configure() so a lease conflict
+        // never escalates a live CLI mid-turn or leaves permissions out of sync with LeaseStore.
+        const hadPendingDeferredWriteLease = r.pendingDeferredWriteLease === true
+        let preAcquiredLease = false
+        if (prospectivePermission !== 'read' && !isBuiltinDshBot && !oldWrites) {
+          if (!hadPendingDeferredWriteLease || !this.leases.get(nextCwd, r.meta.id)) {
+            this.leases.acquire(nextCwd, r.meta.id)
+            preAcquiredLease = true
+          }
+        }
         const watcher: { sawModeChanged: boolean; planMode?: boolean; modeId?: string; permissionMode?: 'read' | 'write' | 'full' } = { sawModeChanged: false }
         this.activeModeWatchers.set(r.meta.id, watcher)
         let cfgRes: ConfigureSessionResult | undefined
         try {
           cfgRes = (await r.agent.adapter.configure!(cfgOpts)) as ConfigureSessionResult | undefined
         } catch (err) {
-          throw this.sessionFailure(err, 'E_INTERNAL', 'session configure failed')
+          if (preAcquiredLease) this.leases.releaseBySession(r.meta.id)
+          throw this.sessionFailure(err, 'E_INTERNAL', 'session configure failed', { op: 'configure' })
         } finally {
           this.activeModeWatchers.delete(r.meta.id)
         }
-        const resolvedPlanMode = typeof cfgRes?.planMode === 'boolean'
-          ? cfgRes.planMode
-          : typeof watcher.planMode === 'boolean'
-            ? watcher.planMode
-            : nextPlanMode
-        const resolvedModeId = cleanModeId(cfgRes?.modeId) ?? watcher.modeId ?? nextModeId
-        const impliedInPlaceTier = p.permissionMode === undefined && watcher.permissionMode === undefined && resolvedPlanMode !== true && resolvedModeId !== undefined
-          ? (tierForNativeMode(isBuiltinDshBot ? 'dsh' : r.agent.kind, resolvedModeId) ?? tierForNativeMode(r.agent.adapter.kind, resolvedModeId))
+        const isDeferred = cfgRes?.deferred === true
+        const resolvedPlanMode = isDeferred
+          ? prevPlanMode
+          : (typeof cfgRes?.planMode === 'boolean'
+              ? cfgRes.planMode
+              : typeof watcher.planMode === 'boolean'
+                ? watcher.planMode
+                : (cfgRes?.blocked === true ? prevPlanMode : nextPlanMode))
+        const resolvedModeId = isDeferred
+          ? prevModeId
+          : (cleanModeId(cfgRes?.modeId) ?? watcher.modeId ?? (cfgRes?.blocked === true ? prevModeId : nextModeId))
+        const impliedInPlaceTier = !isDeferred && cfgRes?.blocked !== true && p.permissionMode === undefined && watcher.permissionMode === undefined && resolvedPlanMode !== true && resolvedModeId !== undefined
+          ? resolveAgentNativeModeTier(r.agent, resolvedModeId, { isBuiltinDshBot })
           : undefined
-        const resolvedPermission = p.permissionMode !== undefined ? nextPermission : (watcher.permissionMode ?? impliedInPlaceTier ?? nextPermission)
-        const permChanged = resolvedPermission !== oldPermission
+        const resolvedPermission = isDeferred
+          ? oldPermission
+          : (watcher.permissionMode ?? (p.permissionMode !== undefined ? nextPermission : (impliedInPlaceTier ?? nextPermission)))
+        const permChanged = !isDeferred && resolvedPermission !== oldPermission
         const explicitPermChanged = p.permissionMode !== undefined && nextPermission !== oldPermission
-        const acceptedInPlace = cfgRes?.hotSwitched !== false && (!explicitPermChanged || cfgRes?.hotSwitched === true)
-        if (acceptedInPlace) {
-          const writes = isBuiltinDshBot ? r.meta.writes : (permChanged ? resolvedPermission !== 'read' : r.meta.writes)
-          if (permChanged && !isBuiltinDshBot) {
-            this.leases.releaseBySession(r.meta.id)
-            if (writes) this.leases.acquire(nextCwd, r.meta.id)
-            if (p.permissionMode !== undefined) this.rememberWorkspace(nextCwd, resolvedPermission)
+        const acceptedInPlace = isDeferred
+          || (isTurnActive
+            ? cfgRes?.hotSwitched === true
+            : (cfgRes?.hotSwitched !== false && (!explicitPermChanged || cfgRes?.hotSwitched === true)))
+        if (!acceptedInPlace) {
+          if (preAcquiredLease) this.leases.releaseBySession(r.meta.id)
+        } else {
+          const writes = isBuiltinDshBot ? oldWrites : (isDeferred ? oldWrites : resolvedPermission !== 'read')
+          if (!isBuiltinDshBot) {
+            if (isDeferred) {
+              // Only release a pending deferred write lease when the caller explicitly targeted `read` tier;
+              // orthogonal deferred calls (e.g. `planMode: true` or an unmapped `modeId`) must not drop a
+              // still-queued deferred write upgrade held on the adapter.
+              const explicitReadTarget = p.permissionMode === 'read'
+                || (p.permissionMode === undefined && prospectiveImpliedTier === 'read')
+              if (explicitReadTarget) {
+                if (!oldWrites) {
+                  this.leases.releaseBySession(r.meta.id)
+                }
+                r.pendingDeferredWriteLease = false
+              } else if (preAcquiredLease || hadPendingDeferredWriteLease) {
+                r.pendingDeferredWriteLease = true
+              }
+            } else if (writes) {
+              if (!preAcquiredLease && !oldWrites && !this.leases.get(nextCwd, r.meta.id)) {
+                try {
+                  this.leases.acquire(nextCwd, r.meta.id)
+                } catch (err) {
+                  r.pendingDeferredWriteLease = false
+                  const targetSession = r.session
+                  const closeOnRevertFail = (): void => {
+                    if (targetSession && r.session !== targetSession) return
+                    if (targetSession) {
+                      r.off?.()
+                      r.off = undefined
+                      r.session = undefined
+                    }
+                    r.meta.writes = false
+                    r.pendingDeferredWriteLease = false
+                    this.leases.releaseBySession(r.meta.id)
+                    this.persist()
+                    if (targetSession) void targetSession.close().catch(() => undefined)
+                    if (r.session === undefined) this.setState(r, 'idle', undefined)
+                    this.nodeEvent(r, {
+                      kind: 'notice',
+                      tone: 'error',
+                      code: 'E_LEASE_CONFLICT',
+                      text: 'Could not revert unleased session after write-lease conflict; closed session.',
+                    })
+                  }
+                  if (typeof r.agent.adapter.configure !== 'function') {
+                    closeOnRevertFail()
+                  } else {
+                    try {
+                      void Promise.resolve(r.agent.adapter.configure({ sessionId: r.meta.id, permissionMode: oldPermission })).then(
+                        (res) => {
+                          const revertRes = res as ConfigureSessionResult | undefined
+                          if (revertRes && (revertRes.hotSwitched === false || revertRes.deferred === true)) {
+                            closeOnRevertFail()
+                          }
+                        },
+                        () => closeOnRevertFail(),
+                      )
+                    } catch {
+                      closeOnRevertFail()
+                    }
+                  }
+                  throw err
+                }
+              }
+              r.pendingDeferredWriteLease = false
+            } else {
+              if (preAcquiredLease || oldWrites || hadPendingDeferredWriteLease) {
+                this.leases.releaseBySession(r.meta.id)
+              }
+              r.pendingDeferredWriteLease = false
+            }
+            if (!isDeferred && permChanged && p.permissionMode !== undefined) {
+              this.rememberWorkspace(nextCwd, resolvedPermission)
+            }
           }
           const resolvedModel = p.model === null
             ? undefined
@@ -5010,7 +5673,7 @@ export class DeviceNode {
           const resolvedEffort = p.effort === null
             ? undefined
             : (typeof cfgRes?.effort === 'string' && cfgRes.effort.trim() ? cfgRes.effort.trim() : nextEffort)
-          const nextMeta: SessionMeta = { ...r.meta, permissionMode: resolvedPermission, writes }
+          const nextMeta: SessionMeta = { ...r.meta, permissionMode: isDeferred ? oldPermission : resolvedPermission, writes }
           delete nextMeta.model; delete nextMeta.effort; delete nextMeta.planMode; delete nextMeta.modeId
           if (resolvedModel !== undefined) nextMeta.model = resolvedModel
           if (resolvedEffort !== undefined) nextMeta.effort = resolvedEffort
@@ -5023,7 +5686,7 @@ export class DeviceNode {
           r.meta = nextMeta
           if (!r.botRuntime) this.recordApplied(r.meta.agentId, { ...(p.model !== undefined ? { model: p.model === null ? null : (resolvedModel ?? p.model) } : {}), ...(p.effort !== undefined ? { effort: p.effort === null ? null : (resolvedEffort ?? p.effort) } : {}) })
           this.persist()
-          if (!watcher.sawModeChanged && (resolvedPlanMode !== prevPlanMode || resolvedModeId !== prevModeId || permChanged)) {
+          if (!isDeferred && !watcher.sawModeChanged && (resolvedPlanMode !== prevPlanMode || resolvedModeId !== prevModeId || permChanged)) {
             this.nodeEvent(r, {
               kind: 'mode_changed',
               ...(resolvedPlanMode !== undefined ? { planMode: resolvedPlanMode } : {}),
@@ -5034,14 +5697,27 @@ export class DeviceNode {
           return { session: r.meta, ...(r.meta.engineRef ? { engineRef: r.meta.engineRef } : {}) }
         }
       }
+      if (isTurnActive) {
+        throw new ProtocolError('E_CONFLICT', 'finish the active turn before changing model, effort, permissions, mode or directory', { reason: 'turn_active', field: activeConflictField } as never)
+      }
       const old = { ...r.meta }
       const impliedReopenTier = p.permissionMode === undefined && nextPlanMode !== true && nextModeId !== undefined
-        ? (tierForNativeMode(r.agent.kind, nextModeId) ?? tierForNativeMode(r.agent.adapter.kind, nextModeId))
+        ? resolveAgentNativeModeTier(r.agent, nextModeId)
         : undefined
       const reopenPermission = impliedReopenTier ?? nextPermission
       const writes = reopenPermission !== 'read'
       this.leases.releaseBySession(r.meta.id)
-      if (writes) this.leases.acquire(nextCwd, r.meta.id)
+      r.pendingDeferredWriteLease = false
+      if (writes) {
+        try {
+          this.leases.acquire(nextCwd, r.meta.id)
+        } catch (err) {
+          if (old.writes) {
+            try { this.leases.acquire(oldCwd, r.meta.id) } catch { /* best-effort restore */ }
+          }
+          throw err
+        }
+      }
       const watcher: { sawModeChanged: boolean; planMode?: boolean; modeId?: string; permissionMode?: 'read' | 'write' | 'full' } = { sawModeChanged: false }
       this.activeModeWatchers.set(r.meta.id, watcher)
       try {
@@ -5064,8 +5740,11 @@ export class DeviceNode {
       } catch (e) {
         r.meta = old
         this.leases.releaseBySession(r.meta.id)
-        if (old.writes) this.leases.acquire(oldCwd, r.meta.id)
-        throw this.sessionFailure(e, 'E_AGENT_UNAVAILABLE', 'session reopen failed')
+        r.pendingDeferredWriteLease = false
+        if (old.writes) {
+          try { this.leases.acquire(oldCwd, r.meta.id) } catch { /* best-effort restore */ }
+        }
+        throw this.sessionFailure(e, 'E_AGENT_UNAVAILABLE', 'session reopen failed', { op: 'open' })
       } finally {
         this.activeModeWatchers.delete(r.meta.id)
       }
@@ -5310,7 +5989,11 @@ export class DeviceNode {
       } else {
         cwd = await this.validateCwd(candidateCwd)
       }
-      const permissionMode = p.permissionMode ?? (p.writes ? 'write' : 'read')
+      const reqOpenModeId = cleanModeId(p.modeId)
+      const impliedOpenTier = p.permissionMode === undefined && p.writes && reqOpenModeId !== undefined
+        ? resolveAgentNativeModeTier(agent, reqOpenModeId)
+        : undefined
+      const permissionMode = p.permissionMode ?? (impliedOpenTier && impliedOpenTier !== 'read' ? impliedOpenTier : (p.writes ? 'write' : 'read'))
       if ((permissionMode !== 'read') !== p.writes) throw new ProtocolError('E_VALIDATION', 'permissionMode and writes must agree')
       if (p.mode === 'resume' || p.mode === 'attach') {
         const owner = p.engineRef !== undefined ? this.lineage.sessionFor(p.engineRef) : undefined
@@ -5322,10 +6005,13 @@ export class DeviceNode {
       if (p.writes && !nextBotRuntime) {
         if (existing !== undefined && prevCwd !== undefined && prevCwd !== cwd) {
           this.leases.releaseBySession(id)
+          existing.pendingDeferredWriteLease = false
         }
         this.leases.acquire(cwd, id) // per-session access; other agents keep their grants
+        if (existing !== undefined) existing.pendingDeferredWriteLease = false
       } else if (existing !== undefined) {
         this.leases.releaseBySession(id)
+        existing.pendingDeferredWriteLease = false
       }
       const prevModel = existing?.meta.model
       const prevEffort = existing?.meta.effort
@@ -5464,6 +6150,7 @@ export class DeviceNode {
         this.lineage.record(id, p.engineRef!)
       } else {
         try { await this.ensureOpen(r, p.mode); this.adoptEngineTitle(r) } catch (e) {
+          r.pendingDeferredWriteLease = false
           if (r.meta.state === 'archived' || this.archivingSessions.has(id)) {
             this.leases.releaseBySession(id)
           } else if (existing === undefined) {
@@ -5473,9 +6160,15 @@ export class DeviceNode {
             if (prevCwd !== undefined) r.meta.cwd = prevCwd
             r.meta.writes = prevWrites
             this.leases.releaseBySession(id)
-            if (prevWrites && prevCwd !== undefined) this.leases.acquire(prevCwd, id)
+            if (prevWrites && prevCwd !== undefined && !prevBotRuntime) {
+              try {
+                this.leases.acquire(prevCwd, id)
+              } catch {
+                r.meta.writes = false
+              }
+            }
           }
-          throw this.sessionFailure(e, 'E_AGENT_UNAVAILABLE', 'open failed')
+          throw this.sessionFailure(e, 'E_AGENT_UNAVAILABLE', 'open failed', { op: 'open' })
         }
         if (p.startedBy === 'device' && r.meta.engineRef) {
           this.lineage.record(id, r.meta.engineRef)
@@ -5772,6 +6465,8 @@ export class DeviceNode {
               inputId: p.inputId,
               ...(p.stopAndSend === true ? { stopAndSend: true } : {}),
               ...(p.attachments?.length ? { attachments: p.attachments } : {}),
+              ...(p.reviewComments?.length ? { reviewComments: p.reviewComments } : {}),
+              ...(p.quoteRefs?.length ? { quoteRefs: p.quoteRefs } : {}),
               ...(p.clientMessageId ? { clientMessageId: p.clientMessageId } : {}),
               ...(p.origin ? { origin: p.origin } : {}),
               ...(typeof p.preview === 'string' && p.preview.trim() !== '' ? { preview: p.preview.trim().slice(0, 400) } : {}),
@@ -5820,7 +6515,7 @@ export class DeviceNode {
       } catch (e) {
         // A runtime-side stable code (e.g. E_SESSION_ARCHIVED, E_MODEL_UNSUPPORTED, E_EFFORT_UNSUPPORTED) must reach
         // the hub instead of collapsing to E_INTERNAL; unknown failures stay E_INTERNAL.
-        throw this.sessionFailure(e, 'E_INTERNAL', 'session send failed')
+        throw this.sessionFailure(e, 'E_INTERNAL', 'session send failed', { op: 'send' })
       }
     }) as never)
     L.handle('node.session.withdraw', ((p: ParamsOf<'node.session.withdraw'>) => {
@@ -5862,6 +6557,7 @@ export class DeviceNode {
         item: QueueEntry,
         local: readonly LocalAttachment[] | undefined,
       ): Promise<void> => {
+        this.rememberQueuedDisplayInput(r, item)
         if (item.hidden === true) await s.prompt(item.inputId, effectiveQueueText(item), item.origin, local, { hidden: true })
         else await s.prompt(item.inputId, effectiveQueueText(item), item.origin, local)
       }
@@ -5874,6 +6570,8 @@ export class DeviceNode {
         when: overrides?.when ?? item.when,
         ...(overrides?.interruptRequested ? { interruptRequested: true } : {}),
         ...(item.attachments?.length ? { attachments: item.attachments } : {}),
+        ...(item.reviewComments?.length ? { reviewComments: item.reviewComments } : {}),
+        ...(item.quoteRefs?.length ? { quoteRefs: item.quoteRefs } : {}),
         ...(item.clientMessageId ? { clientMessageId: item.clientMessageId } : {}),
         ...(item.origin ? { origin: item.origin } : {}),
       })
@@ -5919,6 +6617,7 @@ export class DeviceNode {
             if (r.queue.consumeFlushed(p.inputId)) return { steered: true, landed: 'prompt', queue: this.queueSnapshot(r) }
             return { steered: false, code: 'not_queued', queue: this.queueSnapshot(r) }
           }
+          this.rememberQueuedDisplayInput(r, latest)
           const ok = await s.steer(latest.inputId, effectiveQueueText(latest), latest.origin, local)
           if (ok) {
             r.queue.withdraw(latest.inputId)
@@ -6030,8 +6729,9 @@ export class DeviceNode {
       let leaseReleased = false
       if (p.releaseLease === true) {
         const releasedCount = this.leases.releaseBySession(r.meta.id)
-        if (releasedCount > 0 || r.meta.writes) {
+        if (releasedCount > 0 || r.meta.writes || r.pendingDeferredWriteLease) {
           r.meta.writes = false
+          r.pendingDeferredWriteLease = false
           this.persist()
         }
         leaseReleased = true
@@ -6071,6 +6771,7 @@ export class DeviceNode {
         await this.attachments.cleanupSession(p.sessionId).catch(() => undefined)
         this.leases.releaseBySession(r.meta.id)
         r.meta.writes = false
+        r.pendingDeferredWriteLease = false
         if (r.meta.engineRef) {
           this.discoveryBaseline.markArchived(r.meta.agentId, r.meta.engineRef, r.meta.lastAt)
           const extKey = `${r.meta.agentId}\u0000${r.meta.engineRef}`

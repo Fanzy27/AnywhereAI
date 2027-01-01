@@ -25,6 +25,8 @@ import { ChevronDown, Plug } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { useLiveAgents, useLiveDevices } from '../live/useLive'
 import { errText } from '../live/errors'
+import { CliCompatNoticeText, CliDiagnosticsToggle } from '../live/CliCompatBadges'
+import { formatCliCompatTooltip, isProbeFailureStatus, probeStatusLabelKey } from '../live/cliCompatUi'
 import { getMcpStore, useMcpServers } from '../mcp/mcpStore'
 import { BotMcpBindingPicker } from '../../components/mcp/BotMcpBindingPicker'
 import { createBotViaRegistry } from '../../lib/api/botExecutors'
@@ -179,7 +181,7 @@ export function BotCreate({ open, onClose, go, onCreated, onImportSessions }: {
       }
       const list = rawList.filter((a) => a.installed || a.id === 'claude' || a.id === 'codex')
       setScan(list)
-      setChosen(list.filter((a) => !a.selected && a.installed && a.readiness !== 'needs_login').map((a) => a.id))
+      setChosen(list.filter((a) => !a.selected && a.installed && a.readiness !== 'needs_login' && a.compatStatus !== 'too_old').map((a) => a.id))
     } catch (e) { setScanError(isApiError(e) ? e.code : 'E_SETUP_FAILED') } finally { setScanBusy(false) }
   }
   useEffect(() => { if (open && tab === 'add' && activeScanTarget) void runTargetScan(false) }, [open, tab, activeScanTarget?.key]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -446,14 +448,52 @@ export function BotCreate({ open, onClose, go, onCreated, onImportSessions }: {
                 <ul className="chat-bot-agent-list">
                   {scan.map((a) => {
                     const connected = a.selected === true
+                    const isTooOld = a.compatStatus === 'too_old'
+                    const isOutdated = a.compatStatus === 'outdated'
+                    const probeFailKey = isProbeFailureStatus(a.probeStatus) ? probeStatusLabelKey(a.probeStatus) : undefined
                     const canConnect = !connected && a.installed && (activeScanTarget.kind === 'remote' || a.readiness !== 'needs_login')
-                    const status = !a.installed ? t('chat.bot.addAgent.absent') : a.readiness === 'needs_login' ? t('chat.bot.addAgent.login') : a.readiness === 'unavailable' ? t('chat.bot.addAgent.agentUnavailable') : connected ? t('chat.bot.addAgent.connected') : t('chat.bot.addAgent.notConnected')
+                    const status = !a.installed
+                      ? (probeFailKey ? t(probeFailKey) : t('chat.bot.addAgent.absent'))
+                      : a.readiness === 'needs_login'
+                        ? t('chat.bot.addAgent.login')
+                        : a.readiness === 'unavailable'
+                          ? t('chat.bot.addAgent.agentUnavailable')
+                          : connected
+                            ? t('chat.bot.addAgent.connected')
+                            : t('chat.bot.addAgent.notConnected')
                     return <li key={a.id} className="chat-bot-agent">
                       <input type="checkbox" checked={connected || chosen.includes(a.id)} disabled={connected || !canConnect || connecting}
                         onChange={(e) => setChosen((current) => e.target.checked ? [...current, a.id] : current.filter((x) => x !== a.id))}
                         aria-label={a.name} />
                       {(() => { const b = brandOfAgent({ id: a.id, name: a.name, kind: 'cli' }); return b ? <BrandIcon brand={b} size={18} /> : null })()}
-                      <span className="grow clamp-1">{a.name}{a.version ? <span className="muted"> · {a.version}</span> : null}</span>
+                      <span className="grow stack" style={{ minWidth: 0 }}>
+                        <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                          <span className="clamp-1">{a.name}{a.version ? <span className="muted"> · {a.version}</span> : null}</span>
+                          {isTooOld && (
+                            <span title={formatCliCompatTooltip(a.compatStatus, a.compatWarning, a.upgradeHint)}>
+                              <Pill tone="danger">{t('live.cliCompat.tooOld')}</Pill>
+                            </span>
+                          )}
+                          {isOutdated && (
+                            <span title={formatCliCompatTooltip(a.compatStatus, a.compatWarning, a.upgradeHint)}>
+                              <Pill tone="warn">{t('live.cliCompat.outdated')}</Pill>
+                            </span>
+                          )}
+                          {a.diagnostics && a.diagnostics.length > 0 && (
+                            <CliDiagnosticsToggle
+                              diagnostics={a.diagnostics}
+                              label={t('live.cliCompat.diagnosticsCount', { n: a.diagnostics.length })}
+                            />
+                          )}
+                        </span>
+                        <CliCompatNoticeText
+                          compatStatus={a.compatStatus}
+                          compatWarning={a.compatWarning}
+                          upgradeHint={a.upgradeHint}
+                          className="muted"
+                          style={{ fontSize: 12 }}
+                        />
+                      </span>
                       <span className={connected ? 'chat-bot-kind' : 'muted'}>{status}</span>
                     </li>
                   })}

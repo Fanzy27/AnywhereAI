@@ -36,8 +36,12 @@ export function LiteratureImportModal({
   onConfirmImport,
 }: ImportModalProps) {
   const fileRef = useRef<HTMLInputElement>(null)
+  const fallbackFolder = defaultFolder || folders[0] || (lang === 'en' ? 'General' : '未分类')
+  const folderOptions = folders.length > 0
+    ? (folders.includes(fallbackFolder) ? folders : [fallbackFolder, ...folders])
+    : [fallbackFolder]
   const [textInput, setTextInput] = useState('')
-  const [targetFolder, setTargetFolder] = useState(defaultFolder || folders[0] || 'RL & Post-Training')
+  const [targetFolder, setTargetFolder] = useState(fallbackFolder)
   const [busy, setBusy] = useState(false)
   const [dragOver, setDragOver] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
@@ -303,7 +307,7 @@ export function LiteratureImportModal({
                   className="lit-btn lit-btn-xs"
                   aria-label={lang === 'zh' ? '目标文件夹' : 'Target folder'}
                 >
-                  {folders.map((f) => <option key={f} value={f}>{f}</option>)}
+                  {folderOptions.map((f) => <option key={f} value={f}>{f}</option>)}
                 </select>
               </div>
               <button

@@ -369,6 +369,24 @@ test('Conditional self-wake watcher (flight price drop): silent above threshold,
     assert.deepEqual(outcomes, ['suppressed', 'woke', 'ok_silent', 'ok_silent'])
 
     // 6. Scoped external trigger endpoint (`trigger_only` + `X-Watcher-Token`)
+    // Security invariant (S3): Chief's session is now tainted (`external_untrusted`) from the watcher wake above,
+    // so autonomous `watcher(action="create")` MUST be blocked until an explicit human user turn clears taint!
+    const taintedCreate = await mcpCall(env, chiefTok, 'watcher', {
+      action: 'create',
+      name: '受污染会话内不可自动建监控',
+      evaluator_kind: 'trigger_only',
+    })
+    assert.equal(taintedCreate.ok, false)
+    assert.equal(taintedCreate.code, 'E_APPROVAL_REQUIRED')
+    assert.equal(taintedCreate.details?.reason, 'taint_blocked')
+
+    // Explicit human user turn clears non-sticky session taint, allowing Chief to register a new watcher on user request.
+    const humanConfirm = await env.http('POST', `/api/v1/sessions/${dev.chiefSid}/messages`, {
+      body: { text: '好的，帮我再建一个外部受限回调监控', when: 'now' },
+    })
+    assert.equal(humanConfirm.status, 202)
+    await waitFor(() => dev!.sends.length >= 2, 5_000)
+
     const ext = await mcpCall(env, chiefTok, 'watcher', {
       action: 'create',
       name: '外部受限回调监控',
@@ -396,8 +414,8 @@ test('Conditional self-wake watcher (flight price drop): silent above threshold,
     })
     assert.equal(goodTrig.status, 200, JSON.stringify(goodTrig.body))
     assert.equal(goodTrig.body.run.outcome, 'woke')
-    await waitFor(() => dev!.sends.length === 2, 5_000)
-    assert.match(dev.sends[1]!.text, /¥1550/)
+    await waitFor(() => dev!.sends.length === 3, 5_000)
+    assert.match(dev.sends[2]!.text, /¥1550/)
   } finally {
     await dev?.cleanup()
     await env.close()

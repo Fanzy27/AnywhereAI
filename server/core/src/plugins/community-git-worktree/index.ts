@@ -140,6 +140,25 @@ export async function installGitWorktreePlugin(
     enabled: opts.enabled !== false,
     webAssetsDir: resolve(resolveGitWorktreePluginDir(), 'web-dist'),
     ...(opts.config ? { config: opts.config } : {}),
+    onSessionBeforeOpen: async (before) => {
+      if (before.options['useWorktree'] !== true) return
+      const allocOut = await hub.workspaces.allocate({
+        deviceId: before.deviceId,
+        projectId: before.projectId,
+        pluginId: GIT_WORKTREE_PLUGIN_ID,
+        repoRoot: before.cwd,
+        progressSessionId: before.sessionId,
+        ...(typeof before.options['branchName'] === 'string' && before.options['branchName'].trim()
+          ? { branchName: before.options['branchName'].trim() }
+          : {}),
+        ...(typeof before.options['baseRef'] === 'string' && before.options['baseRef'].trim()
+          ? { baseRef: before.options['baseRef'].trim() }
+          : {}),
+        ...(before.options['forkDirty'] === true ? { forkDirty: true } : {}),
+        meta: { requestedFrom: 'draft_session_options' },
+      })
+      return { workspaceAllocationId: allocOut.allocation.id }
+    },
     toolHandlers: {
       post_review_comment: async (args, ctx) => {
         if (ctx.sessionPrivacy === 'sensitive') {
@@ -261,6 +280,7 @@ export async function installGitWorktreePlugin(
             projectId: target.projectId,
             pluginId: GIT_WORKTREE_PLUGIN_ID,
             repoRoot: target.repoRoot,
+            sessionId,
             ...(typeof body['branchName'] === 'string' && body['branchName'].trim() ? { branchName: body['branchName'].trim() } : {}),
             ...(typeof body['baseRef'] === 'string' && body['baseRef'].trim() ? { baseRef: body['baseRef'].trim() } : {}),
             forkDirty: body['forkDirty'] === true,
@@ -302,6 +322,9 @@ export async function installGitWorktreePlugin(
             deleteBranch: body['deleteBranch'] === true,
             confirmDestructive: body['confirmDestructive'] === true,
             force: body['force'] === true,
+            ...(typeof body['humanDecisionId'] === 'string' && body['humanDecisionId'].trim()
+              ? { humanDecisionId: body['humanDecisionId'].trim() }
+              : {}),
           })
           return { ...res }
         }
@@ -313,14 +336,19 @@ export async function installGitWorktreePlugin(
           const target = await resolveSessionGitTarget(sessionId)
           const message = typeof body['message'] === 'string' ? body['message'].trim() : ''
           if (!message) throw new ProtocolError('E_VALIDATION', 'commit message is required')
+          const paths = Array.isArray(body['paths'])
+            ? (body['paths'] as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim() !== '')
+            : undefined
           const res = await hub.workspaces.callDeviceVerb(target.deviceId, {
             verb: 'git.commit',
             repoPath: target.repoPath,
             message,
             stageAll: body['stageAll'] !== false,
+            ...(paths && paths.length > 0 ? { paths } : {}),
           }, {
             pluginId: GIT_WORKTREE_PLUGIN_ID,
             projectId: target.projectId,
+            ...(target.allocationId ? { allocationId: target.allocationId } : {}),
           })
           return { ok: true, commit: res }
         }
@@ -340,6 +368,9 @@ export async function installGitWorktreePlugin(
           if (target.branchName && branchName !== target.branchName) {
             throw new ProtocolError('E_FORBIDDEN', `push branch "${branchName}" does not match bound worktree branch "${target.branchName}"`)
           }
+          const humanDecisionId = typeof body['humanDecisionId'] === 'string' && body['humanDecisionId'].trim()
+            ? body['humanDecisionId'].trim()
+            : undefined
           const res = await hub.workspaces.callDeviceVerb(target.deviceId, {
             verb: 'git.push',
             repoPath: target.repoPath,
@@ -350,6 +381,9 @@ export async function installGitWorktreePlugin(
           }, {
             pluginId: GIT_WORKTREE_PLUGIN_ID,
             projectId: target.projectId,
+            sessionId,
+            ...(target.allocationId ? { allocationId: target.allocationId } : {}),
+            ...(humanDecisionId ? { humanDecisionId } : {}),
           })
           return { ok: true, push: res }
         }

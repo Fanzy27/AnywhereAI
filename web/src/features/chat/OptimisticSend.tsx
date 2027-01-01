@@ -237,6 +237,7 @@ export const OptimisticBubble = memo(function OptimisticBubble({
                     ...(qt.page !== undefined ? { page: qt.page } : {}),
                     quote: qt.quote,
                     ...(qt.deviceId ? { deviceId: qt.deviceId } : {}),
+                    anchorId: qt.id,
                   })}
                 >
                   <AnnotationFileIcon fileName={name} size={13} />

@@ -748,6 +748,7 @@ export interface EvaluateParityInput {
   executionMode: BotExecutionMode
   executorKind: BotExecutorKind
   declared: ExecutorCapabilityDeclaration
+  agentDecl?: AgentDecl | undefined
   dialectId?: string | undefined
   allowedTools?: readonly string[] | undefined
   vaultWriteScope?: BotVaultWriteScope | undefined
@@ -831,6 +832,30 @@ export function evaluateCapabilityParity(input: EvaluateParityInput): Capability
         ? 'executor_not_authenticated: 外部 Bot 独立回调凭据未签发或已吊销，请先签发/轮换独立凭据'
         : 'executor_not_authenticated: executor reports needs_login or unavailable; configure isolated credentials or sign in first',
     )
+  }
+  if (input.agentDecl?.engine?.compatStatus === 'too_old') {
+    const eng = input.agentDecl.engine
+    const parts: string[] = []
+    const warning = eng.compatWarning?.trim()
+    const version = eng.version?.trim()
+    const minVersion = eng.minimumVersion?.trim()
+    const upgradeHint = eng.upgradeHint?.trim()
+    if (warning) {
+      parts.push(warning)
+    } else if (version && minVersion) {
+      parts.push(`installed CLI version ${version} is below minimum supported version ${minVersion}`)
+    } else if (minVersion) {
+      parts.push(`installed CLI version is below minimum supported version ${minVersion}`)
+    } else {
+      parts.push('installed CLI version is too old and unsupported')
+    }
+    if (minVersion && !parts[0]!.includes(minVersion)) {
+      parts.push(`minimum: ${minVersion}`)
+    }
+    if (upgradeHint && !parts.join(' ').includes(upgradeHint)) {
+      parts.push(`upgrade: ${upgradeHint}`)
+    }
+    rejectedReasons.push(`cli_version_too_old: ${parts.join(' — ')}`)
   }
   if ((executorKind === 'local-cli' || executorKind === 'acp') && declared.sshRelayTransport === true) {
     rejectedReasons.push(

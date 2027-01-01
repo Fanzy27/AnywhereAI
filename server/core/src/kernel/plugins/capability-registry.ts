@@ -551,13 +551,16 @@ export class CapabilityRegistry {
   private readonly providers = new Map<string, RegisteredCapability[]>()
   private readonly isPluginEnabled: (pluginId: string) => boolean
   private readonly isPluginOfficial: ((pluginId: string) => boolean) | undefined
+  private readonly hasConsumePermission: ((callerPluginId: string, capabilityId: string) => boolean) | undefined
 
   constructor(opts: {
     isPluginEnabled: (pluginId: string) => boolean
     isPluginOfficial?: (pluginId: string) => boolean
+    hasConsumePermission?: (callerPluginId: string, capabilityId: string) => boolean
   }) {
     this.isPluginEnabled = opts.isPluginEnabled
     this.isPluginOfficial = opts.isPluginOfficial
+    this.hasConsumePermission = opts.hasConsumePermission
   }
 
   register(
@@ -677,12 +680,22 @@ export class CapabilityRegistry {
   ): CapabilityClient {
     return {
       has: (capabilityId, versionRange) => this.has(capabilityId, versionRange),
-      invoke: (capabilityId, method, payload) =>
-        this.invoke(capabilityId, method, payload, {
+      invoke: (capabilityId, method, payload) => {
+        if (this.hasConsumePermission && !this.hasConsumePermission(pluginId, capabilityId)) {
+          return Promise.reject(
+            new ProtocolError(
+              'E_FORBIDDEN',
+              `plugin "${pluginId}" lacks permission to consume capability "${capabilityId}"`,
+              { pluginId, capabilityId, method, requiredPermission: `capability:consume:${capabilityId}` },
+            ),
+          )
+        }
+        return this.invoke(capabilityId, method, payload, {
           callerActor: `plugin:${pluginId}`,
           ...(sessionCtx?.sessionId ? { sessionId: sessionCtx.sessionId } : {}),
           ...(sessionCtx?.sessionPrivacy ? { sessionPrivacy: sessionCtx.sessionPrivacy } : {}),
-        }),
+        })
+      },
     }
   }
 

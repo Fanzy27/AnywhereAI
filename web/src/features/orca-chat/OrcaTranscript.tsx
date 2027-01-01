@@ -886,7 +886,7 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
           </div>
         )
       }
-      const formatted = formatFriendlyNotice(t, n.code, n.text)
+      const formatted = formatFriendlyNotice(t, n.code, n.text, n.details)
       const isNonErrorFriendly = Boolean(formatted?.isFriendly)
       const isResumeFallbackNotice = friendlyNoticeKey(n.code, n.text) === 'cx.notice.acpResumeFallback'
       const sanitizedResumeDetail = isResumeFallbackNotice && n.text && n.text.trim() !== formatted?.text
@@ -2134,6 +2134,10 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     if (!el || !activePageRef.current || !hasMeasurableViewport(el)) return
     const isRestoring = restoringRef.current || restoringOlderRef.current
     const geo = geometryOf(el)
+    // Ignore browser-synthesized clamp `scroll` events emitted while `.chat-scroll.clientHeight` changed
+    // before the scroller `ResizeObserver` reconciles `lastScrollerHeightRef`: otherwise the clamp would
+    // overwrite pre-clamp `view.current.scrollTop` or falsely re-arm `stick.current` for detached readers.
+    if (lastScrollerHeightRef.current > 0 && Math.abs(geo.clientHeight - lastScrollerHeightRef.current) > 0.5) return
     const dist = distanceFromBottom(geo)
     const programmatic = progMarks.consume(geo.scrollTop)
     if (stick.current) {
@@ -2784,12 +2788,23 @@ export const OrcaTranscript = memo(function OrcaTranscript({
         }
         return
       }
-      const shrink = lastScrollerHeightRef.current - h
+      const deltaH = lastScrollerHeightRef.current - h
       lastScrollerHeightRef.current = h
-      if (shrink <= 0.5 || restoringRef.current || restoringOlderRef.current) return
-      const nextTop = stick.current ? Math.max(0, sc.scrollHeight - h) : sc.scrollTop + shrink
-      progMarks.mark(nextTop)
-      sc.scrollTop = nextTop
+      if (Math.abs(deltaH) <= 0.5 || restoringRef.current || restoringOlderRef.current) return
+      const maxScroll = Math.max(0, sc.scrollHeight - h)
+      // Keep the bottom edge of the viewport anchored cleanly both when the composer grows (deltaH > 0)
+      // and when it shrinks back (deltaH < 0). When detached and growing viewport height, anchor from the
+      // remembered pre-clamp `scrollTop` so a browser clamp near the tail is never double-subtracted.
+      const baseTop = (deltaH < 0 && view.current) ? view.current.scrollTop : sc.scrollTop
+      const nextTop = stick.current
+        ? maxScroll
+        : Math.max(0, Math.min(maxScroll, baseTop + deltaH))
+      if (Math.abs(nextTop - sc.scrollTop) > 0.5) {
+        progMarks.mark(nextTop)
+        sc.scrollTop = nextTop
+      } else if (stick.current) {
+        progMarks.mark(sc.scrollTop)
+      }
       remember()
     })
     ro.observe(sc)

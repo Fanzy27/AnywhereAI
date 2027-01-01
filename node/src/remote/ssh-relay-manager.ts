@@ -601,7 +601,7 @@ export class SshRelayManager {
       sshConfigPath: profile.sshConfigPath ?? '',
       agents: [...profile.agents].sort(),
       autoSync: this.o.getAutoSync?.() === true,
-      customSpecs: customSpecs.map((s) => ({ id: s.id, command: s.command, args: s.args ?? [], extends: s.extends ?? '' })).sort((a, b) => a.id.localeCompare(b.id)),
+      customSpecs: [...customSpecs].sort((a, b) => a.id.localeCompare(b.id)),
       agentProfiles: [...agentProfiles].sort((a, b) => a.id.localeCompare(b.id)),
     })
   }
@@ -629,6 +629,7 @@ export class SshRelayManager {
       if (canReuse) {
         // Preserve running remote sessions across transient disconnects or repeated connect() calls:
         // wake the existing DeviceNode link instead of tearing it down with `stopActive()`.
+        existing.transport.invalidateWhichCache()
         existing.node.wake()
         existing.transport.wakePersistentProcesses()
         const onlineDeadline = Date.now() + 5_000
@@ -691,17 +692,35 @@ export class SshRelayManager {
 
     const agentEntries: AgentEntry[] = effectiveIds.flatMap((aid): AgentEntry[] => {
       try {
+        const acpSpec = getAcpAgentSpec(aid, customSpecs, agentProfiles)
+        const isAntigravity = aid === 'antigravity' || acpSpec?.extendsId === 'antigravity'
+        const hasExplicitAgyDataDir = Boolean(
+          acpSpec?.env?.['AGY_APP_DATA_DIR']
+          || acpSpec?.versionRules?.some((r) => Boolean(r.env?.['AGY_APP_DATA_DIR'])),
+        )
         const adapter = createRegisteredAdapter(aid, {
           remote: transport,
           customSpecs,
           profiles: agentProfiles,
+          ...(this.o.getAgentProfiles ? { reloadProfiles: () => this.o.getAgentProfiles!() } : {}),
           defaultCwd: probed.home!,
-          ...(aid === 'antigravity' && probed.hasAntigravityDesktop ? { env: { AGY_APP_DATA_DIR: 'antigravity' } } : {}),
+          ...(isAntigravity && probed.hasAntigravityDesktop && !hasExplicitAgyDataDir
+            ? { env: { AGY_APP_DATA_DIR: 'antigravity' } }
+            : {}),
         })
-        const loginHint = getAcpAgentSpec(aid, customSpecs, agentProfiles)?.loginHint
-          ?? resolveStructuredProfile(aid, agentProfiles)?.loginHint
-        return [{ id: aid, name: defaultAgentName(aid, customSpecs, agentProfiles), adapter, ...(loginHint ? { loginHint } : {}) }]
-      } catch {
+        return [{ id: aid, name: defaultAgentName(aid, customSpecs, agentProfiles), adapter }]
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        if (this.o.log) {
+          this.o.log('warn', 'failed to initialize remote agent adapter', {
+            relayId: profile.id,
+            host: profile.host,
+            agentId: aid,
+            error: message,
+          })
+        } else {
+          console.warn(`[ssh-relay-manager] failed to initialize adapter for agent "${aid}" on ${profile.host}: ${message}`)
+        }
         return []
       }
     })
@@ -734,6 +753,7 @@ export class SshRelayManager {
       },
       agents: agentEntries,
       tools: buildRemoteDeviceTools(transport, remoteHome),
+      remoteTransport: transport,
       remoteFs: createRemoteFsBridge(transport, remoteHome),
       remoteTerminals: new RemoteTerminalRegistry(transport),
       remoteDiscovery: createRemoteDiscoveryBridge(transport, remoteHome, effectiveIds),
@@ -1121,6 +1141,17 @@ export class SshRelayManager {
     }
   }
 
+  /** Invalidate cached remote `which` binary lookups on one or all active SSH relay transports (e.g. on forced recheck). */
+  invalidateWhichCaches(id?: string): void {
+    if (id !== undefined) {
+      this.active.get(id)?.transport.invalidateWhichCache()
+      return
+    }
+    for (const relay of this.active.values()) {
+      relay.transport.invalidateWhichCache()
+    }
+  }
+
   /** Wake all active relayed device links after OS sleep/resume and immediately retry any pending auto-connect relays. */
   wakeAll(opts?: { force?: boolean }): void {
     const currentHubUrl = this.o.getHubUrl()?.trim()
@@ -1129,6 +1160,7 @@ export class SshRelayManager {
       if (currentHubUrl && relay.hubUrl !== currentHubUrl) {
         hasStaleHub = true
       } else {
+        if (opts?.force) relay.transport.invalidateWhichCache()
         relay.node.wake(opts)
         relay.transport.wakePersistentProcesses()
       }

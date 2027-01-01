@@ -33,7 +33,7 @@ import {
 import { NodeSourceProbeParamsSchema, NodeSourceProbeResultSchema, NodeSourceSyncParamsSchema, NodeSourceSyncResultSchema, NodeSourceWatchParamsSchema, NodeSourceWatchResultSchema, CoreSourcePushParamsSchema, CoreSourcePushResultSchema } from './sources.ts'
 import { NodeMcpTestParamsSchema, NodeMcpTestResultSchema, NodeMcpSyncParamsSchema, NodeMcpSyncResultSchema } from './mcp.ts'
 import { PairParamsSchema, PairResultSchema, HelloParamsSchema, HelloResultSchema, PairingCreateParamsSchema, PairingCreateResultSchema, AuthRevokedParamsSchema } from './handshake.ts'
-import { PresenceSchema, AskModeSchema, AgentDeclSchema } from './node-hello.ts'
+import { PresenceSchema, AskModeSchema, AgentDeclSchema, CliCompatStatusSchema, CliProbeStatusSchema, CliDiagnosticSchema } from './node-hello.ts'
 import { AgentCatalogSchema } from './agent-model.ts'
 import {
   AgentCommandsParamsSchema, AgentCommandsResultSchema,
@@ -390,8 +390,10 @@ export const BotCreateProjectMetaSchema = looseObject({
 export type BotCreateProjectMeta = z.infer<typeof BotCreateProjectMetaSchema>
 
 export const AgentRecheckParamsSchema = looseObject({
-  /** When set, re-probe this single agent; when omitted, re-probe agents currently in `needs_login` / `unavailable`. */
+  /** When set, re-probe this single agent; when omitted, re-probe agents currently in `needs_login` / `unavailable` (or all agents when `force: true`). */
   agentId: Id.optional(),
+  /** Force re-probing binaries, versions, and profiles even for agents currently in `ready` state. */
+  force: z.boolean().optional(),
 })
 export const AgentRecheckResultSchema = looseObject({
   agents: z.array(AgentDeclSchema).max(100),
@@ -407,6 +409,12 @@ export const ScannedDeviceAgentSchema = looseObject({
   installed: z.boolean(),
   path: z.string().max(4_096).optional(),
   version: z.string().max(200).optional(),
+  compatStatus: CliCompatStatusSchema.optional(),
+  minimumVersion: z.string().max(100).optional(),
+  compatWarning: z.string().max(500).optional(),
+  upgradeHint: z.string().max(300).optional(),
+  probeStatus: CliProbeStatusSchema.optional(),
+  diagnostics: z.array(CliDiagnosticSchema).max(16).optional(),
   selected: z.boolean().default(false),
   readiness: z.enum(['ready', 'needs_login', 'unavailable']).optional(),
   configured: z.boolean().optional(),

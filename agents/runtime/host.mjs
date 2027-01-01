@@ -428,6 +428,19 @@ if (role === 'agent') {
     return false
   }
 
+  const isBotExternalMcpAllowed=(agentId,bot)=>{
+    if(agentId==='chief'||agentId==='dsh')return true
+    // Fail closed until server Bot Registry snapshot has synced at least once so plugin_worker /
+    // scoped_mcp_only bots cannot inherit third-party MCP servers during cold-start race windows.
+    if(!botRegistrySnapshot)return false
+    const reg=findRegistryBot(bot??{id:agentId})
+    if(!reg)return isProjectBot(bot??{id:agentId},projectBotsByAgentId)
+    if(reg.allowExternalMcpRelay===false||reg.headless===true||reg.executionStance==='scoped_mcp_only')return false
+    if(typeof reg.templateId==='string'&&reg.templateId.trim()!=='')return false
+    if(reg.botTier==='plugin_worker')return false
+    return true
+  }
+
   const mcpSync=createHostMcpSyncController({
     ctx,
     api,
@@ -437,6 +450,7 @@ if (role === 'agent') {
     getReporterAgentId:()=>reporterAgentId,
     isMonitorBot,
     isReporterBot,
+    isBotExternalMcpAllowed,
     projectBotsByAgentId,
     lazyWakeNonChief:true,
   })
@@ -676,7 +690,7 @@ if (role === 'agent') {
       if(isChiefBot){
         enforceChiefPolicy({agent:targetAgent,rootTools:ctx.get('tools'),vault,docsEnabled:liveDocsEnabled,contractText:scopedContractText,isUserMcpTool,browserPlugin:browserCfg.plugin,executionStance:chiefStance,nativeCapabilities:scopedAdaptive.nativeCapabilities,omittedAdaptiveTools:scopedAdaptive.omittedAdaptiveTools,excludedMcpTools:scopedAdaptive.excludedMcpTools,isBuiltinWorkerTarget,isManagedProjectBotTarget,resolveProjectWritePolicy:resolveCoreProjectWritePolicy,resolveSessionAttachmentAccess})
       }else{
-        enforceSubordinateBotPolicy({agent:targetAgent,rootTools:ctx.get('tools'),vault,docsEnabled:liveDocsEnabled,botId:bot?.id??null,contractText:scopedContractText,isUserMcpTool,allowProjectDispatch,allowBrowser:false,browserPlugin:browserCfg.plugin,nativeCapabilities:scopedAdaptive.nativeCapabilities,omittedAdaptiveTools:scopedAdaptive.omittedAdaptiveTools,excludedMcpTools:scopedAdaptive.excludedMcpTools,isBuiltinWorkerTarget,isManagedProjectBotTarget,resolveProjectWritePolicy:resolveCoreProjectWritePolicy,resolveSessionAttachmentAccess})
+        enforceSubordinateBotPolicy({agent:targetAgent,rootTools:ctx.get('tools'),vault,docsEnabled:liveDocsEnabled,botId:bot?.id??null,contractText:scopedContractText,isUserMcpTool,allowProjectDispatch,allowBrowser:false,browserPlugin:browserCfg.plugin,executionStance:scopedRegBot?.executionStance,nativeToolPolicy:scopedRegBot?.nativeToolPolicy,headless:scopedRegBot?.headless,allowExternalMcpRelay:isBotExternalMcpAllowed(bot?.id,bot),botTier:scopedRegBot?.botTier,templateId:scopedRegBot?.templateId,nativeCapabilities:scopedAdaptive.nativeCapabilities,omittedAdaptiveTools:scopedAdaptive.omittedAdaptiveTools,excludedMcpTools:scopedAdaptive.excludedMcpTools,isBuiltinWorkerTarget,isManagedProjectBotTarget,resolveProjectWritePolicy:resolveCoreProjectWritePolicy,resolveSessionAttachmentAccess})
       }
     }
     const sid=typeof bot?.sessionId==='string'&&bot.sessionId!==''?bot.sessionId:bot?.id
@@ -784,8 +798,9 @@ if (role === 'agent') {
       enforceProjectBotPolicy({agent:liveAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:preMeta.docPath??null,configDocPath:preMeta.configDocPath??null,rootPath:preMeta.rootPath??null,botId:sid,codeWritePolicy:preMeta.effectiveCodeWritePolicy??preMeta.codeWritePolicy??preMeta.code_write_policy,docsEnabled:preMeta.docsEnabled,browserPlugin:browserCfg.plugin,executionStance:liveStance,nativeCapabilities:preAdaptive.nativeCapabilities,omittedAdaptiveTools:preAdaptive.omittedAdaptiveTools,excludedMcpTools:preAdaptive.excludedMcpTools,contractText:projectBotContract(vault,{...preMeta,executionStance:liveStance}),resolveSessionAttachmentAccess})
     }else{
       const subMeta={...buildBotOrgPromptMeta({id:sid,name:intent.name,brief:intent.role},'custom'),botId:sid,botName:intent.name,...(intent.role?{role:intent.role}:{})}
-      const subAdaptive=resolveAdaptiveToolOpts(`sub:${sid}`,subMeta,findRegistryBot({id:sid,sessionId:sid}))
-      enforceSubordinateBotPolicy({agent:liveAgent,rootTools:ctx.get('tools'),vault,docsEnabled:anyProjectDocsEnabled(),botId:sid,contractText:platformContract(vault,'subordinate-bot',subMeta),allowProjectDispatch:false,allowBrowser:false,browserPlugin:browserCfg.plugin,nativeCapabilities:subAdaptive.nativeCapabilities,omittedAdaptiveTools:subAdaptive.omittedAdaptiveTools,excludedMcpTools:subAdaptive.excludedMcpTools,isBuiltinWorkerTarget,isManagedProjectBotTarget,resolveProjectWritePolicy:resolveCoreProjectWritePolicy,resolveSessionAttachmentAccess})
+      const subReg=findRegistryBot({id:sid,sessionId:sid})
+      const subAdaptive=resolveAdaptiveToolOpts(`sub:${sid}`,subMeta,subReg)
+      enforceSubordinateBotPolicy({agent:liveAgent,rootTools:ctx.get('tools'),vault,docsEnabled:anyProjectDocsEnabled(),botId:sid,contractText:platformContract(vault,'subordinate-bot',subMeta),allowProjectDispatch:false,allowBrowser:false,browserPlugin:browserCfg.plugin,executionStance:subReg?.executionStance,nativeToolPolicy:subReg?.nativeToolPolicy,headless:subReg?.headless,allowExternalMcpRelay:isBotExternalMcpAllowed(sid),botTier:subReg?.botTier,templateId:subReg?.templateId,nativeCapabilities:subAdaptive.nativeCapabilities,omittedAdaptiveTools:subAdaptive.omittedAdaptiveTools,excludedMcpTools:subAdaptive.excludedMcpTools,isBuiltinWorkerTarget,isManagedProjectBotTarget,resolveProjectWritePolicy:resolveCoreProjectWritePolicy,resolveSessionAttachmentAccess})
     }
   })
   const extractDutyFromInstructions=raw=>{

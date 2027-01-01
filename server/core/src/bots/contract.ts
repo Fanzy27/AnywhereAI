@@ -19,6 +19,7 @@ import {
   type InjectionToolSurface,
 } from '@anywhereai/protocol'
 import type { PluginManager } from '../kernel/plugins/manager.ts'
+import { composeBotTemplatePrompt } from './template-upgrades.ts'
 
 export const UNIFIED_CONTRACT_VERSION = '2026-12-18.1'
 
@@ -34,12 +35,14 @@ function resolveContractPluginFlags(plugins?: PluginManager | undefined): Contra
   if (!plugins) {
     return { docs: true, daily: true, inbox: true, sources: true, reports: true }
   }
+  const hasCap = (cap: string, officialId: string): boolean =>
+    plugins.capabilities.has(cap) || plugins.isActiveOrUnbootstrapped(officialId)
   return {
-    docs: plugins.isActiveOrUnbootstrapped('anywhere.docs'),
-    daily: plugins.isActiveOrUnbootstrapped('anywhere.daily'),
-    inbox: plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
-    sources: plugins.isActiveOrUnbootstrapped('anywhere.sources'),
-    reports: plugins.isActiveOrUnbootstrapped('anywhere.reports'),
+    docs: hasCap('docs.vault', 'anywhere.docs'),
+    daily: hasCap('daily.todos', 'anywhere.daily'),
+    inbox: hasCap('inbox.workflow', 'anywhere.inbox'),
+    sources: hasCap('sources.ingest', 'anywhere.sources'),
+    reports: hasCap('reports.periodic', 'anywhere.reports'),
   }
 }
 
@@ -77,6 +80,11 @@ export interface UnifiedContractInput {
     | 'executorKind'
     | 'executorEngine'
     | 'executionStance'
+    | 'templateId'
+    | 'templateBasePrompt'
+    | 'userPromptMode'
+    | 'userRulesText'
+    | 'userForkedPrompt'
   >
   toolSurface?: Pick<
     InjectionToolSurface,
@@ -247,7 +255,7 @@ export function buildDelegationAndReuseRules(
   projectMeta?: ProjectContractMeta | null,
   flags: ContractPluginFlags = { docs: true, daily: true, inbox: true, sources: true, reports: true },
 ): string[] {
-  if (stance === 'readonly_mcp' || stance === 'vault_mcp_only') return []
+  if (stance === 'readonly_mcp' || stance === 'vault_mcp_only' || stance === 'scoped_mcp_only') return []
   const isChief = botKind === 'chief'
   const isProject = botKind === 'project'
   const projectHint = isProject && projectMeta ? `（已自动锁定项目 ${projectMeta.slug}）` : (isChief ? '（托管项目传 project="<slug>"）' : '')
@@ -274,15 +282,23 @@ export function buildDelegationAndReuseRules(
       )
     }
   }
-  const step1 = flags.daily ? '① 有交付目标的实质任务先调 `todo_add` 拿到 `td_xxx`，派单时传 `todo_id`；' : ''
+  const step1 = flags.daily ? '① 有交付目标的实质任务先调 `todo_add(text="...", notes?, acceptance?)` 拿到 `td_xxx`，派单时传 `todo_id` + `message`；' : ''
   rules.push(
     `- **派单前必查历史会话、优先续话复用（严禁盲目 session="new"）**：`
     + step1
     + `派单前**必须**先调用 \`session_list(query="<核心模块/文件名/功能关键词>", include_archived=true)\`${projectHint} 检索相关历史会话；`
     + `命中 \`recommended_action="continue_session"\` 或同任务/同模块空闲热会话时，**优先直接传 \`session="ses_xxx"\` 续话**（或直接**省略 \`session\`** 让平台智能路由自动挂接热会话）；`
     + `仅在确认无合适会话或需干净独立分支时才传 \`session="new"\`（同任务已有空闲热会话时必须提供明确的 \`new_session_reason\` 才可新开），新开时务必传 \`reuse_sessions\` 或保持 \`auto_reuse_context=true\` 继承历史探索结论与触碰文件；`
-    + `向运行中会话只读了解进展用 \`agent_ask\`（绝不用 \`agent_send\` 催进度），若返回 \`model_asked === false\` 必须如实告知用户为历史摘要降级。`,
+    + `向运行中会话只读了解进展用 \`agent_ask(question="...")\`（绝不用 \`agent_send\` 催进度），若返回 \`model_asked === false\` 必须如实告知用户为历史摘要降级。`,
   )
+  const paramItems: string[] = [
+    '`agent_send` 任务指令必传 `message`（严禁传 `prompt`/`text`/`body`，未知参数会被 `E_VALIDATION` 拒绝），附件传 `attachments`（`["att_xxx"]` 或 `{ attachment_id, media_type?, name? }` / `{ path, device? }`）',
+  ]
+  if (isChief) paramItems.push('`project_dispatch` 目标必传 `goal`、线索传 `context`、标准传 `done_when`')
+  if (flags.daily) paramItems.push('`todo_add` 短标题传 `text`、细则传 `notes`、验收标准传 `acceptance`')
+  if (flags.inbox) paramItems.push('`review_request` 完工摘要必传 `result`、原卡更新必传 `card="acc_xxx"`+`reply`、绑待办传 `todo="td_xxx"`')
+  paramItems.push('`agent_ask` 必传 `question`')
+  rules.push(`- **MCP 精确参数名（服务端严格校验，拒收未知参数）**：${paramItems.join('；')}。`)
   return rules
 }
 
@@ -335,10 +351,13 @@ export function buildUnifiedRoleContract(input: UnifiedContractInput): string {
         : `你是托管项目管家（${bot.id}，project=${bot.projectId ?? 'unbound'}），汇报上级：${input.supervisorName ?? CHIEF_BOT_NAME}。全局组织配置仅总管与用户可修改；需全局记住的信息调 project_escalate 上抛总管。`,
     )
   } else {
+    const supClause = input.supervisorName === null
+      ? '独立运行（无固定汇报上级）'
+      : `汇报上级：${input.supervisorName ?? CHIEF_BOT_NAME}`
     lines.push(
       flags.docs
-        ? `你是专项 Bot（${bot.id}），不是总管；汇报上级：${input.supervisorName ?? CHIEF_BOT_NAME}。bots/org.md 为只读，仅总管与用户可修改。`
-        : `你是专项 Bot（${bot.id}），不是总管；汇报上级：${input.supervisorName ?? CHIEF_BOT_NAME}。`,
+        ? `你是专项 Bot（${bot.id}），不是总管；${supClause}。bots/org.md 为只读，仅总管与用户可修改。`
+        : `你是专项 Bot（${bot.id}），不是总管；${supClause}。`,
     )
   }
 
@@ -375,6 +394,10 @@ export function buildUnifiedRoleContract(input: UnifiedContractInput): string {
       lines.push(
         `沙盒隔离边界：你当前运行在 AnywhereAI 隔离管家工作区中，严禁直接读取/修改宿主机业务代码库或敏感凭据路径（.ssh / .aws / .gnupg / .anywhereai / .claude / .codex / Shell 启动文件 / /etc/shadow 等），严禁执行本机终端命令或访问未授权个人 MCP；所有执行类与调研类工作一律经 anywhere MCP 派给对应设备的执行会话，${memSurfaceLabel}一律走 anywhere-memory MCP。`,
       )
+    } else if (stance === 'scoped_mcp_only') {
+      lines.push(
+        `沙盒隔离边界：你当前处于严格受限的 scoped_mcp_only 插件工兵沙盒中，严禁调用任何本地文件/终端/联网原生工具或外部个人 MCP；仅可通过授权的插件 MCP（aa）与指定平台工具完成本职任务。`,
+      )
     } else {
       lines.push(
         `沙盒隔离边界：你当前运行在 AnywhereAI 隔离 Bot 环境中，可直接使用执行器原生工具处理职责范围内任务，但禁止访问宿主机敏感凭据与系统配置路径（如 .ssh / .aws / .gnupg / .anywhereai / .claude / .codex / Shell 启动文件 / /etc/shadow 等）及未授权的个人 MCP 服务；平台控制面与${memSurfaceLabel}请调用上述 anywhere / anywhere-memory MCP 工具。`,
@@ -389,11 +412,11 @@ export function buildUnifiedRoleContract(input: UnifiedContractInput): string {
   if (compact) {
     if (flags.inbox && flags.daily) {
       lines.push(
-        '发卡与静默铁律：严禁直接把待办标为完成（必须完工后调用 review_request 发验收卡，未完工禁提前发卡）；已有未结卡必须传原 card="acc_xxx" 原地更新、严禁另开新卡；刚派单/处理中严禁向原卡发「收到/已派发/处理中」纯进度回复（会误翻成「已回复」）；无实质内容需回复用户时仅输出 [NO_REPLY]。',
+        '发卡与静默铁律：严禁直接把待办标为完成（必须完工后调用 review_request(todo="td_xxx", result="...") 发验收卡，未完工禁提前发卡）；已有未结卡必须传原 card="acc_xxx" + reply 原地更新、严禁另开新卡；刚派单/处理中严禁向原卡发「收到/已派发/处理中」纯进度回复（会误翻成「已回复」）；无实质内容需回复用户时仅输出 [NO_REPLY]。',
       )
     } else if (flags.inbox) {
       lines.push(
-        '发卡与静默铁律：仅在任务完工后调用 review_request 发卡（未完工禁提前发卡）；已有未结卡必须传原 card="acc_xxx" 原地更新；无实质内容需回复用户时仅输出 [NO_REPLY]。',
+        '发卡与静默铁律：仅在任务完工后调用 review_request(result="...") 发卡（未完工禁提前发卡）；已有未结卡必须传原 card="acc_xxx" + reply 原地更新；无实质内容需回复用户时仅输出 [NO_REPLY]。',
       )
     } else {
       lines.push(
@@ -401,8 +424,21 @@ export function buildUnifiedRoleContract(input: UnifiedContractInput): string {
       )
     }
   }
-  if (bot.instructions && bot.instructions.trim() !== '') {
-    lines.push(`附加说明：${bot.instructions.trim().slice(0, 1500)}`)
+  // Authoritative three-way prompt governance (`composeBotTemplatePrompt`):
+  // For template-backed Bots, compose `templateBasePrompt` + `userRulesText` / `userForkedPrompt` so
+  // `append_rules` and `fork_override` actually execute on every turn across all executors.
+  let effectiveInstructions = (bot.instructions ?? '').trim()
+  if (bot.templateId && (bot.templateBasePrompt || bot.userRulesText || bot.userForkedPrompt)) {
+    const composed = composeBotTemplatePrompt({
+      templateBasePrompt: bot.templateBasePrompt ?? null,
+      userPromptMode: bot.userPromptMode ?? 'append_rules',
+      userRulesText: bot.userRulesText ?? null,
+      userForkedPrompt: bot.userForkedPrompt ?? null,
+    })
+    if (composed) effectiveInstructions = composed
+  }
+  if (effectiveInstructions !== '') {
+    lines.push(`附加说明：${effectiveInstructions.slice(0, 2_400)}`)
   }
   return lines.join('\n')
 }

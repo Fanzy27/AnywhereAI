@@ -392,7 +392,8 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
       })
       return { ok: true, confirmation: updated }
     }
-    const targetSession = await hub.store.getRow(row.session_id)
+    const isSessionStopOrArchive = row.action === 'agent_stop' || row.action === 'session_archive'
+    const targetSession = isSessionStopOrArchive ? await hub.store.getRow(row.session_id) : undefined
     const suppressOwner = targetSession ? await resolveSuppressOwnerForActor(hub.db, row.requested_by) : undefined
     const suppressed = targetSession && suppressOwner
       ? await suppressDispatchesForStop(hub, targetSession, suppressOwner, {
@@ -401,7 +402,10 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
           reason: row.reason || (row.action === 'session_archive' ? 'user confirmed archive' : 'user confirmed stop'),
         })
       : undefined
-    let result: Awaited<ReturnType<typeof hub.stopSession>> | Awaited<ReturnType<typeof hub.archiveSession>>
+    let result:
+      | Awaited<ReturnType<typeof hub.stopSession>>
+      | Awaited<ReturnType<typeof hub.archiveSession>>
+      | { approved: true; action: typeof row.action }
     try {
       if (row.action === 'agent_stop') {
         const stopRes = await hub.stopSession(row.session_id, row.drop_queue, row.reason || 'user confirmed stop')
@@ -413,7 +417,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
           })
         }
         result = stopRes
-      } else {
+      } else if (row.action === 'session_archive') {
         const arch = await hub.archiveSession(row.session_id)
         if (!arch.archived) throw new ProtocolError('E_CONFLICT', 'device declined session archive')
         if (suppressed) {
@@ -423,6 +427,10 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
           })
         }
         result = arch
+      } else {
+        // Bound single-use tool/workspace confirmations (`mcp_tool_call`, `workspace_destructive`) are
+        // marked approved here and consumed atomically by the re-issued tool/workspace call via `humanDecisionId`.
+        result = { approved: true, action: row.action }
       }
     } catch (err) {
       if (suppressed) await restoreSuppressedDispatches(hub, chief.events, suppressed).catch(() => undefined)
@@ -825,6 +833,28 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
   })
 
   // ── durable Chief wake queue (P0) ────────────────────────────────────────────────────────────────────────
+  const stampPollWakeTaint = async (w: import('./wakes.ts').WakeRow | undefined): Promise<import('./wakes.ts').WakeRow | null> => {
+    if (!w) return null
+    if (w.taintLevel === 'external_untrusted' || w.payload?.['taintLevel'] === 'external_untrusted') {
+      const botId = w.targetAgentId ?? 'chief'
+      let targetSid: string | undefined
+      const bot = await hub.botRegistry?.getBot(botId).catch(() => undefined)
+      targetSid = bot?.primarySessionId ?? undefined
+      if (!targetSid) {
+        const sRow = (await hub.db.query<{ id: string }>(
+          botId === 'chief'
+            ? `SELECT id FROM sessions WHERE (bot_id = 'chief' OR (bot_id IS NULL AND agent_id IN ('chief', 'dsh'))) AND state <> 'archived' ORDER BY last_at DESC LIMIT 1`
+            : `SELECT id FROM sessions WHERE (bot_id = $1 OR agent_id = $1) AND state <> 'archived' ORDER BY last_at DESC LIMIT 1`,
+          botId === 'chief' ? [] : [botId],
+        ).catch(() => ({ rows: [] as Array<{ id: string }> }))).rows[0]
+        targetSid = sRow?.id
+      }
+      if (targetSid) {
+        await hub.sessionTaint.markUntrusted(targetSid, `wake_poll:${w.kind}:${String(w.id)}`, { sticky: false }).catch(() => undefined)
+      }
+    }
+    return w
+  }
   app.get('/api/v1/chief/wakes/next', async (req) => {
     const p = await chiefAuth(req)
     const rawQ = (req.query ?? {}) as Record<string, unknown>
@@ -841,20 +871,20 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
       }
       if (excludeTargets.excludeAgentIds.includes(p.agentId)) return { wake: null }
       const w = await chief.wakes.claim({ targetAgentId: p.agentId, excludeTargets })
-      return { wake: w ?? null }
+      return { wake: await stampPollWakeTaint(w) }
     }
     if (q.targetAgentId === '*') {
       const w = await chief.wakes.claim({ includeAnyTarget: true, excludeTargets })
-      return { wake: w ?? null }
+      return { wake: await stampPollWakeTaint(w) }
     }
     if (q.targetAgentId) {
       if (excludeTargets.excludeAgentIds.includes(q.targetAgentId)) return { wake: null }
       const w = await chief.wakes.claim({ targetAgentId: q.targetAgentId, excludeTargets })
-      return { wake: w ?? null }
+      return { wake: await stampPollWakeTaint(w) }
     }
     if (excludeTargets.excludeGlobal) return { wake: null }
     const w = await chief.wakes.claim({ targetAgentId: null, excludeTargets })
-    return { wake: w ?? null }
+    return { wake: await stampPollWakeTaint(w) }
   })
   app.post('/api/v1/chief/wakes/:id/ack', async (req) => {
     const caller = await chiefAuth(req)

@@ -154,6 +154,8 @@ export class DeviceLink {
   private pendingConnectReconcile: {
     deviceId: string
     bootChanged: boolean
+    bootChangedAt?: number | undefined
+    skipImmediateBootRequeue?: boolean | undefined
     activeSessions?: ParamsOf<'core.hello'>['node']['activeSessions']
     pendingOutboxSessions?: ParamsOf<'core.hello'>['node']['pendingOutboxSessions']
   } | undefined
@@ -193,6 +195,8 @@ export class DeviceLink {
         if (recon) {
           void this.hub.reconcileDeviceSessionsOnConnect(recon.deviceId, {
             bootChanged: recon.bootChanged,
+            bootChangedAt: recon.bootChangedAt,
+            skipImmediateBootRequeue: recon.skipImmediateBootRequeue,
             activeSessions: recon.activeSessions,
             pendingOutboxSessions: recon.pendingOutboxSessions,
           })
@@ -235,7 +239,9 @@ export class DeviceLink {
       }
       case 'core.events.append': {
         const p = params as ParamsOf<'core.events.append'>
-        return hub.store.append(this.dev(), p.sessionId, hub.enrichDeviceEvents(p.sessionId, p.events as SessionEventDraft[]))
+        await hub.store.requireOwned(this.dev(), p.sessionId)
+        const enriched = await hub.enrichDeviceEvents(p.sessionId, p.events as SessionEventDraft[])
+        return hub.store.append(this.dev(), p.sessionId, enriched)
       }
       case 'core.events.after': {
         const p = params as ParamsOf<'core.events.after'>
@@ -365,9 +371,16 @@ export class DeviceLink {
     const prevBoot = (prevRow?.node_hello as { meta?: Record<string, unknown> } | null | undefined)?.meta?.['bootId']
     const nextBoot = (p.node as { meta?: Record<string, unknown> }).meta?.['bootId']
     const bootChanged = prevRow !== undefined && typeof nextBoot === 'string' && prevBoot !== nextBoot
+    const bootChangedAt = bootChanged ? Date.now() : undefined
     const pendingOutboxSet = new Set(p.node.pendingOutboxSessions ?? [])
-    if (bootChanged && p.node.activeSessions === undefined) {
-      const n = await this.hub.finalizeInterruptedSessions(who.deviceId, 'runtime_restarted', { skipSessionIds: pendingOutboxSet })
+    // Wake P0-B: synchronously purge stale pre-crash queue trackers and arm boot-change suppression
+    // BEFORE `sendOk` so DeviceNode's immediate post-hello `pushQueue(items: [])` never false-acks lost wakes!
+    if (bootChanged) {
+      this.hub.onDeviceBootChangedPreAttach(who.deviceId, bootChangedAt!)
+    }
+    const skipImmediateBootRequeue = bootChanged && p.node.activeSessions === undefined
+    if (skipImmediateBootRequeue) {
+      const n = await this.hub.finalizeInterruptedSessions(who.deviceId, 'runtime_restarted', { skipSessionIds: pendingOutboxSet, queuedBeforeMs: bootChangedAt })
       if (n > 0) this.log.info({ deviceId: who.deviceId, sessions: n }, 'finalized interrupted turns after device runtime restart')
       this.assertOpenDuringHello()
     }
@@ -384,6 +397,8 @@ export class DeviceLink {
     this.pendingConnectReconcile = {
       deviceId: who.deviceId,
       bootChanged,
+      ...(bootChangedAt !== undefined ? { bootChangedAt } : {}),
+      skipImmediateBootRequeue,
       activeSessions: p.node.activeSessions,
       pendingOutboxSessions: p.node.pendingOutboxSessions,
     }

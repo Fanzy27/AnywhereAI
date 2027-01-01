@@ -74,13 +74,14 @@ export function partitionOnboardingAgents(agents: readonly ScanAgent[]): Onboard
   const chiefCandidates = installedAgents
     .filter((a) => executorKindForChiefScanAgent(a) !== null)
     .sort((a, b) => {
-      const aReady = a.readiness === 'ready' ? 0 : a.readiness === 'needs_login' ? 1 : 2
-      const bReady = b.readiness === 'ready' ? 0 : b.readiness === 'needs_login' ? 1 : 2
+      const rank = (x: ScanAgent) => (x.compatStatus === 'too_old' ? 3 : x.readiness === 'ready' ? 0 : x.readiness === 'needs_login' ? 1 : 2)
+      const aReady = rank(a)
+      const bReady = rank(b)
       if (aReady !== bReady) return aReady - bReady
       return canonicalOrderIndex(a.id.toLowerCase()) - canonicalOrderIndex(b.id.toLowerCase())
     })
-  const readyChiefCandidates = chiefCandidates.filter((a) => a.readiness === 'ready')
-  const needsLoginChiefCandidates = chiefCandidates.filter((a) => a.readiness === 'needs_login')
+  const readyChiefCandidates = chiefCandidates.filter((a) => a.readiness === 'ready' && a.compatStatus !== 'too_old')
+  const needsLoginChiefCandidates = chiefCandidates.filter((a) => a.readiness === 'needs_login' && a.compatStatus !== 'too_old')
   return {
     chiefCandidates,
     readyChiefCandidates,
@@ -196,7 +197,7 @@ export function findReadyChiefLocalOptions(input: {
   for (const ag of agents) {
     const info = chiefEligibleInfoFromLiveAgent(ag)
     if (!info || !ag.deviceId) continue
-    if (ag.needsLogin || ag.state === 'blocked' || ag.state === 'offline') continue
+    if (ag.needsLogin || ag.state === 'blocked' || ag.state === 'offline' || ag.compatStatus === 'too_old') continue
     const dev = devById.get(ag.deviceId)
     const rawDev = rawById.get(ag.deviceId)
     if (rawDev?.revoked) continue

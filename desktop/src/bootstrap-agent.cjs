@@ -22,6 +22,7 @@ const { randomBytes } = require("node:crypto");
 const { spawn } = require("node:child_process");
 const { scrubSecrets } = require("./server-provisioner.cjs");
 const { buildLocalTerminalEnv, shellFor, resolveTerminalCwd } = require("./local-terminal.cjs");
+const { nodeDist, loadNodePackage } = require("./dsh-host.cjs");
 const { normalizeGatewayBaseUrl, hasVersionedOrCompatPath, ANTHROPIC_VERSION } = require("./model-gateway.cjs");
 const {
   GITHUB_REPO,
@@ -29,6 +30,492 @@ const {
   RELEASE_BASE_URL,
   DEFAULT_SERVER_INSTALLER_URL,
 } = require("./release-config.cjs");
+
+// Broadened unknown-flag regex matching `@anywhereai/node` `UNKNOWN_CLI_FLAG_RE` (Clap, Commander, GNU getopt, Go, Click).
+const UNKNOWN_FLAG_RE =
+  /(?:unknown|unrecognized|unexpected|invalid)\s+(?:option|flag|argument|parameter)(?:\s*:?\s*['"`]?(--?[a-zA-Z][a-zA-Z0-9_-]*)['"`]?)?|flag provided but not defined:\s*['"`]?(--?[a-zA-Z][a-zA-Z0-9_-]*)['"`]?|no such option:\s*['"`]?(--?[a-zA-Z][a-zA-Z0-9_-]*)['"`]?/i;
+
+function extractRejectedCliFlag(text) {
+  const m = UNKNOWN_FLAG_RE.exec(String(text || ""));
+  if (!m) return undefined;
+  const raw = m[1] || m[2] || m[3];
+  if (!raw) return undefined;
+  return raw.startsWith("--") ? raw : raw.startsWith("-") && raw.length > 2 ? `--${raw.slice(1)}` : raw;
+}
+
+// Built-in Claude Code tool list (mirrors `@anywhereai/node` `LEGACY_CLAUDE_BUILTIN_TOOLS` + `mcp__*`)
+// so legacy Claude 1.x–2.0.42 fallback ALWAYS stays strictly tool-free and NEVER runs bare `-p --output-format text`.
+const LEGACY_CLAUDE_BUILTIN_TOOL_NAMES = [
+  "Task",
+  "Bash",
+  "Glob",
+  "Grep",
+  "LS",
+  "ExitPlanMode",
+  "Read",
+  "Edit",
+  "MultiEdit",
+  "Write",
+  "NotebookEdit",
+  "WebFetch",
+  "TodoWrite",
+  "WebSearch",
+  "BashOutput",
+  "KillBash",
+  "KillShell",
+  "SlashCommand",
+  "Skill",
+  "AskUserQuestion",
+  "LSP",
+  "ListMcpResourcesTool",
+  "ReadMcpResourceTool",
+  "ReadMcpResourceDirTool",
+];
+const LEGACY_CLAUDE_BUILTIN_TOOLS = [...LEGACY_CLAUDE_BUILTIN_TOOL_NAMES, "mcp__*"].join(",");
+const LEGACY_CLAUDE_BUILTIN_TOOLS_NO_WILDCARD = LEGACY_CLAUDE_BUILTIN_TOOL_NAMES.join(",");
+const MANAGED_MCP_RESOURCE_TOOLS_NO_WILDCARD = "ListMcpResourcesTool,ReadMcpResourceTool,ReadMcpResourceDirTool";
+
+const BOOTSTRAP_CLI_DROP_EXACT = new Set([
+  "ACP_BACKEND",
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_BASE_URL",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "XAI_API_KEY",
+  "CLAUDECODE",
+  "CLAUDE_CODE_ENTRYPOINT",
+  "ELECTRON_RUN_AS_NODE",
+  "ELECTRON_NO_ATTACH_CONSOLE",
+]);
+const BOOTSTRAP_CLI_DROP_PREFIX = ["DS_BOT_", "DSH_", "ANTIGRAVITY_", "AGY_", "DEEPSEEK_", "AA_"];
+
+function deleteEnvKeyCaseAware(env, key, platform) {
+  if (platform === "win32") {
+    const upper = key.toUpperCase();
+    for (const k of Object.keys(env)) {
+      if (k.toUpperCase() === upper) delete env[k];
+    }
+  } else {
+    delete env[key];
+  }
+}
+
+function setEnvCaseAware(env, overrides, platform) {
+  if (!overrides || typeof overrides !== "object") return;
+  for (const [k, v] of Object.entries(overrides)) {
+    if (typeof v !== "string") continue;
+    if (platform === "win32") deleteEnvKeyCaseAware(env, k, platform);
+    env[k] = v;
+  }
+}
+
+function hasEnvKeyCaseInsensitive(env, key) {
+  if (!env || typeof env !== "object") return false;
+  const upper = key.toUpperCase();
+  return Object.keys(env).some((k) => k.toUpperCase() === upper);
+}
+
+function applyBootstrapClaudeAutoUpdaterSuppression(env, explicitEnv, nodeMod = null, platform = process.platform) {
+  if (nodeMod && typeof nodeMod.applyClaudeAutoUpdaterSuppression === "function") {
+    return nodeMod.applyClaudeAutoUpdaterSuppression(env, explicitEnv, platform);
+  }
+  if (hasEnvKeyCaseInsensitive(explicitEnv, "DISABLE_AUTOUPDATER")) {
+    return env;
+  }
+  if (hasEnvKeyCaseInsensitive(env, "DISABLE_AUTOUPDATER")) {
+    return env;
+  }
+  return { ...env, DISABLE_AUTOUPDATER: "1" };
+}
+
+function hasBootstrapEnterpriseManagedMcpFile(nodeMod = null, env = process.env, platform = process.platform) {
+  if (nodeMod && typeof nodeMod.hasEnterpriseManagedMcpFile === "function") {
+    try {
+      return Boolean(nodeMod.hasEnterpriseManagedMcpFile({ env, platform }));
+    } catch { /* fall through */ }
+  }
+  let target;
+  if (platform === "darwin") {
+    target = "/Library/Application Support/ClaudeCode/managed-mcp.json";
+  } else if (platform === "win32") {
+    const programFiles = Object.entries(env || {}).find(([k]) => k.toUpperCase() === "PROGRAMFILES")?.[1]?.trim() || "C:\\Program Files";
+    target = path.win32.join(programFiles, "ClaudeCode", "managed-mcp.json");
+  } else {
+    target = "/etc/claude-code/managed-mcp.json";
+  }
+  try {
+    return fs.existsSync(target);
+  } catch {
+    return false;
+  }
+}
+
+function compileBootstrapVersionPattern(nodeMod, pattern) {
+  if (!pattern || typeof pattern !== "string") return undefined;
+  const trimmed = pattern.trim();
+  if (!trimmed) return undefined;
+  if (nodeMod && typeof nodeMod.compileVersionPattern === "function") {
+    return nodeMod.compileVersionPattern(trimmed);
+  }
+  try {
+    const re = new RegExp(trimmed, "i");
+    return (raw) => {
+      const clean = String(raw || "").replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\r/g, "");
+      const m = re.exec(clean);
+      const captured = (m?.[1] ?? m?.[0])?.trim();
+      return captured || undefined;
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function buildBootstrapCliEnv({
+  baseEnv = process.env,
+  home = os.homedir(),
+  platform = process.platform,
+  nodeMod = null,
+  profileEnv = undefined,
+  cliRuntime = undefined,
+} = {}) {
+  const isWin = platform === "win32";
+  const sep = isWin ? ";" : ":";
+  let env;
+  if (nodeMod && typeof nodeMod.cleanEnv === "function") {
+    env = nodeMod.cleanEnv(baseEnv, {}, platform);
+  } else {
+    const stripped = {};
+    for (const [k, v] of Object.entries(baseEnv || {})) {
+      if (v === undefined) continue;
+      const checkKey = isWin ? k.toUpperCase() : k;
+      if (BOOTSTRAP_CLI_DROP_EXACT.has(checkKey) || BOOTSTRAP_CLI_DROP_PREFIX.some((p) => checkKey.startsWith(p))) {
+        continue;
+      }
+      stripped[k] = v;
+    }
+    env = buildLocalTerminalEnv({ baseEnv: stripped, home, platform });
+  }
+  deleteEnvKeyCaseAware(env, "CLAUDECODE", platform);
+  deleteEnvKeyCaseAware(env, "CLAUDE_CODE_ENTRYPOINT", platform);
+  deleteEnvKeyCaseAware(env, "ELECTRON_RUN_AS_NODE", platform);
+  deleteEnvKeyCaseAware(env, "ELECTRON_NO_ATTACH_CONSOLE", platform);
+
+  const pathKey = Object.keys(env).find((k) => k.toUpperCase() === "PATH") || "PATH";
+  const curDirs = String(env[pathKey] || "").split(sep).map((s) => s.trim()).filter(Boolean);
+  let nodeDirs = [];
+  if (nodeMod && typeof nodeMod.getSearchDirs === "function") {
+    try {
+      nodeDirs = nodeMod.getSearchDirs(home, { basePath: env[pathKey] || "", includeShellPath: true, existingOnly: true }) || [];
+    } catch { /* ignore */ }
+  }
+  const localEnv = buildLocalTerminalEnv({ baseEnv: { [pathKey]: env[pathKey] || "" }, home, platform });
+  const fallbackDirs = String(localEnv[pathKey] || "").split(sep).map((s) => s.trim()).filter(Boolean);
+  const seen = new Set();
+  const merged = [];
+  for (const d of [...curDirs, ...nodeDirs, ...fallbackDirs]) {
+    if (!d || seen.has(d)) continue;
+    seen.add(d);
+    merged.push(d);
+  }
+  if (merged.length > 0) env[pathKey] = merged.join(sep);
+
+  if (profileEnv && typeof profileEnv === "object") {
+    setEnvCaseAware(env, profileEnv, platform);
+  }
+  if (cliRuntime === "claude") {
+    env = applyBootstrapClaudeAutoUpdaterSuppression(env, profileEnv, nodeMod, platform);
+    if (nodeMod && typeof nodeMod.sanitizeClaudeConfigDir === "function") {
+      env = nodeMod.sanitizeClaudeConfigDir(env, home, platform);
+    } else {
+      const cfgKey = Object.keys(env).find((k) => (isWin ? k.toUpperCase() === "CLAUDE_CONFIG_DIR" : k === "CLAUDE_CONFIG_DIR"));
+      if (cfgKey && env[cfgKey]) {
+        const normCfg = path.resolve(String(env[cfgKey])).replace(/[\\/]+$/, "");
+        const normDef = path.resolve(path.join(home, ".claude")).replace(/[\\/]+$/, "");
+        if ((isWin ? normCfg.toLowerCase() === normDef.toLowerCase() : normCfg === normDef)) {
+          delete env[cfgKey];
+        }
+      }
+    }
+  }
+  return env;
+}
+
+let cachedBootstrapNodeMod;
+async function tryLoadBootstrapNodeMod() {
+  if (cachedBootstrapNodeMod !== undefined) return cachedBootstrapNodeMod;
+  try {
+    const isPackaged = Boolean(process.resourcesPath && fs.existsSync(path.join(process.resourcesPath, "runtime")));
+    const entry = nodeDist(process.resourcesPath, isPackaged);
+    if (!entry || !fs.existsSync(entry)) {
+      cachedBootstrapNodeMod = null;
+      return null;
+    }
+    const mod = await loadNodePackage(entry);
+    if (mod && typeof mod.refreshSearchDirs === "function") {
+      await mod.refreshSearchDirs().catch(() => undefined);
+    }
+    cachedBootstrapNodeMod = mod || null;
+    return cachedBootstrapNodeMod;
+  } catch {
+    cachedBootstrapNodeMod = null;
+    return null;
+  }
+}
+
+// Windows `.cmd`/`.bat` static shim unwrapping + safe cmd.exe fallback (matches `@anywhereai/node` `resolveSpawnLaunch`).
+const SHIM_PROGRAM_RE = /SET\s+(?:"_prog=(?:%~?dp0%?[\\/]?)?([^"\\\s]+?)(?:\.exe)?"|_prog=(?:%~?dp0%?[\\/]?)?([^"\\\s]+?)(?:\.exe)?)/iu;
+const SHIM_COMMENT_RE = /^(?:@?rem(?:\s|$)|::)/iu;
+const SHIM_BOILERPLATE_RE = new RegExp(
+  "^(?:" + [
+    "@?echo\\s+(?:off|on)",
+    "@?setlocal(?:\\s+enableextensions)?",
+    "@?endlocal",
+    "@?exit(?:\\s+\\/b)?(?:\\s+(?:%errorlevel%|0))?",
+    ":find_dp0",
+    ":start",
+    "@?goto\\s+:?start",
+    "@?call\\s+:find_dp0",
+    '@?set\\s+(?:"dp0=%~dp0"|dp0=%~dp0)',
+    '@?set\\s+(?:"_prog=(?:%~?dp0%?[\\\\/]?)?[A-Za-z0-9._-]+(?:\\.exe)?"|_prog=(?:%~?dp0%?[\\\\/]?)?[A-Za-z0-9._-]+(?:\\.exe)?)',
+    '@?set\\s+(?:"pathext=%pathext:[^"%]+%"|pathext=%pathext:[^"%\\s]+%)',
+    '@?if\\s+exist\\s+"%~?dp0%?[\\\\/]?[^\\\\/"%:]+\\.exe"\\s*\\(?',
+    "\\)?\\s*else\\s*\\(?",
+    "\\)",
+  ].join("|") + ")$",
+  "iu",
+);
+const SHIM_CMD_PREFIX_RE = /^(?:@?endlocal\s*&\s*(?:goto\s+#_undefined_#\s+2>nul\s*\|\|\s*title\s+%comspec%\s*&\s*)?)?/iu;
+const SHIM_INVOKE_EXE_RE = /^@?"([^"]+)"\s+%\*$/u;
+const SHIM_INVOKE_QUOTED_RUNNER_RE = /^@?"([^"]+)"\s+"([^"]+)"\s+%\*$/u;
+const SHIM_INVOKE_BARE_RUNNER_RE = /^@?([A-Za-z0-9._-]+)\s+"([^"]+)"\s+%\*$/u;
+const SHIM_BATCH_BUILTINS = new Set(["call", "cmd", "cmd.exe", "echo", "for", "goto", "if", "set", "start"]);
+const UNRESOLVED_BATCH_VAR_RE = /%|![^!]+!/u;
+// Strict allowlist for non-prompt args if a non-unwrappable `.cmd`/`.bat` must fall back to `cmd.exe`:
+// rejects `\r`, `\n`, `\0`, `&`, `|`, `<`, `>`, `^`, `%`, `!`, `"`, `'`, `` ` ``, `;`, `$`, `*`, `?`.
+const CMD_SAFE_ARG_RE = /^[\p{L}\p{N}_\-.:/\\=@+,~ ()[\]]*$/u;
+
+function expandStaticShimPath(rawPath, dir) {
+  const trimmed = String(rawPath || "").trim();
+  if (!trimmed) return undefined;
+  const stripped = trimmed.replace(/^%~?dp0%?[\\/]?/iu, "");
+  if (!stripped || UNRESOLVED_BATCH_VAR_RE.test(stripped)) return undefined;
+  return path.win32.resolve(dir, stripped);
+}
+
+function parseShimInvocation(line) {
+  const stripped = line.replace(SHIM_CMD_PREFIX_RE, "").trim();
+  const exeMatch = SHIM_INVOKE_EXE_RE.exec(stripped);
+  if (exeMatch) return { kind: "exe", targetRaw: exeMatch[1] };
+  const quotedMatch = SHIM_INVOKE_QUOTED_RUNNER_RE.exec(stripped);
+  if (quotedMatch) return { kind: "quoted-runner", runnerRaw: quotedMatch[1], targetRaw: quotedMatch[2] };
+  const bareMatch = SHIM_INVOKE_BARE_RUNNER_RE.exec(stripped);
+  if (bareMatch) {
+    const program = bareMatch[1];
+    if (SHIM_BATCH_BUILTINS.has(program.toLowerCase())) return undefined;
+    return { kind: "bare-runner", program, targetRaw: bareMatch[2] };
+  }
+  return undefined;
+}
+
+function findWinRunnerExe(program, env, deps = {}) {
+  const base = program.replace(/\.exe$/iu, "");
+  const effectiveEnv = env || process.env;
+  const isFile = deps.exists
+    ? (p) => { try { return Boolean(deps.exists(p)); } catch { return false; } }
+    : (p) => { try { return fs.existsSync(p) && fs.statSync(p).isFile(); } catch { return false; } };
+  const pathVal = Object.entries(effectiveEnv).find(([k]) => k.toUpperCase() === "PATH")?.[1] || "";
+  const searchDirs = pathVal.split(";").map((s) => s.trim()).filter(Boolean);
+  if (base.toLowerCase() === "node") {
+    const programFiles = Object.entries(effectiveEnv).find(([k]) => k.toUpperCase() === "PROGRAMFILES")?.[1]?.trim() || "C:\\Program Files";
+    const programFilesX86 = Object.entries(effectiveEnv).find(([k]) => k.toUpperCase() === "PROGRAMFILES(X86)")?.[1]?.trim() || "C:\\Program Files (x86)";
+    searchDirs.push(path.win32.join(programFiles, "nodejs"), path.win32.join(programFilesX86, "nodejs"));
+  }
+  const seen = new Set();
+  for (const dir of searchDirs) {
+    const norm = dir.toLowerCase();
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    const candidate = path.win32.join(dir, `${base}.exe`);
+    if (isFile(candidate)) return { exe: candidate, needsElectronRunAsNode: false };
+  }
+  const execPath = deps.execPath ?? process.execPath;
+  const versions = deps.versions ?? process.versions;
+  if (base.toLowerCase() === "node" && /\.exe$/iu.test(execPath)) {
+    const isElectron = Boolean(versions && versions.electron);
+    return { exe: execPath, needsElectronRunAsNode: isElectron };
+  }
+  return undefined;
+}
+
+function normalizeRunnerResult(found) {
+  if (!found) return undefined;
+  if (typeof found === "string") return { exe: found, needsElectronRunAsNode: false };
+  if (typeof found === "object" && typeof found.exe === "string") {
+    return { exe: found.exe, needsElectronRunAsNode: Boolean(found.needsElectronRunAsNode) };
+  }
+  return undefined;
+}
+
+function unwrapWindowsShim(shimContent, dir, deps) {
+  const lines = String(shimContent || "").replace(/^\uFEFF/u, "").split(/\r?\n/u);
+  const invocations = [];
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || SHIM_COMMENT_RE.test(line)) continue;
+    if (line.includes("%*")) {
+      const parsed = parseShimInvocation(line);
+      if (!parsed) return undefined;
+      invocations.push(parsed);
+      continue;
+    }
+    if (!SHIM_BOILERPLATE_RE.test(line)) return undefined;
+  }
+  if (invocations.length === 0 || invocations.length > 2) return undefined;
+  const expandedTargets = invocations.map((inv) => expandStaticShimPath(inv.targetRaw, dir));
+  const target = expandedTargets[0];
+  if (!target) return undefined;
+  if (expandedTargets.some((t) => !t || t.toLowerCase() !== target.toLowerCase())) return undefined;
+  if (!deps.exists(target)) return undefined;
+
+  const toLaunch = (runner) =>
+    runner && /\.exe$/iu.test(runner.exe)
+      ? {
+          file: runner.exe,
+          script: target,
+          ...(runner.needsElectronRunAsNode ? { env: { ELECTRON_RUN_AS_NODE: "1" } } : {}),
+        }
+      : undefined;
+
+  if (invocations.length === 1) {
+    const inv = invocations[0];
+    if (inv.kind === "exe") {
+      return /\.exe$/iu.test(target) ? { file: target } : undefined;
+    }
+    if (inv.kind === "bare-runner") {
+      const program = inv.program.replace(/\.exe$/iu, "");
+      const localRunner = path.win32.join(dir, `${program}.exe`);
+      const runner = deps.exists(localRunner)
+        ? { exe: localRunner, needsElectronRunAsNode: false }
+        : normalizeRunnerResult(deps.find(program));
+      return toLaunch(runner);
+    }
+    if (inv.runnerRaw.toLowerCase() === "%_prog%") {
+      const match = SHIM_PROGRAM_RE.exec(shimContent);
+      const program = match?.[1] || match?.[2] || "node";
+      const localRunner = path.win32.join(dir, `${program}.exe`);
+      const runner = deps.exists(localRunner)
+        ? { exe: localRunner, needsElectronRunAsNode: false }
+        : normalizeRunnerResult(deps.find(program));
+      return toLaunch(runner);
+    }
+    const named = expandStaticShimPath(inv.runnerRaw, dir);
+    return named && /\.exe$/iu.test(named) && deps.exists(named)
+      ? { file: named, script: target }
+      : undefined;
+  }
+
+  const [first, second] = invocations;
+  if (first.kind !== "quoted-runner" || second.kind !== "bare-runner") return undefined;
+  const program = second.program.replace(/\.exe$/iu, "");
+  const localRunner = path.win32.join(dir, `${program}.exe`);
+  const firstRunner = expandStaticShimPath(first.runnerRaw, dir);
+  if (!firstRunner || firstRunner.toLowerCase() !== localRunner.toLowerCase()) return undefined;
+  const runner = deps.exists(localRunner)
+    ? { exe: localRunner, needsElectronRunAsNode: false }
+    : normalizeRunnerResult(deps.find(program));
+  return toLaunch(runner);
+}
+
+function quoteCmdToken(arg) {
+  const needsQuotes = arg === "" || /[ (),=]/.test(arg);
+  return needsQuotes ? `"${arg}"` : arg;
+}
+
+function resolveCliLaunchWithNodeMod(nodeMod, executable, cliArgs, deps = {}) {
+  if (nodeMod && typeof nodeMod.resolveSpawnLaunch === "function") {
+    const platform = deps.platform ?? process.platform;
+    const env = deps.env || process.env;
+    const pathVal = Object.entries(env).find(([k]) => k.toUpperCase() === "PATH")?.[1];
+    const hasCustomExists = typeof deps.exists === "function";
+    const find = deps.find
+      ? (prog) => {
+          const hit = deps.find(prog);
+          return typeof hit === "string" ? hit : hit?.exe;
+        }
+      : (!hasCustomExists && typeof nodeMod.findExecutable === "function")
+        ? (prog) => (pathVal !== undefined ? nodeMod.findExecutable(prog, pathVal) : nodeMod.findExecutable(prog))
+        : (prog) => {
+            const hit = findWinRunnerExe(prog, env, {
+              exists: deps.exists,
+              execPath: "",
+              versions: {},
+            });
+            return hit?.exe;
+          };
+    const versions = deps.versions ?? process.versions;
+    const execPath = deps.execPath ?? process.execPath;
+    const electronExecPath = deps.electronExecPath !== undefined
+      ? deps.electronExecPath
+      : (versions && versions.electron ? execPath : undefined);
+    try {
+      return nodeMod.resolveSpawnLaunch(executable, cliArgs, {
+        platform,
+        ...(deps.readFile !== undefined ? { readFile: deps.readFile } : {}),
+        ...(deps.exists !== undefined ? { exists: deps.exists } : {}),
+        find,
+        ...(deps.comSpec !== undefined ? { comSpec: deps.comSpec } : {}),
+        ...(electronExecPath !== undefined ? { electronExecPath } : {}),
+      });
+    } catch (err) {
+      if (err && !err.code && /cannot be started safely/i.test(String(err.message || ""))) {
+        err.code = "E_UNSAFE_BATCH_ARGS";
+      }
+      throw err;
+    }
+  }
+  return resolveBootstrapCliLaunch(executable, cliArgs, deps);
+}
+
+function resolveBootstrapCliLaunch(executable, cliArgs, deps = {}) {
+  if (deps.nodeMod && typeof deps.nodeMod.resolveSpawnLaunch === "function") {
+    return resolveCliLaunchWithNodeMod(deps.nodeMod, executable, cliArgs, deps);
+  }
+  const platform = deps.platform ?? process.platform;
+  if (platform !== "win32" || !/\.(?:cmd|bat)$/iu.test(executable)) {
+    return { file: executable, args: [...cliArgs] };
+  }
+  const readFile = deps.readFile ?? ((p, enc) => fs.readFileSync(p, enc));
+  const exists = deps.exists ?? ((p) => fs.existsSync(p));
+  const find = deps.find ?? ((program) => findWinRunnerExe(program, deps.env, {
+    exists: deps.exists,
+    execPath: deps.execPath,
+    versions: deps.versions,
+  }));
+  let shim = "";
+  try { shim = readFile(executable, "utf8"); } catch { /* fall through to safe cmd.exe check */ }
+  const unwrapped = unwrapWindowsShim(shim, path.win32.dirname(executable), { exists, find });
+  if (unwrapped) {
+    return {
+      file: unwrapped.file,
+      args: unwrapped.script ? [unwrapped.script, ...cliArgs] : [...cliArgs],
+      ...(unwrapped.env ? { env: unwrapped.env } : {}),
+    };
+  }
+  if (![executable, ...cliArgs].every((arg) => CMD_SAFE_ARG_RE.test(String(arg)))) {
+    const err = new Error(`${path.win32.basename(executable)} is a batch file that cannot be started safely with these arguments.`);
+    err.code = "E_UNSAFE_BATCH_ARGS";
+    throw err;
+  }
+  const line = [executable, ...cliArgs].map((arg) => quoteCmdToken(String(arg))).join(" ");
+  return {
+    file: deps.comSpec ?? (process.env.ComSpec || process.env.COMSPEC || "cmd.exe"),
+    args: ["/d", "/s", "/c", `"${line}"`],
+    options: { windowsVerbatimArguments: true },
+  };
+}
 
 const SSH_CONN_PROPERTIES = {
   authMode: {
@@ -753,6 +1240,8 @@ function createBootstrapAgentManager({
   fetchImpl = globalThis.fetch,
   runCliImpl,
   runLocalShellImpl = defaultRunLocalShell,
+  resolveCliLaunchImpl = resolveBootstrapCliLaunch,
+  loadNodeModImpl = tryLoadBootstrapNodeMod,
   chiefOnlinePollMs = 15_000,
   chiefOnlineIntervalMs = 1_500,
   maxSteps: maxStepsOption = 60,
@@ -1924,121 +2413,427 @@ function createBootstrapAgentManager({
     } else {
       const agents = await raceWithAbort(setup.scanAgents(), signal);
       const found = agents.find((a) => a.id === session.cliId && a.installed && a.path);
-      if (!found?.path) throw new Error("E_AGENT_UNAVAILABLE");
-      const bin = found.path;
-      let codexOutFile = null;
-      let cliArgs;
-      if (session.cliId === "claude") {
-        cliArgs = ["-p", prompt, "--output-format", "text", "--no-session-persistence", "--tools", ""];
-      } else {
-        codexOutFile = path.join(os.tmpdir(), `aa-codex-${randomBytes(6).toString("hex")}.txt`);
-        cliArgs = ["exec", "--skip-git-repo-check", "--sandbox", "read-only", "-o", codexOutFile, prompt];
-      }
-      try {
-        rawOut = await new Promise((resolve, reject) => {
-          if (signal?.aborted) {
-            reject(makeAbortError());
-            return;
-          }
-          const env = buildLocalTerminalEnv({ baseEnv: process.env, home: os.homedir() });
-          const useProcessGroup = process.platform !== "win32";
-          const child = spawn(bin, cliArgs, {
-            env,
-            detached: useProcessGroup,
-            stdio: ["ignore", "pipe", "pipe"],
+      const nodeMod = await loadNodeModImpl();
+      const useCustomLaunchResolver = resolveCliLaunchImpl !== resolveBootstrapCliLaunch;
+      const unknownFlagRe = (nodeMod && nodeMod.UNKNOWN_CLI_FLAG_RE instanceof RegExp)
+        ? nodeMod.UNKNOWN_CLI_FLAG_RE
+        : UNKNOWN_FLAG_RE;
+      const extractRejectedFlag = (nodeMod && typeof nodeMod.extractRejectedCliFlag === "function")
+        ? (text) => nodeMod.extractRejectedCliFlag(String(text || ""))
+        : extractRejectedCliFlag;
+      let structuredProfile;
+      let detectedVersion = typeof found?.version === "string" && found.version.trim()
+        ? found.version.trim()
+        : undefined;
+      if (nodeMod && typeof nodeMod.loadAgentProfilesFile === "function" && typeof nodeMod.resolveStructuredProfile === "function") {
+        try {
+          let aaHomeDir;
+          try {
+            if (typeof nodeMod.readLocations === "function") {
+              const loc = nodeMod.readLocations(os.homedir());
+              if (loc && typeof loc.home === "string" && loc.home.trim()) aaHomeDir = loc.home.trim();
+            }
+          } catch { /* ignore */ }
+          const profiles = nodeMod.loadAgentProfilesFile({
+            homeDir: os.homedir(),
+            ...(aaHomeDir ? { aaHomeDir } : {}),
+            ...(nodeMod.KNOWN_PROFILE_BASE_IDS ? { knownBaseIds: nodeMod.KNOWN_PROFILE_BASE_IDS } : {}),
+            onWarn: (msg) => console.warn(`[bootstrap-agent] agent-profiles.json warning: ${msg}`),
           });
-          let stdout = "";
-          let stderr = "";
-          let settled = false;
-          let killTimer = null;
-          const killCliTree = () => {
+          structuredProfile = nodeMod.resolveStructuredProfile(session.cliId, profiles, detectedVersion);
+          if (detectedVersion && structuredProfile?.versionPattern) {
+            const vp = compileBootstrapVersionPattern(nodeMod, structuredProfile.versionPattern);
+            const extracted = vp?.(detectedVersion);
+            if (extracted && extracted !== detectedVersion) {
+              detectedVersion = extracted;
+              structuredProfile = nodeMod.resolveStructuredProfile(session.cliId, profiles, detectedVersion) || structuredProfile;
+            }
+          }
+          if (
+            !detectedVersion
+            && structuredProfile
+            && Array.isArray(structuredProfile.profile?.versionRules)
+            && structuredProfile.profile.versionRules.length > 0
+            && typeof nodeMod.probeCliVersion === "function"
+          ) {
+            let probeBin = found?.path;
+            if (!probeBin && typeof nodeMod.findExecutable === "function") {
+              const candidates = Array.isArray(structuredProfile.commands) && structuredProfile.commands.length > 0
+                ? structuredProfile.commands
+                : (structuredProfile.command ? [structuredProfile.command] : []);
+              const profilePath = structuredProfile.env?.PATH ?? structuredProfile.env?.Path;
+              for (const cand of candidates) {
+                const hit = nodeMod.findExecutable(cand, profilePath);
+                if (hit) { probeBin = hit; break; }
+              }
+            }
+            if (probeBin) {
+              const versionParser = compileBootstrapVersionPattern(nodeMod, structuredProfile.versionPattern);
+              const probed = await nodeMod.probeCliVersion({
+                agentId: structuredProfile.baseRuntime || session.cliId,
+                executable: probeBin,
+                ...(structuredProfile.versionArgs ? { versionArgs: structuredProfile.versionArgs } : {}),
+                ...(versionParser ? { customParser: versionParser } : {}),
+                ...(structuredProfile.env ? { env: structuredProfile.env } : {}),
+              }).catch(() => undefined);
+              if (probed?.ok && (probed.parsedVersion || probed.rawVersion || probed.rawOutput)) {
+                detectedVersion =
+                  probed.parsedVersion
+                  || (versionParser ? versionParser(probed.rawOutput || probed.rawVersion || "") : undefined)
+                  || probed.rawVersion;
+                structuredProfile = nodeMod.resolveStructuredProfile(session.cliId, profiles, detectedVersion) || structuredProfile;
+              }
+            }
+          }
+        } catch { /* ignore profile load failures */ }
+      }
+      let bin = found?.path;
+      if (!bin && structuredProfile && nodeMod && typeof nodeMod.findExecutable === "function") {
+        const candidates = Array.isArray(structuredProfile.commands) && structuredProfile.commands.length > 0
+          ? structuredProfile.commands
+          : (structuredProfile.command ? [structuredProfile.command] : []);
+        const profilePath = structuredProfile.env?.PATH ?? structuredProfile.env?.Path;
+        for (const cand of candidates) {
+          const hit = nodeMod.findExecutable(cand, profilePath);
+          if (hit) { bin = hit; break; }
+        }
+      }
+      if (!bin) throw new Error("E_AGENT_UNAVAILABLE");
+      const baseCliRuntime = structuredProfile?.baseRuntime || session.cliId;
+      const primaryProfileArgs = Array.isArray(structuredProfile?.args)
+        ? structuredProfile.args.filter((a) => typeof a === "string")
+        : [];
+      const profileExtraArgs = Array.isArray(structuredProfile?.extraArgs)
+        ? structuredProfile.extraArgs.filter((a) => typeof a === "string")
+        : [];
+      const fallbackProfileArgs = Array.isArray(structuredProfile?.fallbackArgs)
+        ? structuredProfile.fallbackArgs.filter((a) => typeof a === "string")
+        : undefined;
+      const primaryPrefixArgs = [...primaryProfileArgs, ...profileExtraArgs];
+      const fallbackPrefixArgs = fallbackProfileArgs !== undefined
+        ? [...fallbackProfileArgs, ...(primaryProfileArgs.length === 0 ? [] : profileExtraArgs)]
+        : undefined;
+      const hasDistinctProfileFallback = Boolean(
+        fallbackPrefixArgs !== undefined
+        && JSON.stringify(fallbackPrefixArgs) !== JSON.stringify(primaryPrefixArgs),
+      );
+      const baseCliEnv = buildBootstrapCliEnv({
+        baseEnv: process.env,
+        home: os.homedir(),
+        nodeMod,
+        profileEnv: structuredProfile?.env,
+        cliRuntime: baseCliRuntime,
+      });
+      const runOneShot = (cliArgs, codexOutFile) => new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(makeAbortError());
+          return;
+        }
+        const env = { ...baseCliEnv };
+        const useProcessGroup = process.platform !== "win32";
+        let launch;
+        try {
+          launch = useCustomLaunchResolver
+            ? resolveCliLaunchImpl(bin, cliArgs, { env })
+            : resolveCliLaunchWithNodeMod(nodeMod, bin, cliArgs, { env });
+        } catch (err) {
+          const wrapped = new Error((err?.message || "CLI launch failed").slice(0, 300));
+          if (err?.code) wrapped.code = err.code;
+          reject(wrapped);
+          return;
+        }
+        const spawnEnv = launch.env ? { ...env, ...launch.env } : env;
+        const child = spawn(launch.file, launch.args, {
+          env: spawnEnv,
+          detached: useProcessGroup,
+          windowsHide: true,
+          stdio: ["pipe", "pipe", "pipe"],
+          ...(launch.options || {}),
+        });
+        // Deliver prompt exclusively via stdin (never argv) so untrusted/multiline prompts cannot trigger
+        // Windows cmd.exe injection or exceed the 8,191-char command-line length limit.
+        if (child.stdin) {
+          child.stdin.on("error", () => {});
+          try {
+            child.stdin.end(prompt, "utf8");
+          } catch { /* ignore EPIPE if child exits early on unknown flag */ }
+        }
+        let stdout = "";
+        let stderr = "";
+        let settled = false;
+        let killTimer = null;
+        const killCliTree = () => {
+          if (process.platform === "win32" && child.pid) {
             try {
-              if (useProcessGroup && child.pid) process.kill(-child.pid, "SIGTERM");
-              else child.kill("SIGTERM");
+              const killer = spawn("taskkill", ["/T", "/F", "/PID", String(child.pid)], {
+                stdio: "ignore",
+                windowsHide: true,
+              });
+              killer.on("error", () => {
+                try { child.kill("SIGKILL"); } catch { /* ignore */ }
+              });
+              killer.unref?.();
             } catch {
-              try { child.kill("SIGTERM"); } catch { /* ignore */ }
+              try { child.kill("SIGKILL"); } catch { /* ignore */ }
             }
             if (killTimer) clearTimeout(killTimer);
             killTimer = setTimeout(() => {
               killTimer = null;
-              try {
-                if (useProcessGroup && child.pid) process.kill(-child.pid, "SIGKILL");
-                else child.kill("SIGKILL");
-              } catch {
-                try { child.kill("SIGKILL"); } catch { /* ignore */ }
-              }
+              try { child.kill("SIGKILL"); } catch { /* ignore */ }
             }, 1200);
             killTimer.unref?.();
-          };
-          const maybeClearCliKillTimer = () => {
-            if (!killTimer) return;
-            if (useProcessGroup && child.pid && isProcessGroupAlive(child.pid)) return;
-            clearTimeout(killTimer);
-            killTimer = null;
-          };
-          const cleanup = () => {
-            clearTimeout(timeoutTimer);
-            if (signal) {
-              try { signal.removeEventListener("abort", onAbort); } catch { /* ignore */ }
-            }
-          };
-          const onAbort = () => {
-            if (settled) return;
-            settled = true;
-            cleanup();
-            killCliTree();
-            try { child.stdout?.destroy(); } catch { /* ignore */ }
-            try { child.stderr?.destroy(); } catch { /* ignore */ }
-            reject(makeAbortError());
-          };
-          const timeoutTimer = setTimeout(() => {
-            if (settled) return;
-            settled = true;
-            cleanup();
-            killCliTree();
-            reject(new Error("CLI timed out after 90s"));
-          }, 90_000);
-          if (signal) {
-            signal.addEventListener("abort", onAbort, { once: true });
+            return;
           }
-          child.stdout.on("data", (c) => {
-            if (stdout.length < 2 * 1024 * 1024) stdout += String(c);
-          });
-          child.stderr.on("data", (c) => {
-            if (stderr.length < 512 * 1024) stderr += String(c);
-          });
-          child.on("error", (err) => {
-            maybeClearCliKillTimer();
-            if (settled) return;
-            settled = true;
-            cleanup();
-            reject(new Error((err?.message || "CLI failed").slice(0, 300)));
-          });
-          child.on("close", (code) => {
-            maybeClearCliKillTimer();
-            if (settled) return;
-            settled = true;
-            cleanup();
-            if (code !== 0) {
-              if (signal?.aborted) {
-                reject(makeAbortError());
-                return;
-              }
-              reject(new Error((stderr || `CLI exited with code ${code}`).slice(0, 300)));
+          try {
+            if (useProcessGroup && child.pid) process.kill(-child.pid, "SIGTERM");
+            else child.kill("SIGTERM");
+          } catch {
+            try { child.kill("SIGTERM"); } catch { /* ignore */ }
+          }
+          if (killTimer) clearTimeout(killTimer);
+          killTimer = setTimeout(() => {
+            killTimer = null;
+            try {
+              if (useProcessGroup && child.pid) process.kill(-child.pid, "SIGKILL");
+              else child.kill("SIGKILL");
+            } catch {
+              try { child.kill("SIGKILL"); } catch { /* ignore */ }
+            }
+          }, 1200);
+          killTimer.unref?.();
+        };
+        const maybeClearCliKillTimer = () => {
+          if (!killTimer) return;
+          if (useProcessGroup && child.pid && isProcessGroupAlive(child.pid)) return;
+          clearTimeout(killTimer);
+          killTimer = null;
+        };
+        const cleanup = () => {
+          clearTimeout(timeoutTimer);
+          if (signal) {
+            try { signal.removeEventListener("abort", onAbort); } catch { /* ignore */ }
+          }
+        };
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          killCliTree();
+          try { child.stdin?.destroy(); } catch { /* ignore */ }
+          try { child.stdout?.destroy(); } catch { /* ignore */ }
+          try { child.stderr?.destroy(); } catch { /* ignore */ }
+          reject(makeAbortError());
+        };
+        const timeoutTimer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          killCliTree();
+          try { child.stdin?.destroy(); } catch { /* ignore */ }
+          reject(new Error("CLI timed out after 90s"));
+        }, 90_000);
+        if (signal) {
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+        child.stdout.on("data", (c) => {
+          if (stdout.length < 2 * 1024 * 1024) stdout += String(c);
+        });
+        child.stderr.on("data", (c) => {
+          if (stderr.length < 512 * 1024) stderr += String(c);
+        });
+        child.on("error", (err) => {
+          maybeClearCliKillTimer();
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error((err?.message || "CLI failed").slice(0, 300)));
+        });
+        child.on("close", (code) => {
+          maybeClearCliKillTimer();
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (code !== 0) {
+            if (signal?.aborted) {
+              reject(makeAbortError());
               return;
             }
-            if (codexOutFile && fs.existsSync(codexOutFile)) {
-              try {
-                const fileOut = fs.readFileSync(codexOutFile, "utf8").trim();
-                if (fileOut) {
-                  resolve(fileOut);
-                  return;
-                }
-              } catch { /* fallback to stdout */ }
-            }
-            resolve(stdout);
-          });
+            const combinedOutput = [stderr.trim(), stdout.trim()].filter(Boolean).join("\n");
+            const err = new Error((combinedOutput || `CLI exited with code ${code}`).slice(0, 300));
+            Object.defineProperty(err, "cliOutput", { value: combinedOutput.slice(0, 4096), enumerable: false });
+            reject(err);
+            return;
+          }
+          if (codexOutFile && fs.existsSync(codexOutFile)) {
+            try {
+              const fileOut = fs.readFileSync(codexOutFile, "utf8").trim();
+              if (fileOut) {
+                resolve(fileOut);
+                return;
+              }
+            } catch { /* fallback to stdout */ }
+          }
+          resolve(stdout);
         });
+      });
+
+      let codexOutFile = null;
+      let lastErr;
+      try {
+        if (baseCliRuntime === "claude") {
+          // Orca-aligned stepwise safe fallback: EVERY attempt strictly enforces either `--tools ""`
+          // or `--disallowedTools <LEGACY_CLAUDE_BUILTIN_TOOLS>` — NEVER bare `-p --output-format text`.
+          let activeProfilePrefixArgs = primaryPrefixArgs;
+          let usedProfileFallback = false;
+          let useStrictMcp = !hasBootstrapEnterpriseManagedMcpFile(nodeMod, baseCliEnv, process.platform);
+          let useSettings = true;
+          let useNoSessionPersistence = true;
+          let useDontAskAndTools = true;
+          let usePermissionModeDefault = true;
+          let omitWildcardDisallowed = false;
+          const triedSigs = new Set();
+          for (let attempt = 0; attempt < 10; attempt++) {
+            const args = [...activeProfilePrefixArgs, "-p", "--output-format", "text"];
+            if (useDontAskAndTools) {
+              args.push("--tools", "");
+              if (useStrictMcp) {
+                args.push("--strict-mcp-config");
+              } else if (!omitWildcardDisallowed) {
+                const enterpriseDenied = Array.isArray(nodeMod?.MANAGED_MCP_DISALLOWED_TOOLS)
+                  ? nodeMod.MANAGED_MCP_DISALLOWED_TOOLS.join(",")
+                  : `mcp__*,${MANAGED_MCP_RESOURCE_TOOLS_NO_WILDCARD}`;
+                args.push("--disallowedTools", enterpriseDenied);
+              } else {
+                args.push("--disallowedTools", MANAGED_MCP_RESOURCE_TOOLS_NO_WILDCARD);
+              }
+              if (useSettings) args.push("--settings", '{"disableAllHooks":true}');
+              args.push("--permission-mode", "dontAsk");
+              if (useNoSessionPersistence) args.push("--no-session-persistence");
+            } else {
+              args.push(
+                "--disallowedTools",
+                omitWildcardDisallowed ? LEGACY_CLAUDE_BUILTIN_TOOLS_NO_WILDCARD : LEGACY_CLAUDE_BUILTIN_TOOLS,
+              );
+              if (usePermissionModeDefault) args.push("--permission-mode", "default");
+            }
+            const sig = JSON.stringify(args);
+            if (triedSigs.has(sig)) break;
+            triedSigs.add(sig);
+            try {
+              rawOut = await runOneShot(args, null);
+              break;
+            } catch (err) {
+              lastErr = err;
+              const msg = String(err?.cliOutput || err?.message || "");
+              const isBatchErr = err?.code === "E_UNSAFE_BATCH_ARGS";
+              if (isBatchErr) {
+                if (useDontAskAndTools && useSettings) {
+                  useSettings = false;
+                  continue;
+                }
+                if (!omitWildcardDisallowed && (!useDontAskAndTools || !useStrictMcp)) {
+                  omitWildcardDisallowed = true;
+                  continue;
+                }
+              }
+              const rejectedFlag = extractRejectedFlag(msg)?.toLowerCase();
+              const isEnterpriseMcpRefusal =
+                rejectedFlag === "--strict-mcp-config"
+                || /strict-mcp-config|managed-mcp|enterprise.*mcp/i.test(msg);
+              const isDontAskOrToolsRejection =
+                rejectedFlag === "--tools"
+                || rejectedFlag === "--permission-mode"
+                || /\bdontask\b|invalid.*permission[- ]mode/i.test(msg);
+              const isUnknownFlag = unknownFlagRe.test(msg);
+              let degraded = false;
+              if (useDontAskAndTools && isEnterpriseMcpRefusal && useStrictMcp) {
+                useStrictMcp = false;
+                degraded = true;
+              } else if (useDontAskAndTools && (rejectedFlag === "--no-session-persistence" || /no-session-persistence/i.test(msg)) && useNoSessionPersistence) {
+                useNoSessionPersistence = false;
+                degraded = true;
+              } else if (useDontAskAndTools && (rejectedFlag === "--settings" || /--settings\b/i.test(msg)) && useSettings) {
+                useSettings = false;
+                degraded = true;
+              } else if (useDontAskAndTools && isDontAskOrToolsRejection) {
+                useDontAskAndTools = false;
+                degraded = true;
+              } else if (!useDontAskAndTools && usePermissionModeDefault && (rejectedFlag === "--permission-mode" || /permission-mode/i.test(msg))) {
+                usePermissionModeDefault = false;
+                degraded = true;
+              } else if (isUnknownFlag && hasDistinctProfileFallback && !usedProfileFallback) {
+                usedProfileFallback = true;
+                activeProfilePrefixArgs = fallbackPrefixArgs;
+                degraded = true;
+              } else if (isUnknownFlag) {
+                if (useDontAskAndTools && useStrictMcp) { useStrictMcp = false; degraded = true; }
+                else if (useDontAskAndTools && useNoSessionPersistence) { useNoSessionPersistence = false; degraded = true; }
+                else if (useDontAskAndTools && useSettings) { useSettings = false; degraded = true; }
+                else if (useDontAskAndTools) { useDontAskAndTools = false; degraded = true; }
+                else if (usePermissionModeDefault) { usePermissionModeDefault = false; degraded = true; }
+              }
+              if (!degraded) throw err;
+            }
+          }
+        } else {
+          codexOutFile = path.join(os.tmpdir(), `aa-codex-${randomBytes(6).toString("hex")}.txt`);
+          // Preserve `--skip-git-repo-check` and `--sandbox read-only` across retries for unsupported flags
+          // (e.g. `--ephemeral` or `-o`), and omit `-o` cleanly when Windows `%TEMP%` contains cmd.exe metachars.
+          let activeProfilePrefixArgs = primaryPrefixArgs;
+          let usedProfileFallback = false;
+          let useEphemeral = true;
+          let useOutFile = true;
+          let useSkipGitRepoCheck = true;
+          const triedSigs = new Set();
+          for (let attempt = 0; attempt < 6; attempt++) {
+            const args = [...activeProfilePrefixArgs, "exec"];
+            if (useSkipGitRepoCheck) args.push("--skip-git-repo-check");
+            args.push("--sandbox", "read-only");
+            if (useEphemeral) args.push("--ephemeral");
+            if (useOutFile && codexOutFile) args.push("-o", codexOutFile);
+            args.push("-");
+            const sig = JSON.stringify(args);
+            if (triedSigs.has(sig)) break;
+            triedSigs.add(sig);
+            try {
+              rawOut = await runOneShot(args, useOutFile ? codexOutFile : null);
+              break;
+            } catch (err) {
+              lastErr = err;
+              const msg = String(err?.cliOutput || err?.message || "");
+              if (err?.code === "E_UNSAFE_BATCH_ARGS" && useOutFile) {
+                useOutFile = false;
+                continue;
+              }
+              if (!unknownFlagRe.test(msg)) throw err;
+              const rejectedFlag = extractRejectedFlag(msg)?.toLowerCase();
+              let degraded = false;
+              if ((rejectedFlag === "--ephemeral" || /--ephemeral\b/i.test(msg)) && useEphemeral) {
+                useEphemeral = false;
+                degraded = true;
+              } else if ((rejectedFlag === "-o" || rejectedFlag === "--output-last-message" || /--output-last-message\b|\boption\s+['"`]?-o['"`]?/i.test(msg)) && useOutFile) {
+                useOutFile = false;
+                degraded = true;
+              } else if ((rejectedFlag === "--skip-git-repo-check" || /--skip-git-repo-check\b/i.test(msg)) && useSkipGitRepoCheck) {
+                useSkipGitRepoCheck = false;
+                degraded = true;
+              } else if (hasDistinctProfileFallback && !usedProfileFallback) {
+                usedProfileFallback = true;
+                activeProfilePrefixArgs = fallbackPrefixArgs;
+                degraded = true;
+              } else {
+                // Unknown flag not explicitly named: strip optional flags first, preserving `--skip-git-repo-check`.
+                if (useEphemeral) { useEphemeral = false; degraded = true; }
+                else if (useOutFile) { useOutFile = false; degraded = true; }
+                else if (useSkipGitRepoCheck) { useSkipGitRepoCheck = false; degraded = true; }
+              }
+              if (!degraded) throw err;
+            }
+          }
+        }
+        if (rawOut === undefined) {
+          throw lastErr ?? new Error("Bootstrap CLI failed without output");
+        }
       } finally {
         if (codexOutFile) {
           try { fs.unlinkSync(codexOutFile); } catch { /* ignore */ }
@@ -2538,4 +3333,12 @@ function createBootstrapAgentManager({
   };
 }
 
-module.exports = { createBootstrapAgentManager, TOOL_SPECS };
+module.exports = {
+  createBootstrapAgentManager,
+  TOOL_SPECS,
+  resolveBootstrapCliLaunch,
+  buildBootstrapCliEnv,
+  extractRejectedCliFlag,
+  LEGACY_CLAUDE_BUILTIN_TOOLS,
+  UNKNOWN_FLAG_RE,
+};

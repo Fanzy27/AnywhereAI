@@ -7,7 +7,7 @@
  * the real matching project (or temp/direct sessions when outside any project).
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Check, ChevronDown, Copy, KeyRound, RefreshCw, Terminal } from 'lucide-react'
+import { AlertTriangle, Check, ChevronDown, Copy, KeyRound, RefreshCw, Terminal } from 'lucide-react'
 import type { Agent, Device, ProjectView, Session } from '../../data/types'
 import type { Effort } from '../../lib/agentAdapter'
 import type { UserAttachment } from '../../lib/agentEvents'
@@ -17,6 +17,8 @@ import { useLiveMode } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { sameWorkspacePath } from '../../lib/api/projects'
 import { errText } from '../live/errors'
+import { CliCompatNoticeText, CliDiagnosticsToggle } from '../live/CliCompatBadges'
+import { formatCliCompatTooltip, isProbeFailureStatus, probeStatusLabelKey } from '../live/cliCompatUi'
 import { patchAgentPreferences, recheckAgentAuth, type AgentPreferencePatch } from '../live/useLive'
 import { useAgentCatalog } from '../../lib/api/catalog'
 import { useAgentCommands } from '../../lib/api/commands'
@@ -31,7 +33,7 @@ import { permissionEngineOf, permissionLabel, permissionView } from './permissio
 import { buildLoginTerminalCommand } from './terminalHandoff'
 import { defaultPrefs, type Draft } from './useChatRuns'
 import { normalizeMentionRefs, reconcileMentionReferences } from './mentionRefs'
-import { BrandIcon, Button, Dot, brandOfAgent, cx, platformIcon } from '../../ui'
+import { BrandIcon, Button, Dot, Pill, brandOfAgent, cx, platformIcon } from '../../ui'
 import { isBot } from './botUi'
 import {
   DraftSessionOptionsSlot,
@@ -517,6 +519,10 @@ export function DraftSession({
 
   const offlineReason = !online ? t('chat.netOffline', { name: agent.name }) : !deviceOnline ? t('live.chat.offline', { name: agent.name }) : undefined
   const loginNeeded = deviceOnline && (agent.needsLogin === true || agent.state === 'blocked')
+  const isTooOld = agent.compatStatus === 'too_old'
+  const isOutdated = agent.compatStatus === 'outdated'
+  const probeFailKey = isProbeFailureStatus(agent.probeStatus) ? probeStatusLabelKey(agent.probeStatus) : undefined
+  const showCompatBanner = deviceOnline && (isTooOld || (!loginNeeded && (isOutdated || Boolean(probeFailKey))))
   const [loginModalOpen, setLoginModalOpen] = useState(false)
   const [rechecking, setRechecking] = useState(false)
   const prevLoginNeededRef = useRef(loginNeeded)
@@ -540,11 +546,25 @@ export function DraftSession({
     if (!liveOn || !agent.deviceId || rechecking) return
     setRechecking(true)
     try {
-      const res = await recheckAgentAuth(agent.id, agent.deviceId)
-      if (res.agent?.state === 'ready') {
+      const res = await recheckAgentAuth(agent.id, agent.deviceId, { force: true })
+      const nextCompat = res.agent?.engine?.compatStatus
+      if (nextCompat === 'too_old') {
+        onAgentsChanged?.()
+        toast(t('live.cliCompat.recheckStillTooOld', { name: agent.name }), { tone: 'danger' })
+      } else if (res.agent?.state === 'ready') {
         onAgentsChanged?.()
         await Promise.all([catalog.refresh(), cmdState.refresh()]).catch(() => undefined)
-        toast(t('cx.login.ready', { name: agent.name }), { tone: 'ok' })
+        toast(
+          nextCompat === 'outdated'
+            ? t('live.cliCompat.recheckStillOutdated', { name: agent.name })
+            : (isTooOld || isOutdated
+              ? t('live.cliCompat.recheckSupported', { name: agent.name })
+              : t('cx.login.ready', { name: agent.name })),
+          { tone: nextCompat === 'outdated' ? undefined : 'ok' },
+        )
+      } else if (res.agent?.state === 'unavailable') {
+        onAgentsChanged?.()
+        toast(t('live.cliCompat.recheckUnavailable', { name: agent.name }), { tone: 'danger' })
       } else {
         toast(t('cx.login.stillNeeded', { name: agent.name }))
       }
@@ -553,7 +573,7 @@ export function DraftSession({
     } finally {
       setRechecking(false)
     }
-  }, [agent.deviceId, agent.id, agent.name, catalog, cmdState, liveOn, onAgentsChanged, rechecking, t, toast])
+  }, [agent.deviceId, agent.id, agent.name, catalog, cmdState, isOutdated, isTooOld, liveOn, onAgentsChanged, rechecking, t, toast])
 
   const copyLoginCommand = useCallback(() => {
     const text = loginSpec.command ?? agent.loginHint
@@ -673,12 +693,19 @@ export function DraftSession({
                         const candBrand = brandOfAgent(candidate)
                         const candPresence = presenceOf(candidate, group.device, online)
                         const candNeedsLogin = candPresence !== 'offline' && (candidate.needsLogin === true || candidate.state === 'blocked')
+                        const candTooOld = candidate.compatStatus === 'too_old'
+                        const candOutdated = candidate.compatStatus === 'outdated'
+                        const candProbeFailKey = isProbeFailureStatus(candidate.probeStatus) ? probeStatusLabelKey(candidate.probeStatus) : undefined
                         const candRawModel = candidate.model && !/^acp(?::|$)/i.test(candidate.model) ? candidate.model : undefined
                         const subText = candPresence === 'offline'
-                          ? t('status.device.offline')
+                          ? (candProbeFailKey ? t(candProbeFailKey) : t('status.device.offline'))
                           : candNeedsLogin
                             ? t('chat.draft.agentNeedsLogin')
-                            : candRawModel
+                            : candTooOld
+                              ? t('live.cliCompat.tooOld')
+                              : candOutdated
+                                ? t('live.cliCompat.outdated')
+                                : candRawModel
                         return (
                           <button
                             key={candidate.id}
@@ -697,9 +724,19 @@ export function DraftSession({
                               <span className="chat-draft-agent-row-name">
                                 <span>{candidate.name}</span>
                                 {isProjDefault && <span className="chat-draft-agent-badge">{t('chat.draft.projectDefaultBadge')}</span>}
+                                {candTooOld && (
+                                  <span title={formatCliCompatTooltip(candidate.compatStatus, candidate.compatWarning, candidate.upgradeHint)}>
+                                    <Pill tone="danger">{t('live.cliCompat.tooOld')}</Pill>
+                                  </span>
+                                )}
+                                {candOutdated && (
+                                  <span title={formatCliCompatTooltip(candidate.compatStatus, candidate.compatWarning, candidate.upgradeHint)}>
+                                    <Pill tone="warn">{t('live.cliCompat.outdated')}</Pill>
+                                  </span>
+                                )}
                                 <Dot state={candPresence} />
                               </span>
-                              {subText && <span className={cx('chat-draft-agent-row-sub', candNeedsLogin && 'is-warn')}>{subText}</span>}
+                              {subText && <span className={cx('chat-draft-agent-row-sub', (candNeedsLogin || candTooOld || candOutdated || Boolean(candProbeFailKey)) && 'is-warn')}>{subText}</span>}
                             </span>
                             {active && <Check size={14} className="chat-draft-agent-row-check" aria-hidden />}
                           </button>
@@ -746,6 +783,47 @@ export function DraftSession({
                 <Button type="button" size="sm" variant="ghost" icon={Copy} onClick={copyLoginCommand}>
                   {t('cx.login.copyCommand')}
                 </Button>
+              )}
+            </div>
+          </div>
+        )}
+        {showCompatBanner && (
+          <div className="agent-login-banner" role="status" data-testid="draft-cli-compat-banner">
+            <div className="agent-login-banner-head">
+              <AlertTriangle size={15} aria-hidden />
+              <strong>
+                {isTooOld
+                  ? t('live.cliCompat.draftTooOldTitle', { name: agent.name })
+                  : isOutdated
+                    ? t('live.cliCompat.draftOutdatedTitle', { name: agent.name })
+                    : t(probeFailKey!)}
+              </strong>
+              {agent.cliVersion && <span className="settings-meta-chip">{agent.cliVersion}</span>}
+              {isTooOld && <Pill tone="danger">{t('live.cliCompat.tooOld')}</Pill>}
+              {isOutdated && <Pill tone="warn">{t('live.cliCompat.outdated')}</Pill>}
+              {probeFailKey && <Pill tone="warn">{t(probeFailKey)}</Pill>}
+            </div>
+            {(isTooOld || isOutdated) && (
+              <p className="agent-login-banner-desc">
+                <CliCompatNoticeText
+                  compatStatus={agent.compatStatus}
+                  compatWarning={agent.compatWarning}
+                  upgradeHint={agent.upgradeHint}
+                  minVersionText={agent.minimumVersion ? t('live.cliCompat.minVersion', { version: agent.minimumVersion }) : undefined}
+                />
+              </p>
+            )}
+            <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+              {agent.deviceId && (
+                <Button type="button" size="sm" variant="secondary" icon={RefreshCw} disabled={rechecking} onClick={() => void handleRecheck()}>
+                  {rechecking ? t('live.cliCompat.rechecking') : t('live.cliCompat.forceRecheck')}
+                </Button>
+              )}
+              {agent.cliDiagnostics && agent.cliDiagnostics.length > 0 && (
+                <CliDiagnosticsToggle
+                  diagnostics={agent.cliDiagnostics}
+                  label={t('live.cliCompat.diagnosticsCount', { n: agent.cliDiagnostics.length })}
+                />
               )}
             </div>
           </div>

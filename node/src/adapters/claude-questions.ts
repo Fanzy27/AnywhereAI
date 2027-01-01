@@ -1,7 +1,21 @@
 /** Claude can_use_tool AskUserQuestion presentation and updatedInput. Own adapter. */
 import { z } from 'zod'
 import { clampChars } from '../link/sanitize.ts'
-const Questions = z.object({ questions: z.array(z.object({ question:z.string().min(1),header:z.string().optional(),options:z.array(z.object({label:z.string().min(1),description:z.string().optional()})).max(30).default([]),multiSelect:z.boolean().default(false) })).min(1).max(8) }).passthrough()
+const QuestionOption = z.object({
+  label: z.string().min(1),
+  description: z.string().optional(),
+}).passthrough()
+
+const QuestionItem = z.object({
+  question: z.string().min(1),
+  header: z.string().optional(),
+  options: z.array(QuestionOption).max(30).default([]),
+  multiSelect: z.boolean().default(false),
+}).passthrough()
+
+const Questions = z.object({
+  questions: z.array(QuestionItem).min(1).max(8),
+}).passthrough()
 export function claudeQuestions(raw:unknown){
  const input=Questions.parse(raw)
  return {

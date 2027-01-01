@@ -443,7 +443,7 @@ export function parsePaperItemDoc(path: string, body: string): LiteraturePaper |
           year: typeof parsed.year === 'number' && Number.isFinite(parsed.year) ? parsed.year : new Date().getFullYear(),
           ...(typeof parsed.arxiv === 'string' && parsed.arxiv ? { arxiv: parsed.arxiv } : {}),
           ...(typeof parsed.doi === 'string' && parsed.doi ? { doi: parsed.doi } : {}),
-          folder: typeof parsed.folder === 'string' && parsed.folder.trim() ? parsed.folder.trim() : SEED_FOLDERS[0]!,
+          folder: typeof parsed.folder === 'string' && parsed.folder.trim() ? parsed.folder.trim() : '未分类',
           unread: Boolean(parsed.unread),
           starred: Boolean(parsed.starred),
           tldr: Array.isArray(parsed.tldr) ? parsed.tldr.map(String).filter(Boolean) : [],
@@ -469,7 +469,7 @@ export function parsePaperItemDoc(path: string, body: string): LiteraturePaper |
     authors: 'Unknown Authors',
     venue: 'Vault Note',
     year: new Date().getFullYear(),
-    folder: SEED_FOLDERS[0]!,
+    folder: '未分类',
     unread: false,
     starred: false,
     tldr: [],
@@ -570,7 +570,7 @@ export function readLiteratureVaultState(documentBodies: Record<string, string>)
   paperDocs.sort((a, b) => a.path.localeCompare(b.path))
 
   const savedFolders = parseFoldersDoc(documentBodies[LIT_FOLDERS_DOC_PATH])
-  const folderSet = new Set<string>(savedFolders ?? SEED_FOLDERS)
+  const folderSet = new Set<string>(savedFolders ?? [])
   for (const p of papers) {
     if (p.folder) folderSet.add(p.folder)
   }

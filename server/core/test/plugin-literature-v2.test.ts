@@ -23,7 +23,8 @@ describe('community.literature v2.0.0 microkernel navItems, API & AI assist', ()
     const dataDir = mkdtempSync(join(tmpdir(), 'aa-lit-v2-nav-'))
     const env = await makeEnv({ AA_DATA_DIR: dataDir })
     try {
-      await installLiteraturePlugin(env.hub, { enabled: true })
+      const installed = await installLiteraturePlugin(env.hub, { enabled: true })
+      assert.equal(installed.state.papers.size, 0, 'clean installation must not auto-seed fake sample papers')
 
       const res1 = await env.app.inject({
         method: 'GET',
@@ -168,7 +169,7 @@ describe('community.literature v2.0.0 microkernel navItems, API & AI assist', ()
     const dataDir = mkdtempSync(join(tmpdir(), 'aa-lit-v2-crud-'))
     const env = await makeEnv({ AA_DATA_DIR: dataDir })
     try {
-      await installLiteraturePlugin(env.hub, { enabled: true })
+      await installLiteraturePlugin(env.hub, { enabled: true, seedSamplePapers: true })
 
       // Seed a normal session and invoke lit_compare_papers over MCP gateway
       const now = Date.now()

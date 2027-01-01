@@ -146,13 +146,15 @@ export function filterAndSortBoardTodos(
   sessions: readonly Session[],
   filter: TodoBoardFilter,
   todayYmd: string,
+  heldIds?: ReadonlySet<string>,
 ): TodoItem[] {
   const q = filter.query.trim().toLowerCase()
   const weekEnd = addDaysYmd(todayYmd, 7)
 
   const filtered = todos.filter((todo) => {
+    const held = Boolean(heldIds?.has(todo.id))
     const col = todoColumnOf(todo, sessions)
-    if (filter.status !== 'all' && col !== filter.status) return false
+    if (filter.status !== 'all' && !held && col !== filter.status) return false
 
     if (filter.priority !== 'all' && todo.priority !== filter.priority) return false
 
@@ -160,7 +162,7 @@ export function filterAndSortBoardTodos(
     if (filter.project === 'no_project' && pKey !== null) return false
     if (filter.project !== 'all' && filter.project !== 'no_project' && pKey !== filter.project) return false
 
-    if (filter.due === 'overdue' && (!todo.due || todo.due >= todayYmd || todo.done)) return false
+    if (filter.due === 'overdue' && (!todo.due || todo.due >= todayYmd || (todo.done && !held))) return false
     if (filter.due === 'today' && todo.due !== todayYmd) return false
     if (filter.due === 'week' && (!todo.due || todo.due > weekEnd)) return false
     if (filter.due === 'undated' && Boolean(todo.due)) return false
@@ -197,4 +199,37 @@ export function groupTodosByColumn(
     grouped[todoColumnOf(todo, sessions)].push(todo)
   }
   return grouped
+}
+
+/**
+ * Prune held list-toggle IDs so deleted todos never leak and unchecked/reverted todos that
+ * once again satisfy the active status/overdue filter naturally are immediately released.
+ * Returns the original Set reference when unchanged to avoid redundant React re-renders.
+ */
+export function pruneBoardHeldIds(
+  heldIds: Set<string>,
+  todos: readonly TodoItem[],
+  sessions: readonly Session[],
+  filter: Pick<TodoBoardFilter, 'status' | 'due'>,
+): Set<string> {
+  if (heldIds.size === 0) return heldIds
+  const byId = new Map<string, TodoItem>()
+  for (const t of todos) byId.set(t.id, t)
+  let changed = false
+  const next = new Set<string>()
+  for (const id of heldIds) {
+    const todo = byId.get(id)
+    if (!todo) {
+      changed = true
+      continue
+    }
+    const matchesStatus = filter.status === 'all' || todoColumnOf(todo, sessions) === filter.status
+    const matchesOverdue = filter.due !== 'overdue' || !todo.done
+    if (matchesStatus && matchesOverdue) {
+      changed = true
+      continue
+    }
+    next.add(id)
+  }
+  return changed ? next : heldIds
 }

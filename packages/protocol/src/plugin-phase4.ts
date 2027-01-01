@@ -49,11 +49,26 @@ const ALLOWED_STRING_PERMISSIONS = new Set([
   'browser:capture_active_session',
   'ai:inject:bots',
   'ai:inject:user-sessions',
+  'ai:assist',
   'bot:register',
+  'bots:wake',
+  'events:emit',
   'scheduler:jobs',
   'notifications:send',
   'routes:http',
 ])
+
+const ALLOWED_PUBLIC_EVENT_TOPICS = new Set([
+  'session.opened',
+  'session.turnEnded',
+  'session.archived',
+  'docs.committed',
+  'project.created',
+  'project.updated',
+  'workspace.released',
+  'dispatch.created',
+])
+const SAFE_PLUGIN_EVENT_TOPIC_RE = /^plugin:[a-z0-9][a-z0-9._-]{2,80}:[a-z][a-z0-9._-]{0,63}$/
 
 const ALLOWED_CORE_SLOT_OVERRIDES = new Set(['storage.bot_memory', 'home.layout_source'])
 
@@ -331,6 +346,19 @@ export function validatePluginPermissions(
       const cap = obj['capability']
       if (typeof cap !== 'string' || !SAFE_CAPABILITY_ID_RE.test(cap.trim())) {
         issues.push(`permissions[${i}].capability: invalid capability id "${String(cap)}"`)
+      }
+    } else if (kind === 'events:subscribe') {
+      const topics = obj['topics']
+      if (!Array.isArray(topics) || topics.length === 0 || topics.length > 32) {
+        issues.push(`permissions[${i}].topics: must be a non-empty array of <= 32 event topics`)
+      } else {
+        for (const t of topics) {
+          const trimmed = typeof t === 'string' ? t.trim() : ''
+          const validTopic = ALLOWED_PUBLIC_EVENT_TOPICS.has(trimmed) || SAFE_PLUGIN_EVENT_TOPIC_RE.test(trimmed)
+          if (typeof t !== 'string' || !validTopic) {
+            issues.push(`permissions[${i}].topics: disallowed or wildcard event topic "${String(t)}"`)
+          }
+        }
       }
     } else {
       issues.push(`permissions[${i}].kind: unknown permission kind "${String(kind)}"`)

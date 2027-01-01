@@ -7,7 +7,7 @@
  * and `ChangesTab` (Diff): renders selection persistence rects and anchor indicators in an
  * absolute overlay layer inside the container so it NEVER mutates child React/CodeBlock/MarkdownText DOM.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { MessageSquare } from 'lucide-react'
 import { Mic, Plus } from '../../ui/icons'
@@ -20,7 +20,8 @@ import { cx } from '../../ui'
 import type { MessageReviewComment } from '../../lib/api/protocol'
 import { startVoiceSession, voiceFailureKey, type VoiceSessionController } from '../chat/voiceInput'
 import { useReviewAnnotationContext } from '../chat/reviewAnnotationContext'
-import { annotationFileName, resolveMarkdownSourceLines } from '../chat/reviewComments'
+import { annotationFileName, findQuoteSpanInTextSegments, resolveMarkdownSourceLines } from '../chat/reviewComments'
+import { mergePdfLineRects, type PdfNormalizedRect } from '../chat/pdfAnnotationAnchors'
 import '../chat/review-annotations.css'
 
 interface SelectionDraft {
@@ -31,6 +32,8 @@ interface SelectionDraft {
   lineEnd?: number
   page?: number
   quote: string
+  pdfRects?: PdfNormalizedRect[]
+  pdfFingerprint?: string
 }
 
 interface OverlayRect {
@@ -43,9 +46,16 @@ interface OverlayRect {
 interface StagedAnchorMarker {
   key: string
   top: number
-  height: number
-  count: number
+  rects: OverlayRect[]
+  comments: MessageReviewComment[]
   tooltip: string
+}
+
+interface ActiveCommentCardState {
+  anchorCommentId: string
+  mode: 'view' | 'edit'
+  editingCommentId: string | null
+  pos: { left: number; top: number; width: number }
 }
 
 interface SentAnchorMarker {
@@ -61,6 +71,8 @@ interface HoveredBlockTarget {
   el: HTMLElement
   top: number
   right: number
+  /** Explicit horizontal offset used when `host` overflows its scroll viewport horizontally (wide code/diff). */
+  left?: number
   path: string
   lineStart?: number
   lineEnd?: number
@@ -209,6 +221,123 @@ function computeRelativeRects(container: HTMLElement, clientRects: ArrayLike<DOM
   return out
 }
 
+/**
+ * Locate exact inline character rects for `quote` inside `blockEl` without mutating React DOM.
+ * Supports quotes spanning inline `<strong>`, `<code>`, `<em>`, and `<a>` nodes while skipping
+ * nested `<ul>`/`<ol>` sub-lists inside tight `<li>` blocks.
+ */
+function findExactTextRangeRectsInBlock(
+  host: HTMLElement,
+  blockEl: HTMLElement,
+  quote: string,
+): OverlayRect[] {
+  if (!quote.trim()) return []
+  const textNodes: Text[] = []
+  const walk = (node: Node) => {
+    for (let i = 0; i < node.childNodes.length; i++) {
+      const child = node.childNodes[i]!
+      if (child.nodeType === 3) {
+        if ((child.nodeValue ?? '').length > 0) textNodes.push(child as Text)
+      } else if (child.nodeType === 1) {
+        const tag = (child as HTMLElement).tagName
+        if (blockEl.tagName === 'LI' && (tag === 'UL' || tag === 'OL')) continue
+        walk(child)
+      }
+    }
+  }
+  walk(blockEl)
+  if (textNodes.length === 0) return []
+
+  const span = findQuoteSpanInTextSegments(
+    textNodes.map((n) => n.nodeValue ?? ''),
+    quote,
+  )
+  if (!span) return []
+  const startNode = textNodes[span.startSegment]
+  const endNode = textNodes[span.endSegment]
+  if (!startNode || !endNode) return []
+
+  try {
+    const range = document.createRange()
+    range.setStart(startNode, span.startOffset)
+    range.setEnd(endNode, span.endOffset)
+    const clientRects = range.getClientRects()
+    if (clientRects.length > 0) {
+      return computeRelativeRects(host, clientRects)
+    }
+  } catch {
+    /* ignore Range errors */
+  }
+  return []
+}
+
+function findBlockByVerticalBand(
+  host: HTMLElement,
+  clientY: number,
+  opts: { isMarkdownPreview: boolean; isDiff: boolean },
+  padY: number,
+): HTMLElement | null {
+  const selector = opts.isMarkdownPreview
+    ? HOVERABLE_MD_SELECTOR
+    : opts.isDiff
+      ? DIFF_LINE_SELECTOR
+      : CODE_LINE_SELECTOR
+  const candidates = host.querySelectorAll<HTMLElement>(selector)
+  let bestEl: HTMLElement | null = null
+  let bestDist = Infinity
+  for (let i = 0; i < candidates.length; i++) {
+    const cand = candidates[i]!
+    if (opts.isDiff && !isRealDiffRow(cand)) continue
+    if (opts.isMarkdownPreview && getOwnBlockText(cand).length === 0) continue
+    const r = getOwnBlockRect(cand)
+    if (r.height < 1) continue
+    if (clientY >= r.top - padY && clientY <= r.bottom + padY) {
+      const dist = Math.abs(clientY - (r.top + r.height / 2))
+      const isMoreSpecific = bestEl !== null && bestEl.contains(cand)
+      if (isMoreSpecific || (!bestEl || (!cand.contains(bestEl) && dist < bestDist))) {
+        bestEl = cand
+        bestDist = dist
+      }
+    }
+  }
+  return bestEl
+}
+
+/**
+ * When gliding right out of a `<p>` inside a `<blockquote>` or loose `<li>`, the pointer crosses
+ * the parent container's padding before reaching `.orca-fe-md`'s right gutter. Resolve the child block
+ * owning `clientY` so `+` stays anchored to that paragraph instead of jumping to the outer wrapper.
+ */
+function resolveMarkdownHoverBlock(
+  host: HTMLElement,
+  target: HTMLElement,
+  clientY: number,
+): HTMLElement | null {
+  const candidate = target.closest<HTMLElement>(HOVERABLE_MD_SELECTOR)
+  if (!candidate || !host.contains(candidate)) return null
+  if (candidate.tagName === 'BLOCKQUOTE' || candidate.tagName === 'LI') {
+    const children = candidate.querySelectorAll<HTMLElement>(HOVERABLE_MD_SELECTOR)
+    let bestChild: HTMLElement | null = null
+    let bestDist = Infinity
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i]!
+      if (getOwnBlockText(child).length === 0) continue
+      const r = getOwnBlockRect(child)
+      if (r.height < 1) continue
+      if (clientY >= r.top - 4 && clientY <= r.bottom + 4) {
+        const dist = Math.abs(clientY - (r.top + r.height / 2))
+        const isMoreSpecific = bestChild !== null && bestChild.contains(child)
+        if (isMoreSpecific || (!bestChild || (!child.contains(bestChild) && dist < bestDist))) {
+          bestChild = child
+          bestDist = dist
+        }
+      }
+    }
+    if (bestChild) return bestChild
+  }
+  return getOwnBlockText(candidate).length > 0 ? candidate : null
+}
+
 function getScrollContainer(host: HTMLElement, isPdf: boolean): HTMLElement {
   if (isPdf) {
     const pdfScroller = host.querySelector<HTMLElement>('.orca-pdf-scroller')
@@ -266,6 +395,48 @@ function findMatchingBlockElement(
   return null
 }
 
+function extractPdfNormalizedRects(host: HTMLElement, range: Range): PdfNormalizedRect[] {
+  const pageEls = host.querySelectorAll<HTMLElement>('.page[data-page-number]')
+  if (pageEls.length === 0) return []
+  const pages: Array<{ page: number; rect: DOMRect }> = []
+  for (let i = 0; i < pageEls.length; i++) {
+    const el = pageEls[i]!
+    const page = Number(el.getAttribute('data-page-number'))
+    if (!Number.isInteger(page) || page < 1) continue
+    const rect = el.getBoundingClientRect()
+    if (rect.width < 10 || rect.height < 10) continue
+    pages.push({ page, rect })
+  }
+  if (pages.length === 0) return []
+
+  const clientRects = range.getClientRects()
+  const raw: PdfNormalizedRect[] = []
+  for (let i = 0; i < clientRects.length; i++) {
+    const r = clientRects[i]!
+    if (r.width < 1 || r.height < 1) continue
+    const cx = r.left + r.width / 2
+    const cy = r.top + r.height / 2
+    const owner = pages.find(
+      (p) => cy >= p.rect.top - 2 && cy <= p.rect.bottom + 2 && cx >= p.rect.left - 8 && cx <= p.rect.right + 8,
+    )
+    if (!owner) continue
+    const normX = (r.left - owner.rect.left) / owner.rect.width
+    const normY = (r.top - owner.rect.top) / owner.rect.height
+    const normW = r.width / owner.rect.width
+    const normH = r.height / owner.rect.height
+    // Ignore PDF.js full-page sentinel/wrapper rects (e.g. `.textLayer.selecting .endOfContent`)
+    if (normH > 0.35 && normW > 0.5) continue
+    raw.push({
+      page: owner.page,
+      x: normX,
+      y: normY,
+      width: normW,
+      height: normH,
+    })
+  }
+  return mergePdfLineRects(raw)
+}
+
 export function InspectorAnnotationOverlay({
   path,
   rawText,
@@ -274,6 +445,7 @@ export function InspectorAnnotationOverlay({
   deviceId,
   disabled = false,
   className,
+  onPendingPdfRectsChange,
   children,
 }: {
   /** Active file path (or diff file path when wrapping ChangesTab). */
@@ -286,6 +458,8 @@ export function InspectorAnnotationOverlay({
   deviceId?: string
   disabled?: boolean
   className?: string
+  /** Callback syncing live pending PDF selection rects into `PdfViewer`'s native per-page overlay. */
+  onPendingPdfRectsChange?: (rects: readonly PdfNormalizedRect[]) => void
   children: ReactNode
 }) {
   const t = useT()
@@ -296,29 +470,46 @@ export function InspectorAnnotationOverlay({
   const hostRef = useRef<HTMLDivElement>(null)
   const pillRef = useRef<HTMLDivElement>(null)
   const cardRef = useRef<HTMLDivElement>(null)
+  const commentCardRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const editTextareaRef = useRef<HTMLTextAreaElement>(null)
   const imeRef = useRef(createImeGuard())
+  const editImeRef = useRef(createImeGuard())
   const voiceCtrlRef = useRef<VoiceSessionController | null>(null)
   const overlayOpenedAtRef = useRef(0)
+  const commentCardOpenedAtRef = useRef(0)
   const pendingAnchorRectRef = useRef<DOMRect | null>(null)
   const pointerDownInHostRef = useRef(false)
   const mouseUpTimerRef = useRef<number | undefined>(undefined)
   const focusTimerRef = useRef<number | undefined>(undefined)
+  const editFocusTimerRef = useRef<number | undefined>(undefined)
+  const hoverClearTimerRef = useRef<number | undefined>(undefined)
+  const hoverTargetRef = useRef<HoveredBlockTarget | null>(null)
 
   const [pendingSel, setPendingSel] = useState<SelectionDraft | null>(null)
   const [pillPos, setPillPos] = useState<{ left: number; top: number } | null>(null)
   const [cardPos, setCardPos] = useState<{ left: number; top: number } | null>(null)
   const [pendingRects, setPendingRects] = useState<OverlayRect[]>([])
   const [commentText, setCommentText] = useState('')
-  const [voiceActive, setVoiceActive] = useState(false)
+  const [voiceTarget, setVoiceTarget] = useState<'new' | 'edit' | null>(null)
   const [hoverTarget, setHoverTarget] = useState<HoveredBlockTarget | null>(null)
   const [stagedMarkers, setStagedMarkers] = useState<StagedAnchorMarker[]>([])
   const [sentMarkers, setSentMarkers] = useState<SentAnchorMarker[]>([])
+  const [activeCommentCard, setActiveCommentCard] = useState<ActiveCommentCardState | null>(null)
+  const [editCommentText, setEditCommentText] = useState('')
+  hoverTargetRef.current = hoverTarget
+
+  const voiceActive = voiceTarget === 'new'
+  const editVoiceActive = voiceTarget === 'edit'
 
   const isMarkdownPreview = viewerKind === 'markdown' && viewMode !== 'source'
   const isPdf = viewerKind === 'pdf'
   const isDiff = viewerKind === 'diff'
   const isReadOnly = Boolean(ctx?.readOnly)
+  const pdfFingerprintKey = `${deviceId ?? ''}\0${path}`
+  const activePdfFingerprint = isPdf ? ctx?.pdfFingerprints[pdfFingerprintKey] : undefined
+  const onPendingPdfRectsChangeRef = useRef(onPendingPdfRectsChange)
+  onPendingPdfRectsChangeRef.current = onPendingPdfRectsChange
 
   const stagedForFile = useMemo(
     () => (ctx ? ctx.stagedComments.filter((c) => c.path === path && matchesDevice(c.deviceId, deviceId)) : []),
@@ -352,16 +543,18 @@ export function InspectorAnnotationOverlay({
       const hostRect = host.getBoundingClientRect()
       const opts = { isMarkdownPreview, isDiff }
 
-      const stagedByEl = new Map<HTMLElement, { count: number; texts: string[] }>()
+      const stagedByEl = new Map<HTMLElement, { comments: MessageReviewComment[]; rects: OverlayRect[] }>()
       for (const cm of stagedForFile) {
         const el = findMatchingBlockElement(host, cm, opts)
         if (!el) continue
+        const exactRects = findExactTextRangeRectsInBlock(host, el, cm.quote)
+        const cmRects = exactRects.length > 0 ? exactRects : computeRelativeRects(host, [getOwnBlockRect(el)])
         const prev = stagedByEl.get(el)
         if (prev) {
-          prev.count += 1
-          prev.texts.push(cm.comment)
+          prev.comments.push(cm)
+          prev.rects.push(...cmRects)
         } else {
-          stagedByEl.set(el, { count: 1, texts: [cm.comment] })
+          stagedByEl.set(el, { comments: [cm], rects: [...cmRects] })
         }
       }
 
@@ -370,12 +563,17 @@ export function InspectorAnnotationOverlay({
       for (const [el, info] of stagedByEl.entries()) {
         const r = getOwnBlockRect(el)
         if (r.height < 1) continue
+        const firstRect = info.rects[0]
+        const blockTop = r.top - hostRect.top + host.scrollTop
+        const anchorTop = firstRect
+          ? Math.max(0, firstRect.top + Math.min(0, (firstRect.height - 28) / 2))
+          : Math.max(0, blockTop - 2)
         nextStaged.push({
-          key: `sm_${sIdx++}`,
-          top: r.top - hostRect.top + host.scrollTop,
-          height: r.height,
-          count: info.count,
-          tooltip: info.texts.join(' / '),
+          key: `sm_${info.comments[0]?.id ?? sIdx++}`,
+          top: anchorTop,
+          rects: info.rects,
+          comments: info.comments,
+          tooltip: info.comments.map((c) => c.comment).join(' / '),
         })
       }
       setStagedMarkers(nextStaged)
@@ -440,10 +638,26 @@ export function InspectorAnnotationOverlay({
       voiceCtrlRef.current.cancel()
       voiceCtrlRef.current = null
     }
-    setVoiceActive(false)
+    setVoiceTarget(null)
+  }, [])
+
+  const cancelHoverClear = useCallback(() => {
+    if (hoverClearTimerRef.current !== undefined) {
+      window.clearTimeout(hoverClearTimerRef.current)
+      hoverClearTimerRef.current = undefined
+    }
+  }, [])
+
+  const scheduleHoverClear = useCallback((delayMs = 150) => {
+    if (hoverClearTimerRef.current !== undefined) window.clearTimeout(hoverClearTimerRef.current)
+    hoverClearTimerRef.current = window.setTimeout(() => {
+      hoverClearTimerRef.current = undefined
+      setHoverTarget(null)
+    }, delayMs)
   }, [])
 
   const clearOverlayTimers = useCallback(() => {
+    cancelHoverClear()
     if (mouseUpTimerRef.current !== undefined) {
       window.clearTimeout(mouseUpTimerRef.current)
       mouseUpTimerRef.current = undefined
@@ -452,7 +666,21 @@ export function InspectorAnnotationOverlay({
       window.clearTimeout(focusTimerRef.current)
       focusTimerRef.current = undefined
     }
-  }, [])
+    if (editFocusTimerRef.current !== undefined) {
+      window.clearTimeout(editFocusTimerRef.current)
+      editFocusTimerRef.current = undefined
+    }
+  }, [cancelHoverClear])
+
+  const closeCommentCard = useCallback(() => {
+    if (editFocusTimerRef.current !== undefined) {
+      window.clearTimeout(editFocusTimerRef.current)
+      editFocusTimerRef.current = undefined
+    }
+    stopVoice()
+    setActiveCommentCard(null)
+    setEditCommentText('')
+  }, [stopVoice])
 
   const closeAll = useCallback(() => {
     clearOverlayTimers()
@@ -463,26 +691,45 @@ export function InspectorAnnotationOverlay({
     setPendingSel(null)
     setPendingRects([])
     setCommentText('')
+    setActiveCommentCard(null)
+    setEditCommentText('')
+    setHoverTarget(null)
+    onPendingPdfRectsChangeRef.current?.([])
   }, [clearOverlayTimers, stopVoice])
 
-  // Clear overlays when switching file, view mode, or session
+  // Clear overlays when switching file, device, view mode, or session
   useEffect(() => {
     closeAll()
     setHoverTarget(null)
-  }, [path, viewMode, ctx?.sessionId, closeAll])
+  }, [path, deviceId, viewMode, ctx?.sessionId, closeAll])
+
+  // File-update invalidation: if the active PDF's content fingerprint changes, dismiss any stale open selection/card immediately
+  const prevPdfFpRef = useRef<string | undefined>(undefined)
+  useEffect(() => {
+    if (!isPdf) {
+      prevPdfFpRef.current = undefined
+      return
+    }
+    if (prevPdfFpRef.current && activePdfFingerprint && prevPdfFpRef.current !== activePdfFingerprint) {
+      closeAll()
+    }
+    prevPdfFpRef.current = activePdfFingerprint
+  }, [isPdf, activePdfFingerprint, closeAll])
 
   // Cleanup voice & timers on unmount
   useEffect(() => () => {
     clearOverlayTimers()
     stopVoice()
+    onPendingPdfRectsChangeRef.current?.([])
   }, [clearOverlayTimers, stopVoice])
 
   // Handle jump-and-flash signal from Composer Popover, Quote Chip, or Sent Comments Modal
   // Uses bounded retry so async file-load / Shiki highlighting never silently drops the jump.
+  // For PDFs, `PdfViewer` natively owns page/rect scrolling and visible above-canvas flash via `revealTarget`.
   const lastFlashSeqRef = useRef(0)
   useEffect(() => {
     const jf = ctx?.jumpFlash
-    if (!jf || jf.seq <= lastFlashSeqRef.current) return
+    if (isPdf || !jf || jf.seq <= lastFlashSeqRef.current) return
     if (jf.path !== path || !matchesDevice(jf.deviceId, deviceId)) return
 
     let retryTimer: number | undefined
@@ -585,6 +832,7 @@ export function InspectorAnnotationOverlay({
     const common = range.commonAncestorContainer
     const commonEl = common.nodeType === 1 ? (common as HTMLElement) : common.parentElement
     if (!commonEl || !host.contains(commonEl)) return null
+    if (commonEl.closest('.orca-viewer-bar, .orca-pdf-find, .orca-pdf-mark-pill, .aa-rc-block-add-btn')) return null
 
     const startEl = range.startContainer.nodeType === 1
       ? (range.startContainer as HTMLElement)
@@ -592,8 +840,14 @@ export function InspectorAnnotationOverlay({
     const endEl = range.endContainer.nodeType === 1
       ? (range.endContainer as HTMLElement)
       : range.endContainer.parentElement
+    if (startEl?.closest('.orca-viewer-bar, .orca-pdf-find, .orca-pdf-mark-pill')) return null
 
     const loc = resolveLocationForRange(startEl, endEl, quote)
+    const pdfRects = isPdf ? extractPdfNormalizedRects(host, range) : undefined
+    const pdfFingerprint = isPdf
+      ? (host.querySelector<HTMLElement>('[data-pdf-fingerprint]')?.getAttribute('data-pdf-fingerprint') || activePdfFingerprint || undefined)
+      : undefined
+    const resolvedPage = loc.page ?? pdfRects?.[0]?.page
     const clientRects = range.getClientRects()
     const boundingRect = range.getBoundingClientRect()
     const pillAnchorRect = clientRects.length > 0 ? clientRects[clientRects.length - 1]! : boundingRect
@@ -605,17 +859,22 @@ export function InspectorAnnotationOverlay({
       ...(deviceId ? { deviceId } : {}),
       ...(loc.lineStart !== undefined ? { lineStart: loc.lineStart } : {}),
       ...(loc.lineEnd !== undefined ? { lineEnd: loc.lineEnd } : {}),
-      ...(loc.page !== undefined ? { page: loc.page } : {}),
+      ...(resolvedPage !== undefined ? { page: resolvedPage } : {}),
       quote: quote.slice(0, 2_000),
+      ...(pdfRects?.length ? { pdfRects } : {}),
+      ...(pdfFingerprint ? { pdfFingerprint } : {}),
     }
 
-    const relRects = computeRelativeRects(host, clientRects.length > 0 ? clientRects : [boundingRect])
+    const relRects = isPdf ? [] : computeRelativeRects(host, clientRects.length > 0 ? clientRects : [boundingRect])
     return { draftSel, anchorRect: boundingRect, pillAnchorRect, relRects }
-  }, [resolveLocationForRange, deviceId])
+  }, [resolveLocationForRange, deviceId, isPdf, activePdfFingerprint])
 
   const openInlineCard = useCallback((sel: SelectionDraft, anchorRect: DOMRect, highlightRects: OverlayRect[]) => {
+    setActiveCommentCard(null)
+    setEditCommentText('')
     setPendingSel(sel)
     setPendingRects(highlightRects)
+    onPendingPdfRectsChangeRef.current?.(sel.pdfRects ?? [])
     pendingAnchorRectRef.current = anchorRect
     setPillPos(null)
     setCommentText('')
@@ -654,6 +913,9 @@ export function InspectorAnnotationOverlay({
       ...(sel.page !== undefined ? { page: sel.page } : {}),
       quote: sel.quote,
       ...(sel.deviceId ? { deviceId: sel.deviceId } : {}),
+      ...(sel.pdfFingerprint && sel.pdfRects?.length
+        ? { pdfAnchor: { fileFingerprint: sel.pdfFingerprint, rects: sel.pdfRects } }
+        : {}),
     })
     closeAll()
     try { window.getSelection()?.removeAllRanges() } catch { /* ignore */ }
@@ -671,6 +933,9 @@ export function InspectorAnnotationOverlay({
       quote: pendingSel.quote,
       comment: trimmed,
       ...(pendingSel.deviceId ? { deviceId: pendingSel.deviceId } : {}),
+      ...(pendingSel.pdfFingerprint && pendingSel.pdfRects?.length
+        ? { pdfAnchor: { fileFingerprint: pendingSel.pdfFingerprint, rects: pendingSel.pdfRects } }
+        : {}),
     })
     closeAll()
   }, [commentText, pendingSel, ctx, isReadOnly, closeAll])
@@ -705,7 +970,7 @@ export function InspectorAnnotationOverlay({
   const handleMouseDown = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     if (disabled || !ctx || isReadOnly) return
     const target = e.target as HTMLElement | null
-    if (target?.closest('.aa-rc-block-add-btn, .aa-rc-staged-anchor-pill, .aa-rc-sent-anchor-pill, button, input, textarea')) {
+    if (target?.closest('.aa-rc-block-add-btn, .aa-rc-staged-bubble-btn, .aa-rc-staged-anchor-pill, .aa-rc-sent-anchor-pill, .orca-viewer-bar, .orca-pdf-find, .orca-pdf-mark-pill, button, input, textarea')) {
       pointerDownInHostRef.current = false
       return
     }
@@ -732,7 +997,7 @@ export function InspectorAnnotationOverlay({
   const handleMouseUp = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     if (disabled || !ctx || isReadOnly) return
     const target = e.target as HTMLElement | null
-    if (target?.closest('.aa-rc-block-add-btn, .aa-rc-staged-anchor-pill, .aa-rc-sent-anchor-pill, button, input, textarea')) return
+    if (target?.closest('.aa-rc-block-add-btn, .aa-rc-staged-bubble-btn, .aa-rc-staged-anchor-pill, .aa-rc-sent-anchor-pill, .orca-viewer-bar, .orca-pdf-find, .orca-pdf-mark-pill, button, input, textarea')) return
     pointerDownInHostRef.current = false
     if (mouseUpTimerRef.current !== undefined) window.clearTimeout(mouseUpTimerRef.current)
     mouseUpTimerRef.current = window.setTimeout(() => {
@@ -741,60 +1006,110 @@ export function InspectorAnnotationOverlay({
     }, 10)
   }, [disabled, ctx, isReadOnly, processSelectionCapture])
 
-  // Hover block/line `+` quick-comment button (Ref 2!)
+  // Hover block/line `+` quick-comment button (Ref 2!) with continuous horizontal corridor
+  // across the right gutter so moving from paragraph text to `+` never loses focus.
   const handleMouseMove = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
-    if (disabled || !ctx || isReadOnly || isPdf || cardPos) return
+    if (disabled || !ctx || isReadOnly || isPdf || cardPos || activeCommentCard) return
     const host = hostRef.current
     if (!host) return
     const target = e.target as HTMLElement | null
-    if (!target || target.closest('.aa-rc-block-add-btn, .aa-rc-staged-anchor-pill, .aa-rc-sent-anchor-pill')) return
+    if (target?.closest('.aa-rc-block-add-btn')) {
+      cancelHoverClear()
+      return
+    }
+    if (target?.closest('.aa-rc-staged-bubble-btn, .aa-rc-staged-anchor-pill, .aa-rc-sent-anchor-pill')) {
+      cancelHoverClear()
+      if (hoverTargetRef.current) setHoverTarget(null)
+      return
+    }
 
+    const hostRect = host.getBoundingClientRect()
     let blockEl: HTMLElement | null = null
-    if (isMarkdownPreview) {
-      const candidate = target.closest<HTMLElement>(HOVERABLE_MD_SELECTOR)
-      if (candidate && host.contains(candidate) && getOwnBlockText(candidate).length > 0) {
-        blockEl = candidate
+    if (target) {
+      if (isMarkdownPreview) {
+        blockEl = resolveMarkdownHoverBlock(host, target, e.clientY)
+      } else if (isDiff) {
+        const candidate = target.closest<HTMLElement>(DIFF_LINE_SELECTOR)
+        if (candidate && host.contains(candidate) && isRealDiffRow(candidate)) {
+          blockEl = candidate
+        }
+      } else {
+        const candidate = target.closest<HTMLElement>(CODE_LINE_SELECTOR)
+        if (candidate && host.contains(candidate)) blockEl = candidate
       }
-    } else if (isDiff) {
-      const candidate = target.closest<HTMLElement>(DIFF_LINE_SELECTOR)
-      if (candidate && host.contains(candidate) && isRealDiffRow(candidate)) {
-        blockEl = candidate
-      }
-    } else {
-      const candidate = target.closest<HTMLElement>(CODE_LINE_SELECTOR)
-      if (candidate && host.contains(candidate)) blockEl = candidate
     }
 
     if (!blockEl) {
-      if (hoverTarget) setHoverTarget(null)
+      const bandOpts = { isMarkdownPreview, isDiff }
+      // Check if another block's exact vertical band owns the cursor (switching vertically down the right gutter)
+      const exactRowBlock = findBlockByVerticalBand(host, e.clientY, bandOpts, 0)
+
+      // Keep the active hover target alive while cursor travels across right-gutter padding onto `+`
+      // without letting it stick onto an adjacent paragraph whose row strictly contains `e.clientY`.
+      const cur = hoverTargetRef.current
+      if (cur && cur.el.isConnected && host.contains(cur.el)) {
+        const curRect = getOwnBlockRect(cur.el)
+        const btnClientTop = hostRect.top - host.scrollTop + cur.top
+        const inVerticalCorridor =
+          (e.clientY >= curRect.top - 6 && e.clientY <= curRect.bottom + 6)
+          || (e.clientY >= btnClientTop - 6 && e.clientY <= btnClientTop + 28)
+        const inHorizontalCorridor =
+          e.clientX >= hostRect.left - 6
+          && e.clientX <= Math.max(hostRect.right, curRect.right) + 16
+        const switchingToDistinctRow = Boolean(
+          exactRowBlock
+          && exactRowBlock !== cur.el
+          && !cur.el.contains(exactRowBlock)
+          && !exactRowBlock.contains(cur.el),
+        )
+        if (inHorizontalCorridor && inVerticalCorridor && !switchingToDistinctRow) {
+          cancelHoverClear()
+          return
+        }
+      }
+
+      blockEl = exactRowBlock ?? findBlockByVerticalBand(host, e.clientY, bandOpts, 6)
+    }
+
+    if (!blockEl) {
+      if (hoverTargetRef.current) scheduleHoverClear(150)
       return
     }
-    if (hoverTarget?.el === blockEl) return
+
+    cancelHoverClear()
+    const elRect = getOwnBlockRect(blockEl)
+    const top = elRect.top - hostRect.top + host.scrollTop + Math.min(4, Math.max(0, (elRect.height - 22) / 2))
+    const collidesStaged = stagedMarkers.some((m) => Math.abs(m.top - top) <= 34)
+    const right = collidesStaged ? 44 : 8
+    const scrollParent = getScrollContainer(host, false)
+    const scrollRect = scrollParent.getBoundingClientRect()
+    const left = hostRect.right > scrollRect.right + 2
+      ? Math.max(8, Math.round(scrollRect.right - hostRect.left + host.scrollLeft - right - 22))
+      : undefined
+
+    const cur = hoverTargetRef.current
+    if (cur?.el === blockEl && cur.left === left && cur.right === right && Math.abs(cur.top - top) < 1) return
 
     const quote = getOwnBlockText(blockEl)
     if (!quote) return
-
-    const hostRect = host.getBoundingClientRect()
-    const elRect = getOwnBlockRect(blockEl)
-    const top = elRect.top - hostRect.top + host.scrollTop + Math.min(4, Math.max(0, (elRect.height - 22) / 2))
-    const right = 8
 
     const loc = resolveLocationForRange(blockEl, blockEl, quote)
     setHoverTarget({
       el: blockEl,
       top,
       right,
+      ...(left !== undefined ? { left } : {}),
       path: loc.path,
       ...(loc.lineStart !== undefined ? { lineStart: loc.lineStart } : {}),
       ...(loc.lineEnd !== undefined ? { lineEnd: loc.lineEnd } : {}),
       ...(loc.page !== undefined ? { page: loc.page } : {}),
       quote: quote.slice(0, 2_000),
     })
-  }, [disabled, ctx, isReadOnly, isPdf, cardPos, isMarkdownPreview, isDiff, hoverTarget, resolveLocationForRange])
+  }, [disabled, ctx, isReadOnly, isPdf, cardPos, activeCommentCard, isMarkdownPreview, isDiff, stagedMarkers, cancelHoverClear, scheduleHoverClear, resolveLocationForRange])
 
   const handleMouseLeave = useCallback(() => {
-    setHoverTarget(null)
-  }, [])
+    scheduleHoverClear(150)
+  }, [scheduleHoverClear])
 
   // Always-on `⌘L`/`Ctrl+L` quote shortcut for any live selection inside hostRef (even if pill dismissed or keyboard-selected)
   useEffect(() => {
@@ -821,6 +1136,7 @@ export function InspectorAnnotationOverlay({
     if (!pillPos && !cardPos) return
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (isImeEvent(e) || imeRef.current.shouldIgnore(e)) return
         e.preventDefault()
         closeAll()
         return
@@ -839,6 +1155,11 @@ export function InspectorAnnotationOverlay({
       const node = e.target as Node
       if (pillPos && pillRef.current?.contains(node)) return
       if (cardPos && cardRef.current?.contains(node)) return
+      const el = node.nodeType === 1 ? (node as HTMLElement) : node.parentElement
+      if (pillPos && el?.closest('.orca-viewer-bar, .orca-pdf-find, .orca-pdf-mark-pill')) {
+        closeAll()
+        return
+      }
       if (pillPos && hostRef.current?.contains(node)) return
       closeAll()
     }
@@ -850,19 +1171,202 @@ export function InspectorAnnotationOverlay({
     }
   }, [pillPos, cardPos, pendingSel, pendingRects, closeAll, openInlineCard])
 
-  // Dismiss fixed pill & card cleanly when scrolling the viewer (including `.orca-pdf-scroller` for PDFs) or resizing window
+  const stagedById = useMemo(
+    () => new Map(stagedForFile.map((c) => [c.id, c])),
+    [stagedForFile],
+  )
+
+  const activeCommentMarker = useMemo(() => {
+    if (!activeCommentCard) return null
+    return stagedMarkers.find((m) => m.comments.some((c) => c.id === activeCommentCard.anchorCommentId)) ?? null
+  }, [activeCommentCard, stagedMarkers])
+
+  // Project live staged comment objects (0ms updates on edit/delete without waiting for stagedMarkers' 60ms recompute)
+  const liveActiveComments = useMemo(() => {
+    if (!activeCommentMarker) return []
+    const out: MessageReviewComment[] = []
+    for (const c of activeCommentMarker.comments) {
+      const live = stagedById.get(c.id)
+      if (live) out.push(live)
+    }
+    return out
+  }, [activeCommentMarker, stagedById])
+
+  // Auto-dismiss open comment view/edit card if its underlying staged comment(s) were deleted or sent
+  useEffect(() => {
+    if (activeCommentCard && (!activeCommentMarker || liveActiveComments.length === 0)) {
+      closeCommentCard()
+    }
+  }, [activeCommentCard, activeCommentMarker, liveActiveComments.length, closeCommentCard])
+
+  // Keep fixed View/Edit card inside viewport bounds using real rendered dimensions (prevents bottom clipping on long text or View -> Edit expansion)
+  useLayoutEffect(() => {
+    const el = commentCardRef.current
+    if (!activeCommentCard || !el || typeof window === 'undefined') return
+    const rect = el.getBoundingClientRect()
+    if (rect.width < 1 || rect.height < 1) return
+    const pad = 12
+    const vw = window.innerWidth
+    const vh = window.innerHeight
+    const nextLeft = Math.max(pad, Math.min(activeCommentCard.pos.left, vw - rect.width - pad))
+    const nextTop = Math.max(48, Math.min(activeCommentCard.pos.top, vh - rect.height - pad))
+    if (Math.abs(nextLeft - activeCommentCard.pos.left) > 0.5 || Math.abs(nextTop - activeCommentCard.pos.top) > 0.5) {
+      setActiveCommentCard((cur) => (
+        cur ? { ...cur, pos: { ...cur.pos, left: nextLeft, top: nextTop } } : null
+      ))
+    }
+  }, [activeCommentCard, liveActiveComments.length, editCommentText])
+
+  // Keep fixed Inline New-Comment card inside viewport bounds as multiline textarea grows
+  useLayoutEffect(() => {
+    const el = cardRef.current
+    if (!cardPos || !el || typeof window === 'undefined') return
+    const rect = el.getBoundingClientRect()
+    if (rect.width < 1 || rect.height < 1) return
+    const pad = 12
+    const vw = window.innerWidth
+    const vh = window.innerHeight
+    const nextLeft = Math.max(pad, Math.min(cardPos.left, vw - rect.width - pad))
+    const nextTop = Math.max(48, Math.min(cardPos.top, vh - rect.height - pad))
+    if (Math.abs(nextLeft - cardPos.left) > 0.5 || Math.abs(nextTop - cardPos.top) > 0.5) {
+      setCardPos({ left: nextLeft, top: nextTop })
+    }
+  }, [cardPos, commentText])
+
+  const openCommentViewCard = useCallback((marker: StagedAnchorMarker, bubbleBtn: HTMLElement) => {
+    const firstId = marker.comments[0]?.id
+    if (!firstId) return
+    // Toggle closed when clicking the already-open bubble
+    if (activeCommentCard && marker.comments.some((c) => c.id === activeCommentCard.anchorCommentId)) {
+      closeCommentCard()
+      return
+    }
+    setPillPos(null)
+    setCardPos(null)
+    setPendingSel(null)
+    setPendingRects([])
+    setHoverTarget(null)
+    stopVoice()
+
+    const bubbleRect = bubbleBtn.getBoundingClientRect()
+    const hostRect = hostRef.current?.getBoundingClientRect()
+    const availableLeftWidth = hostRect
+      ? bubbleRect.left - hostRect.left - 24
+      : bubbleRect.left - 24
+    const minCardWidth = Math.min(308, Math.max(248, window.innerWidth - 64))
+    const cardWidth = Math.max(minCardWidth, Math.min(436, Math.round(availableLeftWidth)))
+    const estHeight = Math.min(340, 108 + Math.max(0, marker.comments.length - 1) * 78)
+    const rawLeft = bubbleRect.left - cardWidth - 12
+    const rawTop = bubbleRect.top - 8
+    const clamped = clampToViewport(rawLeft, rawTop, cardWidth, estHeight)
+    commentCardOpenedAtRef.current = Date.now()
+    setEditCommentText('')
+    setActiveCommentCard({
+      anchorCommentId: firstId,
+      mode: 'view',
+      editingCommentId: null,
+      pos: { left: clamped.left, top: clamped.top, width: cardWidth },
+    })
+  }, [activeCommentCard, closeCommentCard, stopVoice])
+
+  const enterCommentEditMode = useCallback((cm: MessageReviewComment) => {
+    stopVoice()
+    setEditCommentText(cm.comment)
+    setActiveCommentCard((cur) => (
+      cur ? { ...cur, mode: 'edit', editingCommentId: cm.id } : cur
+    ))
+    if (editFocusTimerRef.current !== undefined) window.clearTimeout(editFocusTimerRef.current)
+    editFocusTimerRef.current = window.setTimeout(() => {
+      editFocusTimerRef.current = undefined
+      const ta = editTextareaRef.current
+      if (ta) {
+        ta.style.height = 'auto'
+        ta.style.height = `${Math.min(ta.scrollHeight, 150)}px`
+        ta.focus()
+        ta.setSelectionRange(ta.value.length, ta.value.length)
+      }
+    }, 16)
+  }, [stopVoice])
+
+  const handleCommentEditSave = useCallback((commentId: string) => {
+    const trimmed = editCommentText.trim()
+    if (!trimmed || !ctx || isReadOnly) return
+    ctx.updateReviewComment(commentId, trimmed)
+    closeCommentCard()
+  }, [editCommentText, ctx, isReadOnly, closeCommentCard])
+
+  const handleCommentDelete = useCallback((commentId: string) => {
+    if (!ctx || isReadOnly) return
+    ctx.removeReviewComment(commentId)
+    if (!activeCommentMarker) {
+      closeCommentCard()
+      return
+    }
+    const remaining = liveActiveComments.filter((c) => c.id !== commentId)
+    if (remaining.length === 0) {
+      closeCommentCard()
+    } else {
+      const deletingActiveEdit = activeCommentCard?.editingCommentId === commentId
+      if (deletingActiveEdit) {
+        stopVoice()
+        setEditCommentText('')
+      }
+      setActiveCommentCard((cur) => {
+        if (!cur) return null
+        const nextAnchor = cur.anchorCommentId === commentId ? remaining[0]!.id : cur.anchorCommentId
+        if (deletingActiveEdit) {
+          return { ...cur, anchorCommentId: nextAnchor, mode: 'view', editingCommentId: null }
+        }
+        return { ...cur, anchorCommentId: nextAnchor }
+      })
+    }
+  }, [ctx, isReadOnly, activeCommentMarker, liveActiveComments, activeCommentCard?.editingCommentId, stopVoice, closeCommentCard])
+
+  // Active Comment View/Edit floating card keyboard & outside-click dismissal
+  useEffect(() => {
+    if (!activeCommentCard) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      if (isImeEvent(e) || editImeRef.current.shouldIgnore(e)) return
+      e.preventDefault()
+      if (activeCommentCard.mode === 'edit') {
+        stopVoice()
+        setActiveCommentCard((cur) => (cur ? { ...cur, mode: 'view', editingCommentId: null } : null))
+        setEditCommentText('')
+      } else {
+        closeCommentCard()
+      }
+    }
+    const onMouseDown = (e: MouseEvent) => {
+      const node = e.target as Node
+      if (commentCardRef.current?.contains(node)) return
+      const el = node.nodeType === 1 ? (node as HTMLElement) : node.parentElement
+      if (el?.closest('.aa-rc-staged-bubble-btn')) return
+      closeCommentCard()
+    }
+    document.addEventListener('keydown', onKeyDown)
+    document.addEventListener('mousedown', onMouseDown)
+    return () => {
+      document.removeEventListener('keydown', onKeyDown)
+      document.removeEventListener('mousedown', onMouseDown)
+    }
+  }, [activeCommentCard, closeCommentCard, stopVoice])
+
+  // Dismiss fixed pill, new-comment card & view/edit comment card cleanly on viewer scroll or resize
   useEffect(() => {
     const host = hostRef.current
-    if (!host || (!pillPos && !cardPos)) return
+    if (!host || (!pillPos && !cardPos && !activeCommentCard)) return
     const scrollParent = getScrollContainer(host, isPdf)
     const onScroll = () => {
-      if (Date.now() - overlayOpenedAtRef.current < 240) return
-      if (pillPos) setPillPos(null)
-      if (cardPos) closeAll()
+      const now = Date.now()
+      if (pillPos && now - overlayOpenedAtRef.current >= 240) setPillPos(null)
+      if (cardPos && now - overlayOpenedAtRef.current >= 240) closeAll()
+      if (activeCommentCard && now - commentCardOpenedAtRef.current >= 240) closeCommentCard()
     }
     const onResize = () => {
       if (pillPos) setPillPos(null)
       if (cardPos) closeAll()
+      if (activeCommentCard) closeCommentCard()
     }
     scrollParent.addEventListener('scroll', onScroll, { passive: true })
     window.addEventListener('resize', onResize)
@@ -870,20 +1374,23 @@ export function InspectorAnnotationOverlay({
       scrollParent.removeEventListener('scroll', onScroll)
       window.removeEventListener('resize', onResize)
     }
-  }, [pillPos, cardPos, isPdf, closeAll])
+  }, [pillPos, cardPos, activeCommentCard, isPdf, closeAll, closeCommentCard])
 
-  // Real voice input toggle for inline comment card (reuses platform's existing `startVoiceSession`)
-  const handleToggleVoice = useCallback(() => {
-    if (voiceActive) {
+  // Real voice input toggle for new-comment & edit-comment cards (reuses platform's existing `startVoiceSession`)
+  const handleToggleVoiceFor = useCallback((target: 'new' | 'edit') => {
+    if (voiceTarget === target) {
       voiceCtrlRef.current?.stop()
-      setVoiceActive(false)
+      setVoiceTarget(null)
       return
+    }
+    if (voiceTarget !== null) {
+      stopVoice()
     }
     if (!voiceInput.enabled) {
       toast(t('cx.voice.startDisabled'))
       return
     }
-    setVoiceActive(true)
+    setVoiceTarget(target)
     let settled = false
     const ctrl = startVoiceSession({
       lang: lang === 'en' ? 'en' : 'zh',
@@ -899,16 +1406,21 @@ export function InspectorAnnotationOverlay({
         onComplete: (spoken) => {
           settled = true
           voiceCtrlRef.current = null
-          setVoiceActive(false)
+          setVoiceTarget(null)
           const clean = spoken.trim()
           if (!clean) return
-          setCommentText((prev) => (prev.trim() ? `${prev.trim()} ${clean}` : clean))
-          textareaRef.current?.focus()
+          if (target === 'edit') {
+            setEditCommentText((prev) => (prev.trim() ? `${prev.trim()} ${clean}` : clean))
+            editTextareaRef.current?.focus()
+          } else {
+            setCommentText((prev) => (prev.trim() ? `${prev.trim()} ${clean}` : clean))
+            textareaRef.current?.focus()
+          }
         },
         onFailure: (failure) => {
           settled = true
           voiceCtrlRef.current = null
-          setVoiceActive(false)
+          setVoiceTarget(null)
           toast(t(voiceFailureKey(failure.kind)), { tone: 'danger' })
         },
       },
@@ -916,7 +1428,8 @@ export function InspectorAnnotationOverlay({
     if (!settled) {
       voiceCtrlRef.current = ctrl
     }
-  }, [voiceActive, voiceInput, lang, toast, t])
+  }, [voiceTarget, stopVoice, voiceInput, lang, toast, t])
+  const handleToggleVoice = useCallback(() => handleToggleVoiceFor('new'), [handleToggleVoiceFor])
 
   const quoteShortcut = adaptShortcutText('⌘L')
 
@@ -935,29 +1448,48 @@ export function InspectorAnnotationOverlay({
     >
       {children}
 
-      {/* Persistent subtle highlight & clickable count pill for staged comments on this file */}
-      {stagedMarkers.map((m) => (
-        <div key={m.key}>
-          <div className="aa-rc-staged-anchor-wash" style={{ top: m.top, height: m.height }} aria-hidden="true" />
-          <div className="aa-rc-staged-anchor-stripe" style={{ top: m.top + 2, height: Math.max(12, m.height - 4) }} aria-hidden="true" />
-          {(!hoverTarget || Math.abs(hoverTarget.top - m.top) > 18) && (
+      {/* Exact-span deep-blue highlight + right-gutter circular 💬 icon button for staged comments (Ref 1, 2 & 3) */}
+      {stagedMarkers.map((m) => {
+        const isCardOpenForMarker = Boolean(
+          activeCommentCard && m.comments.some((c) => c.id === activeCommentCard.anchorCommentId),
+        )
+        const isBubbleActive = isCardOpenForMarker && activeCommentCard?.mode === 'edit'
+        return (
+          <div key={m.key}>
+            <div className="aa-rc-staged-highlight-layer" aria-hidden="true">
+              {m.rects.map((r, idx) => (
+                <div
+                  key={idx}
+                  className="aa-rc-staged-highlight-rect"
+                  data-testid="inspector-staged-highlight-rect"
+                  style={{ left: r.left, top: r.top, width: r.width, height: r.height }}
+                />
+              ))}
+            </div>
             <button
               type="button"
-              className="aa-rc-staged-anchor-pill"
+              className={cx('aa-rc-staged-bubble-btn', isBubbleActive && 'is-active')}
               data-testid="inspector-staged-anchor-pill"
-              style={{ top: m.top + 2 }}
+              data-comment-bubble="true"
+              data-active={isBubbleActive ? 'true' : 'false'}
+              aria-expanded={isCardOpenForMarker}
+              aria-label={t('wb.rc.viewComment')}
+              style={{ top: m.top }}
               title={m.tooltip}
+              onMouseDown={(e) => e.preventDefault()}
               onClick={(e) => {
                 e.stopPropagation()
-                ctx?.requestOpenStagedPopover()
+                openCommentViewCard(m, e.currentTarget)
               }}
             >
-              <MessageSquare size={11} strokeWidth={2} aria-hidden />
-              <span>{m.count}</span>
+              <MessageSquare size={14} strokeWidth={1.85} aria-hidden />
+              {m.comments.length > 1 && (
+                <span className="aa-rc-staged-bubble-count" aria-hidden="true">{m.comments.length}</span>
+              )}
             </button>
-          )}
-        </div>
-      ))}
+          </div>
+        )
+      })}
 
       {/* Subtle dashed anchors for already-sent comments (click to open that turn's Comments modal) */}
       {sentMarkers.map((m) => (
@@ -996,19 +1528,30 @@ export function InspectorAnnotationOverlay({
       )}
 
       {/* Block / line hover quick `+` comment button (Ref 2!) */}
-      {hoverTarget && !cardPos && !disabled && !isReadOnly && ctx && (
+      {hoverTarget && !cardPos && !activeCommentCard && !disabled && !isReadOnly && ctx && (() => {
+        const collidesNow = stagedMarkers.some((m) => Math.abs(m.top - hoverTarget.top) <= 34)
+        const effectiveRight = collidesNow ? Math.max(hoverTarget.right, 44) : hoverTarget.right
+        const effectiveLeft = hoverTarget.left !== undefined
+          ? (collidesNow && hoverTarget.right < 44 ? Math.max(8, hoverTarget.left - (44 - hoverTarget.right)) : hoverTarget.left)
+          : undefined
+        return (
         <button
           type="button"
           className="aa-rc-block-add-btn"
           data-testid="inspector-block-add-comment"
-          style={{ top: hoverTarget.top, right: hoverTarget.right }}
+          style={effectiveLeft !== undefined
+            ? { top: hoverTarget.top, left: effectiveLeft }
+            : { top: hoverTarget.top, right: effectiveRight }}
           title={hoverTarget.lineStart
             ? t('wb.rc.quickCommentLine', { line: hoverTarget.lineStart })
             : t('wb.rc.quickCommentBlock')}
           aria-label={t('wb.rc.quickCommentBlock')}
+          onMouseEnter={cancelHoverClear}
+          onMouseLeave={() => scheduleHoverClear(150)}
           onMouseDown={(e) => e.preventDefault()}
           onClick={(e) => {
             e.stopPropagation()
+            cancelHoverClear()
             const host = hostRef.current
             const elRect = getOwnBlockRect(hoverTarget.el)
             const relRects = host ? computeRelativeRects(host, [elRect]) : []
@@ -1027,7 +1570,8 @@ export function InspectorAnnotationOverlay({
         >
           <Plus size={13} strokeWidth={2.5} aria-hidden />
         </button>
-      )}
+        )
+      })()}
 
       {/* Floating Selection Pill Toolbar (Ref 1: [ 评论 C | 引用 ⌘L ]) */}
       {pillPos && pendingSel && !isReadOnly && typeof document !== 'undefined' && createPortal(
@@ -1096,6 +1640,7 @@ export function InspectorAnnotationOverlay({
               if (isImeEvent(e) || imeRef.current.shouldIgnore(e)) return
               if (e.key === 'Escape') {
                 e.preventDefault()
+                e.stopPropagation()
                 closeAll()
               } else if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault()
@@ -1133,6 +1678,131 @@ export function InspectorAnnotationOverlay({
               </button>
             </div>
           </div>
+        </div>,
+        document.body,
+      )}
+      {/* Floating View-Mode (Ref 1) & Edit-Mode (Ref 3) Comment Card anchored left of right-gutter 💬 */}
+      {activeCommentCard && liveActiveComments.length > 0 && !isReadOnly && typeof document !== 'undefined' && createPortal(
+        <div
+          ref={commentCardRef}
+          className={cx(
+            'aa-rc-comment-card',
+            activeCommentCard.mode === 'edit' ? 'is-edit' : 'is-view',
+          )}
+          role="dialog"
+          aria-label={activeCommentCard.mode === 'edit' ? t('wb.rc.editComment') : t('wb.rc.viewComment')}
+          data-testid={activeCommentCard.mode === 'edit' ? 'inspector-comment-edit-card' : 'inspector-comment-view-card'}
+          style={{
+            left: activeCommentCard.pos.left,
+            top: activeCommentCard.pos.top,
+            width: activeCommentCard.pos.width,
+          }}
+        >
+          {liveActiveComments.map((cm, idx) => {
+            const isEditingThis = activeCommentCard.mode === 'edit' && activeCommentCard.editingCommentId === cm.id
+            if (isEditingThis) {
+              return (
+                <div key={cm.id} className={cx('aa-rc-comment-entry', idx > 0 && 'has-divider')}>
+                  <textarea
+                    ref={editTextareaRef}
+                    className="aa-rc-inline-textarea aa-rc-comment-edit-ta"
+                    rows={1}
+                    value={editCommentText}
+                    placeholder={t('wb.rc.inputPlaceholder')}
+                    data-testid="comment-card-edit-textarea"
+                    onChange={(e) => {
+                      setEditCommentText(e.target.value)
+                      const el = e.currentTarget
+                      el.style.height = 'auto'
+                      el.style.height = `${Math.min(el.scrollHeight, 150)}px`
+                    }}
+                    onCompositionStart={(e) => editImeRef.current.onCompositionStart(e.currentTarget)}
+                    onCompositionEnd={() => editImeRef.current.onCompositionEnd()}
+                    onKeyDown={(e) => {
+                      if (isImeEvent(e) || editImeRef.current.shouldIgnore(e)) return
+                      if (e.key === 'Escape') {
+                        e.preventDefault()
+                        e.stopPropagation()
+                        stopVoice()
+                        setActiveCommentCard((cur) => (cur ? { ...cur, mode: 'view', editingCommentId: null } : null))
+                        setEditCommentText('')
+                      } else if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault()
+                        handleCommentEditSave(cm.id)
+                      }
+                    }}
+                  />
+                  <div className="aa-rc-inline-footer aa-rc-comment-edit-footer">
+                    <button
+                      type="button"
+                      className="aa-rc-inline-delete"
+                      data-testid="comment-card-delete"
+                      onClick={() => handleCommentDelete(cm.id)}
+                    >
+                      {t('wb.rc.deleteShort')}
+                    </button>
+                    <div className="aa-rc-inline-right">
+                      <button
+                        type="button"
+                        className="aa-rc-inline-cancel"
+                        data-testid="comment-card-cancel"
+                        onClick={() => {
+                          stopVoice()
+                          setActiveCommentCard((cur) => (cur ? { ...cur, mode: 'view', editingCommentId: null } : null))
+                          setEditCommentText('')
+                        }}
+                      >
+                        {t('common.cancel')}
+                      </button>
+                      <button
+                        type="button"
+                        className={cx('aa-rc-inline-mic', editVoiceActive && 'is-recording')}
+                        title={editVoiceActive ? t('cx.voice.stop') : t('wb.rc.voiceComment')}
+                        aria-label={editVoiceActive ? t('cx.voice.stop') : t('wb.rc.voiceComment')}
+                        onClick={() => handleToggleVoiceFor('edit')}
+                      >
+                        <Mic size={16} strokeWidth={1.8} aria-hidden />
+                      </button>
+                      <button
+                        type="button"
+                        className="aa-rc-inline-submit aa-rc-inline-save"
+                        disabled={!editCommentText.trim()}
+                        data-testid="comment-card-save"
+                        onClick={() => handleCommentEditSave(cm.id)}
+                      >
+                        {t('wb.rc.saveComment')}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )
+            }
+            return (
+              <div key={cm.id} className={cx('aa-rc-comment-entry', idx > 0 && 'has-divider')}>
+                <div className="aa-rc-comment-view-body" data-testid="comment-card-body">
+                  {cm.comment}
+                </div>
+                <div className="aa-rc-comment-view-footer">
+                  <button
+                    type="button"
+                    className="aa-rc-inline-delete"
+                    data-testid="comment-card-delete"
+                    onClick={() => handleCommentDelete(cm.id)}
+                  >
+                    {t('wb.rc.deleteShort')}
+                  </button>
+                  <button
+                    type="button"
+                    className="aa-rc-inline-edit-pill"
+                    data-testid="comment-card-edit"
+                    onClick={() => enterCommentEditMode(cm)}
+                  >
+                    {t('wb.rc.editComment')}
+                  </button>
+                </div>
+              </div>
+            )
+          })}
         </div>,
         document.body,
       )}

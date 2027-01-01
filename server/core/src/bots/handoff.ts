@@ -411,9 +411,28 @@ export async function writeSwitchHandoffDocument(
   const dateStr = formatDateIso(switchedAt)
   const docPath = `bots/${seg}/handoffs/${dateStr}-${switchId}`
 
+  // Security (ADR-4): check session privacy BEFORE extracting or persisting any conversation transcripts!
+  let sessionPrivacy: 'normal' | 'private' | 'sensitive' = 'normal'
+  if (sessionId) {
+    try {
+      const sRow = await hub.store.getRow(sessionId)
+      if (sRow) sessionPrivacy = sRow.privacy
+    } catch {
+      sessionPrivacy = 'sensitive'
+    }
+  }
+  const fromDescPre = `${input.fromDeviceName} · ${input.fromEngine} (${input.fromMode}/${input.fromExecutorKind})`
+  const toDescPre = `${input.toDeviceName} · ${input.toEngine} (${input.toMode}/${input.toExecutorKind})`
+  if (sessionPrivacy === 'sensitive') {
+    // Sensitive sessions NEVER persist verbatim conversation turns, memos, queue previews, or Vault docs.
+    return { docPath: '', summaryText: `敏感会话执行器切换：${fromDescPre} → ${toDescPre}（已按隐私策略省略正文落盘）` }
+  }
+
   const inboxActive = hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')
   const [turns, accRes, taskRes, wakeRes, recentDocsRes] = await Promise.all([
-    sessionId ? extractRecentConversationTurns(hub.db, sessionId, { maxDigests: 10, maxTailEvents: 300, maxCombined: 12 }) : Promise.resolve([]),
+    sessionId && sessionPrivacy === 'normal'
+      ? extractRecentConversationTurns(hub.db, sessionId, { maxDigests: 10, maxTailEvents: 300, maxCombined: 12 })
+      : Promise.resolve([]),
     inboxActive
       ? hub.db.query<{ id: string; title: string; card_kind: string; turn_state: string; updated_at: number }>(
           `SELECT id, title, card_kind, turn_state, updated_at
@@ -484,11 +503,18 @@ export async function writeSwitchHandoffDocument(
     '',
   ]
 
-  if (input.outgoingMemo) {
+  if (input.outgoingMemo && sessionPrivacy === 'normal') {
     sections.push(
       '## 前任执行器交接备忘录',
       '',
       sanitizeForVaultMarkdown(input.outgoingMemo),
+      '',
+    )
+  } else if (sessionPrivacy === 'private') {
+    sections.push(
+      '## 隐私保护说明',
+      '',
+      '- 当前会话为私密模式，切换交接仅记录元数据，省略对话正文与排队消息原文。',
       '',
     )
   }
@@ -522,7 +548,7 @@ export async function writeSwitchHandoffDocument(
     sections.push('')
   }
 
-  if (input.preservedQueuePreviews.length > 0 || wakeRes.rows.length > 0) {
+  if (sessionPrivacy === 'normal' && (input.preservedQueuePreviews.length > 0 || wakeRes.rows.length > 0)) {
     sections.push('## 保留的排队消息与待处理唤醒', '')
     for (const qp of input.preservedQueuePreviews.slice(0, 10)) {
       sections.push(`- [排队消息] ${sanitizeForVaultMarkdown(qp.replace(/\s+/g, ' ').slice(0, 220))}`)
@@ -576,8 +602,9 @@ export async function writeSwitchHandoffDocument(
     hub.log.warn({ botId: bot.id, switchId, err: err instanceof Error ? err.message : String(err) }, 'failed to persist kernel bot_handoffs row')
   })
 
-  if (!docsActive) {
-    return { docPath: '', summaryText }
+  const safeSummaryText = sessionPrivacy === 'normal' ? summaryText : ''
+  if (!docsActive || sessionPrivacy !== 'normal') {
+    return { docPath: '', summaryText: safeSummaryText }
   }
 
   const deps: DocDeps = {
@@ -591,13 +618,14 @@ export async function writeSwitchHandoffDocument(
       {
         session: 'bot-switch',
         lang: 'zh',
-        source: 'human',
+        source: 'sync',
         description: `bot:switch_handoff:${bot.id}:${switchId}`,
         writes: [{ path: docPath, body }],
         deletes: [],
         docScope: [],
       },
       deps,
+      { writer: { role: 'system' } },
     )
     if (!res.ok) {
       hub.log.warn({ botId: bot.id, switchId, docPath, code: res.code, issues: res.issues }, 'switch handoff doc commit rejected')
@@ -673,12 +701,29 @@ export async function buildPostRebindHandoffSnapshot(
     if (legacyReboundAt <= 0) return undefined
   }
 
+  // Security (S5): check session privacy fail-closed before pulling raw conversation history.
+  let sessPrivacy: 'normal' | 'private' | 'sensitive' = 'sensitive'
+  try {
+    const pRow = (await db.query<{ privacy: string }>(
+      `SELECT privacy FROM sessions WHERE id = $1 LIMIT 1`,
+      [sessionId],
+    )).rows[0]
+    if (pRow?.privacy === 'normal' || pRow?.privacy === 'private' || pRow?.privacy === 'sensitive') {
+      sessPrivacy = pRow.privacy
+    }
+  } catch {
+    sessPrivacy = 'sensitive'
+  }
+  if (sessPrivacy === 'sensitive') return undefined
+
   const pluginFlags = await queryActivePluginsMap(db, ['anywhere.inbox', 'anywhere.docs'])
   const inboxActive = pluginFlags.get('anywhere.inbox') ?? true
   const docsActive = pluginFlags.get('anywhere.docs') ?? true
 
   const [turns, accRes, taskRes] = await Promise.all([
-    extractRecentConversationTurns(db, sessionId, { maxDigests: 6, maxTailEvents: 200, maxCombined: 6 }),
+    sessPrivacy === 'private'
+      ? Promise.resolve([])
+      : extractRecentConversationTurns(db, sessionId, { maxDigests: 6, maxTailEvents: 200, maxCombined: 6 }),
     inboxActive
       ? db.query<{ id: string; title: string; card_kind: string; turn_state: string }>(
           `SELECT id, title, card_kind, turn_state

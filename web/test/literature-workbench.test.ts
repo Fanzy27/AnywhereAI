@@ -1111,4 +1111,37 @@ describe('Grounded AI prompt builder, citation extractor & zero banned jargon', 
       if (savedGlobals.CSS === undefined) delete g.CSS; else g.CSS = savedGlobals.CSS
     }
   })
+
+  test('clean empty Vault starts with 0 papers, 0 fake folders, and renders empty-library prompt without auto-seeding', () => {
+    const emptyState = B.readLiteratureVaultState({})
+    assert.equal(emptyState.seeded, false)
+    assert.deepEqual(emptyState.papers, [])
+    assert.deepEqual(emptyState.folders, [])
+    assert.deepEqual(emptyState.paperDocs, [])
+
+    B.setMockDocBodies({})
+    const prevWindow = (globalThis as { window?: unknown }).window
+    ;(globalThis as { window?: unknown }).window = {
+      innerWidth: 1440,
+      location: { search: '' },
+      matchMedia: () => ({ matches: true, addEventListener() {}, removeEventListener() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+    }
+    try {
+      const html = B.renderToStaticMarkup(
+        B.React.createElement(
+          B.I18nProvider,
+          { lang: 'zh' },
+          B.React.createElement(B.LiteratureWorkbench, { go: () => {} }),
+        ),
+      )
+      assert.ok(html.includes('文献库为空'))
+      assert.equal(html.includes('On-Policy RL Meets Off-Policy Experts'), false)
+      assert.equal(html.includes('RL &amp; Post-Training'), false)
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window
+      else (globalThis as { window?: unknown }).window = prevWindow
+    }
+  })
 })

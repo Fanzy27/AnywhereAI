@@ -33,6 +33,7 @@ export type KernelEventType =
   | 'device.presenceChanged'
   | 'device.superseded'
   | 'workspace.released'
+  | 'docs.committed'
   | 'plugin.enabled'
   | 'plugin.disabled'
   | `${string}:${string}`

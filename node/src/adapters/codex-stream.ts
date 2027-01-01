@@ -9,6 +9,19 @@ import type { DraftBody } from './emitter.ts'
 interface Part { text: string; done: boolean; kind: 'text' | 'reasoning' }
 const valueText = (v: unknown): string => typeof v === 'string' ? v : v !== null && typeof v === 'object' && typeof (v as { text?: unknown }).text === 'string' ? (v as { text: string }).text : ''
 
+export function extractCodexItemText(item: Record<string, unknown>): string {
+  const direct = valueText(item.text)
+  if (direct !== '') return direct
+  const content = item.content
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const block of content) {
+    const t = valueText(block)
+    if (t !== '') parts.push(t)
+  }
+  return parts.join('\n')
+}
+
 export class CodexStreamProjection {
   private readonly parts = new Map<string, Part>()
   private turn = ''
@@ -23,9 +36,14 @@ export class CodexStreamProjection {
 
   delta(method: string, p: Record<string, unknown>): DraftBody[] {
     if (typeof p.itemId !== 'string' || typeof p.delta !== 'string' || p.delta === '') return []
-    const reasoning = method !== 'item/agentMessage/delta'
+    const isPlan = method === 'item/plan/delta'
+    const reasoning = method !== 'item/agentMessage/delta' && !isPlan
     const index = typeof p.summaryIndex === 'number' ? p.summaryIndex : typeof p.contentIndex === 'number' ? p.contentIndex : 0
-    const channel = reasoning ? `${method === 'item/reasoning/summaryTextDelta' ? 'summary' : 'raw'}:${index}` : 'text'
+    const channel = reasoning
+      ? `${method === 'item/reasoning/summaryTextDelta' ? 'summary' : 'raw'}:${index}`
+      : isPlan
+        ? 'plan'
+        : 'text'
     const id = this.id(p.itemId, channel)
     const old = this.parts.get(id)
     if (old?.done) return []
@@ -37,12 +55,17 @@ export class CodexStreamProjection {
     }
     this.retainedChars += p.delta.length
     this.parts.set(id, { text: (old?.text ?? '') + p.delta, done: false, kind: reasoning ? 'reasoning' : 'text' })
-    return [this.body(id, reasoning ? 'reasoning' : 'text', p.delta)]
+    return [this.body(id, reasoning ? 'reasoning' : 'text', p.delta, isPlan ? 'plan' : undefined)]
   }
 
   complete(item: Record<string, unknown>): DraftBody[] {
     if (typeof item.id !== 'string') return []
-    if (item.type === 'agentMessage' || item.type === 'agent_message') return this.settle(item.id, 'text', 'text', valueText(item.text), typeof item.phase === 'string' ? item.phase : undefined)
+    if (item.type === 'agentMessage' || item.type === 'agent_message') {
+      return this.settle(item.id, 'text', 'text', extractCodexItemText(item), typeof item.phase === 'string' ? item.phase : undefined)
+    }
+    if (item.type === 'plan') {
+      return this.settle(item.id, 'plan', 'text', extractCodexItemText(item), 'plan')
+    }
     if (item.type !== 'reasoning') return []
     const summary = Array.isArray(item.summary) ? item.summary : []
     const content = Array.isArray(item.content) ? item.content : typeof item.text === 'string' ? [item.text] : []

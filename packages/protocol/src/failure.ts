@@ -7,7 +7,7 @@ import { z } from 'zod'
 import { looseObject, IsoInstant } from './common.ts'
 
 export const FAILURE_CLASSES = [
-  'auth', 'quota', 'rate_limited', 'billing', 'model_unavailable', 'input_too_large', 'invalid_request',
+  'auth', 'quota', 'rate_limited', 'billing', 'model_unavailable', 'cli_version', 'input_too_large', 'invalid_request',
   'overloaded', 'provider', 'runtime_exited', 'limit_reached', 'output_schema', 'unknown',
 ] as const
 export const FailureClassSchema = z.enum(FAILURE_CLASSES)
@@ -19,7 +19,7 @@ export interface FailureInfo {
   /** Same input may succeed later without user action (wait/backoff). */
   readonly retryable: boolean
   /** What the human must do, if anything. */
-  readonly userAction: 'login' | 'wait' | 'pay_or_upgrade' | 'shorten_input' | 'change_model' | 'fix_request' | 'restart_agent' | 'none'
+  readonly userAction: 'login' | 'wait' | 'pay_or_upgrade' | 'shorten_input' | 'change_model' | 'upgrade_cli' | 'fix_request' | 'restart_agent' | 'none'
 }
 
 export const FAILURE_INFO: Record<FailureClass, FailureInfo> = {
@@ -28,6 +28,7 @@ export const FAILURE_INFO: Record<FailureClass, FailureInfo> = {
   rate_limited: { i18nKey: 'failure.rate_limited', retryable: true, userAction: 'wait' },
   billing: { i18nKey: 'failure.billing', retryable: false, userAction: 'pay_or_upgrade' },
   model_unavailable: { i18nKey: 'failure.model_unavailable', retryable: false, userAction: 'change_model' },
+  cli_version: { i18nKey: 'failure.cli_version', retryable: false, userAction: 'upgrade_cli' },
   input_too_large: { i18nKey: 'failure.input_too_large', retryable: false, userAction: 'shorten_input' },
   invalid_request: { i18nKey: 'failure.invalid_request', retryable: false, userAction: 'fix_request' },
   overloaded: { i18nKey: 'failure.overloaded', retryable: true, userAction: 'wait' },
@@ -51,9 +52,10 @@ export function classifyFailure(text: string): FailureClass {
   if (/usage limit|quota exceeded|weekly limit|daily limit|reset at|resets at/.test(s)) return 'quota'
   if (/rate.?limit|too many requests|429/.test(s)) return 'rate_limited'
   if (/context.?length|prompt is too long|too many tokens|maximum context|input.?too.?large|token limit/.test(s)) return 'input_too_large'
-  if (/model.?not.?found|model.?unavailable|unsupported model|does not exist/.test(s)) return 'model_unavailable'
+  if (/\b(?:e_cli_version_unsupported|e_cli_flag_unsupported|e_cli_protocol_incompatible)\b|does not support this model; version \d|model requires a newer version of codex|does not support the app-server subcommand|requires .* version \d+\.\d+.* or newer/.test(s)) return 'cli_version'
+  if (/model.?not.?found|model.?unavailable|unsupported model|\bmodel\b.*does not exist|does not exist.*\bmodel\b|\bmodel not exist\.?/.test(s)) return 'model_unavailable'
   if (/overloaded|529|service unavailable|503|capacity/.test(s)) return 'overloaded'
-  if (/invalid.?request|invalid_argument|\(code 400\)|400 bad request|-32602|unable to process input image|could not process image|unsupported image|invalid image|image header format|expansion limit|image_type_mismatch|model_does_not_support_images|e_unsupported_media/.test(s)) return 'invalid_request'
+  if (/invalid.?request|invalid_argument|\(code 400\)|400 bad request|-32602|unable to process input image|could not process image|unsupported image|invalid image|image header format|expansion limit|image_type_mismatch|model_does_not_support_images|e_unsupported_media|unknown option|unrecognized option|unrecognized subcommand|invalid subcommand|unexpected argument|unknown flag|flag provided but not defined/.test(s)) return 'invalid_request'
   if (/requested entity was not found|not_found \(code 404\)|internal \(code 500\)|deadline_exceeded|502 bad gateway|504 gateway|transport error/.test(s)) return 'provider'
   if (/exit|crashed|terminated|eof|broken pipe|epipe|stdout closed|stdin closed|connection closed|out of memory|heap limit/.test(s)) return 'runtime_exited'
   return 'unknown'

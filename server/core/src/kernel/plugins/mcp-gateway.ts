@@ -14,6 +14,7 @@
 import { posix as posixPath } from 'node:path'
 import { z } from 'zod'
 import { ProtocolError, validatePluginContentParts, type DeviceVerbParams, type DeviceVerbResult } from '@anywhereai/protocol'
+import type { SessionTaintService } from '../taint.ts'
 import { evaluateSafeScopedSinkPolicy, freezeVerifiedContext, sanitizeCapabilityPayload } from './capability-registry.ts'
 import type { PluginManager } from './manager.ts'
 import {
@@ -148,6 +149,7 @@ export function validateToolArgsAgainstSchema(
 export interface PluginMcpGatewayDeps {
   plugins: PluginManager
   epochs: ToolEpochService
+  sessionTaint?: SessionTaintService | undefined
   resolveSessionMeta?: (sessionId: string) => Promise<{
     privacy?: 'normal' | 'private' | 'sensitive'
     permissionMode?: 'read' | 'write' | 'full' | null
@@ -158,13 +160,16 @@ export interface PluginMcpGatewayDeps {
     botId?: string | null
     botKind?: string | null
     botTemplateId?: string | null
+    botExecutionStance?: string | null
   } | null>
   /** Optional kernel HITL verifier for tools requiring unconditional human confirmation (`strict_confirm`). */
   verifyHumanApproval?: (opts: {
     sessionId: string
+    actorId: string
     decisionId: string
     pluginId: string
     toolName: string
+    args: Record<string, unknown>
   }) => Promise<boolean>
   /** Kernel-derived bound scope (worktree allocation, bound PR metadata, project/session) for `safe_scoped_sink` enforcement. */
   resolveSessionBoundScope?: (sessionId: string) => Promise<VerifiedSessionBoundScope | null>
@@ -172,7 +177,7 @@ export interface PluginMcpGatewayDeps {
   callDeviceVerb?: (
     deviceId: string,
     params: DeviceVerbParams,
-    opts: { pluginId: string; projectId?: string | null | undefined },
+    opts: { pluginId: string; projectId?: string | null | undefined; sessionId?: string | undefined; bypassStrictConfirm?: boolean | undefined },
   ) => Promise<DeviceVerbResult>
   /** Validate an `attachment_ref` part against session ownership, privacy, and stored MIME type. */
   validateAttachmentRef?: (opts: {
@@ -277,6 +282,7 @@ function toMcpToolResult(
 export class PluginMcpGateway {
   private readonly plugins: PluginManager
   private readonly epochs: ToolEpochService
+  private readonly sessionTaint: SessionTaintService | undefined
   private readonly resolveSessionMeta: PluginMcpGatewayDeps['resolveSessionMeta']
   private readonly verifyHumanApproval: PluginMcpGatewayDeps['verifyHumanApproval']
   private readonly resolveSessionBoundScope: PluginMcpGatewayDeps['resolveSessionBoundScope']
@@ -289,6 +295,7 @@ export class PluginMcpGateway {
   constructor(deps: PluginMcpGatewayDeps) {
     this.plugins = deps.plugins
     this.epochs = deps.epochs
+    this.sessionTaint = deps.sessionTaint
     this.resolveSessionMeta = deps.resolveSessionMeta
     this.verifyHumanApproval = deps.verifyHumanApproval
     this.resolveSessionBoundScope = deps.resolveSessionBoundScope
@@ -332,6 +339,8 @@ export class PluginMcpGateway {
       deviceId?: string | null
       cwd?: string | null
       botId?: string | null
+      botTemplateId?: string | null
+      botExecutionStance?: string | null
       viaMetaTool: boolean
     },
   ): Promise<{ content: Array<Record<string, unknown>>; structuredContent: Record<string, unknown>; isError: boolean }> {
@@ -347,7 +356,12 @@ export class PluginMcpGateway {
       if (ctx.sessionPrivacy === 'sensitive' && this.plugins.getPlugin(s.pluginId)?.trustTier !== 'official') return false
       return true
     })
-    const hasUntrustedSessionTaint = sessionSnapshots.some((s) => s.taintLevel === 'external_untrusted')
+    const persistedTaint = this.sessionTaint
+      ? await this.sessionTaint.getEffectiveTaint(ctx.sessionId).catch(() => 'external_untrusted' as const)
+      : 'user_local'
+    const hasUntrustedSessionTaint =
+      persistedTaint === 'external_untrusted'
+      || sessionSnapshots.some((s) => s.taintLevel === 'external_untrusted')
     const hasPluginExternalPerm = pluginRec ? hasExternalNetworkPermission(pluginRec.manifest.permissions ?? []) : false
     const taintLevel: TaintLevel = (hasUntrustedSessionTaint || hasPluginExternalPerm) ? 'external_untrusted' : 'user_local'
     const effectiveTaintPolicy = liveTool?.taintPolicy ?? entry.taintPolicy ?? 'strict_confirm'
@@ -395,8 +409,20 @@ export class PluginMcpGateway {
         )
       }
 
-      // 2b. Read-only / Plan session hard gate: user sessions in `read` or `plan` mode may NEVER execute `tier: 'act'` plugin tools!
-      if (!ctx.botId && (ctx.permissionMode === 'read' || ctx.planMode === true) && effectiveTier === 'act') {
+      // 2b. Read-only / Plan session hard gate: BOTH user sessions AND Bot sessions in `read` or `plan` mode
+      //     cannot execute `tier: 'act'` plugin tools, with ONE narrow auditable exception: a `scoped_mcp_only`
+      //     Bot whose template explicitly granted this plugin tool (which still undergoes taint + strict_confirm + safe_scoped_sink).
+      const isScopedMcpTemplateActAllowed = Boolean(
+        ctx.botId
+        && ctx.botExecutionStance === 'scoped_mcp_only'
+        && ctx.botTemplateId
+        && ctx.planMode !== true
+        && pluginRec?.manifest.contributes?.botTemplates?.some(
+          (tpl) => `${entry.pluginId}:${tpl.key}` === ctx.botTemplateId
+            && (tpl.defaultToolGrants.pluginTools ?? []).includes(entry.toolName),
+        ),
+      )
+      if ((ctx.permissionMode === 'read' || ctx.planMode === true) && effectiveTier === 'act' && !isScopedMcpTemplateActAllowed) {
         status = 'E_FORBIDDEN'
         return toMcpToolResult(
           {
@@ -535,14 +561,17 @@ export class PluginMcpGateway {
             )
           )
         )
+      const actorId = ctx.botId ? `bot:${ctx.botId}` : `bot:session:${ctx.sessionId}`
       let verifiedHumanDecisionId: string | undefined
       if (mustAlwaysConfirmHuman) {
         if (rawApprovalDecisionId && this.verifyHumanApproval) {
           const ok = await this.verifyHumanApproval({
             sessionId: ctx.sessionId,
+            actorId,
             decisionId: rawApprovalDecisionId,
             pluginId: entry.pluginId,
             toolName: entry.toolName,
+            args: safeArgs,
           }).catch(() => false)
           if (ok) verifiedHumanDecisionId = rawApprovalDecisionId
         }
@@ -766,6 +795,8 @@ export class PluginMcpGateway {
         const verbRes = await this.callDeviceVerb(targetDeviceId, verbPayload as DeviceVerbParams, {
           pluginId: entry.pluginId,
           projectId: boundScope.projectId ?? ctx.projectId,
+          sessionId: ctx.sessionId,
+          ...(verifiedHumanDecisionId ? { bypassStrictConfirm: true } : {}),
         })
         out = verbRes as unknown as Record<string, unknown>
       } else if (pluginRec?.runtimeKind === 'out-of-proc-sidecar' && this.plugins.sidecars) {
@@ -988,10 +1019,23 @@ export class PluginMcpGateway {
             ...(sessMeta?.botId !== undefined ? { botId: sessMeta.botId } : {}),
             ...(sessMeta?.botTemplateId !== undefined ? { botTemplateId: sessMeta.botTemplateId } : {}),
           })
-          const isReadonlySession = !sessMeta?.botId && (sessMeta?.permissionMode === 'read' || sessMeta?.planMode === true)
+          const isReadonlySession = sessMeta?.permissionMode === 'read' || sessMeta?.planMode === true
           const visibleDirect = epoch.directPluginTools.filter((t) => {
-            if (sessionPrivacy === 'sensitive' && this.plugins.getPlugin(t.pluginId)?.trustTier !== 'official') return false
-            if (isReadonlySession && t.tier === 'act') return false
+            const pluginRec = this.plugins.getPlugin(t.pluginId)
+            if (sessionPrivacy === 'sensitive' && pluginRec?.trustTier !== 'official') return false
+            if (isReadonlySession && t.tier === 'act') {
+              const isScopedMcpTemplateActAllowed = Boolean(
+                sessMeta?.botId
+                && sessMeta?.botExecutionStance === 'scoped_mcp_only'
+                && sessMeta?.botTemplateId
+                && sessMeta?.planMode !== true
+                && pluginRec?.manifest.contributes?.botTemplates?.some(
+                  (tpl) => `${t.pluginId}:${tpl.key}` === sessMeta.botTemplateId
+                    && (tpl.defaultToolGrants.pluginTools ?? []).includes(t.toolName),
+                ),
+              )
+              if (!isScopedMcpTemplateActAllowed) return false
+            }
             return true
           })
           const visibleFolded = sessionPrivacy === 'sensitive'
@@ -1124,6 +1168,8 @@ export class PluginMcpGateway {
               deviceId: sessMeta?.deviceId,
               cwd: sessMeta?.cwd,
               botId: sessMeta?.botId,
+              botTemplateId: sessMeta?.botTemplateId,
+              botExecutionStance: sessMeta?.botExecutionStance,
               viaMetaTool: true,
             })
             return { jsonrpc: '2.0', id, result: execRes }
@@ -1158,6 +1204,8 @@ export class PluginMcpGateway {
             deviceId: sessMeta?.deviceId,
             cwd: sessMeta?.cwd,
             botId: sessMeta?.botId,
+            botTemplateId: sessMeta?.botTemplateId,
+            botExecutionStance: sessMeta?.botExecutionStance,
             viaMetaTool: false,
           })
           return { jsonrpc: '2.0', id, result: execRes }

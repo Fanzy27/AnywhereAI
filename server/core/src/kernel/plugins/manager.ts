@@ -34,6 +34,8 @@ import {
   type BackendRuntimeKind,
   type BotNativeToolPolicy,
   type BuiltinPluginRegistration,
+  type BuiltinPluginScheduledJobHandler,
+  type BuiltinPluginSessionBeforeOpenHandler,
   type CapabilityMethodHandler,
   type InstalledPluginRecord,
   type PluginBotTemplateContribution,
@@ -76,6 +78,8 @@ export interface InstallPluginInput {
   enabled?: boolean | undefined
   config?: Record<string, unknown> | undefined
   toolHandlers?: Record<string, PluginToolHandler> | undefined
+  onSessionBeforeOpen?: BuiltinPluginSessionBeforeOpenHandler | undefined
+  scheduledJobHandlers?: Record<string, BuiltinPluginScheduledJobHandler> | undefined
   webAssetsDir?: string | undefined
 }
 
@@ -151,6 +155,10 @@ export class PluginManager {
   private readonly records = new Map<string, InstalledPluginRecord>()
   /** In-process tool handlers keyed by `${pluginId}:${toolName}`. */
   private readonly toolHandlers = new Map<string, PluginToolHandler>()
+  /** In-process `session.beforeOpen` handlers keyed by `pluginId`. */
+  private readonly sessionBeforeOpenHandlers = new Map<string, BuiltinPluginSessionBeforeOpenHandler>()
+  /** In-process scheduled job handlers keyed by `${pluginId}:${method}`. */
+  private readonly scheduledJobHandlers = new Map<string, BuiltinPluginScheduledJobHandler>()
   /** Official `anywhere` endpoint tool aliases owned by a Tier 0 plugin: `officialAlias -> pluginId`. */
   private readonly officialToolOwners = new Map<string, string>()
   /** Optional verified absolute static web assets directories per plugin (for sandboxed webviews & `aa-plugin://`). */
@@ -173,6 +181,17 @@ export class PluginManager {
     this.capabilities = new CapabilityRegistry({
       isPluginEnabled: (pluginId) => this.isEnabled(pluginId),
       isPluginOfficial: (pluginId) => this.records.get(pluginId)?.trustTier === 'official',
+      hasConsumePermission: (callerPluginId, capabilityId) => {
+        const rec = this.records.get(callerPluginId)
+        if (!rec) return false
+        if (rec.trustTier === 'official') return true
+        if ((rec.manifest.capabilities?.provides ?? []).some((p) => p.id === capabilityId)) return true
+        if ((rec.manifest.capabilities?.requires ?? []).some((r) => r.capability === capabilityId)) return true
+        if ((rec.manifest.capabilities?.optional ?? []).some((o) => o.capability === capabilityId)) return true
+        return (rec.manifest.permissions ?? []).some(
+          (p) => typeof p === 'object' && p !== null && p.kind === 'capability:consume' && p.capability === capabilityId,
+        )
+      },
     })
     this.snapshots = new PluginContextSnapshotStore({
       db: opts.db,
@@ -217,6 +236,14 @@ export class PluginManager {
     if (reg.toolHandlers) {
       for (const [toolName, handler] of Object.entries(reg.toolHandlers)) {
         this.toolHandlers.set(`${id}:${toolName}`, handler)
+      }
+    }
+    if (reg.onSessionBeforeOpen) {
+      this.sessionBeforeOpenHandlers.set(id, reg.onSessionBeforeOpen)
+    }
+    if (reg.scheduledJobHandlers) {
+      for (const [method, handler] of Object.entries(reg.scheduledJobHandlers)) {
+        this.scheduledJobHandlers.set(`${id}:${method}`, handler)
       }
     }
     for (const cap of reg.manifest.capabilities?.provides ?? []) {
@@ -317,6 +344,22 @@ export class PluginManager {
 
   getToolHandler(pluginId: string, toolName: string): PluginToolHandler | undefined {
     return this.toolHandlers.get(`${pluginId}:${toolName}`)
+  }
+
+  registerSessionBeforeOpenHandler(pluginId: string, handler: BuiltinPluginSessionBeforeOpenHandler): void {
+    this.sessionBeforeOpenHandlers.set(pluginId, handler)
+  }
+
+  getSessionBeforeOpenHandler(pluginId: string): BuiltinPluginSessionBeforeOpenHandler | undefined {
+    return this.sessionBeforeOpenHandlers.get(pluginId)
+  }
+
+  registerScheduledJobHandler(pluginId: string, method: string, handler: BuiltinPluginScheduledJobHandler): void {
+    this.scheduledJobHandlers.set(`${pluginId}:${method}`, handler)
+  }
+
+  getScheduledJobHandler(pluginId: string, method: string): BuiltinPluginScheduledJobHandler | undefined {
+    return this.scheduledJobHandlers.get(`${pluginId}:${method}`)
   }
 
   setPluginWebAssetsDir(pluginId: string, absDir: string): void {
@@ -677,9 +720,33 @@ export class PluginManager {
     const rec = rowToRecord(row, Boolean(builtinReg))
     this.records.set(rec.pluginId, rec)
 
+    // Clear stale in-proc handlers from an earlier install/version before re-registering new handlers.
+    const handlerPrefix = `${rec.pluginId}:`
+    if (input.toolHandlers !== undefined || !builtinReg) {
+      for (const k of [...this.toolHandlers.keys()]) {
+        if (k.startsWith(handlerPrefix)) this.toolHandlers.delete(k)
+      }
+    }
+    if (input.onSessionBeforeOpen !== undefined || !builtinReg) {
+      this.sessionBeforeOpenHandlers.delete(rec.pluginId)
+    }
+    if (input.scheduledJobHandlers !== undefined || !builtinReg) {
+      for (const k of [...this.scheduledJobHandlers.keys()]) {
+        if (k.startsWith(handlerPrefix)) this.scheduledJobHandlers.delete(k)
+      }
+    }
+
     if (input.toolHandlers) {
       for (const [toolName, handler] of Object.entries(input.toolHandlers)) {
         this.toolHandlers.set(`${rec.pluginId}:${toolName}`, handler)
+      }
+    }
+    if (input.onSessionBeforeOpen) {
+      this.sessionBeforeOpenHandlers.set(rec.pluginId, input.onSessionBeforeOpen)
+    }
+    if (input.scheduledJobHandlers) {
+      for (const [method, handler] of Object.entries(input.scheduledJobHandlers)) {
+        this.scheduledJobHandlers.set(`${rec.pluginId}:${method}`, handler)
       }
     }
     if (input.webAssetsDir) {
@@ -1062,6 +1129,22 @@ export class PluginManager {
         throw new ProtocolError('E_NOT_FOUND', `plugin "${pluginId}" not found`, { pluginId })
       }
       await builtinReg?.onDisable?.(tx)
+      // Security & lifecycle (R2 P1-5 / P2-1): revoke active executor tokens for non-builtin plugin template Bots on disable
+      // without bare `.catch()` inside `db.tx()` (avoids PG `25P02` aborted transaction errors).
+      if (!builtinReg) {
+        const escapedPrefix = `${pluginId.replace(/[\\%_]/g, (m) => `\\${m}`)}:%`
+        const tplBotIds = (await tx.query<{ id: string }>(
+          `SELECT id FROM bots WHERE template_id LIKE $1 ESCAPE '\\' AND status <> 'deleted'`,
+          [escapedPrefix],
+        )).rows.map((r) => r.id)
+        if (tplBotIds.length > 0) {
+          await tx.query(
+            `UPDATE device_tokens SET revoked_at = $2, revoked_reason = 'plugin_disabled'
+              WHERE agent_id = ANY($1::text[]) AND revoked_at IS NULL`,
+            [tplBotIds, now],
+          )
+        }
+      }
       await this.outbox?.emit('plugin.disabled', { pluginId: updated.plugin_id, slug: updated.slug, version: updated.version }, {
         aggregateKind: 'plugin',
         aggregateId: updated.plugin_id,
@@ -1126,6 +1209,30 @@ export class PluginManager {
     await this.db.tx(async (tx: Tx) => {
       await builtinReg?.onDisable?.(tx)
       await builtinReg?.onUninstall?.({ mode, tx })
+      // Security & lifecycle (R2 P1-2 / P2-1): revoke active tokens for non-builtin template Bots on BOTH
+      // `keep_data` AND `purge` uninstalls; clean orphaned Bots/bindings/policies on `purge`.
+      if (!builtinReg) {
+        const escapedPrefix = `${pluginId.replace(/[\\%_]/g, (m) => `\\${m}`)}:%`
+        const tplBotIds = (await tx.query<{ id: string }>(
+          `SELECT id FROM bots WHERE template_id LIKE $1 ESCAPE '\\'`,
+          [escapedPrefix],
+        )).rows.map((r) => r.id)
+        if (tplBotIds.length > 0) {
+          await tx.query(
+            `UPDATE device_tokens SET revoked_at = $2, revoked_reason = $3
+              WHERE agent_id = ANY($1::text[]) AND revoked_at IS NULL`,
+            [tplBotIds, now, mode === 'purge' ? 'plugin_uninstalled_purge' : 'plugin_uninstalled'],
+          )
+          if (mode === 'purge') {
+            await tx.query(
+              `UPDATE bots SET status = 'deleted', deleted_at = COALESCE(deleted_at, $2), updated_at = $2 WHERE id = ANY($1::text[])`,
+              [tplBotIds, now],
+            )
+            await tx.query(`DELETE FROM project_bot_bindings WHERE bot_id = ANY($1::text[])`, [tplBotIds])
+            await tx.query(`DELETE FROM agent_tool_policies WHERE agent_id = ANY($1::text[])`, [tplBotIds])
+          }
+        }
+      }
       if (mode === 'purge') {
         await builtinReg?.purge?.(tx)
         await this.storage?.purgePluginDbRows(pluginId, tx)
@@ -1163,6 +1270,7 @@ export class PluginManager {
     }
     await builtinReg?.onAfterDisable?.()
     if (existing.runtimeKind === 'out-of-proc-sidecar') {
+      await this.sidecars?.notifyLifecycle(pluginId, 'disable').catch(() => undefined)
       await this.sidecars?.stop(pluginId).catch(() => undefined)
     }
     if (mode === 'purge') {
@@ -1173,6 +1281,10 @@ export class PluginManager {
         const prefix = `${pluginId}:`
         for (const k of [...this.toolHandlers.keys()]) {
           if (k.startsWith(prefix)) this.toolHandlers.delete(k)
+        }
+        this.sessionBeforeOpenHandlers.delete(pluginId)
+        for (const k of [...this.scheduledJobHandlers.keys()]) {
+          if (k.startsWith(prefix)) this.scheduledJobHandlers.delete(k)
         }
         this.webAssetsDirs.delete(pluginId)
         this.capabilities.unregisterPlugin(pluginId)
