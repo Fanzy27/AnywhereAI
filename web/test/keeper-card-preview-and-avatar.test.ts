@@ -77,6 +77,11 @@ test('cleanBotPreview, stripPreviewText, mapSession, and safeSessionPreview reje
         '[', ' [ ', '\`', '\`[', '[N', '[NO', '[NO_', '[NO_REPLY', '[NO_REPLY]', '[NO_REPLY]根', '\`[NO_REPLY]\`',
         '**[NO_REPLY]**', '*[NO_REPLY]*', '> [NO_REPLY]', '### [PASS]', '_[NO_REPLY]_', '**[', '**[NO',
         '\\\`\\\`\\\`text\\n[NO_REPLY]\\n\\\`\\\`\\\`',
+        '[NO_REPLY]advance [NO_REPLY]\\n\\n\\\`\\\`\\\`\\nInside thought – emit strictly \`[NO_REPLY]\`.\\n\\\`\\\`\\\`\\n\\n[NO_REPLY]',
+        '[NO_REPLY]advance [NO_REPLY] \\\`\\\`\\\` Inside thought – emit strictly \`[NO_REPLY]\`. \\\`\\\`\\\` [NO_REPLY]',
+        '[NO_REPLY]advance [NO_REPLY] \\\`\\\`\\\`markdown Inside thought – emit strictly \`[NO_REPLY]\`. \\\`\\\`\\\` [NO_REPLY]',
+        '[NO_REPLY]advance [NO_REPLY] \\\`\\\`\\\` Inside th',
+        '[NO_REPLY]advance [NO_REPLY] \\\`\\\`\\\` Inside thought – emit str',
         '[P', '[PA', '[PASS', '[PASS]', ']', '[]', '[[', '...', '…', '【', '**', '##',
       ]
       const badBotResults = badInputs.map((x) => [x, cleanBotPreview(x)])
@@ -138,6 +143,9 @@ test('cleanBotPreview, stripPreviewText, mapSession, and safeSessionPreview reje
         goodAttachment: cleanBotPreview('[screenshot.png]'),
         goodEmoji: cleanBotPreview('👍'),
         goodWikilink: cleanBotPreview('已更新 [[projects/fwm/index|fwm 主文档]]'),
+        goodBookendBiz: cleanBotPreview('[NO_REPLY] 还有别的事 [NO_REPLY]'),
+        goodThoughtBiz: cleanBotPreview('[NO_REPLY]\\nInside thought – user must approve PR #42.\\n[NO_REPLY]'),
+        goodFailedFence: stripPreviewText('[NO_REPLY] \`\`\`FAILED [NO_REPLY]'),
         liveFallback,
         mappedCorruptPreview: mappedCorrupt.lastPreview,
         mappedRealPreview: mappedReal.lastPreview,
@@ -161,6 +169,9 @@ test('cleanBotPreview, stripPreviewText, mapSession, and safeSessionPreview reje
   assert.equal(out.goodAttachment, '[screenshot.png]')
   assert.equal(out.goodEmoji, '👍')
   assert.equal(out.goodWikilink, '已更新 fwm 主文档')
+  assert.ok(String(out.goodBookendBiz).includes('还有别的事'), 'bookended business preview must be preserved')
+  assert.ok(String(out.goodThoughtBiz).includes('user must approve PR') && String(out.goodThoughtBiz).includes('42'), 'real business thought preview must be preserved')
+  assert.ok(String(out.goodFailedFence).includes('FAILED'), 'non-silent fenced preview must be preserved')
   assert.equal(out.liveFallback, '已派发 devcloud 执行验证', 'liveSessionPreview must skip corrupted `[` and `[NO_REPLY]` nodes to show last real reply')
   assert.equal(out.mappedCorruptPreview, undefined, 'mapSession must strip corrupted `[` lastPreview from wire DTO')
   assert.equal(out.mappedRealPreview, '[OK] 编译与单测全部通过')

@@ -3,18 +3,21 @@
  * (Ref 3, 4 & 5) and Inline File Quote Chips Tray (`引用 ⌘L`).
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { MessageSquare, Pencil, Trash2 } from 'lucide-react'
+import { MessageSquare, Pencil, Quote, Trash2 } from 'lucide-react'
 import { X } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import { createImeGuard, isImeEvent } from '../../ui/ime'
 import type { MessageQuoteRef, MessageReviewComment } from '../../lib/api/protocol'
 import { cx } from '../../ui'
 import { AnnotationFileIcon } from './ReviewCommentsModal'
+import type { AgentReplyJumpTarget } from './reviewAnnotationContext'
 import {
   annotationFileName,
+  extractAgentReplyMessageId,
   formatAnnotationLocation,
   formatCommentCountLabel,
   groupReviewCommentsByFile,
+  isAgentReplyQuoteRef,
   type InspectorJumpTarget,
 } from './reviewComments'
 import './review-annotations.css'
@@ -321,10 +324,12 @@ export function ComposerQuoteRefsTray({
   quotes,
   onRemove,
   onJump,
+  onJumpAgentReply,
 }: {
   quotes: readonly MessageQuoteRef[]
   onRemove: (id: string) => void
   onJump?: (target: InspectorJumpTarget) => void
+  onJumpAgentReply?: (target: AgentReplyJumpTarget) => void
 }) {
   const t = useT()
   if (quotes.length === 0) return null
@@ -336,25 +341,47 @@ export function ComposerQuoteRefsTray({
       data-testid="composer-quote-refs"
     >
       {quotes.map((qt) => {
-        const name = annotationFileName(qt.path, qt.fileName)
-        const loc = formatAnnotationLocation(qt)
+        const isReply = isAgentReplyQuoteRef(qt)
+        const replyLabel = t('wb.rc.agentReplySource')
+        const name = isReply ? replyLabel : annotationFileName(qt.path, qt.fileName)
+        const loc = isReply ? '' : formatAnnotationLocation(qt)
         const label = loc ? `${name}:${loc}` : name
         return (
-          <div key={qt.id} className="aa-rc-quote-chip" role="listitem" data-testid="composer-quote-chip">
+          <div
+            key={qt.id}
+            className={cx('aa-rc-quote-chip', isReply && 'is-agent-reply')}
+            role="listitem"
+            data-testid="composer-quote-chip"
+            data-quote-source={isReply ? 'agent_reply' : 'file'}
+          >
             <button
               type="button"
               className="aa-rc-quote-chip-main"
-              title={`${qt.path}${loc ? ` (${loc})` : ''}\n${qt.quote}`}
-              onClick={() => onJump?.({
-                path: qt.path,
-                ...(qt.lineStart !== undefined ? { line: qt.lineStart } : {}),
-                ...(qt.page !== undefined ? { page: qt.page } : {}),
-                quote: qt.quote,
-                ...(qt.deviceId ? { deviceId: qt.deviceId } : {}),
-                anchorId: qt.id,
-              })}
+              title={isReply ? `${replyLabel}\n${qt.quote}` : `${qt.path}${loc ? ` (${loc})` : ''}\n${qt.quote}`}
+              onClick={() => {
+                if (isReply) {
+                  onJumpAgentReply?.({
+                    messageId: extractAgentReplyMessageId(qt),
+                    seq: qt.turnSeq,
+                    quote: qt.quote,
+                  })
+                  return
+                }
+                onJump?.({
+                  path: qt.path,
+                  ...(qt.lineStart !== undefined ? { line: qt.lineStart } : {}),
+                  ...(qt.page !== undefined ? { page: qt.page } : {}),
+                  quote: qt.quote,
+                  ...(qt.deviceId ? { deviceId: qt.deviceId } : {}),
+                  anchorId: qt.id,
+                })
+              }}
             >
-              <AnnotationFileIcon fileName={name} size={13} />
+              {isReply ? (
+                <Quote size={12.5} strokeWidth={2} className="aa-rc-reply-quote-ic" aria-hidden />
+              ) : (
+                <AnnotationFileIcon fileName={name} size={13} />
+              )}
               <span className="aa-rc-quote-loc">{label}</span>
               <span className="aa-rc-quote-excerpt">{qt.quote}</span>
             </button>

@@ -156,4 +156,63 @@ describe('MessageReviewCommentSchema & MessageQuoteRefSchema protocol contract',
       }
     }
   })
+
+  test('validates and round-trips agent_reply quoteRefs with optional sourceKind, messageId, and turnSeq', () => {
+    const replyQuote = MessageQuoteRefSchema.parse({
+      id: 'qr_reply_1',
+      path: 'agent-reply://msg_42',
+      fileName: 'Agent 回复',
+      sourceKind: 'agent_reply',
+      messageId: 'msg_42',
+      turnSeq: 12,
+      quote: '9B/4B 主结果 → 消融 (w/o SCL / w/o cost)',
+    })
+    assert.equal(replyQuote.sourceKind, 'agent_reply')
+    assert.equal(replyQuote.messageId, 'msg_42')
+    assert.equal(replyQuote.turnSeq, 12)
+
+    assert.equal(
+      MessageQuoteRefSchema.safeParse({
+        id: 'qr_bad_kind',
+        path: 'agent-reply://msg_42',
+        sourceKind: 'unknown_source',
+        quote: 'x',
+      }).success,
+      false,
+    )
+
+    const protoEvent = SessionEventSchema.parse({
+      sessionId: 'ses_1',
+      seq: 15,
+      receivedAt: 1730000005000,
+      agentPath: [],
+      kind: 'user_message',
+      input: '展开讲讲消融部分',
+      inputId: UUID_1,
+      evidence: 'conversation',
+      quoteRefs: [replyQuote],
+    })
+    const webEvents = toAgentEvents([protoEvent])
+    assert.equal(webEvents[0]?.t, 'user')
+    if (webEvents[0]?.t === 'user') {
+      assert.equal(webEvents[0].quoteRefs?.[0]?.sourceKind, 'agent_reply')
+      assert.equal(webEvents[0].quoteRefs?.[0]?.messageId, 'msg_42')
+      assert.equal(webEvents[0].quoteRefs?.[0]?.turnSeq, 12)
+      const back = fromAgentEvent(webEvents[0], { sessionId: 'ses_1' })
+      if (back[0]?.kind === 'user_message') {
+        assert.equal(back[0].quoteRefs?.[0]?.sourceKind, 'agent_reply')
+        assert.equal(back[0].quoteRefs?.[0]?.messageId, 'msg_42')
+      }
+    }
+
+    // Forward/backward compatibility: looseObject preserves unknown future fields and accepts legacy payloads without optional fields
+    const legacyParsed = MessageQuoteRefSchema.parse({
+      id: 'qr_legacy_1',
+      path: 'agent-reply://msg_old',
+      quote: 'legacy quote without sourceKind',
+      futureExperimentalField: 'kept-by-looseObject',
+    })
+    assert.equal(legacyParsed.sourceKind, undefined)
+    assert.equal((legacyParsed as Record<string, unknown>)['futureExperimentalField'], 'kept-by-looseObject')
+  })
 })

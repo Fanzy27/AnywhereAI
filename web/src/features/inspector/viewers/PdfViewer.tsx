@@ -10,7 +10,7 @@
  * - Direct byte loading for small PDFs (<= 2 MiB) and authenticated HTTP Range transport for large PDFs (up to 50 MiB)
  * - Auto fit-to-width on open and on sidebar resize (`ResizeObserver`), Ctrl/Cmd+Wheel pinch zoom, zoom controls
  * - Reliable prev/next/direct-input/keyboard page navigation + `pagesinit`-safe `revealTarget` jump (with rect scroll & visible flash)
- * - Zoom/scroll-native per-page `.orca-pdf-marks-layer` overlay for staged/sent comment & quote marks + pending selection highlight
+ * - Zoom/scroll-native per-page `.orca-pdf-marks-layer` overlay for current draft comment & quote marks + pending selection highlight
  * - Deterministic content fingerprint reporting (`onDocumentLoaded`) so marks automatically invalidate on file updates
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -88,6 +88,7 @@ export interface PdfViewerProps {
   pendingRects?: readonly PdfNormalizedRect[]
   onDocumentLoaded?: (info: { fingerprint: string; numPages: number }) => void
   onMarkClick?: (mark: PdfPageMark) => void
+  onRevealConsumed?: (seq: number) => void
   onSelectionChange?: (selection: { page: number; text: string }) => void
   onSelectionClear?: () => void
   onDownload?: () => void
@@ -180,6 +181,7 @@ export default function PdfViewer({
   pendingRects,
   onDocumentLoaded,
   onMarkClick,
+  onRevealConsumed,
   onSelectionChange,
   onSelectionClear,
   onDownload,
@@ -207,6 +209,9 @@ export default function PdfViewer({
   const lastLoadedFilePathRef = useRef<string | null>(null)
   const onDocumentLoadedRef = useRef(onDocumentLoaded)
   onDocumentLoadedRef.current = onDocumentLoaded
+  const onRevealConsumedRef = useRef(onRevealConsumed)
+  onRevealConsumedRef.current = onRevealConsumed
+  const activeFlashSeqRef = useRef<number | null>(null)
   const onSelectionChangeRef = useRef(onSelectionChange)
   onSelectionChangeRef.current = onSelectionChange
   const onSelectionClearRef = useRef(onSelectionClear)
@@ -251,6 +256,11 @@ export default function PdfViewer({
       window.clearTimeout(flashTimerRef.current)
       flashTimerRef.current = null
     }
+    if (activeFlashSeqRef.current !== null) {
+      const consumedSeq = activeFlashSeqRef.current
+      activeFlashSeqRef.current = null
+      onRevealConsumedRef.current?.(consumedSeq)
+    }
   }, [])
 
   useEffect(() => clearNavTimers, [clearNavTimers])
@@ -294,6 +304,7 @@ export default function PdfViewer({
       rect?: { x: number; y: number; width: number; height: number }
       flashRects?: readonly PdfNormalizedRect[]
       flashPage?: boolean
+      revealSeq?: number
     },
   ) => {
     const viewer = pdfViewerRef.current
@@ -333,11 +344,17 @@ export default function PdfViewer({
 
     if ((opts?.flashRects && opts.flashRects.length > 0) || opts?.flashPage) {
       const nextFlashRects = (opts.flashRects ?? []).filter((r) => r.page === clamped)
+      const seqForConsume = typeof opts.revealSeq === 'number' && opts.revealSeq > 0 ? opts.revealSeq : null
+      activeFlashSeqRef.current = seqForConsume
       setFlashOverlay({ page: clamped, rects: nextFlashRects, seq: Date.now() })
       if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current)
       flashTimerRef.current = window.setTimeout(() => {
         flashTimerRef.current = null
         setFlashOverlay(null)
+        if (seqForConsume !== null && activeFlashSeqRef.current === seqForConsume) {
+          activeFlashSeqRef.current = null
+          onRevealConsumedRef.current?.(seqForConsume)
+        }
       }, 1550)
     }
   }, [syncPageMarkLayers])
@@ -455,9 +472,9 @@ export default function PdfViewer({
         navigateToPage(pendingReveal.page, {
           ...(firstRect ? { rect: firstRect } : {}),
           ...(shouldFlash && pendingReveal.rects?.length
-            ? { flashRects: pendingReveal.rects }
+            ? { flashRects: pendingReveal.rects, revealSeq: pendingSeq }
             : shouldFlash
-              ? { flashPage: true }
+              ? { flashPage: true, revealSeq: pendingSeq }
               : {}),
         })
       } else {
@@ -609,9 +626,9 @@ export default function PdfViewer({
     navigateToPage(revealTarget.page, {
       ...(firstRect ? { rect: firstRect } : {}),
       ...(shouldFlash && revealTarget.rects?.length
-        ? { flashRects: revealTarget.rects }
+        ? { flashRects: revealTarget.rects, revealSeq: seq }
         : shouldFlash
-          ? { flashPage: true }
+          ? { flashPage: true, revealSeq: seq }
           : {}),
     })
   }, [pagesReady, revealTarget?.page, revealTarget?.seq, revealTarget?.rect, revealTarget?.rects, pagesCount, navigateToPage])
@@ -804,11 +821,12 @@ export default function PdfViewer({
 
   const zoomReset = useCallback(() => applyScale('page-width'), [applyScale])
 
-  // Group marks & pending rects by 1-based page number for O(1) portal rendering
+  // Group staged draft marks & pending rects by 1-based page number for O(1) portal rendering
   const marksByPage = useMemo(() => {
     const map = new Map<number, PdfPageMark[]>()
     if (!marks?.length) return map
     for (const m of marks) {
+      if (m.status !== 'staged') continue
       const pages = new Set<number>()
       for (const r of m.rects) pages.add(r.page)
       if (pages.size === 0) pages.add(m.page)
@@ -921,8 +939,8 @@ export default function PdfViewer({
                     {showPill && firstRect && (
                       <button
                         type="button"
-                        className={`orca-pdf-mark-pill is-${mark.status}`}
-                        data-testid={mark.status === 'staged' ? 'inspector-staged-anchor-pill' : 'inspector-sent-anchor-pill'}
+                        className="orca-pdf-mark-pill is-staged"
+                        data-testid="inspector-staged-anchor-pill"
                         style={{ top: `${Math.max(0.5, Math.min(94, firstRect.y * 100))}%` }}
                         title={mark.tooltip}
                         onMouseDown={(e) => e.stopPropagation()}

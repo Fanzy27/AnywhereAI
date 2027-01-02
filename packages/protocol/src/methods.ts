@@ -274,6 +274,38 @@ export const SessionForkParamsSchema = looseObject({
   historicalCut: z.boolean().optional(),
 })
 export const SessionForkResultSchema = looseObject({ forkRef: Id })
+
+export const SessionRewindModeSchema = z.enum(['native_rewind', 'fork_swap', 'fresh_reset', 'context_replay'])
+export type SessionRewindMode = z.infer<typeof SessionRewindModeSchema>
+
+export const SessionRewindParamsSchema = looseObject({
+  sessionId: Id,
+  /** Number of completed root turns to preserve (0 = reset cleanly before the first user turn). */
+  keepCompletedTurns: z.number().int().min(0),
+  /** Total completed root turns in the source session prior to rewinding. */
+  totalCompletedTurns: z.number().int().min(0).optional(),
+  /** Optional epoch ms cutoff of the last preserved event/turn end. */
+  upToAt: EpochMs.optional(),
+  /** When true, stop an active running/waiting turn before rewinding; otherwise reject with E_CONFLICT if busy. */
+  stopIfRunning: z.boolean().default(false),
+  /** Clear any queued inputs waiting behind the active turn (default true). */
+  dropQueue: z.boolean().default(true),
+})
+export type SessionRewindParams = z.infer<typeof SessionRewindParamsSchema>
+
+export const SessionRewindResultSchema = looseObject({
+  rewound: z.boolean(),
+  mode: SessionRewindModeSchema,
+  /** New engine session id after rewind (`null` when reset to fresh or degraded to `context_replay`). */
+  engineRef: z.string().max(500).nullable().optional(),
+  /** Explicitly false: conversation rewind never automatically reverts local file modifications. */
+  fileChangesReverted: z.literal(false).default(false),
+  /** Optional concise fallback reason when degraded to `context_replay`. */
+  reason: z.string().max(500).optional(),
+  /** True when an active running/waiting turn was stopped as part of rewinding. */
+  stoppedRunningTurn: z.boolean().optional(),
+})
+export type SessionRewindResult = z.infer<typeof SessionRewindResultSchema>
 export const BasedOnSchema = looseObject({ turn: z.number().int().min(0), asOf: EpochMs, includesInflight: z.boolean() })
 export const SessionAskParamsSchema = looseObject({
   sessionId: Id, forkRef: Id.optional(), question: z.string().min(1).max(20_000), mode: AskModeSchema,
@@ -572,6 +604,7 @@ export const METHODS = {
   'node.session.stop_task': m('hub_to_device', SessionStopTaskParamsSchema, SessionStopTaskResultSchema, 'device', true),
   'node.session.archive': m('hub_to_device', SessionArchiveParamsSchema, SessionArchiveResultSchema, 'device', true),
   'node.session.fork': m('hub_to_device', SessionForkParamsSchema, SessionForkResultSchema, 'device', true),
+  'node.session.rewind': m('hub_to_device', SessionRewindParamsSchema, SessionRewindResultSchema, 'device', true),
   'node.session.prepare_terminal_handoff': m('hub_to_device', TerminalHandoffParamsSchema, TerminalHandoffResultSchema, 'device', true),
   'node.session.ask': m('hub_to_device', SessionAskParamsSchema, SessionAskResultSchema, 'device', false),
   'node.session.transcript': m('hub_to_device', SessionTranscriptParamsSchema, SessionTranscriptResultSchema, 'device', false),

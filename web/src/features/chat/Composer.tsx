@@ -1,5 +1,5 @@
 /** Composer: draft that survives reload, attachments (picker / paste / drop), slash commands, per-session model/effort/permission, queue-while-busy. */
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
   Activity,
@@ -419,10 +419,17 @@ export function fitTextareaWithoutLayoutCollapse(
   }
 }
 
-export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUpload, draft, onDraft, onDraftTextFlush, prefs, onPrefs, busy, monitoring = false, canSteer = false, canCompact, disabled, disabledReason, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, permissionTier, permissionEngine, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand, hidePhoneOptions = false, openOptionsSeq = 0, botMinimal = false, botMinimalHint, botPlusMenu, mentionAgents, mentionSessions, mentionProjects, sentHistory }: {
+export interface ComposerDraftHandle {
+  read: () => Draft
+  replace: (next: Draft) => void
+}
+
+export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUpload, draft, onDraft, onDraftTextFlush, liveDraftRef, prefs, onPrefs, busy, monitoring = false, canSteer = false, canCompact, disabled, disabledReason, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, rewindEdit, commands, modes, planMode, modeId, permissionTier, permissionEngine, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand, hidePhoneOptions = false, openOptionsSeq = 0, botMinimal = false, botMinimalHint, botPlusMenu, mentionAgents, mentionSessions, mentionProjects, sentHistory }: {
   name: string; agentLabel?: string; cli: boolean; engineId?: string; sessionId?: string; liveUpload?: boolean; draft: Draft; onDraft: (d: Draft) => void
   /** Optional atomic text-only flush callback so debounced typing never clobbers concurrently added reviewComments/quoteRefs. */
   onDraftTextFlush?: (text: string, references?: MessageMentionRef[]) => void
+  /** Optional imperative handle to read live (unflushed) draft text or atomically replace draft without debounce races. */
+  liveDraftRef?: MutableRefObject<ComposerDraftHandle | null>
   prefs: SessionPrefs; onPrefs: (p: Partial<SessionPrefs>) => void
   busy: boolean; monitoring?: boolean; canSteer?: boolean; canCompact?: boolean; disabled: boolean; disabledReason?: string; notes: string[]
   onSend: (text: string, attachments: UserAttachment[], when?: 'now' | 'after_turn' | 'interrupt', opts?: { mode?: 'interrupt' | 'queue'; stopAndSend?: boolean; references?: MessageMentionRef[]; reviewComments?: MessageReviewComment[]; quoteRefs?: MessageQuoteRef[] }) => void
@@ -445,6 +452,8 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   allowNew?: boolean
   /** Quoted message currently being replied to; rendered inside the input box and removable with Backspace. */
   quote?: { text: string; id?: string; kind?: 'message' | 'acceptance_rework'; label?: string; onClear: () => void }
+  /** Active in-place rewind & edit mode for the latest sent user message. */
+  rewindEdit?: { busy?: boolean; submitting?: boolean; onCancel: () => void }
   /** Adaptive commands & modes discovered for the active agent/session. */
   commands?: readonly SlashCommandDecl[]
   modes?: readonly AgentModeDecl[]
@@ -675,13 +684,22 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       ...(nextQuoteRefs.length ? { quoteRefs: nextQuoteRefs } : {}),
     }
     draftRef.current = cleanDraft
-    recordPendingFlush(cleanDraft.text, true)
+    recordPendingFlush(cleanDraft.text, false)
     recordPendingRefFlush(cleanDraft.references)
     setLocalText(cleanDraft.text)
     setLocalRefs(nextRefs.length ? nextRefs : EMPTY_MENTION_REFS)
     sessionDraftsRef.current.set(sessionKey, { draft: cleanDraft, onDraft: onDraftRef.current })
     onDraftRef.current(cleanDraft)
   }
+  if (liveDraftRef) {
+    liveDraftRef.current = {
+      read: () => draftRef.current,
+      replace: (next) => { commitDraft(next) },
+    }
+  }
+  useEffect(() => () => {
+    if (liveDraftRef) liveDraftRef.current = null
+  }, [liveDraftRef])
   const setTextLocal = (nextText: string, nextCaret?: number) => {
     setMentionCaret(nextCaret)
     const prevRefs = draftRef.current.references ?? EMPTY_MENTION_REFS
@@ -1579,13 +1597,25 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   const hasUploadError = attachments.some((a) => a.status === 'error')
   const hasUnreadyAttachment = isLiveUpload && attachments.some((a) => !a.ref)
 
+  const isRewindEdit = Boolean(rewindEdit)
+  const rewindSubmitting = Boolean(rewindEdit?.submitting)
+  useEffect(() => {
+    if (!isRewindEdit) return
+    const el = ta.current
+    if (!el) return
+    el.focus()
+    const end = el.value.length
+    try { el.setSelectionRange(end, end) } catch { /* ignore unsupported inputs */ }
+  }, [isRewindEdit])
+
   const submit = (when?: 'now' | 'after_turn' | 'interrupt') => {
+    if (rewindSubmitting) return
     const v = text.trim()
     if (isAcceptanceRework && !v) {
       toast(t('wb.chatAcc.reworkQuoteEmpty'), { tone: 'danger' })
       return
     }
-    if (!isAcceptanceRework && isLiteralCompact(v) && !disabled) {
+    if (!isAcceptanceRework && !isRewindEdit && isLiteralCompact(v) && !disabled) {
       if (!allowCompact) {
         toast(t(busy ? 'cx.compact.busyUnavailable' : 'cx.compact.unavailable'), { tone: 'danger' })
         return
@@ -1595,14 +1625,14 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       else onCommand('compact')
       return
     }
-    if (!isAcceptanceRework && slash.length && !disabled) {
+    if (!isAcceptanceRework && !isRewindEdit && slash.length && !disabled) {
       const chosen = slash[slashIdx] ?? slash[0]!
       if (!(chosen.isSkill && v.slice(1).toLowerCase() === chosen.key.toLowerCase())) {
         run(chosen)
         return
       }
     }
-    if (!isAcceptanceRework && v.startsWith('/') && !disabled) {
+    if (!isAcceptanceRework && !isRewindEdit && v.startsWith('/') && !disabled) {
       const inv = parseSlashInvocation(v)
       if (inv) {
         const lower = inv.command.toLowerCase()
@@ -1662,7 +1692,9 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       toast(hasUploadError ? t('cx.att.uploadFailed') : t('common.loading'))
       return
     }
-    releaseSentAttachments(attachments)
+    if (!isRewindEdit) {
+      releaseSentAttachments(attachments)
+    }
     const sentRefs = reconcileMentionReferences(v, draftRef.current.references)
     savedHistoryDraftRefsRef.current = EMPTY_MENTION_REFS
     if (v) history.recordSent(v)
@@ -1671,6 +1703,13 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       ...(sentRefs.length ? { references: sentRefs } : {}),
       ...(sentReviewComments.length ? { reviewComments: sentReviewComments } : {}),
       ...(sentQuoteRefs.length ? { quoteRefs: sentQuoteRefs } : {}),
+    }
+    if (isRewindEdit) {
+      onSend(v, attachments, 'now', Object.keys(extraOpts).length ? extraOpts : undefined)
+      setMentionCaret(undefined)
+      setExpandMentionAgents(false)
+      setDismissedMentionKey(null)
+      return
     }
     if (busy) {
       if (when === 'interrupt' && canSteer) {
@@ -1686,7 +1725,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     setDismissedMentionKey(null)
     commitDraft({ text: '', attachments: [] })
   }
-  const canSend = !disabled && !hasUploading && !hasUploadError && !hasUnreadyAttachment && (isAcceptanceRework ? !!text.trim() : (!!text.trim() || attachments.length > 0 || reviewComments.length > 0 || quoteRefs.length > 0))
+  const canSend = !disabled && !rewindSubmitting && !hasUploading && !hasUploadError && !hasUnreadyAttachment && (isAcceptanceRework ? !!text.trim() : (!!text.trim() || attachments.length > 0 || reviewComments.length > 0 || quoteRefs.length > 0))
 
   /* Live model / reasoning-effort seats. The catalogue is the only source of options (contract §5.1): when the device reports
      none, the seat degrades to a read-only label instead of inventing models; `runtime` only reports the current value. */
@@ -1943,6 +1982,33 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   </>)
   const firstAttError = attachments.find((a) => a.status === 'error')
   const quoteAndFiles = (<>
+        {rewindEdit && (
+          <div className="cx-rewind-bar" role="status" data-testid="composer-rewind-bar">
+            <div className="cx-rewind-bar-main">
+              <span className="cx-rewind-bar-head">
+                <RotateCcw size={13} strokeWidth={2} className="cx-rewind-bar-ic" aria-hidden />
+                <span className="cx-rewind-bar-title">
+                  {rewindEdit.submitting ? t('cx.rewind.submitting') : t('cx.rewind.title')}
+                </span>
+              </span>
+              <span className="cx-rewind-bar-hint">
+                {rewindEdit.busy ? t('cx.rewind.runningHint') : t('cx.rewind.fileHint')}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="cx-rewind-bar-cancel"
+              data-testid="composer-rewind-cancel"
+              disabled={rewindEdit.submitting}
+              onClick={rewindEdit.onCancel}
+              aria-label={t('cx.rewind.cancel')}
+              title={t('cx.rewind.cancel')}
+            >
+              <span>{t('common.cancel')}</span>
+              <X size={13} aria-hidden />
+            </button>
+          </div>
+        )}
         {quote && (
           <div
             className={cx('cx-reply-quote', quote.kind === 'acceptance_rework' && 'is-rework-quote')}
@@ -2084,6 +2150,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
             if (history.onKeyDown(e, { popupOpen: slash.length > 0 || Boolean(mention) })) return
             if (e.key === 'Backspace' && quote && text === '' && e.currentTarget.selectionStart === 0 && e.currentTarget.selectionEnd === 0) { e.preventDefault(); quote.onClear(); return }
             if (e.key === 'Escape' && slash.length) { set({ text: '' }); return }
+            if (e.key === 'Escape' && rewindEdit && !rewindEdit.submitting) { e.preventDefault(); rewindEdit.onCancel(); return }
             // CHAT-08: When running and agent supports steer, Alt+Enter (or Cmd/Ctrl+Enter in single-Enter mode) steers immediately.
             if (busy && canSteer && e.key === 'Enter' && !e.shiftKey && (e.altKey || (!newlineOnEnter && (e.metaKey || e.ctrlKey)))) {
               e.preventDefault()
@@ -2216,7 +2283,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
         onDrop={handleDrop}
       >
         {lists}
-        <div className={cx('ph-field chat-box', text && 'has-text', drag && 'cx-drop', voicePhase !== 'idle' && 'has-voice', hidePhoneOptions && 'is-calm')}>
+        <div className={cx('ph-field chat-box', text && 'has-text', drag && 'cx-drop', voicePhase !== 'idle' && 'has-voice', hidePhoneOptions && 'is-calm', isRewindEdit && 'is-rewind-edit')}>
           <input
             ref={file}
             type="file"
@@ -2242,6 +2309,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
             quotes={quoteRefs}
             onRemove={handleRemoveQuoteRef}
             onJump={reviewCtx?.jumpToAnnotation}
+            onJumpAgentReply={reviewCtx?.jumpToAgentReply}
           />
           {quoteAndFiles}
           {input}
@@ -2336,7 +2404,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
                     <span><Zap size={15} strokeWidth={2.2} aria-hidden /></span>
                   </button>
                 )}
-                <button type="button" className="ph-send" aria-label={busy ? t('cx.queue.add') : t('chat.send')} title={busy ? t('cx.queue.addHint') : t('chat.send')} disabled={!canSend && !slash.length} onClick={() => submit()}>
+                <button type="button" className="ph-send" data-testid="composer-send-btn" aria-label={isRewindEdit ? t('cx.rewind.send') : (busy ? t('cx.queue.add') : t('chat.send'))} title={isRewindEdit ? t('cx.rewind.send') : (busy ? t('cx.queue.addHint') : t('chat.send'))} disabled={!canSend && !slash.length} onClick={() => submit()}>
                   <span><ArrowUp size={18} strokeWidth={2.4} aria-hidden /></span>
                 </button>
               </>
@@ -2423,7 +2491,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       onDrop={handleDrop}
     >
       {lists}
-      <div className={cx('chat-box', text && 'has-text', drag && 'cx-drop', voicePhase !== 'idle' && 'has-voice', botMinimal && 'is-bot-minimal')}>
+      <div className={cx('chat-box', text && 'has-text', drag && 'cx-drop', voicePhase !== 'idle' && 'has-voice', botMinimal && 'is-bot-minimal', isRewindEdit && 'is-rewind-edit')}>
         <ComposerReviewCommentsBar
           comments={reviewComments}
           openTick={reviewCtx?.popoverOpenTick ?? 0}
@@ -2435,6 +2503,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
           quotes={quoteRefs}
           onRemove={handleRemoveQuoteRef}
           onJump={reviewCtx?.jumpToAnnotation}
+          onJumpAgentReply={reviewCtx?.jumpToAgentReply}
         />
         {quoteAndFiles}
         {input}
@@ -2523,7 +2592,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
               <span>{t('cx.steer.now')}</span>
             </button>
           )}
-          {(!busy || canSend || slash.length > 0) && <IconButton className={cx('chat-submit', canSend && 'is-ready')} icon={ArrowUp} label={busy ? t('cx.queue.add') : t('chat.send')} disabled={!canSend && !slash.length} onClick={() => submit()} title={busy ? t('cx.queue.addHint') : t('chat.enterHint')} />}
+          {(!busy || canSend || slash.length > 0) && <IconButton className={cx('chat-submit', canSend && 'is-ready')} data-testid="composer-send-btn" icon={ArrowUp} label={isRewindEdit ? t('cx.rewind.send') : (busy ? t('cx.queue.add') : t('chat.send'))} disabled={!canSend && !slash.length} onClick={() => submit()} title={isRewindEdit ? t('cx.rewind.send') : (busy ? t('cx.queue.addHint') : t('chat.enterHint'))} />}
         </div>
       </div>
       {confirm}

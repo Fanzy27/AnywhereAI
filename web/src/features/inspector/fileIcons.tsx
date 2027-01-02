@@ -38,8 +38,8 @@ const EXT_SPECS: Record<string, FileIconSpec> = {
   jsonl: { Icon: FileJson, tone: 'is-json' },
   md: { Icon: FileText, tone: 'is-md' },
   mdx: { Icon: FileText, tone: 'is-md' },
-  tex: { Icon: FileText, tone: 'is-md' },
-  bib: { Icon: FileText, tone: 'is-md' },
+  tex: { Icon: FileText, tone: 'is-plain' },
+  bib: { Icon: FileText, tone: 'is-plain' },
   txt: { Icon: FileText, tone: 'is-plain' },
   css: { Icon: FileCode2, tone: 'is-css' },
   scss: { Icon: FileCode2, tone: 'is-css' },
@@ -78,8 +78,10 @@ const EXT_SPECS: Record<string, FileIconSpec> = {
   zip: { Icon: FileArchive, tone: 'is-cfg' },
   tar: { Icon: FileArchive, tone: 'is-cfg' },
   gz: { Icon: FileArchive, tone: 'is-cfg' },
-  mmd: { Icon: FileCode2, tone: 'is-md' },
-  mermaid: { Icon: FileCode2, tone: 'is-md' },
+  mmd: { Icon: FileCode2, tone: 'is-diagram' },
+  mermaid: { Icon: FileCode2, tone: 'is-diagram' },
+  drawio: { Icon: FileCode2, tone: 'is-diagram' },
+  excalidraw: { Icon: FileCode2, tone: 'is-diagram' },
 }
 
 /** Crisp PDF document icon with subtle Acrobat-style ribbon glyph. */
@@ -111,12 +113,69 @@ function PdfFileIcon({ size, className }: { size: number; className?: string }) 
   )
 }
 
+/** Crisp blue `M↓` glyph for Markdown files (matches reference breadcrumb dropdown). */
+function MarkdownFileIcon({ size, className }: { size: number; className?: string }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 18 18"
+      fill="none"
+      aria-hidden="true"
+      className={cx('orca-ft-icon is-md', className)}
+    >
+      <path
+        d="M2.2 12.6V5.4h1.65l2.2 3.35 2.2-3.35H9.9v7.2H8.35V8.15L6.05 11.4 3.75 8.15v4.45H2.2Z"
+        fill="currentColor"
+      />
+      <path
+        d="M13.55 5.4v5.15m0 0-1.95-2m1.95 2 1.95-2"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
+/** Crisp amber node-tree glyph for diagram/sketch files (`.drawio`, `.excalidraw`, `.mmd`, `.mermaid`). */
+function DiagramFileIcon({ size, className }: { size: number; className?: string }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 18 18"
+      fill="none"
+      aria-hidden="true"
+      className={cx('orca-ft-icon is-diagram', className)}
+    >
+      <rect x="6.5" y="2.2" width="5" height="3.8" rx="1" fill="currentColor" />
+      <rect x="2.2" y="11.8" width="4.8" height="3.8" rx="1" fill="currentColor" />
+      <rect x="11" y="11.8" width="4.8" height="3.8" rx="1" fill="currentColor" />
+      <path
+        d="M9 6v2.9m0 0H4.6V11.8m4.4-2.9h4.4V11.8"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
 export function FileTypeIcon({ name, size = 14, className }: { name: string; size?: number; className?: string }) {
   const lower = name.toLowerCase()
   const dot = lower.lastIndexOf('.')
   const ext = dot > 0 ? lower.slice(dot + 1) : ''
   if (ext === 'pdf') {
     return <PdfFileIcon size={size} className={className} />
+  }
+  if (ext === 'md' || ext === 'mdx') {
+    return <MarkdownFileIcon size={size} className={className} />
+  }
+  if (ext === 'drawio' || ext === 'excalidraw' || ext === 'mmd' || ext === 'mermaid') {
+    return <DiagramFileIcon size={size} className={className} />
   }
   const spec = EXT_SPECS[ext] ?? (lower.startsWith('.env') || lower.endsWith('rc') ? { Icon: Settings2, tone: 'is-cfg' } : { Icon: File, tone: 'is-plain' })
   const Icon = spec.Icon

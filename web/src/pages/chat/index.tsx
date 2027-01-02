@@ -36,12 +36,13 @@ import { BotAvatar, BrandIcon, Button, ConfirmDialog, ContextMenu, Dot, EmptySta
 import { PaneErrorBoundary } from '../../ui/PaneErrorBoundary'
 import { useTodoLaunch } from '../../lib/todoSessions'
 import { EFFORTS, ENGINES, PLATFORM_ENGINE, type Effort } from '../../lib/agentAdapter'
-import { chatToEvents, estimateTokens, foldEvents, markChiefKickoff, type UserAttachment } from '../../lib/agentEvents'
+import { chatToEvents, estimateTokens, foldEvents, markChiefKickoff, type TNode, type UserAttachment } from '../../lib/agentEvents'
 import { CHIEF_SESSION, onPrefill, takePrefills } from '../../features/chat/prefill'
-import { useChatRuns, defaultPrefs } from '../../features/chat/useChatRuns'
+import { useChatRuns, defaultPrefs, type Draft } from '../../features/chat/useChatRuns'
+import { canSessionRewindInPlace, prepareRewindDraftFromMessage, snapshotDraftForStash } from '../../features/chat/sessionRewind'
 import { Transcript } from '../../features/chat/Transcript'
 import { OrcaBackgroundTasksStrip, OrcaDockedTaskList } from '../../features/orca-chat'
-import { Composer } from '../../features/chat/Composer'
+import { Composer, type ComposerDraftHandle } from '../../features/chat/Composer'
 import { extractSentHistoryFromNodes } from '../../features/chat/useComposerHistory'
 import { DraftSession, type DraftAgentSwitchCarry, type DraftStart } from '../../features/chat/DraftSession'
 import { matchesProjectDefaultAgent } from '../../features/chat/agentConfig'
@@ -156,10 +157,19 @@ import {
   type ActiveJumpFlash,
   type AddQuoteRefInput,
   type AddReviewCommentInput,
+  type AgentReplyJumpTarget,
   type ReviewAnnotationContextValue,
 } from '../../features/chat/reviewAnnotationContext'
 import { ReviewCommentsModal } from '../../features/chat/ReviewCommentsModal'
+import { SideAskPopover } from '../../features/chat/SideAskPopover'
 import {
+  buildDemoDigestAskResponse,
+  formatSideAskPrompt,
+  type SideAskTarget,
+  type SideAskTurn,
+} from '../../features/chat/sideAsk'
+import {
+  isAnnotationIdReferencedByMessage,
   loadSessionPdfAnchors,
   matchesAnnotationDevice,
   pruneStalePdfAnchors,
@@ -172,6 +182,7 @@ import {
   appendUniqueQuoteRef,
   applySentReviewOverlayToNodes,
   formatAnnotationLocation,
+  isAgentReplyQuoteRef,
   loadSentReviewOverlay,
   MAX_DRAFT_QUOTE_REFS,
   MAX_DRAFT_REVIEW_COMMENTS,
@@ -6871,6 +6882,33 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     [completedInbox.items],
   )
   const [reworkQuote, setReworkQuote] = useState<{ acceptanceId: string; title: string } | null>(null)
+  const [rewindEditState, setRewindEditState] = useState<{
+    target: Extract<TNode, { k: 'user' }>
+    stashedDraft: Draft
+    confirmedStop?: boolean
+  } | null>(null)
+  const [rewindConfirmRunning, setRewindConfirmRunning] = useState<{
+    target: Extract<TNode, { k: 'user' }>
+    mode: 'enter' | 'submit'
+    submitArgs?: { text: string; attachments: UserAttachment[]; opts?: LiveSendOptions }
+  } | null>(null)
+  const [rewindSubmitting, setRewindSubmitting] = useState(false)
+  const rewindSubmittingRef = useRef(false)
+  const cancelSideAskRef = useRef<(() => void) | null>(null)
+  const activeSidRef = useRef(sid)
+  activeSidRef.current = sid
+  const rewindStashRef = useRef<{ sid: string; draft: Draft } | null>(null)
+  const composerLiveDraftRef = useRef<ComposerDraftHandle | null>(null)
+  const setDraftForCleanup = runs.setDraft
+  useEffect(() => {
+    return () => {
+      if (rewindStashRef.current) {
+        const { sid: prevSid, draft: prevDraft } = rewindStashRef.current
+        rewindStashRef.current = null
+        setDraftForCleanup(prevSid, prevDraft)
+      }
+    }
+  }, [sid, setDraftForCleanup])
   const [mobileAccId, setMobileAccId] = useState<string | null>(null)
   const [humanStopToastVisible, setHumanStopToastVisible] = useState(false)
   const [leaseBusy, setLeaseBusy] = useState(false)
@@ -6908,6 +6946,10 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
 
   useEffect(() => {
     setReworkQuote(null)
+    setRewindEditState(null)
+    setRewindConfirmRunning(null)
+    setRewindSubmitting(false)
+    rewindSubmittingRef.current = false
     setMobileAccId(null)
     setHumanStopToastVisible(false)
     setLocalLeaseUntil(null)
@@ -7721,36 +7763,58 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   // Phone: the decision starts folded into a banner (tap → bottom sheet); desktop starts expanded in the composer seat.
   const folded = decisionHead !== undefined && (phone ? foldedDecision !== 'open:' + decisionHead : foldedDecision === decisionHead)
 
-  const send = (text: string, attachments: UserAttachment[], when?: 'now' | 'after_turn' | 'interrupt', opts?: LiveSendOptions) => {
-    // Explicit Quote-Tag Rework routing (v4 §F): when `回复验收卡：「xxx」 ×` is attached, submit directly to decideAcceptance!
-    if (reworkQuote) {
-      const trimmedNote = text.trim()
-      if (trimmedNote === '') {
-        toast(t('wb.chatAcc.reworkQuoteEmpty'), { tone: 'danger' })
-        return
-      }
-      const targetQuote = reworkQuote
-      setReworkQuote(null)
-      void decideAcceptance(targetQuote.acceptanceId, { action: 'reply', note: trimmedNote })
-        .then((res) => {
-          if (!res.ok) throw new Error('E_INTERNAL')
-          toast(t('wb.chatAcc.reworkSent', { title: targetQuote.title }), { tone: 'ok' })
-          void extractionInbox.refresh()
-        })
-        .catch((e) => {
-          setReworkQuote(targetQuote)
-          const savedComments = normalizeReviewComments(opts?.reviewComments ?? draftRef.current.reviewComments)
-          const savedQuotes = normalizeQuoteRefs(opts?.quoteRefs ?? draftRef.current.quoteRefs)
-          runs.restoreDraftIfEmpty(sid, {
-            text: trimmedNote,
-            attachments,
-            ...(savedComments.length ? { reviewComments: savedComments } : {}),
-            ...(savedQuotes.length ? { quoteRefs: savedQuotes } : {}),
-          })
-          toast(t('inbox.extract.acceptance.error', { error: isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, errorCodeOf(e)) }), { tone: 'danger' })
-        })
+  const canEditRewindLastUser = useMemo(() => canSessionRewindInPlace({
+    liveOn,
+    isArchived,
+    awaitingChiefModel,
+    online,
+    agentDeviceOffline,
+    showOfflineDock,
+    isBotAgent,
+    worker: effectiveMeta?.worker,
+    executorKind: effectiveMeta?.executorKind ?? session.executorKind ?? agent.executorKind ?? null,
+  }), [liveOn, isArchived, awaitingChiefModel, online, agentDeviceOffline, showOfflineDock, isBotAgent, effectiveMeta?.worker, effectiveMeta?.executorKind, session.executorKind, agent.executorKind])
+
+  const enterRewindEditMode = useCallback((node: Extract<TNode, { k: 'user' }>, opts?: { confirmedStop?: boolean }) => {
+    const liveCurrent = composerLiveDraftRef.current?.read() ?? draftRef.current
+    const stashed = rewindEditState?.stashedDraft ?? snapshotDraftForStash(liveCurrent)
+    rewindStashRef.current = { sid, draft: stashed }
+    const prepared = prepareRewindDraftFromMessage(node, { liveOn })
+    if (prepared.omittedAttachmentCount > 0) {
+      toast(t('chat.rewind.attachmentsOmitted', { n: prepared.omittedAttachmentCount }))
+    }
+    setReplyTo(null)
+    setReworkQuote(null)
+    setRewindEditState({ target: node, stashedDraft: stashed, ...(opts?.confirmedStop ? { confirmedStop: true } : {}) })
+    if (composerLiveDraftRef.current) {
+      composerLiveDraftRef.current.replace(prepared.draft)
+    } else {
+      runs.setDraft(sid, prepared.draft)
+    }
+  }, [liveOn, rewindEditState?.stashedDraft, runs, sid, t, toast])
+
+  const handleCancelRewindEdit = useCallback(() => {
+    if (rewindSubmitting) return
+    const stashed = rewindEditState?.stashedDraft ?? rewindStashRef.current?.draft
+    rewindStashRef.current = null
+    setRewindEditState(null)
+    setRewindConfirmRunning(null)
+    if (stashed) {
+      if (composerLiveDraftRef.current) composerLiveDraftRef.current.replace(stashed)
+      else runs.setDraft(sid, stashed)
+    }
+  }, [rewindEditState?.stashedDraft, rewindSubmitting, runs, sid])
+
+  const handleRequestEditLastUser = useCallback((node: Extract<TNode, { k: 'user' }>) => {
+    if (!canEditRewindLastUser || rewindSubmitting) return
+    if (foregroundBusy || isMonitoring) {
+      setRewindConfirmRunning({ target: node, mode: 'enter' })
       return
     }
+    enterRewindEditMode(node)
+  }, [canEditRewindLastUser, enterRewindEditMode, foregroundBusy, isMonitoring, rewindSubmitting])
+
+  const dispatchNormalSend = (text: string, attachments: UserAttachment[], when?: 'now' | 'after_turn' | 'interrupt', opts?: LiveSendOptions, sendFlags?: { forceImmediate?: boolean }) => {
     const quote = replyTo ? `> ${replyTo.text.trim().split('\n').map((line) => line).join('\n> ')}\n\n` : ''
     const wireAttachments = liveOn ? toWireAttachments(attachments) : []
     const reviewComments = normalizeReviewComments(opts?.reviewComments)
@@ -7791,8 +7855,10 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
           if (att.id && att.ref && att.preview?.startsWith('blob:')) seedAttachmentBlobUrl(att.id, att.preview)
         }
       }
-      const effectiveWhen = when ?? (foregroundBusy ? 'after_turn' : 'now')
-      const markOptimistic = !foregroundBusy && !showPendingHeader && effectiveWhen !== 'after_turn'
+      const effectiveWhen = sendFlags?.forceImmediate ? 'now' : (when ?? (foregroundBusy ? 'after_turn' : 'now'))
+      const markOptimistic = sendFlags?.forceImmediate
+        ? true
+        : (!foregroundBusy && !showPendingHeader && effectiveWhen !== 'after_turn')
       if (markOptimistic) {
         // Paint the bubble + "working" header now; the mark lives until the created turn ends, so the
         // indicator and its timer never blank/restart across engine boot, message echo and first tool call.
@@ -7815,7 +7881,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
           turnBase: lastTurnNumber + 1,
           priorTurns,
           priorTurnStarts,
-          anchorNodeId: viewNodes.at(-1)?.id ?? null,
+          anchorNodeId: sendFlags?.forceImmediate ? null : (viewNodes.at(-1)?.id ?? null),
         })
       }
       const restoreDraftOnFail = () => {
@@ -7879,6 +7945,140 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       : undefined
     if (runs.send(sid, body, attachments.length ? attachments : undefined, demoExtras) === 'queued') toast(t('chat.queued.toast'))
   }
+
+  const executeLiveRewindAndSend = async (
+    target: Extract<TNode, { k: 'user' }>,
+    text: string,
+    attachments: UserAttachment[],
+    opts: LiveSendOptions | undefined,
+    stopIfRunning: boolean,
+  ) => {
+    if (rewindSubmittingRef.current) return
+    rewindSubmittingRef.current = true
+    setRewindSubmitting(true)
+    const originSid = sid
+    const originLs = ls
+    try {
+      const rw = await originLs.rewind({
+        ...(typeof target.seq === 'number' ? { targetSeq: target.seq } : {}),
+        stopIfRunning,
+      })
+      if (rewindStashRef.current?.sid === originSid) {
+        rewindStashRef.current = null
+      }
+      if (activeSidRef.current !== originSid) {
+        // User switched to another session while rewind was in flight: never clobber the newly active
+        // session's composer or transcript, while still delivering the edited message to `originSid`.
+        runs.setDraft(originSid, { text: '', attachments: [] })
+        const wireAttachments = toWireAttachments(attachments)
+        const reviewComments = normalizeReviewComments(opts?.reviewComments)
+        const quoteRefs = normalizeQuoteRefs(opts?.quoteRefs)
+        const body = text.trim()
+        const bgOpts: LiveSendOptions | undefined = (opts || reviewComments.length || quoteRefs.length)
+          ? {
+              ...(opts ?? {}),
+              ...(reviewComments.length ? { reviewComments } : {}),
+              ...(quoteRefs.length ? { quoteRefs } : {}),
+            }
+          : undefined
+        void originLs
+          .send(body, 'now', wireAttachments.length ? wireAttachments : undefined, crypto.randomUUID(), bgOpts)
+          .then(() => { onSessionsChanged() })
+          .catch((sendErr) => { toast(apiErrorText(t, sendErr), { tone: 'danger' }) })
+        toast(rw.mode === 'context_replay' ? t('chat.rewind.toastContextReplay') : t('chat.rewind.toastSuccess'))
+        onSessionsChanged()
+        return
+      }
+      setRewindEditState(null)
+      setRewindConfirmRunning(null)
+      setSendMark(undefined)
+      cancelSideAskRef.current?.()
+      if (composerLiveDraftRef.current) composerLiveDraftRef.current.replace({ text: '', attachments: [] })
+      else runs.setDraft(originSid, { text: '', attachments: [] })
+      toast(rw.mode === 'context_replay' ? t('chat.rewind.toastContextReplay') : t('chat.rewind.toastSuccess'))
+      onSessionsChanged()
+      dispatchNormalSend(text, attachments, 'now', opts, { forceImmediate: true })
+    } catch (e) {
+      if (activeSidRef.current === originSid && isApiError(e) && e.code === 'E_CONFLICT' && (e.details as { reason?: string } | undefined)?.reason === 'session_running') {
+        setRewindConfirmRunning({ target, mode: 'submit', submitArgs: { text, attachments, opts } })
+      } else {
+        toast(apiErrorText(t, e), { tone: 'danger' })
+      }
+    } finally {
+      rewindSubmittingRef.current = false
+      if (activeSidRef.current === originSid) {
+        setRewindSubmitting(false)
+      }
+    }
+  }
+
+  const send = (text: string, attachments: UserAttachment[], when?: 'now' | 'after_turn' | 'interrupt', opts?: LiveSendOptions) => {
+    if (rewindEditState) {
+      if (rewindSubmittingRef.current) return
+      const reviewComments = normalizeReviewComments(opts?.reviewComments)
+      const quoteRefs = normalizeQuoteRefs(opts?.quoteRefs)
+      const wireAttachments = liveOn ? toWireAttachments(attachments) : attachments
+      const trimmed = text.trim()
+      if (!trimmed && wireAttachments.length === 0 && reviewComments.length === 0 && quoteRefs.length === 0) return
+      if (liveOn) {
+        if ((foregroundBusy || isMonitoring) && !rewindEditState.confirmedStop) {
+          setRewindConfirmRunning({ target: rewindEditState.target, mode: 'submit', submitArgs: { text, attachments, opts } })
+          return
+        }
+        void executeLiveRewindAndSend(
+          rewindEditState.target,
+          text,
+          attachments,
+          opts,
+          Boolean(rewindEditState.confirmedStop || foregroundBusy || isMonitoring),
+        )
+        return
+      }
+      const ok = runs.rewindLastUserMessage(sid, rewindEditState.target.id)
+      if (!ok) {
+        toast(t('chat.rewind.unavailable'), { tone: 'danger' })
+        return
+      }
+      rewindStashRef.current = null
+      setRewindEditState(null)
+      setRewindConfirmRunning(null)
+      if (composerLiveDraftRef.current) composerLiveDraftRef.current.replace({ text: '', attachments: [] })
+      else runs.setDraft(sid, { text: '', attachments: [] })
+      toast(t('chat.rewind.toastSuccess'))
+      dispatchNormalSend(text, attachments, 'now', opts, { forceImmediate: true })
+      return
+    }
+    // Explicit Quote-Tag Rework routing (v4 §F): when `回复验收卡：「xxx」 ×` is attached, submit directly to decideAcceptance!
+    if (reworkQuote) {
+      const trimmedNote = text.trim()
+      if (trimmedNote === '') {
+        toast(t('wb.chatAcc.reworkQuoteEmpty'), { tone: 'danger' })
+        return
+      }
+      const targetQuote = reworkQuote
+      setReworkQuote(null)
+      void decideAcceptance(targetQuote.acceptanceId, { action: 'reply', note: trimmedNote })
+        .then((res) => {
+          if (!res.ok) throw new Error('E_INTERNAL')
+          toast(t('wb.chatAcc.reworkSent', { title: targetQuote.title }), { tone: 'ok' })
+          void extractionInbox.refresh()
+        })
+        .catch((e) => {
+          setReworkQuote(targetQuote)
+          const savedComments = normalizeReviewComments(opts?.reviewComments ?? draftRef.current.reviewComments)
+          const savedQuotes = normalizeQuoteRefs(opts?.quoteRefs ?? draftRef.current.quoteRefs)
+          runs.restoreDraftIfEmpty(sid, {
+            text: trimmedNote,
+            attachments,
+            ...(savedComments.length ? { reviewComments: savedComments } : {}),
+            ...(savedQuotes.length ? { quoteRefs: savedQuotes } : {}),
+          })
+          toast(t('inbox.extract.acceptance.error', { error: isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, errorCodeOf(e)) }), { tone: 'danger' })
+        })
+      return
+    }
+    dispatchNormalSend(text, attachments, when, opts)
+  }
   const executeCommand = async (command: string, args: string, attachments: UserAttachment[], rawText?: string) => {
     const lower = command.replace(/^\/+/, '').trim().toLowerCase()
     const matched = findMatchingSlashCommand(liveCommands, command)
@@ -7904,6 +8104,12 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       if (res.handled === false) {
         const curComments = normalizeReviewComments(draftRef.current.reviewComments)
         const curQuotes = normalizeQuoteRefs(draftRef.current.quoteRefs)
+        if (curComments.length || curQuotes.length) {
+          if (activeSidRef.current === sid) {
+            draftRef.current = { ...draftRef.current, reviewComments: undefined, quoteRefs: undefined }
+          }
+          runs.updateDraft(sid, (cur) => ({ ...cur, reviewComments: undefined, quoteRefs: undefined }))
+        }
         send(
           rawText ?? (args ? `/${command} ${args}` : `/${command}`),
           attachments,
@@ -8583,7 +8789,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     return next
   }, [viewNodes, sendMark, echoed, queue])
   const composer = (
-      <Composer name={isBotAgent ? agent.name : sessionTitle(session.title, t)} agentLabel={agent.name} cli={cli} engineId={engine.id} sessionId={sid} liveUpload={liveOn} draft={draft} onDraft={handleComposerDraft} onDraftTextFlush={handleComposerTextFlush} prefs={prefs}
+      <Composer name={isBotAgent ? agent.name : sessionTitle(session.title, t)} agentLabel={agent.name} cli={cli} engineId={engine.id} sessionId={sid} liveUpload={liveOn} draft={draft} onDraft={handleComposerDraft} onDraftTextFlush={handleComposerTextFlush} liveDraftRef={composerLiveDraftRef} prefs={prefs}
         sentHistory={sentHistory}
         mentionAgents={allAgents}
         mentionSessions={mentionSessionsForComposer}
@@ -8612,6 +8818,13 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         botPlusMenu={botPlusMenu}
         footerControls={showGitComposerBar ? undefined : sessionWorkspaceControl}
         attachDisabled={awaitingChiefModel ? t('chat.chief.needModelComposer') : !online ? t('chat.netOffline', { name: agent.name }) : (liveOn && offline ? t('live.chat.offline', { name: agent.name }) : undefined)}
+        rewindEdit={rewindEditState
+          ? {
+              busy: foregroundBusy || isMonitoring,
+              submitting: rewindSubmitting,
+              onCancel: handleCancelRewindEdit,
+            }
+          : undefined}
         quote={reworkQuote
           ? {
               kind: 'acceptance_rework',
@@ -8767,6 +8980,8 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       return { ...cur, reviewComments: next.length ? next : undefined }
     })
   }, [updateSessionDraft, sid])
+  const rewindEditTargetRef = useRef<Extract<TNode, { k: 'user' }> | null>(null)
+  rewindEditTargetRef.current = rewindEditState?.target ?? null
   const removeReviewComment = useCallback((id: string) => {
     const nextMirror = normalizeReviewComments(draftRef.current.reviewComments).filter((c) => c.id !== id)
     draftRef.current = { ...draftRef.current, reviewComments: nextMirror.length ? nextMirror : undefined }
@@ -8774,29 +8989,39 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       const next = normalizeReviewComments(cur.reviewComments).filter((c) => c.id !== id)
       return { ...cur, reviewComments: next.length ? next : undefined }
     })
-    commitPdfAnchors((cur) => {
-      if (!Object.prototype.hasOwnProperty.call(cur, id)) return cur
-      const next = { ...cur }
-      delete next[id]
-      return next
-    })
+    if (!isAnnotationIdReferencedByMessage(id, rewindEditTargetRef.current)) {
+      commitPdfAnchors((cur) => {
+        if (!Object.prototype.hasOwnProperty.call(cur, id)) return cur
+        const next = { ...cur }
+        delete next[id]
+        return next
+      })
+    }
   }, [updateSessionDraft, sid, commitPdfAnchors])
   const addQuoteRef = useCallback((input: AddQuoteRefInput) => {
     if (isArchived) return
     const quote = input.quote.trim()
     if (!quote || !input.path.trim()) return
+    const isAgentReply = input.sourceKind === 'agent_reply' || isAgentReplyQuoteRef({ path: input.path, sourceKind: input.sourceKind })
     const item: MessageQuoteRef = {
       id: nextQuoteRefId(),
       path: input.path.trim().slice(0, 1_000),
-      fileName: annotationFileName(input.path, input.fileName),
+      fileName: isAgentReply
+        ? (input.fileName?.trim() || t('wb.rc.agentReplySource'))
+        : annotationFileName(input.path, input.fileName),
       ...(input.lineStart !== undefined ? { lineStart: input.lineStart } : {}),
       ...(input.lineEnd !== undefined && input.lineEnd !== input.lineStart ? { lineEnd: input.lineEnd } : {}),
       ...(input.page !== undefined ? { page: input.page } : {}),
       quote: quote.slice(0, 2_000),
       ...(input.deviceId ? { deviceId: input.deviceId } : {}),
+      ...(isAgentReply ? { sourceKind: 'agent_reply' as const } : {}),
+      ...(input.messageId?.trim() ? { messageId: input.messageId.trim().slice(0, 200) } : {}),
+      ...(input.turnSeq !== undefined && Number.isSafeInteger(input.turnSeq) && input.turnSeq >= 1 ? { turnSeq: input.turnSeq } : {}),
     }
     const isSameQuote = (q: MessageQuoteRef) =>
       q.path === item.path
+      && (q.sourceKind ?? 'file') === (item.sourceKind ?? 'file')
+      && q.messageId === item.messageId
       && q.deviceId === item.deviceId
       && q.lineStart === item.lineStart
       && q.lineEnd === item.lineEnd
@@ -8816,7 +9041,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       if (!isDup && existing.length >= MAX_DRAFT_QUOTE_REFS) return cur
       return { ...cur, quoteRefs: appendUniqueQuoteRef(existing, item) }
     })
-    if (input.pdfAnchor?.fileFingerprint && input.pdfAnchor.rects.length > 0) {
+    if (!isAgentReply && input.pdfAnchor?.fileFingerprint && input.pdfAnchor.rects.length > 0) {
       const anchorId = dup?.id ?? item.id
       commitPdfAnchors((cur) => upsertPdfAnchor(cur, {
         id: anchorId,
@@ -8828,8 +9053,10 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         rects: input.pdfAnchor!.rects,
       }))
     }
-    const loc = formatAnnotationLocation(item)
-    const label = loc ? `${item.fileName ?? annotationFileName(item.path)}:${loc}` : (item.fileName ?? annotationFileName(item.path))
+    const loc = isAgentReply ? '' : formatAnnotationLocation(item)
+    const label = isAgentReply
+      ? t('wb.rc.agentReplySource')
+      : (loc ? `${item.fileName ?? annotationFileName(item.path)}:${loc}` : (item.fileName ?? annotationFileName(item.path)))
     toast(t('wb.rc.quotedToast', { label }))
     window.setTimeout(() => {
       const el = document.querySelector<HTMLTextAreaElement>('.chat-conv textarea.chat-input')
@@ -8843,12 +9070,14 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       const next = normalizeQuoteRefs(cur.quoteRefs).filter((q) => q.id !== id)
       return { ...cur, quoteRefs: next.length ? next : undefined }
     })
-    commitPdfAnchors((cur) => {
-      if (!Object.prototype.hasOwnProperty.call(cur, id)) return cur
-      const next = { ...cur }
-      delete next[id]
-      return next
-    })
+    if (!isAnnotationIdReferencedByMessage(id, rewindEditTargetRef.current)) {
+      commitPdfAnchors((cur) => {
+        if (!Object.prototype.hasOwnProperty.call(cur, id)) return cur
+        const next = { ...cur }
+        delete next[id]
+        return next
+      })
+    }
   }, [updateSessionDraft, sid, commitPdfAnchors])
   const jumpToAnnotation = useCallback((target: InspectorJumpTarget) => {
     const existing = inspector.files.find(
@@ -8884,6 +9113,374 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       ...(target.anchorId ? { anchorId: target.anchorId } : {}),
     })
   }, [inspector.files, inspector.focusOpenFile, phone, hasWorkbenchSidebar, setModalFileOpen, handleOpenChatFile])
+
+  // Local one-shot scroll target used when jumping to a virtualized Agent reply from a quote chip / side-ask card.
+  const convRef = useRef<HTMLElement>(null)
+  const [replyScrollTarget, setReplyScrollTarget] = useState<ChatScrollTarget | null>(null)
+  const replyJumpGenRef = useRef(0)
+  const replyJumpTimersRef = useRef<number[]>([])
+  const clearReplyJumpTimers = useCallback(() => {
+    for (const id of replyJumpTimersRef.current) window.clearTimeout(id)
+    replyJumpTimersRef.current = []
+  }, [])
+  const effectiveScrollTarget = replyScrollTarget ?? scrollTarget
+  const handleConsumeEffectiveScrollTarget = useCallback((token: string) => {
+    setReplyScrollTarget((cur) => (cur && cur.token === token ? null : cur))
+    if (!token.startsWith('agent-reply:')) {
+      onConsumeScrollTarget?.(token)
+    }
+  }, [onConsumeScrollTarget])
+
+  const jumpToAgentReply = useCallback((target: AgentReplyJumpTarget) => {
+    clearReplyJumpTimers()
+    const jumpGen = ++replyJumpGenRef.current
+    const originSid = sidRef.current
+    const findEl = (): HTMLElement | null => {
+      const root = convRef.current?.querySelector<HTMLElement>('.chat-scroll')
+        ?? document.querySelector<HTMLElement>('.chat-conv .chat-scroll')
+      if (!root) return null
+      if (target.messageId) {
+        const esc = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(target.messageId)
+          : target.messageId.replace(/["\\]/g, '\\$&')
+        const byId = root.querySelector<HTMLElement>(`[data-agent-msg-id="${esc}"]`)
+        if (byId) return byId
+      }
+      if (target.seq !== undefined) {
+        const bySeq = root.querySelector<HTMLElement>(`[data-agent-msg-seq="${target.seq}"]`)
+        if (bySeq) {
+          const elMsgId = bySeq.getAttribute('data-agent-msg-id')?.trim()
+          // If target specifies an exact messageId (e.g. a reply deleted by Rewind), never falsely jump
+          // to a different post-Rewind message that happened to reuse the same seq.
+          if (!target.messageId || !elMsgId || elMsgId === target.messageId) return bySeq
+        }
+      }
+      // Text-quote scan is ONLY used when neither messageId nor seq is known (legacy quote refs).
+      if (!target.messageId && target.seq === undefined && target.quote) {
+        const needle = target.quote.trim().slice(0, 64)
+        if (needle) {
+          const bodies = root.querySelectorAll<HTMLElement>('[data-agent-reply-body="true"]')
+          for (let i = bodies.length - 1; i >= 0; i--) {
+            if ((bodies[i]?.textContent ?? '').includes(needle)) return bodies[i]!
+          }
+        }
+      }
+      return null
+    }
+    const flashEl = (el: HTMLElement) => {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      el.classList.remove('aa-rc-jump-flash')
+      void el.offsetWidth
+      el.classList.add('aa-rc-jump-flash')
+      const tId = window.setTimeout(() => el.classList.remove('aa-rc-jump-flash'), 1550)
+      replyJumpTimersRef.current.push(tId)
+    }
+    const direct = findEl()
+    if (direct) {
+      setReplyScrollTarget(null)
+      flashEl(direct)
+      return
+    }
+    if (target.messageId || target.seq !== undefined) {
+      setReplyScrollTarget({
+        token: `agent-reply:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`,
+        ...(target.messageId ? { anchorKey: target.messageId } : {}),
+        ...(target.seq !== undefined ? { seq: target.seq } : {}),
+      })
+      const t1 = window.setTimeout(() => {
+        if (replyJumpGenRef.current !== jumpGen || sidRef.current !== originSid) return
+        const mounted = findEl()
+        if (mounted) {
+          flashEl(mounted)
+        } else {
+          const t2 = window.setTimeout(() => {
+            if (replyJumpGenRef.current !== jumpGen || sidRef.current !== originSid) return
+            const later = findEl()
+            if (later) flashEl(later)
+            else toast(t('wb.sa.jumpNotLoaded'))
+          }, 260)
+          replyJumpTimersRef.current.push(t2)
+        }
+      }, 120)
+      replyJumpTimersRef.current.push(t1)
+      return
+    }
+    toast(t('wb.sa.jumpNotLoaded'))
+  }, [clearReplyJumpTimers, toast, t])
+
+  // Read-only Side-Channel Ask (`侧边提问 ⌘E`) — hub+session-scoped, abortable, never writes to main timeline or interrupts turns.
+  const sideAskCacheKey = `${liveOn && hub ? stableHubKey(hub) : 'demo'}\u0000${sid}`
+  const sideAskCacheRef = useRef<Map<string, { target: SideAskTarget | null; turns: SideAskTurn[] }>>(new Map())
+  const sideAskGenRef = useRef(0)
+  const sideAskAbortRef = useRef<AbortController | null>(null)
+  const lastSideAskSubmitRef = useRef<{ key: string; question: string; at: number } | null>(null)
+  const sidRef = useRef(sid)
+  sidRef.current = sid
+  const sideAskKeyRef = useRef(sideAskCacheKey)
+  sideAskKeyRef.current = sideAskCacheKey
+  const viewNodesRef = useRef(viewNodes)
+  viewNodesRef.current = viewNodes
+  const [sideAskOpen, setSideAskOpen] = useState(false)
+  const [sideAskTarget, setSideAskTarget] = useState<SideAskTarget | null>(null)
+  const [sideAskTurns, setSideAskTurns] = useState<SideAskTurn[]>([])
+  const [sideAskSubmitting, setSideAskSubmitting] = useState(false)
+  const sideAskTargetRef = useRef(sideAskTarget)
+  sideAskTargetRef.current = sideAskTarget
+  const sideAskTurnsRef = useRef(sideAskTurns)
+  sideAskTurnsRef.current = sideAskTurns
+
+  const persistSideAskCache = useCallback((cacheKey: string, target: SideAskTarget | null, turns: SideAskTurn[]) => {
+    const map = sideAskCacheRef.current
+    map.delete(cacheKey)
+    if (target || turns.length > 0) {
+      map.set(cacheKey, { target, turns })
+      while (map.size > 16) {
+        const oldest = map.keys().next().value
+        if (oldest === undefined) break
+        map.delete(oldest)
+      }
+    }
+  }, [])
+
+  const cancelInFlightSideAsk = useCallback((pruneCacheKey?: string) => {
+    sideAskGenRef.current += 1
+    if (sideAskAbortRef.current) {
+      try { sideAskAbortRef.current.abort() } catch { /* ignore */ }
+      sideAskAbortRef.current = null
+    }
+    setSideAskSubmitting(false)
+    if (pruneCacheKey) {
+      const existing = sideAskCacheRef.current.get(pruneCacheKey)
+      if (existing && existing.turns.some((item) => item.status === 'loading')) {
+        const settled = existing.turns.filter((item) => item.status !== 'loading')
+        persistSideAskCache(pruneCacheKey, existing.target, settled)
+      }
+    }
+  }, [persistSideAskCache])
+  cancelSideAskRef.current = () => {
+    const curKey = sideAskKeyRef.current
+    cancelInFlightSideAsk(curKey)
+    const settled = sideAskTurnsRef.current.filter((item) => item.status !== 'loading')
+    if (settled.length !== sideAskTurnsRef.current.length) {
+      sideAskTurnsRef.current = settled
+      setSideAskTurns(settled)
+      persistSideAskCache(curKey, sideAskTargetRef.current, settled)
+    }
+  }
+
+  const prevSideAskKeyRef = useRef(sideAskCacheKey)
+  useEffect(() => {
+    const prevKey = prevSideAskKeyRef.current
+    prevSideAskKeyRef.current = sideAskCacheKey
+    cancelInFlightSideAsk(prevKey)
+    clearReplyJumpTimers()
+    replyJumpGenRef.current += 1
+    setSideAskOpen(false)
+    setReplyScrollTarget(null)
+    const cached = sideAskCacheRef.current.get(sideAskCacheKey)
+    const restoredTurns = (cached?.turns ?? []).filter((item) => item.status !== 'loading')
+    sideAskTargetRef.current = cached?.target ?? null
+    sideAskTurnsRef.current = restoredTurns
+    setSideAskTarget(cached?.target ?? null)
+    setSideAskTurns(restoredTurns)
+  }, [sideAskCacheKey, cancelInFlightSideAsk, clearReplyJumpTimers])
+
+  useEffect(() => () => {
+    cancelInFlightSideAsk(sideAskKeyRef.current)
+    clearReplyJumpTimers()
+    replyJumpGenRef.current += 1
+  }, [cancelInFlightSideAsk, clearReplyJumpTimers])
+
+  const handleCloseSideAsk = useCallback(() => {
+    const curKey = sideAskKeyRef.current
+    cancelInFlightSideAsk(curKey)
+    const settled = sideAskTurnsRef.current.filter((item) => item.status !== 'loading')
+    if (settled.length !== sideAskTurnsRef.current.length) {
+      sideAskTurnsRef.current = settled
+      setSideAskTurns(settled)
+      persistSideAskCache(curKey, sideAskTargetRef.current, settled)
+    }
+    setSideAskOpen(false)
+  }, [cancelInFlightSideAsk, persistSideAskCache])
+
+  const openSideAsk = useCallback((input: SideAskTarget) => {
+    const cleanQuote = input.quote.trim()
+    if (!cleanQuote) return
+    const nextTarget: SideAskTarget = {
+      ...input,
+      quote: cleanQuote,
+      agentName: input.agentName || agent.name,
+    }
+    const prevTarget = sideAskTargetRef.current
+    const sameExcerpt = Boolean(
+      prevTarget
+      && prevTarget.quote === nextTarget.quote
+      && prevTarget.messageId === nextTarget.messageId,
+    )
+    const curKey = sideAskKeyRef.current
+    if (!sameExcerpt) {
+      cancelInFlightSideAsk(curKey)
+      sideAskTurnsRef.current = []
+      setSideAskTurns([])
+      persistSideAskCache(curKey, nextTarget, [])
+    } else {
+      persistSideAskCache(curKey, nextTarget, sideAskTurnsRef.current)
+    }
+    sideAskTargetRef.current = nextTarget
+    setSideAskTarget(nextTarget)
+    setSideAskOpen(true)
+  }, [agent.name, cancelInFlightSideAsk, persistSideAskCache])
+
+  const clearSideAsk = useCallback(() => {
+    const curKey = sideAskKeyRef.current
+    cancelInFlightSideAsk(curKey)
+    sideAskTurnsRef.current = []
+    setSideAskTurns([])
+    persistSideAskCache(curKey, sideAskTargetRef.current, [])
+  }, [cancelInFlightSideAsk, persistSideAskCache])
+
+  const runSideAsk = useCallback(async (questionRaw: string, retryTurnId?: string) => {
+    const target = sideAskTargetRef.current
+    const question = questionRaw.trim()
+    if (!target || !question) return
+
+    const reqCacheKey = sideAskKeyRef.current
+    const reqSid = sidRef.current
+    const now = Date.now()
+    // Guard against same-tick double-click on quick chips or submit before React flushes `disabled={submitting}`
+    if (
+      !retryTurnId
+      && sideAskAbortRef.current !== null
+      && lastSideAskSubmitRef.current
+      && lastSideAskSubmitRef.current.key === reqCacheKey
+      && lastSideAskSubmitRef.current.question === question
+      && now - lastSideAskSubmitRef.current.at < 400
+    ) {
+      return
+    }
+    lastSideAskSubmitRef.current = { key: reqCacheKey, question, at: now }
+
+    // Abort any prior in-flight ask and strip unresolved loading rows so concurrent follow-ups never leave stuck spinners
+    if (sideAskAbortRef.current) {
+      try { sideAskAbortRef.current.abort() } catch { /* ignore */ }
+      sideAskAbortRef.current = null
+    }
+    const baseTurns = sideAskTurnsRef.current.filter((item) => item.status !== 'loading' || item.id === retryTurnId)
+    const turnId = retryTurnId ?? `sa_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+    const historySource = retryTurnId
+      ? baseTurns.filter((item) => item.id !== retryTurnId)
+      : baseTurns
+    const prompt = formatSideAskPrompt({
+      quote: target.quote,
+      question,
+      history: historySource,
+    })
+    if (!prompt) return
+
+    const loadingTurn: SideAskTurn = {
+      id: turnId,
+      quote: target.quote,
+      question,
+      createdAt: now,
+      status: 'loading',
+    }
+    const nextPending = retryTurnId
+      ? baseTurns.map((item) => (item.id === retryTurnId ? loadingTurn : item))
+      : [...baseTurns, loadingTurn]
+
+    const abortCtl = new AbortController()
+    sideAskAbortRef.current = abortCtl
+    const reqGen = ++sideAskGenRef.current
+    sideAskTurnsRef.current = nextPending
+    setSideAskTurns(nextPending)
+    setSideAskSubmitting(true)
+    // Cache only settled turns + target while in flight so a session switch never persists an orphaned loading spinner
+    persistSideAskCache(reqCacheKey, target, baseTurns.filter((item) => item.status !== 'loading'))
+
+    try {
+      let response
+      if (!liveOn) {
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => {
+            window.clearTimeout(timer)
+            reject(new DOMException('Aborted', 'AbortError'))
+          }
+          const timer = window.setTimeout(() => {
+            abortCtl.signal.removeEventListener('abort', onAbort)
+            resolve()
+          }, 160)
+          if (abortCtl.signal.aborted) {
+            onAbort()
+          } else {
+            abortCtl.signal.addEventListener('abort', onAbort, { once: true })
+          }
+        })
+        if (sideAskGenRef.current !== reqGen || sideAskKeyRef.current !== reqCacheKey) return
+        const recentReplies = viewNodesRef.current
+          .filter((n): n is Extract<TNode, { k: 'assistant' }> => n.k === 'assistant' && Boolean(n.text?.trim()))
+          .slice(-4)
+          .map((n) => ({ turn: n.turn, text: n.text.trim(), at: n.at }))
+        response = buildDemoDigestAskResponse({
+          sessionId: reqSid,
+          question,
+          recentReplies,
+        })
+      } else {
+        if (!online) {
+          throw new Error('__SIDE_ASK_OFFLINE__')
+        }
+        response = await ls.ask(prompt, 'auto', { signal: abortCtl.signal })
+      }
+
+      if (sideAskGenRef.current !== reqGen || sideAskKeyRef.current !== reqCacheKey) return
+      const updated = sideAskTurnsRef.current.map((item) =>
+        item.id === turnId
+          ? { ...item, status: 'done' as const, response, error: undefined }
+          : item,
+      )
+      sideAskTurnsRef.current = updated
+      setSideAskTurns(updated)
+      persistSideAskCache(reqCacheKey, sideAskTargetRef.current, updated)
+    } catch (err) {
+      if (abortCtl.signal.aborted || sideAskGenRef.current !== reqGen || sideAskKeyRef.current !== reqCacheKey) return
+      let errMsg: string
+      if (err instanceof Error && err.message === '__SIDE_ASK_OFFLINE__') {
+        errMsg = t('wb.sa.errOffline')
+      } else if (isApiError(err)) {
+        if (err.code === 'E_ABORTED') return
+        if (err.code === 'E_FORBIDDEN') errMsg = t('wb.sa.errWorker')
+        else if (err.code === 'E_NOT_FOUND') errMsg = t('wb.sa.errUnsupported')
+        else errMsg = apiErrorText(t, err) || t('wb.sa.errGeneric')
+      } else {
+        errMsg = apiErrorText(t, err) || t('wb.sa.errGeneric')
+      }
+      const updated = sideAskTurnsRef.current.map((item) =>
+        item.id === turnId
+          ? { ...item, status: 'error' as const, error: errMsg }
+          : item,
+      )
+      sideAskTurnsRef.current = updated
+      setSideAskTurns(updated)
+      persistSideAskCache(reqCacheKey, sideAskTargetRef.current, updated)
+    } finally {
+      if (sideAskAbortRef.current === abortCtl) {
+        sideAskAbortRef.current = null
+      }
+      if (sideAskGenRef.current === reqGen && sideAskKeyRef.current === reqCacheKey) {
+        setSideAskSubmitting(false)
+      }
+    }
+  }, [liveOn, online, ls, persistSideAskCache, t])
+
+  const retrySideAskTurn = useCallback((turnId: string) => {
+    const turn = sideAskTurnsRef.current.find((item) => item.id === turnId)
+    if (!turn) return
+    void runSideAsk(turn.question, turnId)
+  }, [runSideAsk])
+
+  const consumeJumpFlash = useCallback((seq: number) => {
+    setJumpFlash((cur) => (cur && cur.seq === seq ? null : cur))
+  }, [])
   const requestOpenStagedPopover = useCallback(() => {
     setPopoverOpenTick((n) => n + 1)
   }, [])
@@ -8892,37 +9489,11 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   }, [])
   const stagedReviewComments = useMemo(() => normalizeReviewComments(draft.reviewComments), [draft.reviewComments])
   const stagedQuoteRefs = useMemo(() => normalizeQuoteRefs(draft.quoteRefs), [draft.quoteRefs])
-  const sentReviewBatches = useMemo(() => {
-    const out: Array<{ turnId: string; comments: readonly MessageReviewComment[] }> = []
-    for (const n of viewNodes) {
-      if (n.k === 'user' && n.reviewComments?.length) {
-        out.push({ turnId: n.id, comments: n.reviewComments })
-      }
-    }
-    if (showPendingBubble && sendMark?.reviewComments?.length) {
-      out.push({ turnId: `pending:${sendMark.at}`, comments: sendMark.reviewComments })
-    }
-    return out
-  }, [viewNodes, showPendingBubble, sendMark])
-  const sentQuoteRefs = useMemo(() => {
-    const out: MessageQuoteRef[] = []
-    for (const n of viewNodes) {
-      if (n.k === 'user' && n.quoteRefs?.length) {
-        out.push(...n.quoteRefs)
-      }
-    }
-    if (showPendingBubble && sendMark?.quoteRefs?.length) {
-      out.push(...sendMark.quoteRefs)
-    }
-    return out
-  }, [viewNodes, showPendingBubble, sendMark])
   const reviewAnnotationCtx = useMemo<ReviewAnnotationContextValue>(() => ({
     sessionId: sid,
     readOnly: isArchived,
     stagedComments: stagedReviewComments,
     quoteRefs: stagedQuoteRefs,
-    sentBatches: sentReviewBatches,
-    sentQuoteRefs,
     pdfAnchors,
     pdfFingerprints,
     popoverOpenTick,
@@ -8934,6 +9505,9 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     removeQuoteRef,
     reportPdfDocumentLoaded,
     jumpToAnnotation,
+    jumpToAgentReply,
+    openSideAsk,
+    consumeJumpFlash,
     requestOpenStagedPopover,
     openSentCommentsModal,
   }), [
@@ -8941,8 +9515,6 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     isArchived,
     stagedReviewComments,
     stagedQuoteRefs,
-    sentReviewBatches,
-    sentQuoteRefs,
     pdfAnchors,
     pdfFingerprints,
     popoverOpenTick,
@@ -8954,6 +9526,9 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     removeQuoteRef,
     reportPdfDocumentLoaded,
     jumpToAnnotation,
+    jumpToAgentReply,
+    openSideAsk,
+    consumeJumpFlash,
     requestOpenStagedPopover,
     openSentCommentsModal,
   ])
@@ -9069,6 +9644,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       </div>
     )}
     <section
+      ref={convRef}
       className={cx('chat-conv', inspector.expanded && 'is-hidden-by-inspector')}
       hidden={inspector.expanded}
       aria-hidden={inspector.expanded || undefined}
@@ -9153,13 +9729,13 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         <TodoStrip todos={todos} sessionId={sid} onOpenTodo={() => go('today', 'board')} go={go} />
       )}
       <PageActiveProvider value={activePage && !inspector.expanded}>
-      <Transcript nodes={viewNodes} turns={displayTurns} sessions={sessions} running={running} pendingSend={pendingForTranscript} pendingTurn={matchedTurn} chiefSession={isBotAgent} canResult={todos.length > 0} onResult={onResult} onForkMessage={onForkMessage} onReplyMessage={setReplyTo} go={go}
+      <Transcript nodes={viewNodes} turns={displayTurns} sessions={sessions} running={running} pendingSend={pendingForTranscript} pendingTurn={matchedTurn} chiefSession={isBotAgent} canResult={todos.length > 0} onResult={onResult} onForkMessage={onForkMessage} onReplyMessage={setReplyTo} onEditLastUserMessage={canEditRewindLastUser ? handleRequestEditLastUser : undefined} go={go}
         sessionId={sid}
         deviceId={botProject ? (botProject.deviceId || agent.deviceId || undefined) : (agent.deviceId ?? undefined)}
         sessionPrivacy={sessionPrivacy}
         scrollMemoryKey={makeChatScrollMemoryKey(liveOn && hub ? stableHubKey(hub) : 'demo', sid)}
-        scrollTarget={scrollTarget}
-        onConsumeScrollTarget={onConsumeScrollTarget}
+        scrollTarget={effectiveScrollTarget}
+        onConsumeScrollTarget={handleConsumeEffectiveScrollTarget}
         projectEnv={projectTranscriptEnv}
         cwd={effectiveCwd}
         onOpenFile={handleOpenChatFile}
@@ -9231,6 +9807,19 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         visible={humanStopToastVisible}
         onTellKeeper={tellKeeperStopReason}
         onDismiss={() => setHumanStopToastVisible(false)}
+      />
+      <SideAskPopover
+        open={sideAskOpen && activePage}
+        sessionId={sid}
+        phone={phone}
+        target={sideAskTarget}
+        turns={sideAskTurns}
+        submitting={sideAskSubmitting}
+        onClose={handleCloseSideAsk}
+        onClear={clearSideAsk}
+        onSubmit={(q) => { void runSideAsk(q) }}
+        onRetry={retrySideAskTurn}
+        onJumpToQuote={(target) => jumpToAgentReply({ messageId: target.messageId, seq: target.turnSeq, quote: target.quote })}
       />
       {phone && (
         <>
@@ -9419,6 +10008,44 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       onClose={() => setReviewModalComments(null)}
       onJump={jumpToAnnotation}
     />
+    <Overlay
+      open={rewindConfirmRunning !== null}
+      onClose={() => { if (!rewindSubmitting) setRewindConfirmRunning(null) }}
+      title={t('chat.rewind.stopConfirm.title')}
+    >
+      <div className="stack gap-4" data-testid="rewind-stop-confirm-modal">
+        <p style={{ margin: 0 }}>{t('chat.rewind.stopConfirm.body')}</p>
+        <div className="cx-confirm-actions">
+          <Button variant="ghost" data-autofocus disabled={rewindSubmitting} onClick={() => setRewindConfirmRunning(null)}>
+            {t('common.cancel')}
+          </Button>
+          <Button
+            variant="primary"
+            data-testid="rewind-stop-confirm-btn"
+            disabled={rewindSubmitting}
+            onClick={() => {
+              const req = rewindConfirmRunning
+              if (!req) return
+              setRewindConfirmRunning(null)
+              if (req.mode === 'enter') {
+                stop()
+                enterRewindEditMode(req.target, { confirmedStop: true })
+              } else if (req.submitArgs) {
+                void executeLiveRewindAndSend(
+                  req.target,
+                  req.submitArgs.text,
+                  req.submitArgs.attachments,
+                  req.submitArgs.opts,
+                  true,
+                )
+              }
+            }}
+          >
+            {rewindConfirmRunning?.mode === 'submit' ? t('chat.rewind.stopConfirm.okResend') : t('chat.rewind.stopConfirm.ok')}
+          </Button>
+        </div>
+      </div>
+    </Overlay>
     </ReviewAnnotationContext.Provider>
   )
 }

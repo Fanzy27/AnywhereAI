@@ -4414,7 +4414,10 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
       }
       for (const s of sessions.values()) {
         if (s.state() !== 'closed' && !opts?.cwd) {
-          return s.listCommands()
+          const borrowed = await s.listCommands()
+          // Never leak another open session's active modeId/planMode when borrowing its command catalog.
+          const { modeId: _dropModeId, planMode: _dropPlanMode, ...catalogOnly } = borrowed
+          return catalogOnly
         }
       }
       const activeProfile = resolveActiveProfile()

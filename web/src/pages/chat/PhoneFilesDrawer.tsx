@@ -4,7 +4,7 @@
  * Intentionally omits multi-tab Terminal & embedded Browser on 390px phone screens,
  * giving mobile users clean read-only file browsing, file preview, and change diffs.
  */
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Files, GitBranch, Maximize2, Minimize2 } from 'lucide-react'
 import type { Agent, ProjectView, Session } from '../../data/types'
 import { useLiveMode } from '../../lib/api'
@@ -70,21 +70,67 @@ export function PhoneFilesDrawer({
   const isGitWorkspace = workspaceHints === undefined ? true : workspaceHints.includes('.git')
   const useGitWorkbench = liveOn && gitActive && isGitWorkspace && Boolean(effectiveDeviceId) && Boolean(effectiveRepoPath)
   const [tab, setTab] = useState<PhoneFilesDrawerTab>(initialTab)
-  const [entry, setEntry] = useState<FileHistoryEntry>({ view: 'hub' })
+  const [fileHistory, setFileHistory] = useState<{ stack: FileHistoryEntry[]; index: number }>({
+    stack: [{ view: 'hub' }],
+    index: 0,
+  })
   const [treeOpen, setTreeOpen] = useState(false)
   const [fullscreen, setFullscreen] = useState(false)
+  const prevOpenRef = useRef(false)
+  const prevSessionRef = useRef(sessionId)
+
+  const entry: FileHistoryEntry = fileHistory.stack[fileHistory.index] ?? { view: 'hub' }
+
+  const pushEntry = useCallback((next: FileHistoryEntry) => {
+    setFileHistory((prev) => {
+      const cur = prev.stack[prev.index]
+      const same = Boolean(
+        cur
+        && cur.view === next.view
+        && (next.view !== 'file' || (cur.view === 'file' && cur.fileKey === next.fileKey)),
+      )
+      if (same) return prev
+      const nextStack = [...prev.stack.slice(0, prev.index + 1), next].slice(-40)
+      return { stack: nextStack, index: nextStack.length - 1 }
+    })
+  }, [])
+
+  const stepHistory = useCallback((delta: -1 | 1) => {
+    setFileHistory((prev) => {
+      const nextIdx = prev.index + delta
+      if (nextIdx < 0 || nextIdx >= prev.stack.length) return prev
+      return { stack: prev.stack, index: nextIdx }
+    })
+  }, [])
 
   useEffect(() => {
+    if (prevSessionRef.current !== sessionId) {
+      prevSessionRef.current = sessionId
+      setFileHistory({ stack: [{ view: 'hub' }], index: 0 })
+      setTreeOpen(false)
+    }
+  }, [sessionId])
+
+  useEffect(() => {
+    const justOpened = open && !prevOpenRef.current
+    prevOpenRef.current = open
     if (!open) {
       setFullscreen(false)
       return
     }
+    if (!justOpened) return
     setTab(initialTab)
     if (initialTab === 'files' && store.activePath) {
       const f = store.files.find((x) => openFileKey(x) === store.activePath)
-      setEntry({ view: 'file', fileKey: store.activePath, path: f?.path ?? store.activePath, title: f?.title })
+      const nextFile: FileHistoryEntry = {
+        view: 'file',
+        fileKey: store.activePath,
+        path: f?.path ?? store.activePath,
+        ...(f?.title ? { title: f.title } : {}),
+      }
+      setFileHistory({ stack: [{ view: 'hub' }, nextFile], index: 1 })
     } else if (initialTab === 'files') {
-      setEntry({ view: 'hub' })
+      setFileHistory({ stack: [{ view: 'hub' }], index: 0 })
     }
   }, [open, initialTab, store.activePath, store.files])
 
@@ -168,22 +214,26 @@ export function PhoneFilesDrawer({
             <FilesTab
               store={store}
               cwd={cwd}
+              projectRoot={effectiveRepoPath}
               deviceId={deviceId}
               sessionId={sessionId}
               visible={open}
               entry={entry}
+              canGoBack={fileHistory.index > 0}
+              canGoForward={fileHistory.index < fileHistory.stack.length - 1}
               treeOpen={treeOpen}
               allowChanges={false}
-              onNavigate={(next) => setEntry(next)}
+              onNavigate={pushEntry}
+              onStepHistory={stepHistory}
               onToggleTree={(v) => setTreeOpen((cur) => (v === undefined ? !cur : v))}
               onOpenFile={(req) => {
                 store.openFile(req)
-                setEntry({ view: 'file', fileKey: openFileKey(req), path: req.path, title: req.title })
+                pushEntry({ view: 'file', fileKey: openFileKey(req), path: req.path, title: req.title })
               }}
               onOpenPresented={(keyOrPath) => {
                 store.openPresented(keyOrPath)
                 const found = store.files.find((x) => openFileKey(x) === keyOrPath || x.path === keyOrPath)
-                setEntry({ view: 'file', fileKey: found ? openFileKey(found) : keyOrPath, path: found?.path ?? keyOrPath, title: found?.title })
+                pushEntry({ view: 'file', fileKey: found ? openFileKey(found) : keyOrPath, path: found?.path ?? keyOrPath, title: found?.title })
               }}
             />
           ) : useGitWorkbench ? (
@@ -198,7 +248,7 @@ export function PhoneFilesDrawer({
               sessions={sessions}
               onOpenFile={(req) => {
                 store.openFile(req)
-                setEntry({ view: 'file', fileKey: openFileKey(req), path: req.path })
+                pushEntry({ view: 'file', fileKey: openFileKey(req), path: req.path })
                 setTab('files')
               }}
               onOpenSession={(sid) => {
@@ -218,7 +268,7 @@ export function PhoneFilesDrawer({
               cwd={cwd}
               onOpenFile={(path) => {
                 store.openFile({ path })
-                setEntry({ view: 'file', fileKey: openFileKey({ path }), path })
+                pushEntry({ view: 'file', fileKey: openFileKey({ path }), path })
                 setTab('files')
               }}
             />

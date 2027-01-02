@@ -5,7 +5,7 @@ import { isApiError } from '../../lib/api/client'
 import { mapSession, type MappedSession } from '../../lib/api/mappers'
 import type { SessionMeta } from '../../lib/api/protocol'
 import { errText, sessionConfigFieldLabel, type SessionConfigField } from '../live/errors'
-import { storeSetMeta } from '../live/sessionStore'
+import { storeBumpModeEpoch, storeSetMeta } from '../live/sessionStore'
 import { patchCachedAgentPreferences, patchCachedSessionMeta } from '../live/useLive'
 
 export interface DeferredSessionConfig {
@@ -71,6 +71,9 @@ export function apiErrorText(t: TFn, err: unknown): string {
 export function useDeferredSessionPatch(): (id: string, patch: SessionConfigPatch) => Promise<SessionConfigPatchResult> {
   const hub = useHub()
   return useCallback(async (id: string, patch: SessionConfigPatch): Promise<SessionConfigPatchResult> => {
+    if (hub && (patch.permissionMode !== undefined || patch.modeId !== undefined || patch.planMode !== undefined)) {
+      storeBumpModeEpoch(hubKey(hub), id)
+    }
     const r = await hubClient.patch<{
       session: SessionMeta
       deferred?: boolean
@@ -79,7 +82,7 @@ export function useDeferredSessionPatch(): (id: string, patch: SessionConfigPatc
     const deferred = r.deferred === true
     if (hub && !deferred) {
       const hk = hubKey(hub)
-      storeSetMeta(hk, id, r.session)
+      storeSetMeta(hk, id, r.session, { authoritative: true })
       patchCachedSessionMeta(hk, r.session, `live:${stableHubKey(hub)}:sessions`)
       if (
         r.session.deviceId

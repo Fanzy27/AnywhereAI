@@ -22,7 +22,13 @@ export type SnapshotRequiredReason = z.infer<typeof SnapshotRequiredReasonSchema
 
 const pageLimit = z.number().int().min(1).max(LIMITS.maxPageEvents)
 
-export const EventsAfterRequestSchema = looseObject({ sessionId: Id, after: Cursor, limit: pageLimit.default(LIMITS.defaultPageEvents) })
+export const EventsAfterRequestSchema = looseObject({
+  sessionId: Id,
+  after: Cursor,
+  limit: pageLimit.default(LIMITS.defaultPageEvents),
+  /** Optional client-known timeline generation; mismatch triggers `snapshotRequired: true, reason: 'session_reset'`. */
+  timelineRev: z.number().int().min(0).optional(),
+})
 export type EventsAfterRequest = z.infer<typeof EventsAfterRequestSchema>
 
 export const EventsAfterResponseSchema = looseObject({

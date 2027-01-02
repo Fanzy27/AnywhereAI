@@ -1133,6 +1133,77 @@ test('P1-6: installBotRuntimeMessageFilter absorbs silent [NO_REPLY] / [PASS] bo
   assert.equal(isSilentNoReplyText('[NO_REPLY] 还有别的事'), false)
   assert.equal(isSilentNoReplyText('[NO_REPLY]晚上好，今天进度如下'), false)
 
+  const degenerateScreenshot = [
+    '[NO_REPLY]advance [NO_REPLY]',
+    '',
+    '```',
+    'Inside thought – emit strictly `[NO_REPLY]`.',
+    '```',
+    '',
+    '[NO_REPLY]',
+  ].join('\n')
+  for (const s of [
+    degenerateScreenshot,
+    degenerateScreenshot.replace('`[NO_REPLY]`', '`[N0_REPLY]`'),
+    '[NO_REPLY]advance [NO_REPLY]\n\n```markdown\nInside thought – emit strictly `[NO_REPLY]`.\n```\n\n[NO_REPLY]',
+    '[NO_REPLY]\n[NO_REPLY]',
+    '[PASS] [NO_REPLY]',
+    '[NO_REPLY]advance [NO_REPLY]根',
+    '[NO_REPLY]\nInternal thought: stay silent.\n[NO_REPLY]',
+    '[NO_REPLY]\nThought: strictly return [PASS]\n[PASS]',
+  ]) {
+    assert.equal(isSilentNoReplyText(s), true, `bot-host must recognize degenerate silent text: ${JSON.stringify(s)}`)
+  }
+  for (const s of [
+    '[NO_REPLY] 还有别的事 [NO_REPLY]',
+    '[NO_REPLY]\n\n任务完成了，改动如下……',
+    '[NO_REPLY] Fixed the bug in auth.ts [NO_REPLY]',
+    '[NO_REPLY]\n```\nconst x = 1\n```\n[NO_REPLY]',
+    '[NO_REPLY]\n```\nreturn null;\n```\n[NO_REPLY]',
+    '[NO_REPLY]\n```\ncontinue\n```\n[NO_REPLY]',
+    '[NO_REPLY] ```FAILED [NO_REPLY]',
+    '[NO_REPLY]\nInside thought – user must approve PR #42.\n[NO_REPLY]',
+    '[NO_REPLY] advance [NO_REPLY]',
+    '[NO_REPLY] continue [NO_REPLY]',
+    '[NO_REPLY] done [NO_REPLY]',
+    '[NO_REPLY] wait [NO_REPLY]',
+    '[NO_REPLY] pass [NO_REPLY]',
+    '`[NO_REPLY]` / `[PASS]`',
+    '`[NO_REPLY]`, `[PASS]`',
+    '`[NO_REPLY]`: strictly emit `[NO_REPLY]` / `[PASS]`',
+    '[NO_REPLY]\nNote: strictly emit [NO_REPLY].\n[NO_REPLY]',
+    '[NO_REPLY] [NO_REPLY]\n\n好',
+    '[NO_REPLY] [NO_REPLY] Y',
+    '请用 [NO_REPLY] 表示静默',
+    '[NO_REPLY] 的用法说明：无需回复时输出 [NO_REPLY]',
+    '[NO_REPLY]advance',
+    '[NO_REPLY] ok [NO_REPLY]',
+    `[NO_REPLY] ${'advance '.repeat(45)}[NO_REPLY]`,
+  ]) {
+    assert.equal(isSilentNoReplyText(s), false, `bot-host must NOT swallow real reply: ${JSON.stringify(s)}`)
+  }
+  assert.equal(isSilentNoReplyText(null as any), false)
+  assert.equal(isSilentNoReplyText(undefined as any), false)
+  const redosT0 = performance.now()
+  assert.equal(isSilentNoReplyText('a' + '`'.repeat(100_000) + 'b'), false)
+  assert.equal(isSilentNoReplyText('[NO_REPLY] '.repeat(10_000)), false)
+  assert.ok(performance.now() - redosT0 < 100, 'bot-host isSilentNoReplyText must stay linear on 100KB adversarial inputs')
+
+  const silentDegenerateRelay = {
+    id: 'm_silent_deg',
+    role: 'user',
+    source: { kind: 'bot', form: 'relay', senderName: 'fwm 管家' },
+    content: [{ type: 'text', text: `[Reply from fwm 管家]\n${degenerateScreenshot}` }],
+  }
+  const businessBookendRelay = {
+    id: 'm_biz_bookend',
+    role: 'user',
+    source: { kind: 'bot', form: 'relay', senderName: 'fwm 管家' },
+    content: [{ type: 'text', text: '[Reply from fwm 管家]\n[NO_REPLY] 还有别的事 [NO_REPLY]' }],
+  }
+  assert.equal(isSilentBotReplyMessage(silentDegenerateRelay), true)
+  assert.equal(isSilentBotReplyMessage(businessBookendRelay), false)
+
   const silentRelay = {
     id: 'm_silent_1',
     role: 'user',

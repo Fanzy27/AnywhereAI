@@ -92,7 +92,7 @@ import {
 import '../chat/chat-ext.css'
 import './orca-chat.css'
 import { ProcessGroup, SubagentNames, SubagentToolLinks, UnknownRow, botStepHeadline, type ProcNode } from './OrcaToolRun'
-import { AssistantMsg, ChatTimeDivider, HubRow, TurnHeader, UserMsg, goalText } from './OrcaMessageRow'
+import { AssistantMsg, ChatTimeDivider, HubRow, TurnHeader, UserMsg, findLastEditableUserNode, goalText } from './OrcaMessageRow'
 import { OrcaSilentDivider } from './OrcaSilentDivider'
 import { collectSilentTurnItems, type SilentRunBlock, type SilentTurnItem } from './silentTurns'
 import { OrcaJumpToLatest } from './OrcaJumpToLatest'
@@ -110,6 +110,9 @@ import {
 } from './ChatInlineAcceptanceCard'
 import { usePluginEnabled, useUiContributions } from '../../kernel/uiRegistry'
 import { dispatchPluginLinkClick } from '../../kernel/linkSchemes'
+import { useReviewAnnotationContext } from '../chat/reviewAnnotationContext'
+import { buildAgentReplyQuotePath } from '../chat/reviewComments'
+import { AgentReplySelectionToolbar, type AgentReplySelectionDraft } from './AgentReplySelectionToolbar'
 
 type Block = { k: 'node'; n: TNode; key: string } | { k: 'proc'; nodes: ProcNode[]; key: string }
 type RenderBlockEntry = Block | SilentRunBlock
@@ -586,6 +589,7 @@ interface RenderBlockProps {
   onResult: (id: string, text: string, on: boolean) => void
   onForkMessage?: (at: number, seq?: number) => void
   onReplyMessage?: (m: { id: string; text: string }) => void
+  onEditRewindUser?: (n: Extract<TNode, { k: 'user' }>) => void
   onToggleTurn: (turn: number) => void
   onOpenFile?: (target: FileOpenRequest) => void
   cwd?: string
@@ -604,7 +608,7 @@ interface RenderBlockProps {
 
 const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
   const t = useT()
-  const { b, headerTurn, turnMeta, closure, turnAcceptances, foldable, collapsed, tailId, keepBodyWhenCollapsed, flatBotTimeline, chiefSession, running, canResult, onResult, onForkMessage, onReplyMessage, onToggleTurn, onOpenFile, cwd, knownPaths, fileMentions, onOpenSubagent, onOpenDiff, onOpenTerminal, onOpenUrl, onOpenWorkSession, onOpenAcceptance, currentSessionId, sessions, go } = p
+  const { b, headerTurn, turnMeta, closure, turnAcceptances, foldable, collapsed, tailId, keepBodyWhenCollapsed, flatBotTimeline, chiefSession, running, canResult, onResult, onForkMessage, onReplyMessage, onEditRewindUser, onToggleTurn, onOpenFile, cwd, knownPaths, fileMentions, onOpenSubagent, onOpenDiff, onOpenTerminal, onOpenUrl, onOpenWorkSession, onOpenAcceptance, currentSessionId, sessions, go } = p
 
   const header = headerTurn !== undefined && turnMeta !== undefined ? (
     <TurnHeader turn={headerTurn} meta={turnMeta} foldable={foldable} open={!collapsed} onToggle={() => onToggleTurn(headerTurn)} />
@@ -655,7 +659,7 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
       ) : (
         <HubRow n={n} sessions={sessions} currentSessionId={currentSessionId} go={go} onOpenWorkSession={onOpenWorkSession} onOpenAcceptance={onOpenAcceptance} anchorKey={b.key} groupIndex={p.groupIndex} />
       )
-    case 'user': return <UserMsg n={n} groupIndex={p.groupIndex} anchorKey={b.key} currentSessionId={currentSessionId} onOpenUrl={onOpenUrl} onOpenWorkSession={onOpenWorkSession} />
+    case 'user': return <UserMsg n={n} groupIndex={p.groupIndex} anchorKey={b.key} currentSessionId={currentSessionId} onOpenUrl={onOpenUrl} onOpenWorkSession={onOpenWorkSession} onEditRewind={onEditRewindUser} />
     case 'assistant': {
       const isTail = tailId === n.id
       const showBody = !collapsed || isTail || keepBodyWhenCollapsed
@@ -993,6 +997,7 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
   && a.onResult === b.onResult
   && a.onForkMessage === b.onForkMessage
   && a.onReplyMessage === b.onReplyMessage
+  && a.onEditRewindUser === b.onEditRewindUser
   && a.onToggleTurn === b.onToggleTurn
   && a.onOpenFile === b.onOpenFile
   && a.cwd === b.cwd
@@ -1018,6 +1023,8 @@ export interface OrcaTranscriptProps {
   onResult: (id: string, text: string, on: boolean) => void
   onForkMessage?: (at: number, seq?: number) => void
   onReplyMessage?: (m: { id: string; text: string }) => void
+  /** Edit & rewind to the latest human-sent user message in-place. */
+  onEditLastUserMessage?: (n: Extract<TNode, { k: 'user' }>) => void
   go: PageProps['go']
   empty: ReactNode
   loading: ReactNode
@@ -1070,6 +1077,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   onResult,
   onForkMessage,
   onReplyMessage,
+  onEditLastUserMessage,
   go,
   empty,
   loading,
@@ -1097,8 +1105,29 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   const t = useT()
   const { lang, toast } = useStore()
   const uiContrib = useUiContributions()
+  const reviewCtx = useReviewAnnotationContext()
   const activePage = useActivePage()
   const activePageRef = useRef(activePage); activePageRef.current = activePage
+
+  const handleAgentReplyQuote = useCallback((sel: AgentReplySelectionDraft) => {
+    if (!reviewCtx || reviewCtx.readOnly) return
+    reviewCtx.addQuoteRef({
+      path: buildAgentReplyQuotePath(sel.messageId),
+      fileName: t('wb.rc.agentReplySource'),
+      quote: sel.quote,
+      sourceKind: 'agent_reply',
+      ...(sel.messageId ? { messageId: sel.messageId } : {}),
+      ...(sel.turnSeq !== undefined ? { turnSeq: sel.turnSeq } : {}),
+    })
+  }, [reviewCtx, t])
+
+  const handleAgentReplySideAsk = useCallback((sel: AgentReplySelectionDraft) => {
+    reviewCtx?.openSideAsk?.({
+      quote: sel.quote,
+      ...(sel.messageId ? { messageId: sel.messageId } : {}),
+      ...(sel.turnSeq !== undefined ? { turnSeq: sel.turnSeq } : {}),
+    })
+  }, [reviewCtx])
   const scroller = useRef<HTMLDivElement>(null)
   const inner = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
@@ -1140,6 +1169,13 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   const replyRef = useRef(onReplyMessage); replyRef.current = onReplyMessage
   const hasReply = Boolean(onReplyMessage)
   const stableReply = useMemo(() => (hasReply ? (m: { id: string; text: string }) => replyRef.current?.(m) : undefined), [hasReply])
+  const editLastUserRef = useRef(onEditLastUserMessage); editLastUserRef.current = onEditLastUserMessage
+  const hasEditLastUser = Boolean(onEditLastUserMessage)
+  const stableEditLastUser = useMemo(() => (hasEditLastUser ? (n: Extract<TNode, { k: 'user' }>) => editLastUserRef.current?.(n) : undefined), [hasEditLastUser])
+  const lastEditableUserId = useMemo(
+    () => (hasEditLastUser ? (findLastEditableUserNode(nodes)?.id ?? null) : null),
+    [hasEditLastUser, nodes],
+  )
   const openFileRef = useRef(onOpenFile); openFileRef.current = onOpenFile
   const hasOpenFile = Boolean(onOpenFile)
   const stableOpenFile = useMemo(() => (hasOpenFile ? (req: FileOpenRequest) => openFileRef.current?.(req) : undefined), [hasOpenFile])
@@ -3035,6 +3071,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
         onResult={stableResult}
         onForkMessage={stableFork}
         onReplyMessage={stableReply}
+        onEditRewindUser={b.k === 'node' && b.n.k === 'user' && lastEditableUserId !== null && b.n.id === lastEditableUserId ? stableEditLastUser : undefined}
         onToggleTurn={toggleTurn}
         onOpenFile={stableOpenFile}
         cwd={cwd}
@@ -3519,6 +3556,14 @@ export const OrcaTranscript = memo(function OrcaTranscript({
             </div>
             <OrcaMessageRail items={railItems} activeId={activeRailId} awake={railAwake} onSelect={onSelectRail} />
             <OrcaJumpToLatest visible={away} unreadCount={fresh} onJump={() => toBottom(true)} />
+            <AgentReplySelectionToolbar
+              scrollerRef={scroller}
+              activePage={activePage}
+              canQuote={Boolean(reviewCtx && !reviewCtx.readOnly)}
+              canSideAsk={Boolean(reviewCtx?.openSideAsk)}
+              onQuote={handleAgentReplyQuote}
+              onSideAsk={handleAgentReplySideAsk}
+            />
             <FileContextMenu menu={fileCtxMenu} onClose={() => setFileCtxMenu(null)} />
             </div>
           </SubagentToolLinks.Provider>

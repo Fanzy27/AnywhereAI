@@ -58,6 +58,8 @@ export const SessionMetaSchema = looseObject({
   lastUnreadAt: EpochMs.optional(),
   /** Highest durable event seq stored for this session. */
   lastSeq: Seq.optional(),
+  /** Monotonic timeline generation bumped on destructive rewind/reset so clients drop stale cached events. */
+  timelineRev: z.number().int().min(0).optional(),
   /** Number of completed turns. */
   turnCount: z.number().int().min(0).optional(),
   /** Reason of the most recently finished turn (the session list renders `cancelled`/`error` as an interrupted marker). */

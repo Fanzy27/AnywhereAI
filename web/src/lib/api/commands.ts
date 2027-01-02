@@ -17,7 +17,7 @@ import type {
   SlashCommandDecl,
 } from './protocol'
 import type { InputAttachment } from '../../../../packages/protocol/src/deliver.ts'
-import { storePatchMeta } from '../../features/live/sessionStore'
+import { storeModeEpoch, storePatchMeta } from '../../features/live/sessionStore'
 
 export const COMMANDS_TTL_MS = 60_000
 export const EMPTY_COMMANDS_TTL_MS = 3_000
@@ -263,6 +263,36 @@ export interface SessionCommandsState {
   refresh(): Promise<void>
 }
 
+/**
+ * Apply a `GET /sessions/:id/commands` response to the live session store without clobbering
+ * newer `modeId` / `planMode` updates from concurrent `PATCH /sessions/:id` or SSE `mode_changed` events.
+ */
+export function applySessionCommandsResult(
+  targetHk: string,
+  sid: string,
+  res: SessionCommandsResult,
+  startEpoch: number,
+): SessionCommandsResult {
+  const modeFresh = !targetHk || storeModeEpoch(targetHk, sid) === startEpoch
+  const applied: SessionCommandsResult = modeFresh
+    ? res
+    : { sessionId: res.sessionId, commands: res.commands, ...(res.modes !== undefined ? { modes: res.modes } : {}) }
+  if (targetHk) {
+    storePatchMeta(
+      targetHk,
+      sid,
+      {
+        commands: applied.commands,
+        ...(applied.modes !== undefined ? { availableModes: applied.modes } : {}),
+        ...(modeFresh && applied.planMode !== undefined ? { planMode: applied.planMode } : {}),
+        ...(modeFresh && applied.modeId !== undefined ? { modeId: applied.modeId } : {}),
+      },
+      { modeAuthoritative: false },
+    )
+  }
+  return applied
+}
+
 export function useSessionCommands(
   sessionId: string | undefined,
   opts?: { enabled?: boolean; hubKey?: string },
@@ -276,49 +306,44 @@ export function useSessionCommands(
   const sidRef = useRef(sessionId); sidRef.current = sessionId
   const hkRef = useRef(hk); hkRef.current = hk
 
-  const syncToStore = useCallback((sid: string, targetHk: string, res: SessionCommandsResult) => {
-    if (!targetHk) return
-    storePatchMeta(targetHk, sid, {
-      commands: res.commands,
-      ...(res.modes !== undefined ? { availableModes: res.modes } : {}),
-      ...(res.planMode !== undefined ? { planMode: res.planMode } : {}),
-      ...(res.modeId !== undefined ? { modeId: res.modeId } : {}),
-    })
-  }, [])
-
   useEffect(() => {
     setData(undefined)
     setError(null)
     if (!enabled || !sessionId) { setLoading(false); return }
     let dead = false
+    const startEpoch = hk ? storeModeEpoch(hk, sessionId) : 0
     setLoading(true)
     void fetchSessionCommands(sessionId)
       .then((res) => {
         if (dead) return
-        setData(res)
+        const applied = applySessionCommandsResult(hk, sessionId, res, startEpoch)
+        setData(applied)
         setError(null)
-        syncToStore(sessionId, hk, res)
       })
       .catch((e) => { if (!dead) setError(asErr(e)) })
       .finally(() => { if (!dead) setLoading(false) })
     return () => { dead = true }
-  }, [enabled, sessionId, hk, syncToStore])
+  }, [enabled, sessionId, hk])
 
   const refresh = useCallback(async () => {
     const sid = sidRef.current
     if (!sid) return
+    const targetHk = hkRef.current
+    const startEpoch = targetHk ? storeModeEpoch(targetHk, sid) : 0
     setLoading(true)
     try {
       const res = await fetchSessionCommands(sid)
-      setData(res)
+      const applied = applySessionCommandsResult(targetHk, sid, res, startEpoch)
+      if (sidRef.current !== sid || hkRef.current !== targetHk) return
+      setData(applied)
       setError(null)
-      syncToStore(sid, hkRef.current, res)
     } catch (e) {
+      if (sidRef.current !== sid || hkRef.current !== targetHk) return
       setError(asErr(e))
     } finally {
-      setLoading(false)
+      if (sidRef.current === sid && hkRef.current === targetHk) setLoading(false)
     }
-  }, [syncToStore])
+  }, [])
 
   return { data, loading, error, refresh }
 }

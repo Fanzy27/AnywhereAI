@@ -36,7 +36,7 @@ export interface Draft {
   reviewComments?: MessageReviewComment[]
   quoteRefs?: MessageQuoteRef[]
 }
-interface Persisted { events: Record<string, AgentEvent[]>; queue: Record<string, QueuedMsg[]>; drafts: Record<string, Draft>; prefs: Record<string, SessionPrefs>; agentPrefs: Record<string, SessionPrefs>; unread: Record<string, true> }
+interface Persisted { events: Record<string, AgentEvent[]>; baseCutoff?: Record<string, number>; queue: Record<string, QueuedMsg[]>; drafts: Record<string, Draft>; prefs: Record<string, SessionPrefs>; agentPrefs: Record<string, SessionPrefs>; unread: Record<string, true> }
 
 const KEY = 'anywhereai.chat.v2'
 const MAX_EVENTS = 600
@@ -151,7 +151,12 @@ export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: st
     })
   }, [])
 
-  const eventsOf = useCallback((sid: string) => [...opts.current.baseEvents(sid), ...(dataRef.current.events[sid] ?? [])], [])
+  const baseEventsOf = useCallback((sid: string) => {
+    const raw = opts.current.baseEvents(sid)
+    const cut = dataRef.current.baseCutoff?.[sid]
+    return typeof cut === 'number' && cut >= 0 ? raw.slice(0, cut) : raw
+  }, [])
+  const eventsOf = useCallback((sid: string) => [...baseEventsOf(sid), ...(dataRef.current.events[sid] ?? [])], [baseEventsOf])
 
   const start = useCallback((sid: string, text: string, attachments?: UserAttachment[], extras?: { reviewComments?: MessageReviewComment[]; quoteRefs?: MessageQuoteRef[] }) => {
     const tg = opts.current.target(sid); if (!tg) return
@@ -282,15 +287,60 @@ export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: st
     window.setTimeout(() => { emit(sid, { t: 'compaction', status: 'done', at: Date.now() }); emit(sid, { t: 'usage', used: 9000, at: Date.now() }) }, 900)
   }, [emit])
 
+  /** Demo-mode in-place rewind: stops any active mock run and truncates timeline strictly before the last human user message. */
+  const rewindLastUserMessage = useCallback((sid: string, targetId?: string): boolean => {
+    const active = runs.current.get(sid)
+    if (active) {
+      active.stop()
+      runs.current.delete(sid)
+      setLive((l) => l.filter((x) => x !== sid))
+    }
+    const base = baseEventsOf(sid)
+    const dyn = dataRef.current.events[sid] ?? []
+    const all = [...base, ...dyn]
+    let cutIdx = -1
+    for (let i = all.length - 1; i >= 0; i--) {
+      const ev = all[i]!
+      if (ev.t === 'user' || (ev.t === 'message' && ev.role === 'user')) {
+        if (ev.t === 'user' && (ev.from === 'chief' || ev.from === 'project_bot' || ev.origin?.kind === 'automation' || (ev.origin?.kind as string | undefined) === 'notification')) {
+          return false
+        }
+        if (targetId && ev.id !== targetId) return false
+        cutIdx = i
+        break
+      }
+    }
+    if (cutIdx < 0) return false
+    const nextBaseLen = Math.min(cutIdx, base.length)
+    const nextDyn = cutIdx >= base.length ? dyn.slice(0, cutIdx - base.length) : []
+    const keptAll = [...base.slice(0, nextBaseLen), ...nextDyn]
+    turns.current.set(sid, foldEvents(keptAll).turn)
+    setData((d) => ({
+      ...d,
+      events: { ...d.events, [sid]: nextDyn },
+      baseCutoff: nextBaseLen < opts.current.baseEvents(sid).length
+        ? { ...(d.baseCutoff ?? {}), [sid]: nextBaseLen }
+        : d.baseCutoff,
+      queue: { ...d.queue, [sid]: [] },
+    }))
+    return true
+  }, [baseEventsOf])
+
   // Stop every run when the page unmounts: a half-run with no UI would otherwise keep emitting.
   useEffect(() => () => { for (const r of runs.current.values()) r.stop() }, [])
 
   const transcripts = useMemo(() => {
     const m = new Map<string, Transcript>()
-    for (const sid of new Set([...Object.keys(data.events)])) m.set(sid, foldEvents([...opts.current.baseEvents(sid), ...data.events[sid]]))
+    const allSids = new Set([...Object.keys(data.events), ...Object.keys(data.baseCutoff ?? {})])
+    for (const sid of allSids) {
+      const base = opts.current.baseEvents(sid)
+      const cut = data.baseCutoff?.[sid]
+      const slicedBase = typeof cut === 'number' && cut >= 0 ? base.slice(0, cut) : base
+      m.set(sid, foldEvents([...slicedBase, ...(data.events[sid] ?? [])]))
+    }
     return m
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data.events, o.lang])
+  }, [data.events, data.baseCutoff, o.lang])
 
-  return { data, live, transcripts, eventsOf, send, stop, hasRun, answerApproval, answerQuestion, declineQuestion, setQueue, steer, setDraft, updateDraft, restoreDraftIfEmpty, setPrefs, markRead, markResult, compact }
+  return { data, live, transcripts, eventsOf, send, stop, hasRun, answerApproval, answerQuestion, declineQuestion, setQueue, steer, setDraft, updateDraft, restoreDraftIfEmpty, setPrefs, markRead, markResult, compact, rewindLastUserMessage }
 }

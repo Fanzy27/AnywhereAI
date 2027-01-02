@@ -369,6 +369,8 @@ export interface AdapterSession {
   close(): Promise<void>
   /** Native fork of this session's engine conversation (a NEW engine session id); absent = the runtime cannot fork. */
   fork?(boundary: 'last_turn_end' | 'now', opts?: ForkOptions): Promise<{ forkRef: string }>
+  /** Optional native in-place rewind or historical fork-swap back to `keepCompletedTurns` completed turns. */
+  rewind?(opts: RewindOptions): Promise<AdapterRewindResult>
   /** List slash commands, skills, and modes available in this live session. */
   listCommands?(): Promise<CommandListResult>
   /** Execute a slash command or skill inside this live session. */
@@ -387,6 +389,18 @@ export interface ForkOptions {
   totalCompletedTurns?: number | undefined
   /** True when the requested fork point precedes subsequent completed turns or an in-flight turn. */
   historicalCut?: boolean | undefined
+}
+
+/** Parameters for rewinding an adapter session back to `keepCompletedTurns` completed root turns. */
+export interface RewindOptions {
+  keepCompletedTurns: number
+  totalCompletedTurns?: number | undefined
+  upToAt?: number | undefined
+}
+
+export interface AdapterRewindResult {
+  mode: 'native_rewind' | 'fork_swap'
+  engineRef: string
 }
 
 /** One no-tools side question that must not disturb the target session (super-agent-tools §5). */

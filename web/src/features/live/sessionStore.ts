@@ -50,6 +50,8 @@ export interface SessionEntry {
   queueOverlays: QueueOverlay[]
   pending: PendingRequestSummary[]
   lastSeq: number
+  /** Monotonic timeline generation bumped by Core on rewind/reset so stale offline caches never merge over rewound timelines. */
+  timelineRev: number
   /** When the last snapshot succeeded (0 = never: views show a skeleton and fetch it). */
   fetchedAt: number
   /** When the last live mux frame arrived for this session (0 = none yet). */
@@ -79,6 +81,10 @@ export interface SessionEntry {
   stale?: boolean
   /** Incrementally maintained flag: true iff `events` contains any internal seq hole (keeps `schedulePersist` O(1)). */
   hasSeqGap: boolean
+  /** Monotonic counter bumped whenever authoritative meta/PATCH/mode_changed updates mode state; guards in-flight `/commands` from overwriting newer modeId/planMode. */
+  modeEpoch: number
+  /** True iff `pendingMeta` mode/permission fields came from an authoritative live SSE event (`mode_changed`/`command_result`) rather than a non-authoritative `/commands` probe. */
+  pendingModeAuthoritative: boolean
   /** Stable on-disk cache namespace (hub origin, token-free; survives reloads). */
   space: string
 }
@@ -473,6 +479,7 @@ function buildCacheRecord(entry: SessionEntry): CachedSession | null {
     id: entry.id,
     events: all,
     lastSeq: entry.lastSeq,
+    timelineRev: entry.timelineRev,
     beforeSeq: all[0] ? eventStartSeq(all[0]) : entry.beforeSeq,
     windowStartSeq,
     hasMoreBefore: olderHasMore,
@@ -530,6 +537,15 @@ export async function hydrateFromCache(hub: string, sid: string): Promise<void> 
       try {
         const rec = await cacheLoad(entry.space, sid)
         if (rec !== undefined && rec.events.length > 0) {
+          const cachedRev = typeof rec.timelineRev === 'number' && rec.timelineRev >= 0 ? Math.trunc(rec.timelineRev) : 0
+          // If the in-memory entry already observed a newer rewound `timelineRev` from live SSE or an explicit rewind,
+          // discard the stale persisted cache instead of merging old events back into the rewound timeline.
+          if (cachedRev < entry.timelineRev) {
+            void cacheDrop(entry.space, sid).catch(() => undefined)
+            entry.hydrated = true
+            return
+          }
+          if (cachedRev > entry.timelineRev) entry.timelineRev = cachedRev
           const cleanCached = normalizeSessionEvents(rec.events)
           const cacheHadOverlap = cleanCached.length !== rec.events.length
           const hasCoalesced = cleanCached.some(isCoalescedEvent)
@@ -597,10 +613,12 @@ export function storeEnsure(hub: string, sid: string): SessionEntry {
   if (!entry) {
     entry = {
       hub, id: sid, events: [], web: [], tl: null, folder: null, transcript: EMPTY_TRANSCRIPT,
-      meta: null, pendingMeta: null, queue: null, serverQueue: null, queueOverlays: [], pending: [], lastSeq: 0, fetchedAt: 0, lastFrameAt: 0, lastError: null,
+      meta: null, pendingMeta: null, queue: null, serverQueue: null, queueOverlays: [], pending: [], lastSeq: 0, timelineRev: 0, fetchedAt: 0, lastFrameAt: 0, lastError: null,
       hasMoreBefore: false, beforeSeq: null, chunk: null, chunkRest: [], chunkHasMore: false, chunkCursor: null,
       carry: [], carryHasMore: false, loadingOlder: false, revealing: false, hydrated: false, stale: false,
       hasSeqGap: false,
+      modeEpoch: 0,
+      pendingModeAuthoritative: false,
       space: stableHubKey(getHub()),
     }
     entries.set(key, entry)
@@ -677,9 +695,29 @@ function applyMetaPatch(
   }
 }
 
-function mergePendingMeta(base: SessionMeta, pending: Partial<SessionMeta>): SessionMeta {
-  const merged: SessionMeta = { ...base, ...pending }
-  if (pending.planMode === false && !('modeId' in pending) && merged.modeId === 'plan') {
+function mergePendingMeta(
+  base: SessionMeta,
+  pending: Partial<SessionMeta>,
+  opts: { modeAuthoritative?: boolean } = {},
+): SessionMeta {
+  if (opts.modeAuthoritative === true) {
+    const merged: SessionMeta = { ...base, ...pending }
+    if (pending.planMode === false && !('modeId' in pending) && merged.modeId === 'plan') {
+      delete merged.modeId
+    }
+    return merged
+  }
+  // Non-authoritative pending patches (e.g. cold `GET /commands` resolving before `/snapshot` or SSE `meta`)
+  // preserve command/mode catalogs and only fill mode fields when the authoritative meta omitted them.
+  const merged: SessionMeta = {
+    ...base,
+    ...(base.commands === undefined && pending.commands !== undefined ? { commands: pending.commands } : {}),
+    ...(base.availableModes === undefined && pending.availableModes !== undefined ? { availableModes: pending.availableModes } : {}),
+    ...(base.permissionMode === undefined && pending.permissionMode !== undefined ? { permissionMode: pending.permissionMode } : {}),
+    ...(base.planMode === undefined && pending.planMode !== undefined ? { planMode: pending.planMode } : {}),
+    ...(base.modeId === undefined && pending.modeId !== undefined ? { modeId: pending.modeId } : {}),
+  }
+  if (base.planMode === undefined && pending.planMode === false && !('modeId' in pending) && merged.modeId === 'plan') {
     delete merged.modeId
   }
   return merged
@@ -697,17 +735,78 @@ export function resolveEffectiveModeId(
   return rawModeId
 }
 
-export function storeSetMeta(hub: string, sid: string, meta: SessionMeta): void {
-  const entry = storeEnsure(hub, sid)
-  const pending = entry.meta === null ? entry.pendingMeta : null
-  entry.meta = pending ? mergePendingMeta(meta, pending) : meta
-  entry.pendingMeta = null
-  notify(hub, sid)
+export function storeModeEpoch(hub: string, sid: string): number {
+  return entries.get(keyOf(hub, sid))?.modeEpoch ?? 0
 }
 
-export function storePatchMeta(hub: string, sid: string, patch: Partial<SessionMeta>): void {
+export function storeBumpModeEpoch(hub: string, sid: string): number {
   const entry = storeEnsure(hub, sid)
-  applyMetaPatch(entry, patch, { clearPlanModeId: true })
+  entry.modeEpoch += 1
+  return entry.modeEpoch
+}
+
+export function storeSetMeta(hub: string, sid: string, meta: SessionMeta, opts?: { authoritative?: boolean }): void {
+  const entry = storeEnsure(hub, sid)
+  const prev = entry.meta ?? entry.pendingMeta
+  const pending = entry.meta === null ? entry.pendingMeta : null
+  let next: SessionMeta
+  if (pending && opts?.authoritative) {
+    // Authoritative PATCH/meta response wins on mode/permission fields; only preserve pending command catalogs if omitted.
+    next = {
+      ...meta,
+      ...(meta.commands === undefined && pending.commands !== undefined ? { commands: pending.commands } : {}),
+      ...(meta.availableModes === undefined && pending.availableModes !== undefined ? { availableModes: pending.availableModes } : {}),
+    }
+  } else {
+    next = pending ? mergePendingMeta(meta, pending, { modeAuthoritative: entry.pendingModeAuthoritative }) : meta
+  }
+  if (
+    prev?.modeId !== next.modeId
+    || prev?.planMode !== next.planMode
+    || prev?.permissionMode !== next.permissionMode
+  ) {
+    entry.modeEpoch += 1
+  }
+  const nextTimelineRev = typeof next.timelineRev === 'number' && next.timelineRev >= 0 ? Math.trunc(next.timelineRev) : 0
+  const revAdvanced = nextTimelineRev > entry.timelineRev
+  if (revAdvanced) {
+    entry.timelineRev = nextTimelineRev
+    entry.stale = true
+    const persistKey = keyOf(hub, sid)
+    const pt = persistTimers.get(persistKey)
+    if (pt !== undefined) { clearTimeout(pt); persistTimers.delete(persistKey) }
+    void cacheDrop(entry.space, sid).catch(() => undefined)
+  }
+  entry.meta = next
+  entry.pendingMeta = null
+  entry.pendingModeAuthoritative = false
+  notify(hub, sid)
+  if (revAdvanced && (entry.events.length > 0 || entry.fetchedAt > 0)) {
+    void ensureSnapshot(hub, sid, { history: false, authoritative: true }).catch(() => undefined)
+  }
+}
+
+export function storePatchMeta(
+  hub: string,
+  sid: string,
+  patch: Partial<SessionMeta>,
+  opts?: { modeAuthoritative?: boolean },
+): void {
+  const entry = storeEnsure(hub, sid)
+  const isAuthoritative = opts?.modeAuthoritative !== false
+  const touchesMode = 'modeId' in patch || 'planMode' in patch || 'permissionMode' in patch
+  if (touchesMode && isAuthoritative) {
+    entry.modeEpoch += 1
+    if (entry.meta === null) entry.pendingModeAuthoritative = true
+  }
+  const effectivePatch: Partial<SessionMeta> =
+    !isAuthoritative && entry.meta === null && entry.pendingModeAuthoritative
+      ? {
+          ...(patch.commands !== undefined ? { commands: patch.commands } : {}),
+          ...(patch.availableModes !== undefined ? { availableModes: patch.availableModes } : {}),
+        }
+      : patch
+  applyMetaPatch(entry, effectivePatch, { clearPlanModeId: true })
   notify(hub, sid)
 }
 
@@ -875,6 +974,8 @@ function applyEventMetaPatches(entry: SessionEntry, event: SessionEvent): boolea
     return true
   }
   if (event.kind === 'mode_changed') {
+    entry.modeEpoch += 1
+    if (entry.meta === null) entry.pendingModeAuthoritative = true
     const nextPlan = event.planMode !== undefined
       ? event.planMode
       : (event.modeId !== undefined ? event.modeId === 'plan' : curMeta?.planMode)
@@ -890,6 +991,8 @@ function applyEventMetaPatches(entry: SessionEntry, event: SessionEvent): boolea
     return true
   }
   if (event.kind === 'command_result' && (event.planMode !== undefined || event.modeId !== undefined)) {
+    entry.modeEpoch += 1
+    if (entry.meta === null) entry.pendingModeAuthoritative = true
     const nextPlan = event.planMode !== undefined
       ? event.planMode
       : (event.modeId !== undefined ? event.modeId === 'plan' : curMeta?.planMode)
@@ -935,19 +1038,41 @@ export function storeApplyFrame(hub: string, sid: string, msg: StreamMsg): boole
     case 'event': {
       return storeApplyEventBatch(hub, sid, [msg.event])
     }
-    case 'meta': storeSetMeta(hub, sid, msg.session); return true
+    case 'meta': storeSetMeta(hub, sid, msg.session, { authoritative: true }); return true
     case 'queue': storeSetQueue(hub, sid, msg.queue); return true
     case 'reset': {
+      // Ignore already-applied duplicate `reset` echoes (e.g. Tab 1 already applied `storeApplyRewind` from the HTTP
+      // response for `timelineRev: 1` and started streaming a replacement turn before the SSE `reset` frame arrived).
+      if (
+        typeof msg.timelineRev === 'number'
+        && msg.timelineRev <= entry.timelineRev
+        && !entry.stale
+        && entry.fetchedAt > 0
+      ) {
+        return false
+      }
+      const resetKey = keyOf(hub, sid)
+      const pt = persistTimers.get(resetKey)
+      if (pt !== undefined) { clearTimeout(pt); persistTimers.delete(resetKey) }
       entry.events = []
       entry.web = []
       entry.tl = null
       entry.folder = null
       entry.transcript = EMPTY_TRANSCRIPT
       entry.hasSeqGap = false
+      entry.pendingMeta = null
+      entry.pendingModeAuthoritative = false
+      entry.serverQueue = null
+      entry.queueOverlays = []
+      entry.queue = null
+      if (typeof msg.timelineRev === 'number' && msg.timelineRev > entry.timelineRev) {
+        entry.timelineRev = Math.trunc(msg.timelineRev)
+      }
       if (entry.meta) {
         const nextMeta = { ...entry.meta }
         delete nextMeta.workingMode
         delete nextMeta.backgroundTasks
+        if (entry.timelineRev > 0) nextMeta.timelineRev = entry.timelineRev
         entry.meta = nextMeta
       }
       entry.lastSeq = 0
@@ -962,9 +1087,9 @@ export function storeApplyFrame(hub: string, sid: string, msg: StreamMsg): boole
       entry.carryHasMore = false
       entry.hydrated = false
       entry.stale = true
-      hydration.delete(keyOf(hub, sid))
-      prefetching.delete(keyOf(hub, sid))
-      schedulePersist(entry)
+      hydration.delete(resetKey)
+      prefetching.delete(resetKey)
+      void cacheDrop(entry.space, sid).catch(() => undefined)
       notify(hub, sid)
       void ensureSnapshot(hub, sid, { history: false, authoritative: true }).catch(() => undefined)
       return true
@@ -1175,31 +1300,93 @@ async function fetchBackwardUntilTurns(
   return { events, hasMore }
 }
 
-export function applySnapshot(entry: SessionEntry, snap: SnapshotResponse, opts: { authoritative?: boolean } = {}): void {
-  const hadSnapshot = entry.fetchedAt > 0
-  const hadWindow = entry.events.length > 0
+export function applySnapshot(
+  entry: SessionEntry,
+  snap: SnapshotResponse,
+  opts: { authoritative?: boolean; preserveMode?: boolean; replaceTimeline?: boolean } = {},
+): void {
+  const snapRev = typeof snap.session.timelineRev === 'number' && snap.session.timelineRev >= 0
+    ? Math.trunc(snap.session.timelineRev)
+    : 0
+  const revAdvanced = snapRev > entry.timelineRev
+  const replaceTimeline = Boolean(opts.replaceTimeline || revAdvanced)
+  const effectiveAuthoritative = Boolean(opts.authoritative || replaceTimeline)
+
+  if (replaceTimeline) {
+    const pKey = keyOf(entry.hub, entry.id)
+    const pt = persistTimers.get(pKey)
+    if (pt !== undefined) { clearTimeout(pt); persistTimers.delete(pKey) }
+    entry.timelineRev = snapRev
+    entry.events = []
+    entry.web = []
+    entry.tl = null
+    entry.folder = null
+    entry.transcript = EMPTY_TRANSCRIPT
+    entry.hasSeqGap = false
+    entry.lastSeq = 0
+    entry.beforeSeq = null
+    entry.hasMoreBefore = false
+    entry.carry = []
+    entry.carryHasMore = false
+    entry.chunk = null
+    entry.chunkRest = []
+    entry.chunkHasMore = false
+    entry.chunkCursor = null
+    entry.hydrated = true
+    void cacheDrop(entry.space, entry.id).catch(() => undefined)
+  } else if (snapRev > entry.timelineRev) {
+    entry.timelineRev = snapRev
+  }
+
+  const hadSnapshot = !replaceTimeline && entry.fetchedAt > 0
+  const hadWindow = !replaceTimeline && entry.events.length > 0
   const windowStart = hadSnapshot && hadWindow ? entry.beforeSeq : null
   const prevLastSeq = entry.events.length ? entry.events[entry.events.length - 1]!.seq : entry.lastSeq
-  const snapIsBehind = !opts.authoritative && prevLastSeq > snap.asOfSeq
+  const snapIsBehind = !effectiveAuthoritative && prevLastSeq > snap.asOfSeq
 
   if (!snapIsBehind || entry.meta === null) {
-    entry.meta = entry.pendingMeta ? mergePendingMeta(snap.session, entry.pendingMeta) : snap.session
+    const prevMeta = entry.meta
+    const merged = entry.pendingMeta
+      ? mergePendingMeta(snap.session, entry.pendingMeta, { modeAuthoritative: !effectiveAuthoritative && entry.pendingModeAuthoritative })
+      : snap.session
+    if (opts.preserveMode && prevMeta !== null) {
+      const next: SessionMeta = {
+        ...merged,
+        writes: prevMeta.writes,
+        ...(prevMeta.permissionMode !== undefined ? { permissionMode: prevMeta.permissionMode } : {}),
+        ...(prevMeta.planMode !== undefined ? { planMode: prevMeta.planMode } : {}),
+        ...(prevMeta.modeId !== undefined ? { modeId: prevMeta.modeId } : {}),
+      }
+      if (prevMeta.permissionMode === undefined) delete next.permissionMode
+      if (prevMeta.planMode === undefined) delete next.planMode
+      if (prevMeta.modeId === undefined) delete next.modeId
+      entry.meta = next
+    } else {
+      entry.meta = merged
+    }
     entry.pendingMeta = null
+    entry.pendingModeAuthoritative = false
   }
   if (!snapIsBehind || entry.serverQueue === null) {
-    applyServerQueue(entry, snap.queue ?? null, opts.authoritative === true)
+    applyServerQueue(entry, snap.queue ?? null, effectiveAuthoritative)
   }
   const snapPending = snap.pendingRequestDetails ?? (snap.pendingRequests ?? []).map((rid) => ({ id: rid, kind: 'unknown' as const }))
-  applyEvents(entry, snap.events)
+  if (replaceTimeline && snap.events.length === 0) {
+    project(entry)
+  } else {
+    applyEvents(entry, snap.events)
+  }
   // Authoritative asOfSeq watermark ONLY on explicit reset/rewind; never truncate live SSE events that arrived
   // while a routine snapshot/watchdog HTTP round-trip was in flight.
-  if (opts.authoritative && entry.events.length && entry.events[entry.events.length - 1]!.seq > snap.asOfSeq) {
+  if (effectiveAuthoritative && entry.events.length && entry.events[entry.events.length - 1]!.seq > snap.asOfSeq) {
     entry.events = entry.events.filter((e) => e.seq <= snap.asOfSeq)
     entry.lastSeq = entry.events.length ? entry.events[entry.events.length - 1]!.seq : snap.asOfSeq
     project(entry)
   }
   entry.pending = settledPending(snapPending, entry.events)
-  entry.lastSeq = Math.max(entry.lastSeq, snap.asOfSeq, entry.events[entry.events.length - 1]?.seq ?? 0)
+  entry.lastSeq = replaceTimeline
+    ? snap.asOfSeq
+    : Math.max(entry.lastSeq, snap.asOfSeq, entry.events[entry.events.length - 1]?.seq ?? 0)
   entry.fetchedAt = Date.now()
   entry.lastError = null
   entry.loadingOlder = false
@@ -1243,7 +1430,23 @@ export function applySnapshot(entry: SessionEntry, snap: SnapshotResponse, opts:
     entry.carry = []
     seedWindow(entry)
   }
-  flushEntry(entry.hub, entry.id)
+  if (replaceTimeline) {
+    // Persist the freshly rewound snapshot after dropping the old cache so a reload never resurrects pre-rewind events.
+    const nextRec = buildCacheRecord(entry)
+    void cacheDrop(entry.space, entry.id)
+      .then(() => (nextRec ? cacheSave(nextRec) : undefined))
+      .catch(() => undefined)
+  } else {
+    flushEntry(entry.hub, entry.id)
+  }
+}
+
+/** Synchronously apply an authoritative rewind snapshot returned by `POST /api/v1/sessions/:id/rewind`. */
+export function storeApplyRewind(hub: string, sid: string, snap: SnapshotResponse): void {
+  const entry = storeEnsure(hub, sid)
+  entry.lastFrameAt = Date.now()
+  applySnapshot(entry, snap, { authoritative: true, replaceTimeline: true })
+  notify(hub, sid)
 }
 
 async function fetchPage(sid: string, before: number, limit = BLOCK_PAGE): Promise<{ events: SessionEvent[]; hasMore: boolean; nextBefore: number | null }> {
@@ -1348,6 +1551,7 @@ export async function ensureSnapshot(hub: string, sid: string, o: { history?: bo
     try {
       const p2 = await protocol()
       await hydrateFromCache(hub, sid)
+      const startModeEpoch = entry.modeEpoch
       let raw = await hubClient.get<unknown>(
         `/api/v1/sessions/${encodeURIComponent(sid)}/snapshot`,
         { query: o.prefetch ? { limit: SNAPSHOT_LIMIT, prefetch: '1' } : { limit: SNAPSHOT_LIMIT } },
@@ -1370,7 +1574,10 @@ export async function ensureSnapshot(hub: string, sid: string, o: { history?: bo
         parsed = p2.SnapshotResponseSchema.safeParse(raw)
         if (parsed.success) snap = parsed.data as SnapshotResponse
       }
-      applySnapshot(entry, snap, { authoritative: o.authoritative })
+      applySnapshot(entry, snap, {
+        authoritative: o.authoritative,
+        preserveMode: !o.authoritative && entry.modeEpoch !== startModeEpoch,
+      })
       notify(hub, sid)
       // Heal ANY internal seq hole (whether between old local cache and fresh snapshot, from live SSE frames
       // that raced hydrateFromCache, or from a previously-corrupted disk cache).

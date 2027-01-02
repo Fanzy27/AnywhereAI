@@ -79,7 +79,7 @@ export type AgentEvent = { at: number; seq?: number; /** sub-agent lineage; abse
 
 export type TNode =
   | { k:'doc'; id:string; path:string; revision:number; changesetId:string; change:'create'|'update'|'delete'|'revert'; at:number }
-  | { k: 'user'; id: string; text: string; from: 'you' | 'chief' | 'project_bot'; attachments?: UserAttachment[]; reviewComments?: MessageReviewComment[]; quoteRefs?: MessageQuoteRef[]; at: number }
+  | { k: 'user'; id: string; text: string; from: 'you' | 'chief' | 'project_bot'; originKind?: 'user' | 'automation' | 'notification'; seq?: number; attachments?: UserAttachment[]; reviewComments?: MessageReviewComment[]; quoteRefs?: MessageQuoteRef[]; at: number }
   /** A hub/runtime injection (wake batch, agent message, sub-agent settlement) — activity, not the human's own words. */
   | { k: 'hub'; id: string; text: string; source?: string; at: number; turn: number }
   | { k: 'assistant'; id: string; text: string; streaming: boolean; stopped?: boolean; at: number; seq?: number; agentId?: string; result?: boolean; card?: ChatMsg['card']; executedOn?: ChatMsg['executedOn']; turn: number }
@@ -191,32 +191,309 @@ export function stripPreTurnContext(text: string): string {
   return out
 }
 
+const SILENT_NO_REPLY_RE = /^\[(?:NO_REPLY|PASS)\](?:[^\s\p{P}\p{S}]?[\s\p{P}\p{S}]*)$/iu
 const SILENT_NO_REPLY_TOKENS = ['[NO_REPLY]', '[PASS]'] as const
+const SILENT_DEGENERATE_MAX_CHARS = 320
+const SILENT_FENCE_LANGS = ['text', 'txt', 'plain', 'plaintext', 'md', 'markdown', 'log', 'thought', 'thinking'] as const
+const SILENT_SEP_RE = /[\s.:–—\-*_>]+|```(?:(?:text|txt|plain|plaintext|md|markdown|log|thought|thinking)(?=\s|$)|(?=\s|$))|`+/iy
+const SILENT_TOKEN_AT_RE = /`?\[(?:NO_REPLY|PASS)\]`?/iy
+const SILENT_CONTROL_WORDS = [
+  'advance', 'continue', 'silent', 'silence', 'noop', 'no_op', 'suppress', 'suppressed', 'eos', 'eot',
+] as const
+const SILENT_CONTROL_WORD_RE = new RegExp(`(?:${SILENT_CONTROL_WORDS.join('|')})(?![a-z0-9_-])`, 'iy')
+const SILENT_THOUGHT_CLAUSE_RE = /(?:(?:inside|internal)\s+thought|thought|thinking|internal|meta)\s*(?:[:–—\-]+\s*|\s+)(?:(?:must|should|will|need\s+to)\s+)?(?:(?:emit|output|return|respond|reply|send|print)\s+(?:strictly|only|just|exact(?:ly)?)|(?:strictly|only|just)\s+(?:emit|output|return|respond|reply|send|print))\s+[`"']*\[?(?:N[O0]_REPLY|PASS)\]?(?![a-z0-9_])[`"']*[.!?]*/iy
+const SILENT_THOUGHT_SILENT_CLAUSE_RE = /(?:inside|internal)\s+thought\s*(?:[:–—\-]+\s*|\s+)(?:(?:stay\s+)?silent|no\s+reply(?:\s+needed)?|nothing\s+to\s+(?:reply|report|say)|suppress(?:ed)?|skip(?:ped)?)(?![a-z0-9_-])[.!?]*/iy
+const OPEN_THOUGHT_ALLOWED_CHARS_RE = /^[a-z0-9_\s:–—\-`"'[\].!?]+$/i
+const OPEN_THOUGHT_VERBS = ['emit', 'output', 'return', 'respond', 'reply', 'send', 'print'] as const
+const OPEN_THOUGHT_ADVS = ['strictly', 'only', 'just', 'exact', 'exactly'] as const
+const OPEN_THOUGHT_PRE_ADVS = ['strictly', 'only', 'just'] as const
+const OPEN_THOUGHT_MARKERS = ['[no_reply]', '[n0_reply]', '[pass]', 'no_reply', 'n0_reply', 'pass'] as const
+const OPEN_THOUGHT_SILENT_SEQUENCES: readonly (readonly (readonly string[])[])[] = [
+  [['stay'], ['silent']],
+  [['silent']],
+  [['no'], ['reply'], ['needed']],
+  [['nothing'], ['to'], ['reply', 'report', 'say']],
+  [['suppress', 'suppressed', 'skip', 'skipped']],
+]
 const SILENT_PUNCT_ONLY_RE = /^[\s\[\](){}<>`_#*~|/:;,.!?'"\\\-–—…·•「」『』【】《》〈〉（）［］｛｝、。，！？：；\u200b-\u200d\ufeff]+$/u
 
-function stripSilentWrapper(raw: string): string {
-  return raw
-    .trim()
-    .replace(/^(?:```[a-z0-9_-]*(?:\s+|$)|[`*>#_-])+\s*/i, '')
-    .replace(/\s*(?:```|[`*_])+$/g, '')
-    .trim()
+function stripOuterBackticks(s: string): string {
+  const t = s.trim()
+  let start = 0
+  let end = t.length
+  while (start < end && t.charCodeAt(start) === 96) start++
+  while (end > start && t.charCodeAt(end - 1) === 96) end--
+  return start === 0 && end === t.length ? t : t.slice(start, end).trim()
 }
 
-/** True when an assistant message is an intentional silent-absorption marker (`[NO_REPLY]` / `[PASS]`, tolerating a stray 1-char/punctuation EOS artifact like `[NO_REPLY]根`). */
+function trimTrailingSilentMarks(s: string): string {
+  let end = s.length
+  while (end > 0) {
+    const ch = s.charCodeAt(end - 1)
+    if (ch === 96 || ch === 42 || ch === 95) end-- // ` * _
+    else break
+  }
+  return end === s.length ? s : s.slice(0, end)
+}
+
+function matchWordSlot(tokens: readonly string[], idx: number, choices: readonly string[]): boolean {
+  const w = tokens[idx]
+  if (!w) return false
+  return idx === tokens.length - 1 ? choices.some((c) => c.startsWith(w)) : choices.includes(w)
+}
+
+function matchesSequencePrefix(tokens: readonly string[], start: number, seq: readonly (readonly string[])[]): boolean {
+  const remLen = tokens.length - start
+  if (remLen <= 0 || remLen > seq.length) return false
+  for (let i = 0; i < remLen; i++) {
+    if (!matchWordSlot(tokens, start + i, seq[i]!)) return false
+  }
+  return true
+}
+
+function isOpenThoughtPrefix(rem: string): boolean {
+  if (!rem || rem.length > 120 || !OPEN_THOUGHT_ALLOWED_CHARS_RE.test(rem)) return false
+  const tokens = rem
+    .toLowerCase()
+    .replace(/[:–—\-]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .map((t) => t.replace(/^[`"']+/, '').replace(/[`"'.!?]+$/, ''))
+    .filter(Boolean)
+  if (tokens.length === 0) return true
+
+  let pos = 0
+  let hasInsideThought = false
+  if (matchWordSlot(tokens, pos, ['inside', 'internal'])) {
+    if (pos === tokens.length - 1) return true
+    const lead = tokens[pos]!
+    pos += 1
+    if (matchWordSlot(tokens, pos, ['thought'])) {
+      hasInsideThought = true
+      if (pos === tokens.length - 1) return true
+      pos += 1
+    } else if (lead === 'inside') {
+      return false
+    }
+  } else if (matchWordSlot(tokens, pos, ['thought', 'thinking', 'meta'])) {
+    if (pos === tokens.length - 1) return true
+    pos += 1
+  } else {
+    return false
+  }
+
+  if (hasInsideThought && OPEN_THOUGHT_SILENT_SEQUENCES.some((seq) => matchesSequencePrefix(tokens, pos, seq))) {
+    return true
+  }
+
+  if (matchWordSlot(tokens, pos, ['must', 'should', 'will'])) {
+    if (pos === tokens.length - 1) return true
+    pos += 1
+  } else if (matchWordSlot(tokens, pos, ['need'])) {
+    if (pos === tokens.length - 1) return true
+    pos += 1
+    if (!matchWordSlot(tokens, pos, ['to'])) return false
+    if (pos === tokens.length - 1) return true
+    pos += 1
+  }
+
+  return (
+    matchesSequencePrefix(tokens, pos, [OPEN_THOUGHT_VERBS, OPEN_THOUGHT_ADVS, OPEN_THOUGHT_MARKERS])
+    || matchesSequencePrefix(tokens, pos, [OPEN_THOUGHT_PRE_ADVS, OPEN_THOUGHT_VERBS, OPEN_THOUGHT_MARKERS])
+  )
+}
+
+function matchSilentAt(re: RegExp, s: string, pos: number): RegExpExecArray | null {
+  re.lastIndex = pos
+  return re.exec(s)
+}
+
+function consumeSilentSeps(s: string, pos: number, inFence: boolean): { next: number; inFence: boolean } {
+  let next = pos
+  let fence = inFence
+  while (next < s.length) {
+    const m = matchSilentAt(SILENT_SEP_RE, s, next)
+    if (!m || m[0].length === 0) break
+    if (m[0].startsWith('```')) fence = !fence
+    next += m[0].length
+  }
+  return { next, inFence: fence }
+}
+
+function isDegenerateSilentNoReply(raw: string, allowOpenPrefix = false): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > SILENT_DEGENERATE_MAX_CHARS) return false
+  const lead = consumeSilentSeps(trimmed, 0, false)
+  let pos = lead.next
+  let inFence = lead.inFence
+  const firstTok = matchSilentAt(SILENT_TOKEN_AT_RE, trimmed, pos)
+  if (!firstTok) return false
+  pos += firstTok[0].length
+
+  let markerCount = 1
+  let lastWasMarker = true
+  let hasThoughtClause = false
+  let hasSpacedCtrl = false
+  let ctrlRun = 0
+  while (pos < trimmed.length) {
+    const sepStart = pos
+    const sep = consumeSilentSeps(trimmed, pos, inFence)
+    pos = sep.next
+    inFence = sep.inFence
+    if (pos >= trimmed.length) break
+
+    const tok = matchSilentAt(SILENT_TOKEN_AT_RE, trimmed, pos)
+    if (tok) {
+      pos += tok[0].length
+      markerCount += 1
+      lastWasMarker = true
+      ctrlRun = 0
+      continue
+    }
+    const thoughtEmit = matchSilentAt(SILENT_THOUGHT_CLAUSE_RE, trimmed, pos)
+    if (thoughtEmit) {
+      pos += thoughtEmit[0].length
+      lastWasMarker = false
+      hasThoughtClause = true
+      ctrlRun = 0
+      continue
+    }
+    const thoughtSilent = matchSilentAt(SILENT_THOUGHT_SILENT_CLAUSE_RE, trimmed, pos)
+    if (thoughtSilent) {
+      pos += thoughtSilent[0].length
+      lastWasMarker = false
+      hasThoughtClause = true
+      ctrlRun = 0
+      continue
+    }
+    if (allowOpenPrefix) {
+      const rem = trimTrailingSilentMarks(trimmed.slice(pos)).trim()
+      if (rem === '') return !hasSpacedCtrl || hasThoughtClause
+      if (isOpenThoughtPrefix(rem)) return true
+      if (
+        (!hasSpacedCtrl || hasThoughtClause)
+        && trimmed.slice(0, pos).endsWith('```')
+        && /^[a-z]+$/i.test(rem)
+        && SILENT_FENCE_LANGS.some((l) => l.startsWith(rem.toLowerCase()))
+      ) {
+        return true
+      }
+    }
+    if (!inFence && ctrlRun < 1) {
+      const ctrl = matchSilentAt(SILENT_CONTROL_WORD_RE, trimmed, pos)
+      if (ctrl) {
+        const gluedToMarker = lastWasMarker && pos === sepStart
+        if (!gluedToMarker) hasSpacedCtrl = true
+        pos += ctrl[0].length
+        lastWasMarker = false
+        ctrlRun += 1
+        continue
+      }
+    }
+    if (lastWasMarker && !allowOpenPrefix && pos === sepStart) {
+      const tail = trimTrailingSilentMarks(trimmed.slice(pos).trimEnd()).trimEnd()
+      if (/^[^\s\p{P}\p{S}][\s\p{P}\p{S}]*$/u.test(tail)) {
+        pos = trimmed.length
+        break
+      }
+    }
+    if (allowOpenPrefix) {
+      const rem = trimTrailingSilentMarks(trimmed.slice(pos)).trim()
+      const upperRem = rem.toUpperCase()
+      if ((!hasSpacedCtrl || hasThoughtClause) && SILENT_NO_REPLY_TOKENS.some((t) => t.startsWith(upperRem))) return true
+      if (
+        !inFence
+        && ctrlRun < 1
+        && lastWasMarker
+        && pos === sepStart
+        && /^[a-z_]+$/i.test(rem)
+        && SILENT_CONTROL_WORDS.some((w) => w.startsWith(rem.toLowerCase()))
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
+  if (allowOpenPrefix) return !hasSpacedCtrl || hasThoughtClause
+  return markerCount >= 2 && lastWasMarker && (!hasSpacedCtrl || hasThoughtClause)
+}
+
+function isAsciiFenceLangChar(c: number): boolean {
+  return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95 || c === 45
+}
+
+function isAsciiWs(c: number): boolean {
+  return c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11
+}
+
+function stripSilentWrapper(raw: string): string {
+  const t = raw.trim()
+  let pos = 0
+  const len = t.length
+  while (pos < len) {
+    const ch = t.charCodeAt(pos)
+    if (ch === 96 && pos + 2 < len && t.charCodeAt(pos + 1) === 96 && t.charCodeAt(pos + 2) === 96) {
+      let btEnd = pos + 3
+      while (btEnd < len && t.charCodeAt(btEnd) === 96) btEnd++
+      let j = btEnd
+      while (j < len && isAsciiFenceLangChar(t.charCodeAt(j))) j++
+      if (j === len) {
+        if (j === btEnd) {
+          pos = len
+          break
+        }
+        const lang = t.slice(btEnd, j).toLowerCase()
+        if (SILENT_FENCE_LANGS.some((l) => l.startsWith(lang))) {
+          pos = len
+          break
+        }
+        pos = btEnd
+        continue
+      }
+      if (isAsciiWs(t.charCodeAt(j)) || /\s/.test(t[j]!)) {
+        while (j < len && (isAsciiWs(t.charCodeAt(j)) || /\s/.test(t[j]!))) j++
+        pos = j
+        continue
+      }
+      pos = btEnd
+      continue
+    }
+    if (ch === 96 || ch === 42 || ch === 62 || ch === 35 || ch === 95 || ch === 45) { // ` * > # _ -
+      pos++
+      continue
+    }
+    break
+  }
+  while (pos < len && (isAsciiWs(t.charCodeAt(pos)) || /\s/.test(t[pos]!))) pos++
+  let end = len
+  while (end > pos) {
+    const ch = t.charCodeAt(end - 1)
+    if (ch === 96 || ch === 42 || ch === 95) end-- // ` * _
+    else break
+  }
+  return t.slice(pos, end).trim()
+}
+
+/** True when an assistant message is an intentional silent-absorption marker (`[NO_REPLY]` / `[PASS]`, tolerating a stray 1-char/punctuation EOS artifact or degenerate bookended silent-token/thought-leak residue). */
 export function isSilentNoReplyText(text: string): boolean {
-  const clean = text.trim().replace(/^`+|`+$/g, '').trim()
-  return /^\[(?:NO_REPLY|PASS)\](?:[^\s\p{P}\p{S}]?[\s\p{P}\p{S}]*)$/iu.test(clean)
+  if (typeof text !== 'string') return false
+  const clean = stripOuterBackticks(text)
+  if (SILENT_NO_REPLY_RE.test(clean)) return true
+  return isDegenerateSilentNoReply(text, false)
 }
 
 /**
  * True when a session preview string is a silent control marker (`[NO_REPLY]` / `[PASS]`),
  * a truncated streaming prefix of one (`[`, `` ` ``, `**[`, `[NO`, `[NO_REPLY`, `[PASS`),
- * or bare punctuation/markdown leftovers (`**`, `【`, `...`).
+ * degenerate silent residue, or bare punctuation/markdown leftovers (`**`, `【`, `...`).
  */
 export function isSilentPreviewArtifact(raw: string): boolean {
+  if (typeof raw !== 'string') return false
   const trimmed = raw.trim()
   if (!trimmed) return false
   if (isSilentNoReplyText(trimmed) || SILENT_PUNCT_ONLY_RE.test(trimmed)) return true
+  if (isDegenerateSilentNoReply(trimmed, true)) return true
   if (/^`+$/.test(trimmed)) return true
   const clean = stripSilentWrapper(trimmed)
   if (!clean) return true
@@ -561,6 +838,8 @@ class FlatFolder {
             id: ev.id,
             text: cleanText,
             from: fromChief ? 'chief' : fromProjectBot ? 'project_bot' : 'you',
+            ...(ev.origin?.kind ? { originKind: ev.origin.kind } : {}),
+            ...(ev.seq !== undefined ? { seq: ev.seq } : {}),
             attachments: ev.attachments,
             ...(ev.reviewComments?.length ? { reviewComments: ev.reviewComments } : {}),
             ...(ev.quoteRefs?.length ? { quoteRefs: ev.quoteRefs } : {}),
@@ -575,7 +854,7 @@ class FlatFolder {
           if (this.turnOpen && (this.turnHasPrompt || this.turnHasAssistant)) {
             this.breakActiveStreamsForMidTurnPrompt(ev.at)
           }
-          this.put({ k: 'user', id: ev.id, text: stripPreTurnContext(ev.text), from: ev.from ?? 'you', at: ev.at })
+          this.put({ k: 'user', id: ev.id, text: stripPreTurnContext(ev.text), from: ev.from ?? 'you', ...(ev.seq !== undefined ? { seq: ev.seq } : {}), at: ev.at })
           if (this.turnOpen) this.turnHasPrompt = true
         } else {
           // A standalone hub/receipt `message` (any `executedOn` receipt, or a message arriving after a completed turn)

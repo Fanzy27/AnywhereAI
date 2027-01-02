@@ -127,12 +127,14 @@ async function writeAtomicAsync(file, text) {
 
 function normalizeMeta(meta) {
   const rawLast = Number(meta?.lastSeq)
+  const rawRev = Number(meta?.timelineRev)
   const rawUpdated = Number(meta?.updatedAt)
   return {
     beforeSeq: meta?.beforeSeq ?? null,
     windowStartSeq: meta?.windowStartSeq ?? null,
     hasMoreBefore: meta?.hasMoreBefore === true,
     lastSeq: Number.isSafeInteger(rawLast) && rawLast >= 0 ? rawLast : 0,
+    ...(Number.isSafeInteger(rawRev) && rawRev >= 0 ? { timelineRev: rawRev } : {}),
     updatedAt: Number.isFinite(rawUpdated) && rawUpdated > 0 ? rawUpdated : Date.now(),
     ...bookkeeping(meta),
   }

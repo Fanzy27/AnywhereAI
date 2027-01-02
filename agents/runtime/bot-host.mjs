@@ -1595,11 +1595,128 @@ export function sanitizeRuntimeBridgeText(text) {
     .replace(/\bDS Bot\b/g, 'AnywhereAI')
 }
 
-/** True when an assistant reply is the intentional silent-absorption marker (`[NO_REPLY]` / `[PASS]`). */
+const SILENT_NO_REPLY_RE = /^\[(?:NO_REPLY|PASS)\](?:[^\s\p{P}\p{S}]?[\s\p{P}\p{S}]*)$/iu
+const SILENT_DEGENERATE_MAX_CHARS = 320
+const SILENT_SEP_RE = /[\s.:–—\-*_>]+|```(?:(?:text|txt|plain|plaintext|md|markdown|log|thought|thinking)(?=\s|$)|(?=\s|$))|`+/iy
+const SILENT_TOKEN_AT_RE = /`?\[(?:NO_REPLY|PASS)\]`?/iy
+const SILENT_CONTROL_WORDS = [
+  'advance', 'continue', 'silent', 'silence', 'noop', 'no_op', 'suppress', 'suppressed', 'eos', 'eot',
+]
+const SILENT_CONTROL_WORD_RE = new RegExp(`(?:${SILENT_CONTROL_WORDS.join('|')})(?![a-z0-9_-])`, 'iy')
+const SILENT_THOUGHT_CLAUSE_RE = /(?:(?:inside|internal)\s+thought|thought|thinking|internal|meta)\s*(?:[:–—\-]+\s*|\s+)(?:(?:must|should|will|need\s+to)\s+)?(?:(?:emit|output|return|respond|reply|send|print)\s+(?:strictly|only|just|exact(?:ly)?)|(?:strictly|only|just)\s+(?:emit|output|return|respond|reply|send|print))\s+[`"']*\[?(?:N[O0]_REPLY|PASS)\]?(?![a-z0-9_])[`"']*[.!?]*/iy
+const SILENT_THOUGHT_SILENT_CLAUSE_RE = /(?:inside|internal)\s+thought\s*(?:[:–—\-]+\s*|\s+)(?:(?:stay\s+)?silent|no\s+reply(?:\s+needed)?|nothing\s+to\s+(?:reply|report|say)|suppress(?:ed)?|skip(?:ped)?)(?![a-z0-9_-])[.!?]*/iy
+
+function stripOuterBackticks(s) {
+  const t = s.trim()
+  let start = 0
+  let end = t.length
+  while (start < end && t.charCodeAt(start) === 96) start++
+  while (end > start && t.charCodeAt(end - 1) === 96) end--
+  return start === 0 && end === t.length ? t : t.slice(start, end).trim()
+}
+
+function trimTrailingSilentMarks(s) {
+  let end = s.length
+  while (end > 0) {
+    const ch = s.charCodeAt(end - 1)
+    if (ch === 96 || ch === 42 || ch === 95) end-- // ` * _
+    else break
+  }
+  return end === s.length ? s : s.slice(0, end)
+}
+
+function matchSilentAt(re, s, pos) {
+  re.lastIndex = pos
+  return re.exec(s)
+}
+
+function consumeSilentSeps(s, pos, inFence) {
+  let next = pos
+  let fence = inFence
+  while (next < s.length) {
+    const m = matchSilentAt(SILENT_SEP_RE, s, next)
+    if (!m || m[0].length === 0) break
+    if (m[0].startsWith('```')) fence = !fence
+    next += m[0].length
+  }
+  return { next, inFence: fence }
+}
+
+function isDegenerateSilentNoReply(raw) {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > SILENT_DEGENERATE_MAX_CHARS) return false
+  const lead = consumeSilentSeps(trimmed, 0, false)
+  let pos = lead.next
+  let inFence = lead.inFence
+  const firstTok = matchSilentAt(SILENT_TOKEN_AT_RE, trimmed, pos)
+  if (!firstTok) return false
+  pos += firstTok[0].length
+
+  let markerCount = 1
+  let lastWasMarker = true
+  let hasThoughtClause = false
+  let hasSpacedCtrl = false
+  let ctrlRun = 0
+  while (pos < trimmed.length) {
+    const sepStart = pos
+    const sep = consumeSilentSeps(trimmed, pos, inFence)
+    pos = sep.next
+    inFence = sep.inFence
+    if (pos >= trimmed.length) break
+
+    const tok = matchSilentAt(SILENT_TOKEN_AT_RE, trimmed, pos)
+    if (tok) {
+      pos += tok[0].length
+      markerCount += 1
+      lastWasMarker = true
+      ctrlRun = 0
+      continue
+    }
+    const thoughtEmit = matchSilentAt(SILENT_THOUGHT_CLAUSE_RE, trimmed, pos)
+    if (thoughtEmit) {
+      pos += thoughtEmit[0].length
+      lastWasMarker = false
+      hasThoughtClause = true
+      ctrlRun = 0
+      continue
+    }
+    const thoughtSilent = matchSilentAt(SILENT_THOUGHT_SILENT_CLAUSE_RE, trimmed, pos)
+    if (thoughtSilent) {
+      pos += thoughtSilent[0].length
+      lastWasMarker = false
+      hasThoughtClause = true
+      ctrlRun = 0
+      continue
+    }
+    if (!inFence && ctrlRun < 1) {
+      const ctrl = matchSilentAt(SILENT_CONTROL_WORD_RE, trimmed, pos)
+      if (ctrl) {
+        const gluedToMarker = lastWasMarker && pos === sepStart
+        if (!gluedToMarker) hasSpacedCtrl = true
+        pos += ctrl[0].length
+        lastWasMarker = false
+        ctrlRun += 1
+        continue
+      }
+    }
+    if (lastWasMarker && pos === sepStart) {
+      const tail = trimTrailingSilentMarks(trimmed.slice(pos).trimEnd()).trimEnd()
+      if (/^[^\s\p{P}\p{S}][\s\p{P}\p{S}]*$/u.test(tail)) {
+        pos = trimmed.length
+        break
+      }
+    }
+    return false
+  }
+  return markerCount >= 2 && lastWasMarker && (!hasSpacedCtrl || hasThoughtClause)
+}
+
+/** True when an assistant reply is the intentional silent-absorption marker (`[NO_REPLY]` / `[PASS]`, including degenerate bookended silent-token/thought-leak residue). */
 export function isSilentNoReplyText(text) {
   if (typeof text !== 'string') return false
-  const clean = text.trim().replace(/^`+|`+$/g, '').trim()
-  return /^\[(?:NO_REPLY|PASS)\](?:[^\s\p{P}\p{S}]?[\s\p{P}\p{S}]*)$/iu.test(clean)
+  const clean = stripOuterBackticks(text)
+  if (SILENT_NO_REPLY_RE.test(clean)) return true
+  return isDegenerateSilentNoReply(text)
 }
 
 /** True for a DS-Bot `[Reply from ...]` relay whose body is strictly `[NO_REPLY]` / `[PASS]`. */

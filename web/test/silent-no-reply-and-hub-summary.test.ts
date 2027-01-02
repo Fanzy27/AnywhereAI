@@ -273,3 +273,163 @@ test('P1-6 & Option 1 Silent Divider UX: [NO_REPLY] (incl. stray 1-char suffix) 
   // Normal Chief turn renders visible reply cleanly
   assert.ok(out.normalChiefHtml.includes('已撤销 4 条重复任务，保留在跑的 1 条。'))
 })
+
+test('Degenerate [NO_REPLY] + Inside thought leakage folds cleanly into silent divider while business replies stay visible', async () => {
+  const mod = await loadInlineTsx<{
+    runDegenerateChecks: () => {
+      positiveSilent: boolean[]
+      positivePreview: boolean[]
+      negativeSilent: boolean[]
+      negativePreview: boolean[]
+      redosResults: boolean[]
+      redosMs: number
+      unclosedSilent: boolean[]
+      degenerateSilentTurns: number[]
+      degenerateFinalIds: string[]
+      degenerateHtml: string
+      businessBookendTurns: number[]
+      businessBookendHtml: string
+    }
+  }>(`
+    import React from 'react'
+    import { renderToStaticMarkup } from 'react-dom/server'
+    import { foldEvents, finalAnswerIds, isSilentNoReplyText, isSilentPreviewArtifact, silentTurnNumbers } from './src/lib/agentEvents.ts'
+    import { OrcaTranscript } from './src/features/orca-chat/OrcaTranscript.tsx'
+    import { StoreProvider } from './src/lib/store'
+    import { I18nProvider } from './src/lib/i18n'
+
+    export function runDegenerateChecks() {
+      const screenshot = [
+        '[NO_REPLY]advance [NO_REPLY]',
+        '',
+        '\`\`\`',
+        'Inside thought – emit strictly \`[NO_REPLY]\`.',
+        '\`\`\`',
+        '',
+        '[NO_REPLY]',
+      ].join('\\n')
+
+      const positives = [
+        screenshot,
+        screenshot.replace('\`[NO_REPLY]\`', '\`[N0_REPLY]\`'),
+        '[NO_REPLY]advance [NO_REPLY] \`\`\` Inside thought – emit strictly \`[NO_REPLY]\`. \`\`\` [NO_REPLY]',
+        '[NO_REPLY]advance [NO_REPLY]\\n\\n\`\`\`markdown\\nInside thought – emit strictly \`[NO_REPLY]\`.\\n\`\`\`\\n\\n[NO_REPLY]',
+        '[NO_REPLY]\\n[NO_REPLY]',
+        '[PASS] [NO_REPLY]',
+        '[NO_REPLY]advance [NO_REPLY]根',
+        '[NO_REPLY]\\nInternal thought: stay silent.\\n[NO_REPLY]',
+        '[NO_REPLY]\\nThought: strictly return [PASS]\\n[PASS]',
+      ]
+      const strictNegatives = [
+        '[NO_REPLY] 还有别的事',
+        '[NO_REPLY] 还有别的事 [NO_REPLY]',
+        '[NO_REPLY]\\n\\n任务完成了，改动如下……',
+        '[NO_REPLY] Fixed the bug in auth.ts [NO_REPLY]',
+        '[NO_REPLY]\\n\`\`\`\\nconst x = 1\\n\`\`\`\\n[NO_REPLY]',
+        '[NO_REPLY]\\n\`\`\`\\nreturn null;\\n\`\`\`\\n[NO_REPLY]',
+        '[NO_REPLY]\\n\`\`\`\\ncontinue\\n\`\`\`\\n[NO_REPLY]',
+        '[NO_REPLY] \`\`\`FAILED [NO_REPLY]',
+        '[NO_REPLY]\\nInside thought – user must approve PR #42.\\n[NO_REPLY]',
+        '[NO_REPLY] advance [NO_REPLY]',
+        '[NO_REPLY] continue [NO_REPLY]',
+        '[NO_REPLY] done [NO_REPLY]',
+        '[NO_REPLY] wait [NO_REPLY]',
+        '[NO_REPLY] pass [NO_REPLY]',
+        '\`[NO_REPLY]\` / \`[PASS]\`',
+        '\`[NO_REPLY]\`, \`[PASS]\`',
+        '\`[NO_REPLY]\`: strictly emit \`[NO_REPLY]\` / \`[PASS]\`',
+        '[NO_REPLY]\\nNote: strictly emit [NO_REPLY].\\n[NO_REPLY]',
+        '[NO_REPLY] [NO_REPLY]\\n\\n好',
+        '[NO_REPLY] [NO_REPLY] Y',
+        '请用 [NO_REPLY] 表示静默',
+        '[NO_REPLY] 的用法说明：无需回复时输出 [NO_REPLY]',
+        '[NO_REPLY] ok [NO_REPLY]',
+        '[NO_REPLY] ' + 'advance '.repeat(45) + '[NO_REPLY]',
+      ]
+      const redosStart = performance.now()
+      const redosResults = [
+        isSilentPreviewArtifact('\`'.repeat(80) + 'x'),
+        isSilentPreviewArtifact('a' + '\`'.repeat(100_000) + 'b'),
+        isSilentNoReplyText('a' + '\`'.repeat(100_000) + 'b'),
+        isSilentNoReplyText('[NO_REPLY] '.repeat(10_000)),
+        isSilentNoReplyText(null as unknown as string),
+        isSilentPreviewArtifact(undefined as unknown as string),
+      ]
+      const redosMs = performance.now() - redosStart
+      const unclosed = [
+        '[NO_REPLY]advance',
+        '[NO_REPLY]\\nInside thought – emit strictly \`[NO_REPLY]\`.',
+      ]
+
+      const t0 = 1796361000000
+      const degenerateTx = foldEvents([
+        { t: 'user', id: 'u_deg', text: '[后台协作汇总（共 1 条）]', origin: { kind: 'automation', source: 'wake:turn_done' }, at: t0, seq: 1 },
+        { t: 'turn.start', turn: 1, at: t0 + 100, seq: 2 },
+        { t: 'text.delta', id: 'asst_deg', text: screenshot, at: t0 + 500, seq: 3 },
+        { t: 'text.end', id: 'asst_deg', at: t0 + 550, seq: 4 },
+        { t: 'turn.end', turn: 1, reason: 'done', at: t0 + 600, seq: 5 },
+      ])
+
+      const businessBookendTx = foldEvents([
+        { t: 'user', id: 'u_biz', text: '现在需要我拍板吗？', at: t0 + 1000, seq: 6 },
+        { t: 'turn.start', turn: 2, at: t0 + 1100, seq: 7 },
+        { t: 'text.delta', id: 'asst_biz', text: '[NO_REPLY]\\nInside thought – user must approve PR #42.\\n[NO_REPLY]', at: t0 + 1200, seq: 8 },
+        { t: 'text.end', id: 'asst_biz', at: t0 + 1250, seq: 9 },
+        { t: 'turn.end', turn: 2, reason: 'done', at: t0 + 1300, seq: 10 },
+      ])
+
+      const renderTx = (tx: ReturnType<typeof foldEvents>) =>
+        renderToStaticMarkup(
+          <StoreProvider>
+            <I18nProvider lang="zh">
+              <OrcaTranscript
+                nodes={tx.nodes}
+                turns={tx.turns}
+                running={false}
+                chiefSession={true}
+                loading={false}
+                empty={null}
+                canResult={false}
+                onResult={() => {}}
+                go={() => {}}
+              />
+            </I18nProvider>
+          </StoreProvider>,
+        )
+
+      return {
+        positiveSilent: positives.map(isSilentNoReplyText),
+        positivePreview: positives.map(isSilentPreviewArtifact),
+        negativeSilent: strictNegatives.map(isSilentNoReplyText),
+        negativePreview: strictNegatives.map(isSilentPreviewArtifact),
+        redosResults,
+        redosMs,
+        unclosedSilent: unclosed.map(isSilentNoReplyText),
+        degenerateSilentTurns: [...silentTurnNumbers(degenerateTx.nodes, degenerateTx.turns)],
+        degenerateFinalIds: [...finalAnswerIds(degenerateTx.nodes, degenerateTx.turns).values()],
+        degenerateHtml: renderTx(degenerateTx),
+        businessBookendTurns: [...silentTurnNumbers(businessBookendTx.nodes, businessBookendTx.turns)],
+        businessBookendHtml: renderTx(businessBookendTx),
+      }
+    }
+  `)
+
+  const out = mod.runDegenerateChecks()
+  assert.ok(out.positiveSilent.every(Boolean), `all degenerate silent samples must match: ${JSON.stringify(out.positiveSilent)}`)
+  assert.ok(out.positivePreview.every(Boolean), `all degenerate silent previews must mask: ${JSON.stringify(out.positivePreview)}`)
+  assert.ok(out.negativeSilent.every((v) => v === false), `no real reply may be swallowed: ${JSON.stringify(out.negativeSilent)}`)
+  assert.ok(out.negativePreview.every((v) => v === false), `no real preview may be masked: ${JSON.stringify(out.negativePreview)}`)
+  assert.ok(out.redosResults.every((v) => v === false), `adversarial inputs must return false: ${JSON.stringify(out.redosResults)}`)
+  assert.ok(out.redosMs < 100, `adversarial 100KB ReDoS suite must complete in < 100ms, took ${out.redosMs.toFixed(2)}ms`)
+  assert.deepEqual(out.unclosedSilent, [false, false], 'unclosed control residue without closing marker must not match isSilentNoReplyText')
+
+  assert.deepEqual(out.degenerateSilentTurns, [1])
+  assert.deepEqual(out.degenerateFinalIds, [])
+  assert.ok(out.degenerateHtml.includes('data-silent-run="1"'), 'degenerate [NO_REPLY] + Inside thought turn must fold into silent divider')
+  assert.ok(!out.degenerateHtml.includes('[NO_REPLY]'), 'degenerate [NO_REPLY] must not leak into chat HTML')
+  assert.ok(!out.degenerateHtml.includes('Inside thought'), 'Inside thought residue must not leak into chat HTML')
+  assert.ok(!out.degenerateHtml.includes('advance'), 'control token residue must not leak into chat HTML')
+
+  assert.deepEqual(out.businessBookendTurns, [], 'real business text inside [NO_REPLY] bookends must not be folded as silent')
+  assert.ok(out.businessBookendHtml.includes('user must approve PR #42'), 'real business text must stay visible')
+})

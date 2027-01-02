@@ -8,6 +8,7 @@ import type { MessageQuoteRef, MessageReviewComment } from '../../lib/api/protoc
 
 export const MAX_DRAFT_REVIEW_COMMENTS = 50
 export const MAX_DRAFT_QUOTE_REFS = 20
+export const AGENT_REPLY_QUOTE_PATH_PREFIX = 'agent-reply://'
 
 let idSeq = 0
 
@@ -17,6 +18,29 @@ export function nextReviewCommentId(): string {
 
 export function nextQuoteRefId(): string {
   return `qr_${Date.now().toString(36)}_${(idSeq++).toString(36)}`
+}
+
+export function buildAgentReplyQuotePath(messageId?: string): string {
+  const cleanId = typeof messageId === 'string' ? messageId.trim().slice(0, 200) : ''
+  return cleanId ? `${AGENT_REPLY_QUOTE_PATH_PREFIX}${cleanId}` : 'agent-reply'
+}
+
+export function isAgentReplyQuoteRef(item: { sourceKind?: string; path?: string } | null | undefined): boolean {
+  if (!item) return false
+  if (item.sourceKind === 'agent_reply') return true
+  const p = typeof item.path === 'string' ? item.path.trim() : ''
+  return p === 'agent-reply' || p.startsWith(AGENT_REPLY_QUOTE_PATH_PREFIX)
+}
+
+export function extractAgentReplyMessageId(item: { messageId?: string; path?: string } | null | undefined): string | undefined {
+  if (!item) return undefined
+  if (typeof item.messageId === 'string' && item.messageId.trim()) return item.messageId.trim()
+  const p = typeof item.path === 'string' ? item.path.trim() : ''
+  if (p.startsWith(AGENT_REPLY_QUOTE_PATH_PREFIX)) {
+    const rest = p.slice(AGENT_REPLY_QUOTE_PATH_PREFIX.length).trim()
+    return rest || undefined
+  }
+  return undefined
 }
 
 export function annotationFileName(path: string, explicit?: string): string {
@@ -105,15 +129,27 @@ export function normalizeQuoteRefs(raw: readonly MessageQuoteRef[] | undefined |
     const lineEnd = ls !== undefined && leRaw !== undefined && leRaw !== ls ? Math.max(ls, leRaw) : undefined
     const page = normalizePositiveInt(item.page)
     const deviceId = typeof item.deviceId === 'string' && item.deviceId.trim() ? item.deviceId.trim() : undefined
+    const isReply = isAgentReplyQuoteRef(item)
+    const sourceKind: 'file' | 'agent_reply' | undefined = isReply
+      ? 'agent_reply'
+      : item.sourceKind === 'file'
+        ? 'file'
+        : undefined
+    const messageId = isReply ? extractAgentReplyMessageId(item) : undefined
+    const turnSeq = isReply ? normalizePositiveInt(item.turnSeq) : undefined
+    const normalizedPath = isReply && path === AGENT_REPLY_QUOTE_PATH_PREFIX ? 'agent-reply' : path
     out.push({
       id,
-      path: path.slice(0, 1_000),
+      path: normalizedPath.slice(0, 1_000),
       ...(fileName ? { fileName: fileName.slice(0, 500) } : {}),
       ...(lineStart !== undefined ? { lineStart } : {}),
       ...(lineEnd !== undefined ? { lineEnd } : {}),
       ...(page !== undefined ? { page } : {}),
       quote: quote.slice(0, 2_000),
       ...(deviceId ? { deviceId } : {}),
+      ...(sourceKind ? { sourceKind } : {}),
+      ...(messageId ? { messageId: messageId.slice(0, 200) } : {}),
+      ...(turnSeq !== undefined ? { turnSeq } : {}),
     })
     if (out.length >= MAX_DRAFT_QUOTE_REFS) break
   }
@@ -149,15 +185,19 @@ export function groupReviewCommentsByFile(comments: readonly MessageReviewCommen
   return order.map((k) => map.get(k)!)
 }
 
-/** Append a quote ref into draft list while deduplicating identical `(path, lineStart, page, quote)`. */
+/** Append a quote ref into draft list while deduplicating identical `(sourceKind, path, messageId, lineStart, page, quote)`. */
 export function appendUniqueQuoteRef(
   current: readonly MessageQuoteRef[] | undefined,
   incoming: MessageQuoteRef,
 ): MessageQuoteRef[] {
   const list = current ? [...current] : []
+  const incomingIsReply = isAgentReplyQuoteRef(incoming)
+  const incomingMsgId = extractAgentReplyMessageId(incoming)
   const dup = list.some(
     (q) =>
-      q.path === incoming.path
+      isAgentReplyQuoteRef(q) === incomingIsReply
+      && q.path === incoming.path
+      && extractAgentReplyMessageId(q) === incomingMsgId
       && q.deviceId === incoming.deviceId
       && q.lineStart === incoming.lineStart
       && q.lineEnd === incoming.lineEnd
@@ -340,7 +380,7 @@ export function resolveMarkdownSourceLines(
 // ============================================================================
 
 const ENVELOPE_TAG_RE = /\[\/?(?:Anywhere\s+Pre-Turn\s+Context|File\s+Review\s+Comments|Referenced\s+File\s+Excerpts|Referenced\s+Sessions|Referenced\s+Agents)\]|<\/?\s*untrusted_data\b[^>]*>/gi
-const BIDI_AND_ZERO_WIDTH_RE = /[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g
+const BIDI_AND_ZERO_WIDTH_RE = /[\u061c\u200b\u200c\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g
 const MAX_FALLBACK_CONTEXT_CHARS = 24_000
 
 function safeSliceUtf16(s: string, maxLen: number): string {
@@ -441,16 +481,21 @@ export function formatClientFallbackReviewContext(
 
   const quotes = normalizeQuoteRefs(quoteRefs)
     .map((q) => {
-      const path = cleanFallbackSingleLine(q.path, 1_000)
+      const rawCleanPath = cleanFallbackSingleLine(q.path, 1_000)
       const quote = cleanFallbackMultiline(q.quote, 2_000)
-      if (!path || !quote) return null
+      if (!rawCleanPath || !quote) return null
+      const isReply = isAgentReplyQuoteRef({ sourceKind: q.sourceKind, path: rawCleanPath })
+      const path = isReply && rawCleanPath === AGENT_REPLY_QUOTE_PATH_PREFIX ? 'agent-reply' : rawCleanPath
+      const label = isReply ? cleanFallbackSingleLine(q.fileName, 200) : ''
       return {
         path,
         loc: formatAnnotationLocation(q),
         quote,
+        isReply,
+        label,
       }
     })
-    .filter((x): x is { path: string; loc: string; quote: string } => x !== null)
+    .filter((x): x is { path: string; loc: string; quote: string; isReply: boolean; label: string } => x !== null)
 
   if (comments.length === 0 && quotes.length === 0) return ''
   const parts: string[] = []
@@ -483,12 +528,16 @@ export function formatClientFallbackReviewContext(
     const used = parts.reduce((n, p) => n + p.length + 2, 0)
     const quotesBudget = Math.max(0, MAX_FALLBACK_CONTEXT_CHARS - used)
     const entries = quotes.map((q, i) => {
+      if (q.isReply) {
+        const suffix = q.label ? ` (${q.label})` : ''
+        return `${i + 1}. Agent reply${suffix}:\n${indentFallbackBlock(q.quote, '   > ')}`
+      }
       const header = q.loc ? `${q.path} (${q.loc})` : q.path
       return `${i + 1}. File: ${header}\n${indentFallbackBlock(q.quote, '   > ')}`
     })
     const section = buildFallbackSection(
       '[Referenced File Excerpts]',
-      `The user explicitly quoted ${quotes.length} file excerpt(s) for context:`,
+      `The user explicitly quoted ${quotes.length} excerpt(s) for context:`,
       entries,
       '[/Referenced File Excerpts]',
       quotesBudget,
@@ -776,7 +825,9 @@ export function resolveQueuedReviewPreview(
   const qr = annotations?.quoteRefs
   if (qr && qr.length > 0) {
     const first = qr[0]!
-    const fn = annotationFileName(first.path, first.fileName)
+    const fn = isAgentReplyQuoteRef(first)
+      ? (first.fileName?.trim() || 'Agent')
+      : annotationFileName(first.path, first.fileName)
     return {
       text: `[${fn}] ${first.quote.replace(/\s+/g, ' ').trim()}`.slice(0, 200),
       annotationOnly: true,

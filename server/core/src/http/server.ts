@@ -214,7 +214,11 @@ const SnapshotQuery = z.object({
   limit: Limit.default(LIMITS.defaultPageEvents),
   prefetch: z.enum(['0', '1', 'true', 'false']).optional(),
 })
-const AfterQuery = z.object({ after: Cursor, limit: Limit.default(LIMITS.defaultPageEvents) })
+const AfterQuery = z.object({
+  after: Cursor,
+  limit: Limit.default(LIMITS.defaultPageEvents),
+  timelineRev: z.coerce.number().int().min(0).optional(),
+})
 const HistoryQuery = z.object({ beforeOrderSeq: z.coerce.number().pipe(Seq), limit: Limit.default(LIMITS.defaultPageEvents) })
 const StreamQuery = z.object({ after: Cursor.optional(), ticket: z.string().min(8).max(128).optional() })
 const ClientEventsQuery = z.object({ after: z.union([Cursor, z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER)]).optional() })
@@ -1632,7 +1636,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
   app.get('/api/v1/sessions/:id/events', async (req) => {
     await clientAuth(req)
     const q = parse(AfterQuery, req.query)
-    return hub.store.eventsAfter(parse(IdParam, req.params).id, parseCursor(q.after), q.limit)
+    return hub.store.eventsAfter(parse(IdParam, req.params).id, parseCursor(q.after), q.limit, q.timelineRev)
   })
   app.get('/api/v1/sessions/:id/history', async (req) => {
     await clientAuth(req)
@@ -1647,6 +1651,24 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const r = await hub.forkSession(id, b.upToAt, b.upToSeq)
     await hub.auth.audit(p, 'session.fork', 'session', id, { forked: r.session.id })
     void reply.status(201)
+    return r
+  })
+  /** In-place rewind to before the latest human-sent user message (side effect: never auto-retried). */
+  app.post('/api/v1/sessions/:id/rewind', async (req) => {
+    const p = await clientAuth(req, 'write')
+    const { id } = parse(IdParam, req.params)
+    const b = parse(z.object({
+      targetSeq: z.number().int().min(1).optional(),
+      targetInputId: z.string().min(1).max(200).optional(),
+      stopIfRunning: z.boolean().optional(),
+    }), req.body ?? {})
+    const r = await hub.rewindSession(id, b)
+    await hub.auth.audit(p, 'session.rewind', 'session', id, {
+      mode: r.mode,
+      rewoundToSeq: r.rewoundToSeq,
+      keepCompletedTurns: r.keepCompletedTurns,
+      timelineRev: r.session.timelineRev ?? 0,
+    })
     return r
   })
   /** Import an external desktop/CLI session with its full conversation history into AnywhereAI. */

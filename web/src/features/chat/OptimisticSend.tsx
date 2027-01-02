@@ -4,7 +4,7 @@
  * these as soon as they arrive (the caller drops the pending state once the echoed user message is in the fold).
  */
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
-import { FileText, MessageSquare } from 'lucide-react'
+import { FileText, MessageSquare, Quote } from 'lucide-react'
 import { StateDot, UserMessageBubble } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { UserAttachment } from '../../lib/agentEvents'
 import type { MessageQuoteRef, MessageReviewComment } from '../../lib/api/protocol'
@@ -19,7 +19,13 @@ import { loadDraftBlob } from './draftBlobStore'
 import { PlainTextWithLinks } from './PlainTextWithLinks'
 import { AnnotationFileIcon } from './ReviewCommentsModal'
 import { useReviewAnnotationContext } from './reviewAnnotationContext'
-import { annotationFileName, formatAnnotationLocation, formatCommentCountLabel } from './reviewComments'
+import {
+  annotationFileName,
+  extractAgentReplyMessageId,
+  formatAnnotationLocation,
+  formatCommentCountLabel,
+  isAgentReplyQuoteRef,
+} from './reviewComments'
 
 export interface PendingSend {
   text: string
@@ -202,6 +208,7 @@ export const OptimisticBubble = memo(function OptimisticBubble({
   onOpenUrl?: (url: string) => void
   onOpenSession?: (sessionId: string) => void
 }) {
+  const t = useT()
   const reviewCtx = useReviewAnnotationContext()
   const hasComments = Boolean(reviewComments?.length)
   const hasQuotes = Boolean(quoteRefs?.length)
@@ -223,24 +230,41 @@ export const OptimisticBubble = memo(function OptimisticBubble({
         {hasQuotes && quoteRefs ? (
           <div className={cx('aa-rc-bubble-quotes', !attachments?.length && !text && 'is-only')}>
             {quoteRefs.map((qt) => {
-              const name = annotationFileName(qt.path, qt.fileName)
-              const loc = formatAnnotationLocation(qt)
+              const isReply = isAgentReplyQuoteRef(qt)
+              const replyLabel = t('wb.rc.agentReplySource')
+              const name = isReply ? replyLabel : annotationFileName(qt.path, qt.fileName)
+              const loc = isReply ? '' : formatAnnotationLocation(qt)
               return (
                 <button
                   key={qt.id}
                   type="button"
-                  className="aa-rc-bubble-quote-btn"
-                  title={`${qt.path}${loc ? ` (${loc})` : ''}\n${qt.quote}`}
-                  onClick={() => reviewCtx?.jumpToAnnotation({
-                    path: qt.path,
-                    ...(qt.lineStart !== undefined ? { line: qt.lineStart } : {}),
-                    ...(qt.page !== undefined ? { page: qt.page } : {}),
-                    quote: qt.quote,
-                    ...(qt.deviceId ? { deviceId: qt.deviceId } : {}),
-                    anchorId: qt.id,
-                  })}
+                  className={cx('aa-rc-bubble-quote-btn', isReply && 'is-agent-reply')}
+                  data-quote-source={isReply ? 'agent_reply' : 'file'}
+                  title={isReply ? `${replyLabel}\n${qt.quote}` : `${qt.path}${loc ? ` (${loc})` : ''}\n${qt.quote}`}
+                  onClick={() => {
+                    if (isReply) {
+                      reviewCtx?.jumpToAgentReply?.({
+                        messageId: extractAgentReplyMessageId(qt),
+                        seq: qt.turnSeq,
+                        quote: qt.quote,
+                      })
+                      return
+                    }
+                    reviewCtx?.jumpToAnnotation({
+                      path: qt.path,
+                      ...(qt.lineStart !== undefined ? { line: qt.lineStart } : {}),
+                      ...(qt.page !== undefined ? { page: qt.page } : {}),
+                      quote: qt.quote,
+                      ...(qt.deviceId ? { deviceId: qt.deviceId } : {}),
+                      anchorId: qt.id,
+                    })
+                  }}
                 >
-                  <AnnotationFileIcon fileName={name} size={13} />
+                  {isReply ? (
+                    <Quote size={12.5} strokeWidth={2} className="aa-rc-reply-quote-ic" aria-hidden />
+                  ) : (
+                    <AnnotationFileIcon fileName={name} size={13} />
+                  )}
                   <span className="aa-rc-quote-loc">{loc ? `${name}:${loc}` : name}</span>
                   <span className="aa-rc-quote-excerpt">“{qt.quote}”</span>
                 </button>

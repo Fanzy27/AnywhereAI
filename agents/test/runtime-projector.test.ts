@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 // @ts-expect-error runtime script is intentionally plain ESM for the server launcher
-import { DshProjector, outcomeOf } from '../runtime/projector.mjs'
+import { DshProjector, isSilentNoReplyText, outcomeOf } from '../runtime/projector.mjs'
 import { EVENT_BODY_SCHEMAS, TurnOutcomeSchema } from '@anywhereai/protocol'
 import { toAgentEvents } from '@anywhereai/protocol/web'
 test('DSH live text survives settlement once, tools separate final message, turn end remains last', () => {
@@ -687,6 +687,126 @@ test('P1-6: DshProjector buffers [NO_REPLY] streaming deltas without partial fli
   })
   p.event({ type: 'turn/end', seq: 7, data: { turn: 2, reason: { kind: 'completed' } } })
   assert.equal(events.filter((e) => e.kind === 'text_delta').map((e) => e.text).join(''), '[进度] 已完成')
+})
+
+test('DshProjector handles degenerate [NO_REPLY] + Inside thought replies cleanly (parity + streaming reconciliation + relay filter)', () => {
+  const degenerateScreenshot = [
+    '[NO_REPLY]advance [NO_REPLY]',
+    '',
+    '```',
+    'Inside thought – emit strictly `[NO_REPLY]`.',
+    '```',
+    '',
+    '[NO_REPLY]',
+  ].join('\n')
+
+  for (const s of [
+    degenerateScreenshot,
+    degenerateScreenshot.replace('`[NO_REPLY]`', '`[N0_REPLY]`'),
+    '[NO_REPLY]advance [NO_REPLY]\n\n```markdown\nInside thought – emit strictly `[NO_REPLY]`.\n```\n\n[NO_REPLY]',
+    '[NO_REPLY]\n[NO_REPLY]',
+    '[PASS] [NO_REPLY]',
+    '[NO_REPLY]advance [NO_REPLY]根',
+    '[NO_REPLY]\nInternal thought: stay silent.\n[NO_REPLY]',
+    '[NO_REPLY]\nThought: strictly return [PASS]\n[PASS]',
+  ]) {
+    assert.equal(isSilentNoReplyText(s), true, `projector must recognize degenerate silent text: ${JSON.stringify(s)}`)
+  }
+  for (const s of [
+    '[NO_REPLY] 还有别的事',
+    '[NO_REPLY] 还有别的事 [NO_REPLY]',
+    '[NO_REPLY]\n\n任务完成了，改动如下……',
+    '[NO_REPLY] Fixed the bug in auth.ts [NO_REPLY]',
+    '[NO_REPLY]\n```\nconst x = 1\n```\n[NO_REPLY]',
+    '[NO_REPLY]\n```\nreturn null;\n```\n[NO_REPLY]',
+    '[NO_REPLY]\n```\ncontinue\n```\n[NO_REPLY]',
+    '[NO_REPLY] ```FAILED [NO_REPLY]',
+    '[NO_REPLY]\nInside thought – user must approve PR #42.\n[NO_REPLY]',
+    '[NO_REPLY] advance [NO_REPLY]',
+    '[NO_REPLY] continue [NO_REPLY]',
+    '[NO_REPLY] done [NO_REPLY]',
+    '[NO_REPLY] wait [NO_REPLY]',
+    '[NO_REPLY] pass [NO_REPLY]',
+    '`[NO_REPLY]` / `[PASS]`',
+    '`[NO_REPLY]`, `[PASS]`',
+    '`[NO_REPLY]`: strictly emit `[NO_REPLY]` / `[PASS]`',
+    '[NO_REPLY]\nNote: strictly emit [NO_REPLY].\n[NO_REPLY]',
+    '[NO_REPLY] [NO_REPLY]\n\n好',
+    '[NO_REPLY] [NO_REPLY] Y',
+    '请用 [NO_REPLY] 表示静默',
+    '[NO_REPLY] 的用法说明：无需回复时输出 [NO_REPLY]',
+    '[NO_REPLY]advance',
+    '[NO_REPLY] ok [NO_REPLY]',
+    `[NO_REPLY] ${'advance '.repeat(45)}[NO_REPLY]`,
+  ]) {
+    assert.equal(isSilentNoReplyText(s), false, `projector must NOT swallow real reply: ${JSON.stringify(s)}`)
+  }
+  assert.equal(isSilentNoReplyText(null as any), false)
+  assert.equal(isSilentNoReplyText(undefined as any), false)
+  const redosT0 = performance.now()
+  assert.equal(isSilentNoReplyText('a' + '`'.repeat(100_000) + 'b'), false)
+  assert.equal(isSilentNoReplyText('[NO_REPLY] '.repeat(10_000)), false)
+  assert.ok(performance.now() - redosT0 < 100, 'projector isSilentNoReplyText must stay linear on 100KB adversarial inputs')
+
+  const events: Array<Record<string, unknown>> = []
+  const p = new DshProjector((e: Record<string, unknown>) => events.push(e))
+
+  // 1) Degenerate silent relay is suppressed, while bookended business reply passes through
+  p.event({
+    type: 'user/message',
+    seq: 1,
+    data: {
+      id: 'relay-deg-silent',
+      source: { kind: 'bot', form: 'relay', senderName: 'fwm 管家' },
+      content: [{ type: 'text', text: `[Reply from fwm 管家]\n${degenerateScreenshot}` }],
+    },
+  })
+  assert.equal(events.filter((e) => e.kind === 'user_message').length, 0)
+
+  p.event({
+    type: 'user/message',
+    seq: 2,
+    data: {
+      id: 'relay-biz-bookend',
+      source: { kind: 'bot', form: 'relay', senderName: 'fwm 管家' },
+      content: [{ type: 'text', text: '[Reply from fwm 管家]\n[NO_REPLY] 还有别的事 [NO_REPLY]' }],
+    },
+  })
+  assert.equal(events.filter((e) => e.kind === 'user_message').length, 1)
+
+  // 2) Streaming degenerate reply where mid-stream chunks already flushed past silentPrefixBuf
+  //    MUST reconcile the closing `[NO_REPLY]` suffix at assistant/message so Core/Web receive full bookended text
+  events.length = 0
+  p.event({ type: 'turn/start', seq: 3, data: { turn: 1 } })
+  p.stream({ type: 'start', attemptId: 'deg-a', revision: 1 })
+  p.stream({ type: 'chunk', attemptId: 'deg-a', revision: 2, index: 0, chunk: { type: 'text-delta', index: 0, text: '[NO_REPLY]' } })
+  p.stream({ type: 'chunk', attemptId: 'deg-a', revision: 3, index: 1, chunk: { type: 'text-delta', index: 0, text: 'advance [NO_REPLY]\n\n```\nInside thought – emit strictly `[NO_REPLY]`.\n```\n\n' } })
+  // Closing `[NO_REPLY]` arrives only in settled assistant/message
+  p.event({
+    type: 'assistant/message',
+    seq: 4,
+    data: { message: { id: 'asst-deg', content: [{ type: 'text', text: degenerateScreenshot }] } },
+  })
+  p.event({ type: 'turn/end', seq: 5, data: { turn: 1, reason: { kind: 'completed' } } })
+
+  assert.equal(events.some((e) => e.code === 'E_DSH_STREAM_MISMATCH'), false)
+  assert.equal(events.filter((e) => e.kind === 'text_delta').map((e) => e.text).join(''), degenerateScreenshot)
+
+  // 3) When all degenerate chunks already streamed before assistant/message, reconcile must NOT duplicate text
+  events.length = 0
+  p.event({ type: 'turn/start', seq: 6, data: { turn: 2 } })
+  p.stream({ type: 'start', attemptId: 'deg-b', revision: 1 })
+  p.stream({ type: 'chunk', attemptId: 'deg-b', revision: 2, index: 0, chunk: { type: 'text-delta', index: 0, text: '[NO_REPLY]' } })
+  p.stream({ type: 'chunk', attemptId: 'deg-b', revision: 3, index: 1, chunk: { type: 'text-delta', index: 0, text: 'advance [NO_REPLY]\n\n```\nInside thought – emit strictly `[NO_REPLY]`.\n```\n\n' } })
+  p.stream({ type: 'chunk', attemptId: 'deg-b', revision: 4, index: 2, chunk: { type: 'text-delta', index: 0, text: '[NO_REPLY]' } })
+  p.event({
+    type: 'assistant/message',
+    seq: 7,
+    data: { message: { id: 'asst-deg-2', content: [{ type: 'text', text: degenerateScreenshot }] } },
+  })
+  p.event({ type: 'turn/end', seq: 8, data: { turn: 2, reason: { kind: 'completed' } } })
+  assert.equal(events.some((e) => e.code === 'E_DSH_STREAM_MISMATCH'), false)
+  assert.equal(events.filter((e) => e.kind === 'text_delta').map((e) => e.text).join(''), degenerateScreenshot)
 })
 
 test('DshProjector tracks running=true even when turn/start (and stream start) were missed before observer bind', () => {
