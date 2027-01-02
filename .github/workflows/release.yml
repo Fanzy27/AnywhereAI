@@ -443,7 +443,7 @@ jobs:
           if printf '%s' "$VERSION" | grep -q '-'; then
             IS_PRERELEASE=true
           fi
-          VERSION_CODE="$(node -e 'const core=process.argv[1].split("-")[0]; const [a=0,b=0,c=0]=core.split(".").map(Number); console.log(Math.max(1, a*10000 + b*100 + c));' "$VERSION")"
+          VERSION_CODE="$(node -e 'const raw=String(process.argv[1]||"").split("+")[0]; const idx=raw.indexOf("-"); const core=idx>=0?raw.slice(0,idx):raw; const pre=idx>=0?raw.slice(idx+1):""; const [a=0,b=0,c=0]=core.split(".").map(Number); let slot=99; if(pre){ const m=/(\d+)(?!.*\d)/.exec(pre); slot=m?Math.min(98,Math.max(1,Number(m[1]))):1; } console.log(Math.max(1, a*1000000 + b*10000 + c*100 + slot));' "$VERSION")"
           echo "Building Android release versionName=${VERSION} versionCode=${VERSION_CODE} prerelease=${IS_PRERELEASE} track=$([ "$IS_PRERELEASE" = "true" ] && echo internal || echo release)"
           (cd mobile/android && chmod +x gradlew && ./gradlew assembleRelease -PaaVersionName="$VERSION" -PaaVersionCode="$VERSION_CODE")
 

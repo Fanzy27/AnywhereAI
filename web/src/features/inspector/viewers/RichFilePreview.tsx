@@ -81,6 +81,8 @@ export interface RichFilePreviewProps {
   onPdfDocumentLoaded?: (info: { fingerprint: string; numPages: number }) => void
   /** Callback invoked when the user clicks an interactive PDF mark pill (`💬 N`). */
   onPdfMarkClick?: (mark: PdfPageMark) => void
+  /** Callback invoked when a transient jump-flash reveal finishes or is superseded by navigation. */
+  onPdfRevealConsumed?: (seq: number) => void
 }
 
 function CodePreviewWithLine({
@@ -181,6 +183,7 @@ export const RichFilePreview = memo(function RichFilePreview({
   pdfPendingRects,
   onPdfDocumentLoaded,
   onPdfMarkClick,
+  onPdfRevealConsumed,
 }: RichFilePreviewProps) {
   const t = useT()
   const labels = useMemo(
@@ -228,6 +231,7 @@ export const RichFilePreview = memo(function RichFilePreview({
           pendingRects={pdfPendingRects}
           onDocumentLoaded={onPdfDocumentLoaded}
           onMarkClick={onPdfMarkClick}
+          onRevealConsumed={onPdfRevealConsumed}
           onDownload={onDownload}
           onRevealInOs={onRevealInOs}
           revealLabel={revealLabel}

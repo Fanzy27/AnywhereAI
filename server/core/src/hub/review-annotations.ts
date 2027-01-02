@@ -12,7 +12,7 @@ import {
 } from '@anywhereai/protocol'
 
 const ENVELOPE_TAG_RE = /\[\/?(?:Anywhere\s+Pre-Turn\s+Context|File\s+Review\s+Comments|Referenced\s+File\s+Excerpts|Referenced\s+Sessions|Referenced\s+Agents)\]|<\/?\s*untrusted_data\b[^>]*>/gi
-const BIDI_AND_ZERO_WIDTH_RE = /[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g
+const BIDI_AND_ZERO_WIDTH_RE = /[\u061c\u200b\u200c\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g
 const MAX_TOTAL_CONTEXT_CHARS = 24_000
 
 /** UTF-16 surrogate-safe string slice so truncation never produces unpaired surrogates. */
@@ -98,21 +98,44 @@ export function sanitizeReviewComments(items?: readonly MessageReviewComment[] |
   return out
 }
 
+function isAgentReplyQuote(item: { sourceKind?: string; path: string }): boolean {
+  return item.sourceKind === 'agent_reply' || item.path === 'agent-reply' || item.path.startsWith('agent-reply://')
+}
+
+/**
+ * Sanitize a read-only side-channel question (`POST /api/v1/sessions/:id/ask`) against
+ * C0/C1 control chars, BiDi/zero-width evasion sequences, and pre-turn envelope tags.
+ */
+export function sanitizeSideAskQuestion(raw: string | undefined, maxLen = 20_000): string {
+  return cleanMultiline(raw, maxLen)
+}
+
 export function sanitizeQuoteRefs(items?: readonly MessageQuoteRef[] | null): MessageQuoteRef[] {
   if (!items || items.length === 0) return []
   const seen = new Set<string>()
   const out: MessageQuoteRef[] = []
   for (const item of items) {
     const id = cleanSingleLine(item.id, 128)
-    const path = cleanSingleLine(item.path, 1_000)
+    const rawCleanPath = cleanSingleLine(item.path, 1_000)
     const quote = cleanMultiline(item.quote, 2_000)
-    if (!id || !path || !quote) continue
+    if (!id || !rawCleanPath || !quote) continue
     if (seen.has(id)) continue
     seen.add(id)
     const fileName = cleanSingleLine(item.fileName, 500)
     const deviceId = cleanSingleLine(item.deviceId, 128)
     const lines = normalizeLineRange(item.lineStart, item.lineEnd)
     const page = typeof item.page === 'number' && Number.isInteger(item.page) && item.page >= 1 && item.page <= MESSAGE_ANNOTATION_MAX_LINE ? item.page : undefined
+    const isReply = isAgentReplyQuote({ sourceKind: item.sourceKind, path: rawCleanPath })
+    const path = isReply && rawCleanPath === 'agent-reply://' ? 'agent-reply' : rawCleanPath
+    const sourceKind: 'file' | 'agent_reply' | undefined = isReply
+      ? 'agent_reply'
+      : item.sourceKind === 'file'
+        ? 'file'
+        : undefined
+    const messageId = isReply ? cleanSingleLine(item.messageId, 200) : ''
+    const turnSeq = isReply && typeof item.turnSeq === 'number' && Number.isInteger(item.turnSeq) && item.turnSeq >= 1 && item.turnSeq <= Number.MAX_SAFE_INTEGER
+      ? item.turnSeq
+      : undefined
     out.push({
       id,
       path,
@@ -121,6 +144,9 @@ export function sanitizeQuoteRefs(items?: readonly MessageQuoteRef[] | null): Me
       ...(page !== undefined ? { page } : {}),
       quote,
       ...(deviceId ? { deviceId } : {}),
+      ...(sourceKind ? { sourceKind } : {}),
+      ...(messageId ? { messageId } : {}),
+      ...(turnSeq !== undefined ? { turnSeq } : {}),
     })
     if (out.length >= MESSAGE_QUOTE_REF_LIMIT) break
   }
@@ -202,13 +228,17 @@ export function formatReviewAnnotationsContext(
     const used = parts.reduce((acc, p) => acc + p.length + 2, 0)
     const quotesBudget = Math.max(0, MAX_TOTAL_CONTEXT_CHARS - used)
     const entries = quoteRefs.map((q, i) => {
+      if (isAgentReplyQuote(q)) {
+        const label = q.fileName ? ` (${q.fileName})` : ''
+        return `${i + 1}. Agent reply${label}:\n${indentBlock(q.quote, '   > ')}`
+      }
       const loc = formatLocation(q)
       const header = loc ? `${q.path} (${loc})` : q.path
       return `${i + 1}. File: ${header}\n${indentBlock(q.quote, '   > ')}`
     })
     const section = buildBoundedSection(
       '[Referenced File Excerpts]',
-      'The user quoted the following file passage(s) as context for this message:',
+      'The user quoted the following passage(s) as context for this message:',
       entries,
       '[/Referenced File Excerpts]',
       quotesBudget,

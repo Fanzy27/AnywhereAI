@@ -497,6 +497,19 @@ export function rewriteClaudeTranscriptForFork(
             ? completedTurnIndices[opts.upToTurn - 1]!
             : 0
         }
+        // When performing an explicit historical rewind (`historicalCut: true`) and an earlier completed ordinal
+        // `upToTurn` exists, never let Hub/CLI clock skew select a later or uncompleted cancelled turn past it.
+        if (
+          opts.historicalCut === true
+          && opts.upToTurn !== undefined
+          && opts.upToTurn >= 1
+          && opts.upToTurn <= completedTurnIndices.length
+        ) {
+          const ordinalTurn = completedTurnIndices[opts.upToTurn - 1]!
+          if (selectedTurn > ordinalTurn || !turns[selectedTurn]!.completed) {
+            selectedTurn = ordinalTurn
+          }
+        }
         if (opts.onlyCompletedTurns && !turns[selectedTurn]!.completed) {
           let fallback = -1
           for (let t = selectedTurn - 1; t >= 0; t--) {
@@ -559,8 +572,9 @@ export function rewriteClaudeTranscriptForFork(
     }
   }
 
+  const hasStructuredEntries = window.some((p) => p.obj !== null)
   const kept = window.filter((p) => {
-    if (p.obj === null) return true
+    if (p.obj === null) return !hasStructuredEntries
     if (p.obj['isSidechain'] === true) return false
     const t = typeof p.obj['type'] === 'string' ? p.obj['type'] : ''
     if (CLAUDE_FORK_SKIP_TYPES.has(t)) return false

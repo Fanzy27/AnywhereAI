@@ -364,4 +364,28 @@ export class SseReplayStore {
     for (const r of wm) this.prunedBefore[r.stream_kind] = r.pruned_before_id
     return removed
   }
+
+  /**
+   * Purge all buffered and persisted SSE replay frames belonging to a rewound session so reconnecting
+   * clients can never replay events from before the rewind on top of the truncated timeline.
+   */
+  async purgeSession(sessionId: string): Promise<void> {
+    for (const kind of ['client', 'chief'] as const) {
+      const queue = this.pending[kind]
+      if (queue.length > 0) {
+        let removedBytes = 0
+        const kept: QueuedEntry[] = []
+        for (const item of queue) {
+          if (item.sessionId === sessionId) removedBytes += item.approxBytes
+          else kept.push(item)
+        }
+        if (kept.length !== queue.length) {
+          this.pending[kind] = kept
+          this.pendingBytes[kind] = Math.max(0, this.pendingBytes[kind] - removedBytes)
+        }
+      }
+    }
+    await this.flush()
+    await this.db.query(`DELETE FROM sse_replay_events WHERE session_id = $1`, [sessionId])
+  }
 }

@@ -15,8 +15,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type Ref } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import {
-  ArrowLeft,
-  ArrowRight,
   ChevronUp,
   Code2,
   Download,
@@ -44,7 +42,24 @@ import { hasOpenFloatingMenu } from '../../lib/fullscreen'
 import { browserAvailable } from '../../lib/browserNative'
 import { openDownloadedFile, revealDownloadedFile } from '../../lib/native'
 import { cx } from '../../ui'
-import { buildFileBreadcrumbs, resolvePreviewSearchMode, showRevealLabelKeyForOs } from './fileBreadcrumb'
+import {
+  buildFileBreadcrumbs,
+  canDirGoBack,
+  canDirGoForward,
+  canNavigateUpPath,
+  createDirHistory,
+  isSameOrAncestorPath,
+  joinDirChild,
+  normalizeComparablePath,
+  parentPathOf,
+  pushDirHistory,
+  replaceCurrentDirHistory,
+  resolvePreviewSearchMode,
+  showRevealLabelKeyForOs,
+  stepDirHistory,
+  type DirHistoryState,
+} from './fileBreadcrumb'
+import { BreadcrumbBar } from './BreadcrumbBar'
 import { FileTypeIcon, FolderTypeIcon, OsRevealIcon } from './fileIcons'
 import { FileContextMenu, type FileContextMenuItem, type FileContextMenuState } from './FileContextMenu'
 import { baseName, isBinaryText, type FileOpenRequest } from './model'
@@ -60,6 +75,7 @@ import { RichFilePreview } from './viewers/RichFilePreview'
 import { InspectorAnnotationOverlay } from './InspectorAnnotationOverlay'
 import { useReviewAnnotationContext, type ReviewAnnotationContextValue } from '../chat/reviewAnnotationContext'
 import {
+  buildStagedPdfMarks,
   isPdfAnchorValidForFile,
   matchesAnnotationDevice,
   type PdfNormalizedRect,
@@ -83,76 +99,21 @@ function usePdfReviewMarks(
   pdfRevealTarget: PdfRevealTarget | null
   onPdfDocumentLoaded: (info: { fingerprint: string; numPages: number }) => void
   onPdfMarkClick: (mark: PdfPageMark) => void
+  onPdfRevealConsumed: (seq: number) => void
 } {
   const fpKey = path ? `${deviceId ?? ''}\0${path}` : ''
   const currentFingerprint = isPdf && fpKey ? reviewCtx?.pdfFingerprints[fpKey] : undefined
 
   const pdfMarks = useMemo<PdfPageMark[]>(() => {
     if (!isPdf || !reviewCtx || !path || !currentFingerprint) return []
-    const out: PdfPageMark[] = []
-
-    // 1. Staged review comments (valid for current PDF content fingerprint only)
-    for (const cm of reviewCtx.stagedComments) {
-      const anchor = reviewCtx.pdfAnchors[cm.id]
-      if (!isPdfAnchorValidForFile(anchor, path, deviceId, currentFingerprint)) continue
-      out.push({
-        id: cm.id,
-        kind: 'comment',
-        status: 'staged',
-        page: anchor.page,
-        rects: anchor.rects,
-        count: 1,
-        tooltip: cm.comment,
-      })
-    }
-
-    // 2. Staged inline quotes (`引用 ⌘L`)
-    for (const qt of reviewCtx.quoteRefs) {
-      const anchor = reviewCtx.pdfAnchors[qt.id]
-      if (!isPdfAnchorValidForFile(anchor, path, deviceId, currentFingerprint)) continue
-      out.push({
-        id: qt.id,
-        kind: 'quote',
-        status: 'staged',
-        page: anchor.page,
-        rects: anchor.rects,
-        tooltip: qt.quote,
-      })
-    }
-
-    // 3. Already-sent review comments (still valid iff PDF file has NOT been updated!)
-    for (const batch of reviewCtx.sentBatches) {
-      for (const cm of batch.comments) {
-        const anchor = reviewCtx.pdfAnchors[cm.id]
-        if (!isPdfAnchorValidForFile(anchor, path, deviceId, currentFingerprint)) continue
-        out.push({
-          id: `${batch.turnId}:${cm.id}`,
-          kind: 'comment',
-          status: 'sent',
-          page: anchor.page,
-          rects: anchor.rects,
-          count: 1,
-          tooltip: cm.comment,
-          turnComments: batch.comments,
-        })
-      }
-    }
-
-    // 4. Already-sent inline quotes (still valid iff PDF file has NOT been updated!)
-    for (const qt of reviewCtx.sentQuoteRefs) {
-      const anchor = reviewCtx.pdfAnchors[qt.id]
-      if (!isPdfAnchorValidForFile(anchor, path, deviceId, currentFingerprint)) continue
-      out.push({
-        id: `sent-q:${qt.id}`,
-        kind: 'quote',
-        status: 'sent',
-        page: anchor.page,
-        rects: anchor.rects,
-        tooltip: qt.quote,
-      })
-    }
-
-    return out
+    return buildStagedPdfMarks({
+      stagedComments: reviewCtx.stagedComments,
+      stagedQuoteRefs: reviewCtx.quoteRefs,
+      pdfAnchors: reviewCtx.pdfAnchors,
+      path,
+      deviceId,
+      currentFingerprint,
+    })
   }, [isPdf, reviewCtx, path, deviceId, currentFingerprint])
 
   const pdfRevealTarget = useMemo<PdfRevealTarget | null>(() => {
@@ -178,12 +139,14 @@ function usePdfReviewMarks(
     if (!reviewCtx) return
     if (mark.status === 'staged') {
       reviewCtx.requestOpenStagedPopover()
-    } else if (mark.turnComments && mark.turnComments.length > 0) {
-      reviewCtx.openSentCommentsModal(mark.turnComments)
     }
   }, [reviewCtx])
 
-  return { pdfMarks, pdfRevealTarget, onPdfDocumentLoaded, onPdfMarkClick }
+  const onPdfRevealConsumed = useCallback((seq: number) => {
+    reviewCtx?.consumeJumpFlash?.(seq)
+  }, [reviewCtx])
+
+  return { pdfMarks, pdfRevealTarget, onPdfDocumentLoaded, onPdfMarkClick, onPdfRevealConsumed }
 }
 
 const MAX_HTML_INLINE_IMG_BYTES = 4 * 1024 * 1024
@@ -201,17 +164,7 @@ function bytesToDataUrl(bytes: Uint8Array, mimeType: string): Promise<string | n
   })
 }
 
-const joinPath = (dir: string, name: string): string => {
-  if (!dir || dir === '.') return name
-  return dir.endsWith('/') ? `${dir}${name}` : `${dir}/${name}`
-}
-
-const parentDirOf = (path: string): string => {
-  const trimmed = path.length > 1 ? path.replace(/\/+$/, '') : path
-  const slash = trimmed.lastIndexOf('/')
-  if (slash <= 0) return '/'
-  return trimmed.slice(0, slash)
-}
+const joinPath = (dir: string, name: string): string => joinDirChild(dir, name)
 
 const sortEntries = (entries: readonly DirEntry[]): DirEntry[] =>
   [...entries].sort((a, b) => {
@@ -236,83 +189,6 @@ function isPathJumpQuery(raw: string): boolean {
 /** One file body (multi-format Orca preview: PDF, images, audio/video, Markdown, CSV, IPYNB, Mermaid, HTML, JSON, code). */
 export function FilePreview({ path, text, eof }: { path: string; text: string; eof: boolean }) {
   return <RichFilePreview path={path} text={text} eof={eof} />
-}
-
-/** Single-line clickable path breadcrumbs + file type icon + highlighted current filename. */
-function FilePreviewBreadcrumbs({
-  file,
-  rootPath,
-  sizeText,
-  maxAncestors = 3,
-  compact = false,
-  onSelectDir,
-}: {
-  file: OpenFile
-  rootPath?: string
-  sizeText?: string
-  maxAncestors?: number
-  compact?: boolean
-  onSelectDir?: (dirPath: string) => void
-}) {
-  const t = useT()
-  const attachmentOnly = Boolean(file.attachmentId && !file.deviceId)
-  const effectiveMaxAncestors = compact ? Math.min(maxAncestors, 2) : maxAncestors
-  const model = useMemo(
-    () => buildFileBreadcrumbs(file.path, {
-      rootPath,
-      title: file.title,
-      maxAncestors: effectiveMaxAncestors,
-      attachmentOnly,
-    }),
-    [file.path, file.title, rootPath, effectiveMaxAncestors, attachmentOnly],
-  )
-  const lineSuffix = file.line !== undefined ? `:${file.line}` : ''
-  const fullTip = [
-    file.deviceName,
-    sizeText ? `${model.fileName}${lineSuffix} (${sizeText})` : undefined,
-    file.path,
-  ].filter(Boolean).join(' · ')
-
-  return (
-    <nav className="aa-files-breadcrumbs" aria-label={t('wb.fe.breadcrumbs')} data-testid="files-breadcrumbs">
-      {file.deviceName && (
-        <span className="orca-fe-size-pill aa-files-crumb-badge" title={file.deviceId}>{file.deviceName}</span>
-      )}
-      {file.attachmentId && (
-        <span className="orca-fe-size-pill aa-files-crumb-badge" title={file.attachmentId}>{t('wb.preview.hubHosted')}</span>
-      )}
-      {model.ancestors.map((seg) => (
-        <span key={seg.id} className={cx('aa-files-crumb-group', seg.isEllipsis && 'is-ellipsis-group')}>
-          {seg.clickable && onSelectDir ? (
-            <button
-              type="button"
-              className={cx('aa-files-crumb-seg', seg.isEllipsis && 'is-ellipsis')}
-              title={seg.path}
-              data-testid={seg.isEllipsis ? 'files-breadcrumb-ellipsis' : 'files-breadcrumb-seg'}
-              onClick={() => onSelectDir(seg.path)}
-            >
-              {seg.label}
-            </button>
-          ) : (
-            <span
-              className={cx('aa-files-crumb-seg is-static', seg.isEllipsis && 'is-ellipsis')}
-              title={seg.path || seg.label}
-            >
-              {seg.label}
-            </span>
-          )}
-          <ChevronRight size={11} strokeWidth={1.75} className="aa-files-crumb-sep" aria-hidden />
-        </span>
-      ))}
-      <span className="aa-files-crumb-file" title={fullTip} data-testid="files-breadcrumb-current">
-        <FileTypeIcon name={baseName(file.path)} size={14} className="aa-files-crumb-icon" />
-        <span className="aa-files-crumb-name">
-          {model.fileName}
-          {lineSuffix}
-        </span>
-      </span>
-    </nav>
-  )
 }
 
 const MAX_FIND_TEXT_CHARS = 300_000
@@ -947,12 +823,14 @@ export function OrcaFilePreviewPane({
   file,
   sessionDeviceId,
   sessionId,
+  projectRoot,
   hideBack = false,
 }: {
   store: InspectorStore
   file: OpenFile
   sessionDeviceId?: string
   sessionId?: string
+  projectRoot?: string
   hideBack?: boolean
 }) {
   const t = useT()
@@ -960,6 +838,7 @@ export function OrcaFilePreviewPane({
   const ctrl = useFilePreviewController(store, file)
   const attachmentOnly = Boolean(file.attachmentId && !file.deviceId)
   const effectiveDeviceId = attachmentOnly ? undefined : (file.deviceId ?? sessionDeviceId)
+  const isForeignDevice = Boolean(file.deviceId && sessionDeviceId && file.deviceId !== sessionDeviceId)
   const fileReveal = useFileReveal({
     deviceId: effectiveDeviceId,
     sessionId,
@@ -971,8 +850,52 @@ export function OrcaFilePreviewPane({
   const [textFindTick, setTextFindTick] = useState(0)
   const [textFindLine, setTextFindLine] = useState<number | undefined>(undefined)
   const [pendingPdfRects, setPendingPdfRects] = useState<readonly PdfNormalizedRect[]>([])
+  const [modalHistory, setModalHistory] = useState<DirHistoryState>(() => createDirHistory(file.path))
+  const modalHistoryRef = useRef<DirHistoryState>(modalHistory)
+  modalHistoryRef.current = modalHistory
+  const modalScopeKey = `${sessionId ?? ''}\u0000${store.cacheKey ?? ''}`
+  const prevModalScopeRef = useRef<string>(modalScopeKey)
+  const modalSteppingRef = useRef(false)
   const moreBtnRef = useRef<HTMLButtonElement>(null)
   const pdfReview = usePdfReviewMarks(reviewCtx, file.path, effectiveDeviceId, ctrl.effectiveKind === 'pdf')
+
+  useEffect(() => {
+    if (prevModalScopeRef.current !== modalScopeKey) {
+      prevModalScopeRef.current = modalScopeKey
+      modalSteppingRef.current = false
+      const fresh = createDirHistory(file.path)
+      modalHistoryRef.current = fresh
+      setModalHistory(fresh)
+      return
+    }
+    if (modalSteppingRef.current) {
+      modalSteppingRef.current = false
+      return
+    }
+    setModalHistory((prev) => {
+      const next = pushDirHistory(prev, file.path)
+      modalHistoryRef.current = next
+      return next
+    })
+  }, [modalScopeKey, file.path])
+
+  const stepModalHistory = useCallback((delta: -1 | 1) => {
+    const res = stepDirHistory(modalHistoryRef.current, delta)
+    if (!res.path) return
+    modalSteppingRef.current = true
+    modalHistoryRef.current = res.state
+    setModalHistory(res.state)
+    store.openFile({
+      path: res.path,
+      ...(file.deviceId ? { deviceId: file.deviceId } : {}),
+      ...(file.deviceName ? { deviceName: file.deviceName } : {}),
+    }, { inCurrentTab: true })
+  }, [store, file.deviceId, file.deviceName])
+
+  const modalParentDir = useMemo(() => {
+    if (attachmentOnly || isForeignDevice) return ''
+    return buildFileBreadcrumbs(file.path, { projectRoot, attachmentOnly: false }).current?.parentPath || ''
+  }, [attachmentOnly, isForeignDevice, file.path, projectRoot])
 
   const modalSearchMode = useMemo(
     () => resolvePreviewSearchMode({
@@ -1171,18 +1094,73 @@ export function OrcaFilePreviewPane({
 
       <div className="aa-files-bar is-file-preview">
         <div className="aa-files-bar-left">
-          {!hideBack && store.files.length <= 1 && (
+          <div className="aa-files-nav-group" role="group" aria-label={t('wb.fe.breadcrumbs')}>
+            {!hideBack && store.files.length <= 1 && !canDirGoBack(modalHistory) ? (
+              <button
+                type="button"
+                className="orca-icon-btn aa-files-nav-btn"
+                data-testid="files-nav-back"
+                onClick={() => store.setActiveFile(null)}
+                aria-label={t('wb.fe.backToTree')}
+                title={t('wb.fe.backToTree')}
+              >
+                <ChevronLeft size={15} strokeWidth={1.8} aria-hidden />
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="orca-icon-btn aa-files-nav-btn"
+                data-testid="files-nav-back"
+                disabled={!canDirGoBack(modalHistory)}
+                aria-label={t('wb.fe.historyBack')}
+                title={t('wb.fe.historyBack')}
+                onClick={() => stepModalHistory(-1)}
+              >
+                <ChevronLeft size={15} strokeWidth={1.8} aria-hidden />
+              </button>
+            )}
             <button
               type="button"
-              className="orca-icon-btn"
-              onClick={() => store.setActiveFile(null)}
-              aria-label={t('wb.fe.backToTree')}
-              title={t('wb.fe.backToTree')}
+              className="orca-icon-btn aa-files-nav-btn"
+              data-testid="files-nav-forward"
+              disabled={!canDirGoForward(modalHistory)}
+              aria-label={t('wb.fe.historyForward')}
+              title={t('wb.fe.historyForward')}
+              onClick={() => stepModalHistory(1)}
             >
-              <ChevronLeft size={14} aria-hidden />
+              <ChevronRight size={15} strokeWidth={1.8} aria-hidden />
             </button>
-          )}
-          <FilePreviewBreadcrumbs file={file} sizeText={ctrl.sizeText} compact />
+            <button
+              type="button"
+              className="orca-icon-btn aa-files-nav-btn"
+              data-testid="files-nav-up"
+              disabled={!modalParentDir}
+              aria-label={t('wb.fe.parentDir')}
+              title={t('wb.fe.parentDir')}
+              onClick={() => { if (modalParentDir) store.openDirectory(modalParentDir) }}
+            >
+              <ArrowUp size={13.5} aria-hidden />
+            </button>
+          </div>
+          <span className="aa-files-nav-sep" aria-hidden />
+          <BreadcrumbBar
+            path={file.path}
+            title={file.title}
+            projectRoot={isForeignDevice ? undefined : projectRoot}
+            line={file.line}
+            deviceName={file.deviceName}
+            deviceId={file.deviceId}
+            attachmentId={file.attachmentId}
+            sizeText={ctrl.sizeText}
+            disabled={attachmentOnly || isForeignDevice}
+            listDirectory={store.listDirectory}
+            onSelectDir={attachmentOnly || isForeignDevice ? undefined : (dirPath) => {
+              store.openDirectory(dirPath)
+            }}
+            onSelectFile={attachmentOnly || isForeignDevice ? undefined : (filePath) => {
+              store.openFile({ path: filePath }, { inCurrentTab: true })
+            }}
+          />
         </div>
         <div className="aa-files-bar-right">
           <button
@@ -1291,6 +1269,7 @@ export function OrcaFilePreviewPane({
                 pdfPendingRects={pendingPdfRects}
                 onPdfDocumentLoaded={pdfReview.onPdfDocumentLoaded}
                 onPdfMarkClick={pdfReview.onPdfMarkClick}
+                onPdfRevealConsumed={pdfReview.onPdfRevealConsumed}
                 imageTarget={ctrl.localImageTarget}
                 imageScopeKey={ctrl.localImageScopeKey}
                 resolveHtmlLocalImage={ctrl.resolveHtmlLocalImage}
@@ -1310,6 +1289,8 @@ export function OrcaFilePreviewPane({
 export interface FilesTabProps {
   store: InspectorStore
   cwd?: string
+  /** Stable project root directory (used to anchor breadcrumbs cleanly across directory switches). */
+  projectRoot?: string
   deviceId?: string
   sessionId: string
   visible: boolean
@@ -1333,6 +1314,7 @@ export interface FilesTabProps {
 export function FilesTab({
   store,
   cwd,
+  projectRoot,
   deviceId,
   sessionId,
   visible,
@@ -1351,10 +1333,17 @@ export function FilesTab({
   tabActions,
 }: FilesTabProps) {
   const t = useT()
+  const explicitProjectRoot = (projectRoot ?? cwd ?? '').trim()
   const initialExplorer = useMemo(() => readSessionInspectorUi(store.cacheKey).explorer, [store.cacheKey])
-  const [rootPath, setRootPath] = useState<string>(() => initialExplorer?.rootPath || cwd || '.')
+  const initialRoot = initialExplorer?.rootPath || explicitProjectRoot || '.'
+  const [rootPath, setRootPath] = useState<string>(() => initialRoot)
+  const [dirHistory, setDirHistory] = useState<DirHistoryState>(() => createDirHistory(initialRoot))
+  const [inferredProjectRoot, setInferredProjectRoot] = useState<string | undefined>(() =>
+    explicitProjectRoot && explicitProjectRoot !== '.' ? explicitProjectRoot : undefined,
+  )
+  const [resolvedProjectRoot, setResolvedProjectRoot] = useState<string | undefined>(undefined)
   const [editingRoot, setEditingRoot] = useState(false)
-  const [rootDraft, setRootDraft] = useState<string>(() => initialExplorer?.rootPath || cwd || '.')
+  const [rootDraft, setRootDraft] = useState<string>(() => initialRoot)
   const [filterQuery, setFilterQuery] = useState(() => initialExplorer?.filterQuery ?? '')
   const [hubQuery, setHubQuery] = useState('')
   const [showDotfiles, setShowDotfiles] = useState(() => initialExplorer?.showDotfiles ?? true)
@@ -1364,7 +1353,6 @@ export function FilesTab({
   const [deliveredOpen, setDeliveredOpen] = useState(() => initialExplorer?.deliveredOpen ?? true)
   const [collapseAllTick, setCollapseAllTick] = useState(0)
   const [isWidePane, setIsWidePane] = useState(false)
-  const [breadcrumbBudget, setBreadcrumbBudget] = useState<1 | 2 | 3>(3)
   const [ctxMenu, setCtxMenu] = useState<FileContextMenuState | null>(null)
   const [previewFindTick, setPreviewFindTick] = useState(0)
   const [textFindOpen, setTextFindOpen] = useState(false)
@@ -1397,9 +1385,13 @@ export function FilesTab({
   dirCacheRef.current = dirCache
   const prevSessionKeyRef = useRef<string>(`${sessionId}\u0000${store.cacheKey ?? ''}`)
   const boundCacheKeyRef = useRef<string | null>(store.cacheKey)
-  const prevCwdRef = useRef<string | undefined>(cwd)
+  const prevCwdRef = useRef<string | undefined>(explicitProjectRoot || undefined)
+  const explicitProjectRootRef = useRef<string>(explicitProjectRoot)
+  explicitProjectRootRef.current = explicitProjectRoot
   const rootPathRef = useRef<string>(rootPath)
   rootPathRef.current = rootPath
+  const dirHistoryRef = useRef<DirHistoryState>(dirHistory)
+  dirHistoryRef.current = dirHistory
   const hasSavedExplorerRef = useRef<boolean>(initialExplorer !== undefined)
   const lastSearchFocusRef = useRef(searchFocusTick)
 
@@ -1411,7 +1403,6 @@ export function FilesTab({
       const w = el.getBoundingClientRect().width
       if (w > 0) {
         setIsWidePane(w >= WIDE_SPLIT_THRESHOLD_PX)
-        setBreadcrumbBudget(w < 300 ? 1 : w < 420 ? 2 : 3)
       }
     }
     update()
@@ -1469,6 +1460,23 @@ export function FilesTab({
       if (opts?.setAsRoot && rootSeq === rootSeqRef.current) {
         setRootPath(resolved)
         setRootDraft(resolved)
+        setDirHistory((prev) => {
+          const next = replaceCurrentDirHistory(prev, resolved)
+          dirHistoryRef.current = next
+          return next
+        })
+        const curExplicit = explicitProjectRootRef.current
+        if ((!curExplicit || curExplicit === '.') && target === '.' && resolved && resolved !== '.') {
+          setInferredProjectRoot((prev) => prev ?? resolved)
+        } else if (
+          curExplicit
+          && curExplicit !== '.'
+          && resolved
+          && normalizeComparablePath(target) === normalizeComparablePath(curExplicit)
+          && normalizeComparablePath(resolved) !== normalizeComparablePath(curExplicit)
+        ) {
+          setResolvedProjectRoot(resolved)
+        }
       }
       return
     }
@@ -1493,12 +1501,17 @@ export function FilesTab({
       rootSeqRef.current += 1
       dirSeqRef.current.clear()
       boundCacheKeyRef.current = store.cacheKey
-      prevCwdRef.current = cwd
+      prevCwdRef.current = explicitProjectRoot || undefined
       const saved = readSessionInspectorUi(store.cacheKey).explorer
       hasSavedExplorerRef.current = saved !== undefined
-      const nextRoot = saved?.rootPath || cwd || '.'
+      const nextRoot = saved?.rootPath || explicitProjectRoot || '.'
       setRootPath(nextRoot)
       setRootDraft(nextRoot)
+      const nextDirHist = createDirHistory(nextRoot)
+      dirHistoryRef.current = nextDirHist
+      setDirHistory(nextDirHist)
+      setInferredProjectRoot(explicitProjectRoot && explicitProjectRoot !== '.' ? explicitProjectRoot : undefined)
+      setResolvedProjectRoot(undefined)
       setEditingRoot(false)
       setFilterQuery(saved?.filterQuery ?? '')
       setHubQuery('')
@@ -1508,27 +1521,33 @@ export function FilesTab({
       setDeliveredOpen(saved?.deliveredOpen ?? true)
       return
     }
-    if (prevCwdRef.current !== cwd) {
+    const nextExplicit = explicitProjectRoot || undefined
+    if (prevCwdRef.current !== nextExplicit) {
       const prevDefault = prevCwdRef.current || '.'
-      prevCwdRef.current = cwd
-      const nextRoot = cwd || '.'
+      prevCwdRef.current = nextExplicit
+      const nextRoot = nextExplicit || '.'
+      setInferredProjectRoot(nextExplicit && nextExplicit !== '.' ? nextExplicit : undefined)
+      setResolvedProjectRoot(undefined)
       if (rootPathRef.current === '.' || rootPathRef.current === prevDefault) {
         sessionGenRef.current += 1
         rootSeqRef.current += 1
         dirSeqRef.current.clear()
         setRootPath(nextRoot)
         setRootDraft(nextRoot)
+        const nextDirHist = createDirHistory(nextRoot)
+      dirHistoryRef.current = nextDirHist
+      setDirHistory(nextDirHist)
         setEditingRoot(false)
         setExpandedDirs(new Set())
         setDirCache({})
       }
     }
-  }, [sessionId, store.cacheKey, cwd])
+  }, [sessionId, store.cacheKey, explicitProjectRoot])
 
   // Persist non-default Explorer state (plus in-memory dirCache) per session.
   useEffect(() => {
     if (boundCacheKeyRef.current !== store.cacheKey) return
-    const defaultRoot = cwd || '.'
+    const defaultRoot = explicitProjectRoot || '.'
     const isCustomized =
       (rootPath !== defaultRoot && rootPath !== '.')
       || filterQuery !== ''
@@ -1602,15 +1621,36 @@ export function FilesTab({
     return [...byKey.values()]
   }, [store.presented])
 
-  const jumpToRoot = useCallback((nextPath: string) => {
+  const jumpToRoot = useCallback((nextPath: string, opts?: { recordHistory?: boolean }) => {
     const cleaned = nextPath.trim()
     if (!cleaned) return
     setEditingRoot(false)
     setRootPath(cleaned)
     setRootDraft(cleaned)
+    if (opts?.recordHistory !== false) {
+      const next = pushDirHistory(dirHistoryRef.current, cleaned)
+      dirHistoryRef.current = next
+      setDirHistory(next)
+    }
     setExpandedDirs(new Set())
     void loadDir(cleaned, { setAsRoot: true })
   }, [loadDir])
+
+  const stepDirNav = useCallback((delta: -1 | 1) => {
+    const res = stepDirHistory(dirHistoryRef.current, delta)
+    if (!res.path) return
+    dirHistoryRef.current = res.state
+    setDirHistory(res.state)
+    jumpToRoot(res.path, { recordHistory: false })
+  }, [jumpToRoot])
+
+  const handleBreadcrumbDirLoaded = useCallback((requestedPath: string, resolvedPath: string, entries: DirEntry[]) => {
+    setDirCache((prev) => ({
+      ...prev,
+      [requestedPath]: { entries, error: null, loading: false },
+      ...(resolvedPath !== requestedPath ? { [resolvedPath]: { entries, error: null, loading: false } } : {}),
+    }))
+  }, [])
 
   const lastPendingDirId = useRef(store.pendingDir?.id ?? 0)
   useEffect(() => {
@@ -2070,11 +2110,85 @@ export function FilesTab({
 
   const rootCache = dirCache[rootPath]
   const rootLabel = rootPath === '.' ? t('wb.fe.workspace') : rootPath === '/' ? '/' : baseName(rootPath)
-  const canGoUp = rootPath !== '' && rootPath !== '/' && rootPath !== '.'
+  const canGoUp = canNavigateUpPath(rootPath)
+  const canTreeBack = canDirGoBack(dirHistory)
+  const canTreeForward = canDirGoForward(dirHistory)
+  const stableProjectRoot = (explicitProjectRoot && explicitProjectRoot !== '.') ? explicitProjectRoot : inferredProjectRoot
+  const projectRootAliases = useMemo(
+    () => (resolvedProjectRoot && stableProjectRoot && normalizeComparablePath(resolvedProjectRoot) !== normalizeComparablePath(stableProjectRoot)
+      ? [resolvedProjectRoot]
+      : undefined),
+    [resolvedProjectRoot, stableProjectRoot],
+  )
   const showSplitTree = treeOpen && isWidePane
   const showOverlayTree = treeOpen && !isWidePane
 
   const activeFileForeignDevice = Boolean(activeFile?.deviceId && activeFile.deviceId !== deviceId)
+  const activeFileParentDir = useMemo(() => {
+    if (entry.view !== 'file' || !activeFile || activeFileForeignDevice || activeAttachmentOnly) return ''
+    const crumb = buildFileBreadcrumbs(activeFile.path, {
+      projectRoot: stableProjectRoot,
+      projectRootAliases,
+      attachmentOnly: false,
+    })
+    return crumb.current?.parentPath || ''
+  }, [entry.view, activeFile, activeFileForeignDevice, activeAttachmentOnly, stableProjectRoot, projectRootAliases])
+  const isTreeAtOrAboveActiveParent = Boolean(
+    entry.view === 'file'
+    && treeOpen
+    && activeFileParentDir
+    && isSameOrAncestorPath(rootPath, activeFileParentDir),
+  )
+  const canTopBarUp = entry.view === 'file'
+    ? Boolean(activeFileParentDir) && (!isTreeAtOrAboveActiveParent || canNavigateUpPath(rootPath))
+    : entry.view === 'hub'
+      ? canGoUp
+      : false
+
+  const canTopBarBack = entry.view === 'hub' ? (canTreeBack || canGoBack) : canGoBack
+  const canTopBarForward = entry.view === 'hub' ? (canTreeForward || canGoForward) : canGoForward
+
+  const handleTopBarBack = useCallback(() => {
+    if (entry.view === 'hub') {
+      if (canTreeBack) {
+        stepDirNav(-1)
+        return
+      }
+      if (canGoBack) onStepHistory?.(-1)
+      return
+    }
+    onStepHistory?.(-1)
+  }, [entry.view, canTreeBack, canGoBack, stepDirNav, onStepHistory])
+
+  const handleTopBarForward = useCallback(() => {
+    if (entry.view === 'hub') {
+      if (canTreeForward) {
+        stepDirNav(1)
+        return
+      }
+      if (canGoForward) onStepHistory?.(1)
+      return
+    }
+    onStepHistory?.(1)
+  }, [entry.view, canTreeForward, canGoForward, stepDirNav, onStepHistory])
+
+  const handleTopBarUp = useCallback(() => {
+    if (entry.view === 'file' && activeFileParentDir) {
+      if (isTreeAtOrAboveActiveParent) {
+        if (canNavigateUpPath(rootPath)) {
+          jumpToRoot(parentPathOf(rootPath))
+        }
+      } else {
+        jumpToRoot(activeFileParentDir)
+      }
+      onToggleTree?.(true)
+      return
+    }
+    if (entry.view === 'hub' && canNavigateUpPath(rootPath)) {
+      jumpToRoot(parentPathOf(rootPath))
+      onToggleTree?.(true)
+    }
+  }, [entry.view, activeFileParentDir, isTreeAtOrAboveActiveParent, rootPath, jumpToRoot, onToggleTree])
 
   const previewSearchMode = useMemo(
     () => (activeFile
@@ -2173,6 +2287,109 @@ export function FilesTab({
       data-testid="inspector-file-tree-pane"
     >
       <div className="aa-fe-tree-head">
+        <div className="aa-fe-tree-nav" role="group" aria-label={t('wb.act.explorer')}>
+          <button
+            type="button"
+            className="orca-icon-btn"
+            disabled={!canTreeBack}
+            title={t('wb.fe.dirBack')}
+            aria-label={t('wb.fe.dirBack')}
+            data-testid="files-tree-back"
+            onClick={() => stepDirNav(-1)}
+          >
+            <ChevronLeft size={14} strokeWidth={1.8} aria-hidden />
+          </button>
+          <button
+            type="button"
+            className="orca-icon-btn"
+            disabled={!canTreeForward}
+            title={t('wb.fe.dirForward')}
+            aria-label={t('wb.fe.dirForward')}
+            data-testid="files-tree-forward"
+            onClick={() => stepDirNav(1)}
+          >
+            <ChevronRight size={14} strokeWidth={1.8} aria-hidden />
+          </button>
+          <button
+            type="button"
+            className="orca-icon-btn"
+            disabled={!canGoUp}
+            title={t('insp.files.browser.up')}
+            aria-label={t('insp.files.browser.up')}
+            data-testid="files-tree-up"
+            onClick={() => jumpToRoot(parentPathOf(rootPath))}
+          >
+            <ArrowUp size={13} aria-hidden />
+          </button>
+        </div>
+        <div className="orca-pane-actions">
+          {rootPath && rootPath !== '.' && (
+            <button
+              type="button"
+              className="orca-icon-btn"
+              data-testid="files-tree-reveal-root"
+              title={fileReveal.hint}
+              aria-label={fileReveal.label}
+              onClick={() => { void fileReveal.reveal(rootPath) }}
+            >
+              <FolderOpen size={13} aria-hidden />
+            </button>
+          )}
+          <button
+            type="button"
+            className="orca-icon-btn"
+            title={t('wb.fe.goToPath')}
+            aria-label={t('wb.fe.goToPath')}
+            data-testid="files-tree-edit-path"
+            onClick={() => { setRootDraft(rootPath === '.' ? '' : rootPath); setEditingRoot(true) }}
+          >
+            <FolderSearch size={13} aria-hidden />
+          </button>
+          <button
+            type="button"
+            className="orca-icon-btn"
+            disabled={expandedDirs.size === 0}
+            title={t('wb.fe.collapseAll')}
+            aria-label={t('wb.fe.collapseAll')}
+            onClick={handleCollapseAll}
+          >
+            <ListCollapse size={13} aria-hidden />
+          </button>
+          <button
+            type="button"
+            className="orca-icon-btn"
+            disabled={refreshing}
+            title={t('wb.fe.refresh')}
+            aria-label={t('wb.fe.refresh')}
+            onClick={() => { void handleRefresh() }}
+          >
+            <RefreshCw size={13} className={cx(refreshing && 'cx-spin')} aria-hidden />
+          </button>
+          <button
+            type="button"
+            className={cx('orca-icon-btn', !showDotfiles && 'is-muted')}
+            title={t(showDotfiles ? 'wb.fe.hideDotfiles' : 'wb.fe.showDotfiles')}
+            aria-label={t(showDotfiles ? 'wb.fe.hideDotfiles' : 'wb.fe.showDotfiles')}
+            aria-pressed={showDotfiles}
+            onClick={() => setShowDotfiles((v) => !v)}
+          >
+            {showDotfiles ? <Eye size={13} aria-hidden /> : <EyeOff size={13} aria-hidden />}
+          </button>
+          {mode === 'drawer' && (
+            <button
+              type="button"
+              className="orca-icon-btn"
+              title={t('common.close')}
+              aria-label={t('common.close')}
+              onClick={() => onToggleTree?.(false)}
+            >
+              <X size={13} aria-hidden />
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="aa-fe-tree-pathbar">
         {editingRoot ? (
           <form
             className="orca-fe-root-form"
@@ -2182,16 +2399,6 @@ export function FilesTab({
               else setEditingRoot(false)
             }}
           >
-            <button
-              type="button"
-              className="orca-icon-btn"
-              disabled={!canGoUp}
-              title={t('insp.files.browser.up')}
-              aria-label={t('insp.files.browser.up')}
-              onClick={() => jumpToRoot(parentDirOf(rootPath))}
-            >
-              <ArrowUp size={13} aria-hidden />
-            </button>
             <input
               ref={rootInputRef}
               type="text"
@@ -2213,81 +2420,30 @@ export function FilesTab({
               <X size={13} aria-hidden />
             </button>
           </form>
+        ) : rootPath && rootPath !== '.' ? (
+          <BreadcrumbBar
+            path={rootPath}
+            projectRoot={stableProjectRoot}
+            projectRootAliases={projectRootAliases}
+            isDir
+            variant="tree"
+            showDotfiles={showDotfiles}
+            dirCache={dirCache}
+            listDirectory={store.listDirectory}
+            onSelectDir={(dirPath) => jumpToRoot(dirPath)}
+            onSelectFile={(filePath, opts) => triggerOpenFile({ path: filePath }, Boolean(opts?.newTab))}
+            onDirLoaded={handleBreadcrumbDirLoaded}
+            testId="files-tree-breadcrumbs"
+          />
         ) : (
-          <>
-            <button
-              type="button"
-              className="orca-fe-root-btn"
-              title={`${rootPath} — ${t('wb.fe.goToPath')}`}
-              onClick={() => { setRootDraft(rootPath === '.' ? '' : rootPath); setEditingRoot(true) }}
-            >
-              <span className="orca-fe-root-name">{rootLabel}</span>
-            </button>
-            <div className="orca-pane-actions">
-              {rootPath && rootPath !== '.' && (
-                <button
-                  type="button"
-                  className="orca-icon-btn"
-                  data-testid="files-tree-reveal-root"
-                  title={fileReveal.hint}
-                  aria-label={fileReveal.label}
-                  onClick={() => { void fileReveal.reveal(rootPath) }}
-                >
-                  <FolderOpen size={13} aria-hidden />
-                </button>
-              )}
-              <button
-                type="button"
-                className="orca-icon-btn"
-                title={t('wb.fe.goToPath')}
-                aria-label={t('wb.fe.goToPath')}
-                onClick={() => { setRootDraft(rootPath === '.' ? '' : rootPath); setEditingRoot(true) }}
-              >
-                <FolderSearch size={13} aria-hidden />
-              </button>
-              <button
-                type="button"
-                className="orca-icon-btn"
-                disabled={expandedDirs.size === 0}
-                title={t('wb.fe.collapseAll')}
-                aria-label={t('wb.fe.collapseAll')}
-                onClick={handleCollapseAll}
-              >
-                <ListCollapse size={13} aria-hidden />
-              </button>
-              <button
-                type="button"
-                className="orca-icon-btn"
-                disabled={refreshing}
-                title={t('wb.fe.refresh')}
-                aria-label={t('wb.fe.refresh')}
-                onClick={() => { void handleRefresh() }}
-              >
-                <RefreshCw size={13} className={cx(refreshing && 'cx-spin')} aria-hidden />
-              </button>
-              <button
-                type="button"
-                className={cx('orca-icon-btn', !showDotfiles && 'is-muted')}
-                title={t(showDotfiles ? 'wb.fe.hideDotfiles' : 'wb.fe.showDotfiles')}
-                aria-label={t(showDotfiles ? 'wb.fe.hideDotfiles' : 'wb.fe.showDotfiles')}
-                aria-pressed={showDotfiles}
-                onClick={() => setShowDotfiles((v) => !v)}
-              >
-                {showDotfiles ? <Eye size={13} aria-hidden /> : <EyeOff size={13} aria-hidden />}
-              </button>
-              {mode === 'drawer' && (
-                <button
-                  type="button"
-                  className="orca-icon-btn"
-                  title={t('common.close')}
-                  aria-label={t('common.close')}
-                  onClick={() => onToggleTree?.(false)}
-                >
-                  <X size={13} aria-hidden />
-                </button>
-              )}
-            </div>
-          </>
+          <button
+            type="button"
+            className="orca-fe-root-btn"
+            title={`${rootPath} — ${t('wb.fe.goToPath')}`}
+            onClick={() => { setRootDraft(''); setEditingRoot(true) }}
+          >
+            <span className="orca-fe-root-name">{rootLabel}</span>
+          </button>
         )}
       </div>
 
@@ -2404,47 +2560,95 @@ export function FilesTab({
       data-testid={entry.view === 'hub' ? 'inspector-explorer' : undefined}
       data-files-view={entry.view}
     >
-      {/* Single Minimalist Context Bar (Breadcrumbs + 3-Icon Action Cluster on File Preview) */}
+      {/* Single Minimalist Context Bar (Nav + Stable Breadcrumbs + 3-Icon Action Cluster on File Preview) */}
       <div className={cx('aa-files-bar', entry.view === 'file' && activeFile && 'is-file-preview')}>
         <div className="aa-files-bar-left">
-          {entry.view !== 'file' && (
+          <div className="aa-files-nav-group" role="group" aria-label={t('wb.fe.breadcrumbs')}>
+            <button
+              type="button"
+              className="orca-icon-btn aa-files-nav-btn"
+              disabled={!canTopBarBack}
+              aria-label={t('wb.fe.historyBack')}
+              title={t('wb.fe.historyBack')}
+              data-testid="files-nav-back"
+              onClick={handleTopBarBack}
+            >
+              <ChevronLeft size={15} strokeWidth={1.8} aria-hidden />
+            </button>
+            <button
+              type="button"
+              className="orca-icon-btn aa-files-nav-btn"
+              disabled={!canTopBarForward}
+              aria-label={t('wb.fe.historyForward')}
+              title={t('wb.fe.historyForward')}
+              data-testid="files-nav-forward"
+              onClick={handleTopBarForward}
+            >
+              <ChevronRight size={15} strokeWidth={1.8} aria-hidden />
+            </button>
+            <button
+              type="button"
+              className="orca-icon-btn aa-files-nav-btn"
+              disabled={!canTopBarUp}
+              aria-label={t('wb.fe.parentDir')}
+              title={t('wb.fe.parentDir')}
+              data-testid="files-nav-up"
+              onClick={handleTopBarUp}
+            >
+              <ArrowUp size={13.5} aria-hidden />
+            </button>
+          </div>
+
+          {entry.view === 'file' && activeFile && (
             <>
-              <button
-                type="button"
-                className="orca-icon-btn"
-                disabled={!canGoBack}
-                aria-label={t('wb.fe.historyBack')}
-                title={t('wb.fe.historyBack')}
-                data-testid="files-nav-back"
-                onClick={() => onStepHistory?.(-1)}
-              >
-                <ArrowLeft size={14} aria-hidden />
-              </button>
-              <button
-                type="button"
-                className="orca-icon-btn"
-                disabled={!canGoForward}
-                aria-label={t('wb.fe.historyForward')}
-                title={t('wb.fe.historyForward')}
-                data-testid="files-nav-forward"
-                onClick={() => onStepHistory?.(1)}
-              >
-                <ArrowRight size={14} aria-hidden />
-              </button>
+              <span className="aa-files-nav-sep" aria-hidden />
+              <BreadcrumbBar
+                path={activeFile.path}
+                title={activeFile.title}
+                projectRoot={activeFileForeignDevice ? undefined : stableProjectRoot}
+                projectRootAliases={activeFileForeignDevice ? undefined : projectRootAliases}
+                line={activeFile.line}
+                deviceName={activeFile.deviceName}
+                deviceId={activeFile.deviceId}
+                attachmentId={activeFile.attachmentId}
+                sizeText={ctrl.sizeText}
+                disabled={activeFileForeignDevice || activeAttachmentOnly}
+                showDotfiles={showDotfiles}
+                dirCache={dirCache}
+                listDirectory={store.listDirectory}
+                onSelectDir={activeFileForeignDevice || activeAttachmentOnly ? undefined : (dirPath) => {
+                  jumpToRoot(dirPath)
+                  onToggleTree?.(true)
+                }}
+                onSelectFile={activeFileForeignDevice || activeAttachmentOnly ? undefined : (filePath, opts) => {
+                  triggerOpenFile({ path: filePath }, Boolean(opts?.newTab))
+                }}
+                onDirLoaded={handleBreadcrumbDirLoaded}
+              />
             </>
           )}
 
-          {entry.view === 'file' && activeFile && (
-            <FilePreviewBreadcrumbs
-              file={activeFile}
-              rootPath={activeFileForeignDevice ? undefined : rootPath}
-              sizeText={ctrl.sizeText}
-              maxAncestors={breadcrumbBudget}
-              onSelectDir={activeFileForeignDevice ? undefined : (dirPath) => {
-                jumpToRoot(dirPath)
-                onToggleTree?.(true)
-              }}
-            />
+          {entry.view === 'hub' && rootPath && rootPath !== '.' && (
+            <>
+              <span className="aa-files-nav-sep" aria-hidden />
+              <BreadcrumbBar
+                path={rootPath}
+                projectRoot={stableProjectRoot}
+                projectRootAliases={projectRootAliases}
+                isDir
+                showDotfiles={showDotfiles}
+                dirCache={dirCache}
+                listDirectory={store.listDirectory}
+                onSelectDir={(dirPath) => {
+                  jumpToRoot(dirPath)
+                  onToggleTree?.(true)
+                }}
+                onSelectFile={(filePath, opts) => {
+                  triggerOpenFile({ path: filePath }, Boolean(opts?.newTab))
+                }}
+                onDirLoaded={handleBreadcrumbDirLoaded}
+              />
+            </>
           )}
 
           {entry.view === 'changes' && (
@@ -2957,6 +3161,7 @@ export function FilesTab({
                         pdfPendingRects={pendingPdfRects}
                         onPdfDocumentLoaded={pdfReview.onPdfDocumentLoaded}
                         onPdfMarkClick={pdfReview.onPdfMarkClick}
+                        onPdfRevealConsumed={pdfReview.onPdfRevealConsumed}
                         onOpenLinkedFile={(req) => triggerOpenFile({
                           ...req,
                           ...(activeFile.deviceId ? { deviceId: activeFile.deviceId } : {}),

@@ -209,6 +209,20 @@ export class Outbox {
     return removed
   }
 
+  /** Discard buffered events for a rewound session cleanly without counting them as overflow drops. */
+  clearSession(sessionId: string): number {
+    const before = this.entries.length
+    const keep = this.entries.filter((e) => e.sessionId !== sessionId)
+    const removed = before - keep.length
+    if (removed > 0) {
+      this.entries = keep
+      this.keys = new Set(keep.map((e) => e.key))
+      this.bytes = keep.reduce((n, e) => n + e.line.length + 1, 0)
+      this.rewrite()
+    }
+    return removed
+  }
+
   /** Quarantine poison event(s) to a sibling `.dead.jsonl` file and remove them from the live queue so subsequent events can drain. */
   quarantine(
     drafts: readonly SessionEventDraft[],

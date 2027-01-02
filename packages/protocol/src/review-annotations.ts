@@ -30,7 +30,7 @@ export const MessageReviewCommentSchema = looseObject({
 })
 export type MessageReviewComment = z.infer<typeof MessageReviewCommentSchema>
 
-/** Structured inline file quote chip (`引用 ⌘L`) attached to a user message. */
+/** Structured inline quote chip (`引用 ⌘L`) attached to a user message (from a right-sidebar file or an Agent reply). */
 export const MessageQuoteRefSchema = looseObject({
   id: Id,
   path: nonBlankString(1_000),
@@ -40,5 +40,11 @@ export const MessageQuoteRefSchema = looseObject({
   page: z.number().int().min(1).max(MESSAGE_ANNOTATION_MAX_LINE).optional(),
   quote: nonBlankString(2_000),
   deviceId: Id.optional(),
+  /** Origin of the quoted passage (`'file'` by default, or `'agent_reply'` when quoted from an Agent response). */
+  sourceKind: z.enum(['file', 'agent_reply']).optional(),
+  /** Original assistant message ID when `sourceKind === 'agent_reply'` (for click-to-locate). */
+  messageId: nonBlankString(200).optional(),
+  /** Original assistant message sequence number when `sourceKind === 'agent_reply'`. */
+  turnSeq: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
 })
 export type MessageQuoteRef = z.infer<typeof MessageQuoteRefSchema>

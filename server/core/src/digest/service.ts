@@ -1192,6 +1192,71 @@ export class DigestService {
   }
 
   /**
+   * Synchronize digest entries and head summary after an in-place session rewind to `keepCompletedTurns`.
+   * Removes entries at `turn >= keepCompletedTurns`; if a compacted turn-0 entry overlapped the cut,
+   * wipes and re-extracts strictly from the remaining truncated `session_events`.
+   */
+  async rewindDigest(
+    sessionId: string,
+    opts: { keepCompletedTurns: number; lastEventSeq: number },
+  ): Promise<void> {
+    await this.lane.run(sessionId, async () => {
+      const s = await this.d.store.getRow(sessionId)
+      if (!s || s.kind === 'ask-fork' || s.worker === true) return
+      const keepTurns = Math.max(0, Math.trunc(opts.keepCompletedTurns))
+      if (keepTurns === 0) {
+        await this.d.db.query(`DELETE FROM session_digest_entry WHERE session_id = $1`, [sessionId])
+        await this.upsertHead(sessionId, {
+          lastEventSeq: Math.max(0, Math.trunc(opts.lastEventSeq)),
+          turnCount: 0,
+          brief: '',
+          rolling: '',
+          topics: [],
+          digestState: 'fresh',
+          clearLive: true,
+        })
+        return
+      }
+      const compRow = (await this.d.db.query<{ turn_ref: unknown }>(
+        `SELECT turn_ref FROM session_digest_entry WHERE session_id = $1 AND turn = 0 LIMIT 1`,
+        [sessionId],
+      )).rows[0]
+      const comp = compRow ? parseCompactedTurnRef(compRow.turn_ref) : undefined
+      if (comp && comp.toTurn >= keepTurns) {
+        await this.d.db.query(`DELETE FROM session_digest_entry WHERE session_id = $1`, [sessionId])
+        await this.extractImportedSessionInLane(sessionId, { allowUnclosed: false })
+        return
+      }
+      await this.d.db.query(
+        `DELETE FROM session_digest_entry WHERE session_id = $1 AND turn >= $2`,
+        [sessionId, keepTurns],
+      )
+      const [summaries, topics, maxEndRow] = await Promise.all([
+        s.privacy === 'normal'
+          ? this.computeRollingAndBrief(sessionId)
+          : Promise.resolve<{ brief?: string | undefined; rolling?: string | undefined }>({}),
+        s.privacy === 'normal' ? this.computeTopics(sessionId, s.title) : Promise.resolve(undefined),
+        this.d.db.query<{ max_ended_at: string | null }>(
+          `SELECT MAX(ended_at)::text AS max_ended_at FROM session_digest_entry WHERE session_id = $1`,
+          [sessionId],
+        ),
+      ])
+      const lastTurnAtRaw = maxEndRow.rows[0]?.max_ended_at
+      const lastTurnAt = lastTurnAtRaw !== null && lastTurnAtRaw !== undefined ? Number(lastTurnAtRaw) : undefined
+      await this.upsertHead(sessionId, {
+        ...(lastTurnAt !== undefined && Number.isFinite(lastTurnAt) ? { lastTurnAt } : {}),
+        lastEventSeq: Math.max(0, Math.trunc(opts.lastEventSeq)),
+        turnCount: keepTurns,
+        ...(summaries.brief !== undefined ? { brief: summaries.brief } : { brief: '' }),
+        ...(summaries.rolling !== undefined ? { rolling: summaries.rolling } : { rolling: '' }),
+        ...(topics !== undefined ? { topics } : {}),
+        digestState: 'fresh',
+        clearLive: true,
+      })
+    })
+  }
+
+  /**
    * Synchronously (awaited) extract per-turn digests, `rolling_summary`, `topics`, and head metadata (including `project_id`)
    * from stored `session_events` for an imported or externally-synced session so the Super Agent, Project Board, and FTS search
    * see complete summaries immediately without emitting fake live `turn_done` wakes for historical turns.

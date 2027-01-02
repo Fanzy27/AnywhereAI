@@ -1499,6 +1499,10 @@ class AcpSession implements AdapterSession {
   /** Actual ACP wire mode applied while `mode === 'full'` under a synthetic `fullAccessMode` (e.g. `accept-edits` or fallback `default` for Antigravity `turbo`). */
   fullAccessWireModeId: string | undefined
   planMode = false
+  /** True while `adapter.open()` is still applying initial permission/mode/model settings; hides half-initialized wire defaults from concurrent `listCommands()` / `configure()`. */
+  initializing = false
+  /** True specifically while `adapter.open()` is applying initial permission/mode settings; buffers late pre-apply `current_mode_update` frames. */
+  applyingInitialMode = false
   turnEpoch = 0
   requestSeq = 0
   turnStartedAtMs: number | undefined
@@ -2596,6 +2600,88 @@ class AcpSession implements AdapterSession {
     )
   }
 
+  /**
+   * Rewind this ACP session back to `keepCompletedTurns` completed root turns:
+   *  1. Prefer atomic historical fork-swap when `session/fork` is allowed (preserves source session on error and
+   *     reuses all 4 ACP historical strategies including cursor, JetBrains AIR, protocol rewind, and 14-dialect store rewind).
+   *  2. Fall back to direct in-place `session/rewind` (`_session/rewind`) when advertised without `session/fork`.
+   *  3. Throw `E_FORK_UNSUPPORTED` when neither works so `DeviceNode` degrades cleanly to `context_replay`.
+   */
+  async rewind(opts: { keepCompletedTurns: number; totalCompletedTurns?: number | undefined; upToAt?: number | undefined }): Promise<{ mode: 'native_rewind' | 'fork_swap'; engineRef: string }> {
+    if (!this.acpId) {
+      throw Object.assign(new Error('ACP session has no engine id yet'), { code: 'E_FORK_UNSUPPORTED', details: { reason: 'no_engine_ref' } })
+    }
+    const forkOpts: ForkOptions = {
+      upToTurn: opts.keepCompletedTurns,
+      ...(opts.totalCompletedTurns !== undefined ? { totalCompletedTurns: opts.totalCompletedTurns } : {}),
+      ...(opts.upToAt !== undefined ? { upToAt: opts.upToAt } : {}),
+      historicalCut: true,
+    }
+    if (this.host.isForkAllowed()) {
+      try {
+        const out = await this.fork('last_turn_end', forkOpts)
+        return { mode: 'fork_swap', engineRef: out.forkRef }
+      } catch (err) {
+        // If fork failed and direct in-place `session/rewind` is available, try it before giving up.
+        if (!this.host.supportsSessionRewind) throw err
+      }
+    }
+    if (this.host.supportsSessionRewind) {
+      if (
+        !this.running
+        && this.host.loadAdvertised
+        && !this.replayCaptured
+        && (this.completedTurns.length < opts.keepCompletedTurns || this.cursors.size === 0)
+      ) {
+        await this.refreshReplayForkMeta()
+      }
+      const targetTurnIndex = resolveAcpForkTurnIndex(this.completedTurns, forkOpts)
+      const rewindCursorId = targetTurnIndex !== undefined ? this.completedTurns[targetTurnIndex]?.rewindCursorId : undefined
+      if (rewindCursorId) {
+        const rpc = this.host.peer()
+        try {
+          await rpc.request('session/rewind', { sessionId: this.acpId, cursorId: rewindCursorId }, { timeoutMs: 30_000 })
+        } catch (rwErr) {
+          const code = (rwErr as { code?: unknown } | undefined)?.code
+          if (code === -32601) {
+            await rpc.request('_session/rewind', { sessionId: this.acpId, cursorId: rewindCursorId }, { timeoutMs: 30_000 })
+          } else {
+            throw rwErr
+          }
+        }
+        if (targetTurnIndex !== undefined) {
+          this.completedTurns.splice(targetTurnIndex + 1)
+          const keptEntityIds = new Set<string>()
+          const keptMsgIds = new Set<string>()
+          for (const t of this.completedTurns) {
+            if (t.userMessageId) keptMsgIds.add(t.userMessageId)
+            if (t.agentMessageId) keptMsgIds.add(t.agentMessageId)
+            if (t.thoughtMessageId) keptMsgIds.add(t.thoughtMessageId)
+            for (const eid of t.entityIds) keptEntityIds.add(eid)
+          }
+          for (const [cid, rec] of [...this.cursors.entries()]) {
+            if (rec.afterTurnIndex !== undefined && rec.afterTurnIndex > targetTurnIndex) {
+              this.cursors.delete(cid)
+            } else if (
+              rec.afterTurnIndex === undefined
+              && rec.anchorId
+              && !keptMsgIds.has(rec.anchorId)
+              && !keptEntityIds.has(rec.anchorId)
+            ) {
+              this.cursors.delete(cid)
+            }
+          }
+          linkAcpCursorsToTurns(this.completedTurns, this.cursors)
+        }
+        return { mode: 'native_rewind', engineRef: this.acpId }
+      }
+    }
+    throw Object.assign(
+      new Error('ACP runtime does not support historical rewind to the target turn'),
+      { code: 'E_FORK_UNSUPPORTED', details: { reason: 'native_rewind_unsupported' } },
+    )
+  }
+
   answer(requestId: string, input: AnswerInput): Promise<boolean> {
     const entry = this.pending.get(requestId)
     if (entry === undefined) return Promise.resolve(false)
@@ -2791,6 +2877,8 @@ class AcpSession implements AdapterSession {
     const wasRunning = this.running
     this.dead = true
     this.running = false
+    this.initializing = false
+    this.applyingInitialMode = false
     this.turnEpoch++
     this.pendingErrorBanner = ''
     this.deferredTier = undefined
@@ -6733,7 +6821,7 @@ class AcpHost {
         const effectiveModeId = inSyntheticFull && wireFull !== undefined && currentModeId === wireFull
           ? fullMode!.id
           : currentModeId
-        if (s.suppressReplay) {
+        if (s.suppressReplay || s.applyingInitialMode) {
           s.pendingModeId = effectiveModeId
           s.pendingModeEvent = true
         } else {
@@ -8345,6 +8433,8 @@ class AcpHost {
     for (const s of [...this.sessions]) {
       s.cancelIdle()
       s.clearRetryTimer()
+      s.initializing = false
+      s.applyingInitialMode = false
       s.deferredTier = undefined
       s.deferredModeId = undefined
       s.deferredFlushPromise = undefined
@@ -8849,7 +8939,7 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
     async listCommands(opts?: { cwd?: string | undefined; sessionId?: string | undefined }): Promise<CommandListResult> {
       if (opts?.sessionId) {
         const active = findSessionHost(opts.sessionId)?.session
-        if (active && !active.dead) return active.listCommands()
+        if (active && !active.dead && !active.initializing) return active.listCommands()
       }
       const targetHost = host
       await targetHost.probeCommandsIfNeeded(opts?.cwd)
@@ -9055,14 +9145,31 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       const located = findSessionHost(opts.sessionId)
       const s = located?.session
       const targetHost = located?.targetHost
-      if (!s || !targetHost || s.dead) return { hotSwitched: false }
-      if (isBotRuntimeReadOnlyLocked(s.botRuntime)) {
+      if (!s || !targetHost || s.dead || s.initializing) return { hotSwitched: false }
+      const isBotLockedReadOnly = isBotRuntimeReadOnlyClamped(s.botRuntime) || isBotRuntimeReadOnlyLocked(s.botRuntime)
+      const isBotDelegateOnly = s.botRuntime?.executionStance === 'delegate_only'
+      const botCeiling: PermissionTier | undefined = s.botRuntime
+        ? (isBotLockedReadOnly ? 'read' : (s.botRuntime.permissionMode ?? 'full'))
+        : undefined
+      if (isBotLockedReadOnly) {
+        const reqModeTrimmed = typeof opts.modeId === 'string' ? opts.modeId.trim() : undefined
+        const reqModeTier = reqModeTrimmed
+          ? resolveAcpModeTier(targetHost.effectiveDialectId(), targetHost.currentDialect(), reqModeTrimmed)
+          : undefined
+        const invalidReadOnlyModeId =
+          opts.modeId === null
+          || (typeof opts.modeId === 'string' && reqModeTrimmed === '')
+          || (reqModeTrimmed !== undefined && reqModeTier !== 'read' && !isPlanModeId(reqModeTrimmed))
         if (
           (opts.permissionMode !== undefined && opts.permissionMode !== 'read')
           || opts.planMode === false
-          || (typeof opts.modeId === 'string' && opts.modeId.trim() !== '' && opts.modeId !== 'plan' && opts.modeId !== 'default')
+          || invalidReadOnlyModeId
         ) {
           throw new Error('E_FORBIDDEN: cannot escalate permissions on a read-only locked Bot session')
+        }
+      } else if (botCeiling !== undefined && opts.permissionMode !== undefined) {
+        if (permissionTierRank(opts.permissionMode) > permissionTierRank(botCeiling)) {
+          throw new Error(`E_FORBIDDEN: cannot escalate Bot permissionMode to "${opts.permissionMode}" past policy ceiling "${botCeiling}"`)
         }
       }
       let deferred = false
@@ -9071,16 +9178,34 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         const res = await targetHost.applyPermissionMode(s, opts.permissionMode)
         if (res.deferred) deferred = true
       }
-      if (!s.botRuntime && opts.modeId !== undefined) {
-        if (opts.modeId === null) {
-          const res = await targetHost.applyDefaultMode(s, { updateTier: opts.permissionMode === undefined })
+      if (opts.modeId !== undefined) {
+        const reqModeTrimmed = typeof opts.modeId === 'string' ? opts.modeId.trim() : undefined
+        const reqModeTier = reqModeTrimmed
+          ? resolveAcpModeTier(targetHost.effectiveDialectId(), targetHost.currentDialect(), reqModeTrimmed)
+          : undefined
+        const exceedsBotCeiling = Boolean(
+          botCeiling !== undefined
+          && reqModeTrimmed
+          && !isPlanModeId(reqModeTrimmed)
+          && (
+            (targetHost.currentDialect()?.fullAccessMode?.id === reqModeTrimmed && botCeiling !== 'full')
+            || (reqModeTier !== undefined && permissionTierRank(reqModeTier) > permissionTierRank(botCeiling))
+          ),
+        )
+        if (
+          (isBotDelegateOnly && opts.modeId !== null && opts.modeId !== 'plan' && opts.modeId !== 'default')
+          || exceedsBotCeiling
+        ) {
+          blocked = true
+        } else if (opts.modeId === null) {
+          const res = await targetHost.applyDefaultMode(s, { updateTier: !s.botRuntime && opts.permissionMode === undefined })
           if (res.deferred) deferred = true
         } else {
-          const res = await targetHost.applyModeId(s, opts.modeId, { updateTier: opts.permissionMode === undefined })
+          const res = await targetHost.applyModeId(s, opts.modeId, { updateTier: !s.botRuntime && opts.permissionMode === undefined })
           if (res.deferred) deferred = true
           if (res.blocked) blocked = true
         }
-      } else if (!s.botRuntime && opts.planMode !== undefined) {
+      } else if (opts.planMode !== undefined) {
         if (opts.planMode === true) {
           const res = await targetHost.applyModeId(s, targetHost.resolvePlanModeId(s), { updateTier: false })
           if (res.deferred) deferred = true
@@ -9256,6 +9381,7 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         )
         const effectiveSystem = opts.botRuntime ? (opts.botRuntime.systemContract ?? opts.system) : opts.system
         const s = new AcpSession(opts.sessionId, activeHost, activeHost.currentProc())
+        s.initializing = true
         s.botRuntime = opts.botRuntime
         s.sessionAttachmentDir = opts.sessionAttachmentDir
         s.cwd = effectiveCwd
@@ -9497,18 +9623,17 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
           const dModes = modesFromDialect(activeDialect)
           if (dModes.length > 0) activeHost.cachedModes = dModes
         }
+        let deferredPendingModeId: string | undefined
+        let deferredPendingModeEvent = false
         if (s.pendingModeId) {
-          const pendingModeId = s.pendingModeId
-          const shouldEmit = s.pendingModeEvent
+          deferredPendingModeId = s.pendingModeId
+          deferredPendingModeEvent = s.pendingModeEvent
           s.pendingModeId = undefined
           s.pendingModeEvent = false
-          const nextPlan = isPlanModeId(pendingModeId)
-          if (s.modeId !== pendingModeId || s.planMode !== nextPlan) {
-            s.modeId = pendingModeId
+          const nextPlan = isPlanModeId(deferredPendingModeId)
+          if (s.modeId !== deferredPendingModeId || s.planMode !== nextPlan) {
+            s.modeId = deferredPendingModeId
             s.planMode = nextPlan
-            if (shouldEmit) {
-              s.emitter.emit({ kind: 'mode_changed', modeId: pendingModeId, planMode: nextPlan })
-            }
           }
         }
         if (currentModeId && !s.modeId) {
@@ -9541,6 +9666,8 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         activeHost.sessions.add(s)
 
         try {
+          s.applyingInitialMode = true
+          try {
           const separatePermConfig = activeHost.usesSeparatePermissionConfig()
           if (opts.botRuntime) {
             // Apply the Bot's configured native permissionModeId (e.g. Antigravity 'turbo' / 'auto' / 'accept-edits' / 'default' / 'plan')
@@ -9699,6 +9826,15 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
               await activeHost.applyPermissionMode(s, s.mode)
             }
           }
+          } finally {
+            s.applyingInitialMode = false
+            s.pendingModeId = undefined
+            s.pendingModeEvent = false
+          }
+
+          if (deferredPendingModeEvent && deferredPendingModeId !== undefined && s.modeId === deferredPendingModeId) {
+            s.emitter.emit({ kind: 'mode_changed', modeId: s.modeId, planMode: s.planMode })
+          }
 
           const effectiveModel = opts.model && opts.model !== 'default'
             ? opts.model
@@ -9707,7 +9843,10 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
           if (effectiveModel !== undefined || effectiveEffort !== undefined) {
             await activeHost.applyModelAndEffort(s, effectiveModel, effectiveEffort)
           }
+          s.initializing = false
         } catch (e) {
+          s.applyingInitialMode = false
+          s.initializing = false
           s.close().catch(() => undefined)
           throw e
         }

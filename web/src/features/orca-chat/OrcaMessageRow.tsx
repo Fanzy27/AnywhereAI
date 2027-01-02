@@ -3,7 +3,7 @@
  * Document undo receipt, TurnHeader). Every row is strictly memoized on COW `TNode` references.
  */
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
-import { Activity, MessageSquare, Pencil, Reply } from 'lucide-react'
+import { Activity, MessageSquare, Pencil, Quote, Reply } from 'lucide-react'
 import { Check, ChevronDown, Copy, FileText, GitFork } from '../../ui/icons'
 import { copyText } from '../../lib/clipboard'
 import { fetchAttachmentBlobUrl, invalidateAttachmentBlobUrl, isImageAttachment, peekAttachmentBlobUrl } from '../../lib/api/attachments'
@@ -37,7 +37,13 @@ import { parseFileHrefFallback, resolveChatFilePath } from '../chat/fileLinks'
 import { PlainTextWithLinks } from '../chat/PlainTextWithLinks'
 import { AnnotationFileIcon } from '../chat/ReviewCommentsModal'
 import { useReviewAnnotationContext } from '../chat/reviewAnnotationContext'
-import { annotationFileName, formatAnnotationLocation, formatCommentCountLabel } from '../chat/reviewComments'
+import {
+  annotationFileName,
+  extractAgentReplyMessageId,
+  formatAnnotationLocation,
+  formatCommentCountLabel,
+  isAgentReplyQuoteRef,
+} from '../chat/reviewComments'
 import { activateSessionRef } from '../chat/sessionRefStore'
 import { openWorkerDrawer } from '../../lib/api/reports'
 import { openDocQuickPreview } from '../docs/docQuickPreview'
@@ -646,6 +652,8 @@ function DispatchPromptMsg({
   )
 }
 
+export { findLastEditableUserNode } from '../chat/sessionRewind'
+
 export const UserMsg = memo(function UserMsg({
   n,
   groupIndex,
@@ -653,6 +661,7 @@ export const UserMsg = memo(function UserMsg({
   currentSessionId,
   onOpenUrl,
   onOpenWorkSession,
+  onEditRewind,
 }: {
   n: Extract<TNode, { k: 'user' }>
   groupIndex?: number
@@ -660,6 +669,7 @@ export const UserMsg = memo(function UserMsg({
   currentSessionId?: string
   onOpenUrl?: (url: string) => void
   onOpenWorkSession?: (sessionId: string) => void
+  onEditRewind?: (n: Extract<TNode, { k: 'user' }>) => void
 }) {
   const t = useT()
   const projectEnv = useContext(ProjectTranscriptContext)
@@ -715,24 +725,42 @@ export const UserMsg = memo(function UserMsg({
         {hasQuotes && n.quoteRefs ? (
           <div className={cx('aa-rc-bubble-quotes', !n.attachments?.length && !n.text && 'is-only')}>
             {n.quoteRefs.map((qt) => {
-              const name = annotationFileName(qt.path, qt.fileName)
-              const loc = formatAnnotationLocation(qt)
+              const isReply = isAgentReplyQuoteRef(qt)
+              const replyLabel = t('wb.rc.agentReplySource')
+              const name = isReply ? replyLabel : annotationFileName(qt.path, qt.fileName)
+              const loc = isReply ? '' : formatAnnotationLocation(qt)
               return (
                 <button
                   key={qt.id}
                   type="button"
-                  className="aa-rc-bubble-quote-btn"
-                  title={`${qt.path}${loc ? ` (${loc})` : ''}\n${qt.quote}`}
-                  onClick={() => reviewCtx?.jumpToAnnotation({
-                    path: qt.path,
-                    ...(qt.lineStart !== undefined ? { line: qt.lineStart } : {}),
-                    ...(qt.page !== undefined ? { page: qt.page } : {}),
-                    quote: qt.quote,
-                    ...(qt.deviceId ? { deviceId: qt.deviceId } : {}),
-                    anchorId: qt.id,
-                  })}
+                  className={cx('aa-rc-bubble-quote-btn', isReply && 'is-agent-reply')}
+                  data-testid="user-bubble-quote-btn"
+                  data-quote-source={isReply ? 'agent_reply' : 'file'}
+                  title={isReply ? `${replyLabel}\n${qt.quote}` : `${qt.path}${loc ? ` (${loc})` : ''}\n${qt.quote}`}
+                  onClick={() => {
+                    if (isReply) {
+                      reviewCtx?.jumpToAgentReply?.({
+                        messageId: extractAgentReplyMessageId(qt),
+                        seq: qt.turnSeq,
+                        quote: qt.quote,
+                      })
+                      return
+                    }
+                    reviewCtx?.jumpToAnnotation({
+                      path: qt.path,
+                      ...(qt.lineStart !== undefined ? { line: qt.lineStart } : {}),
+                      ...(qt.page !== undefined ? { page: qt.page } : {}),
+                      quote: qt.quote,
+                      ...(qt.deviceId ? { deviceId: qt.deviceId } : {}),
+                      anchorId: qt.id,
+                    })
+                  }}
                 >
-                  <AnnotationFileIcon fileName={name} size={13} />
+                  {isReply ? (
+                    <Quote size={12.5} strokeWidth={2} className="aa-rc-reply-quote-ic" aria-hidden />
+                  ) : (
+                    <AnnotationFileIcon fileName={name} size={13} />
+                  )}
                   <span className="aa-rc-quote-loc">{loc ? `${name}:${loc}` : name}</span>
                   <span className="aa-rc-quote-excerpt">“{qt.quote}”</span>
                 </button>
@@ -749,9 +777,21 @@ export const UserMsg = memo(function UserMsg({
         ) : null}
         {n.text ? <PlainTextWithLinks text={n.text} currentSessionId={currentSessionId} onOpenUrl={onOpenUrl} onOpenSession={onOpenWorkSession} /> : null}
       </UserMessageBubble>
-      {n.text ? (
+      {(n.text || onEditRewind) ? (
         <div className="cx-user-actions">
-          <CopyActionButton text={n.text} size={15} testId="user-copy-btn" />
+          {onEditRewind ? (
+            <button
+              type="button"
+              className="cx-act cx-act-edit"
+              data-testid="user-edit-rewind-btn"
+              onClick={() => onEditRewind(n)}
+              aria-label={t('chat.rewind.action')}
+              title={t('chat.rewind.actionHint')}
+            >
+              <Pencil size={14} strokeWidth={1.85} aria-hidden />
+            </button>
+          ) : null}
+          {n.text ? <CopyActionButton text={n.text} size={15} testId="user-copy-btn" /> : null}
         </div>
       ) : null}
       <Overlay open={preview !== null} onClose={() => setPreview(null)} title={preview?.name ?? ''}>
@@ -765,7 +805,8 @@ export const UserMsg = memo(function UserMsg({
   && a.anchorKey === b.anchorKey
   && a.currentSessionId === b.currentSessionId
   && a.onOpenUrl === b.onOpenUrl
-  && a.onOpenWorkSession === b.onOpenWorkSession)
+  && a.onOpenWorkSession === b.onOpenWorkSession
+  && a.onEditRewind === b.onEditRewind)
 
 export function summarizeRawAutomationText(text: string): string | undefined {
   const clean = text.trim()
@@ -1188,6 +1229,9 @@ export const AssistantMsg = memo(function AssistantMsg({
       <div
         className={cx('chat-text cx-assistant-body', chiefSession && 'cx-bot-bubble', showStreamCaret && 'is-streaming')}
         data-streaming={showStreamCaret ? '' : undefined}
+        data-agent-reply-body="true"
+        data-agent-msg-id={n.id}
+        data-agent-msg-seq={n.seq !== undefined ? String(n.seq) : undefined}
         onClick={onBodyClick}
         onContextMenu={onBodyContextMenu}
       >

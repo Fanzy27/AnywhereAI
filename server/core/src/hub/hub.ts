@@ -66,7 +66,7 @@ import { resolveReporterBot } from '../reports/runner.ts'
 import { KeyedQueue } from '../util/sync.ts'
 import { isPathWithinRoot, normalizeProjectPath, pickDeepestProject } from '../projects/paths.ts'
 import { dedupeMentionRefs, mergePreTurnContextBlocks, resolveMentionRefs } from './mention-refs.ts'
-import { formatReviewAnnotationsContext, sanitizeQuoteRefs, sanitizeReviewComments, stripRedundantClientFallbackReviewContext } from './review-annotations.ts'
+import { formatReviewAnnotationsContext, sanitizeQuoteRefs, sanitizeReviewComments, sanitizeSideAskQuestion, stripRedundantClientFallbackReviewContext } from './review-annotations.ts'
 
 const IMPORT_MAX_PAGES = 400
 const IMPORT_RPC_TIMEOUT_MS = 90_000
@@ -623,6 +623,10 @@ export class Hub {
       sessionId: string,
       opts?: { truncated?: boolean },
     ): Promise<{ entries: number; newEntries: number; rollingSummary: string | null; topics: string[] | null }>
+    rewindDigest?(
+      sessionId: string,
+      opts: { keepCompletedTurns: number; lastEventSeq: number },
+    ): Promise<void>
   } | undefined
 
   vault: {
@@ -773,6 +777,22 @@ export class Hub {
 
   /** `hasOnlyImportEvents` results: checked through `through` (a committed last_seq) at store timeline `epoch`. */
   private readonly importOnlyCache = new Map<string, { engineRef: string; epoch: number; through: number; result: boolean }>()
+  /** Monotonic per-session mode epoch bumped on configure/command/open/mode_changed so in-flight `GET /commands` never reverts newer mode state. */
+  private readonly sessionModeEpochs = new Map<string, number>()
+  /** Sessions currently executing an in-place rewind (blocks concurrent rewinds and overlapping deliveries to prevent split-brain). */
+  private readonly rewindingSessions = new Set<string>()
+  /** Tracks which `timeline_rev` of `pending_rewind_context` is currently claimed by an in-flight `deliver()` so concurrent sends never double-inject it. */
+  private readonly claimingRewindContext = new Map<string, number>()
+
+  private bumpSessionModeEpoch(sessionId: string): void {
+    const next = (this.sessionModeEpochs.get(sessionId) ?? 0) + 1
+    this.sessionModeEpochs.delete(sessionId)
+    this.sessionModeEpochs.set(sessionId, next)
+    if (this.sessionModeEpochs.size > 4_096) {
+      const oldest = this.sessionModeEpochs.keys().next().value
+      if (oldest !== undefined) this.sessionModeEpochs.delete(oldest)
+    }
+  }
 
   constructor(d: HubDeps) {
     this.db = d.db; this.log = d.log; this.cfg = d.cfg; this.auth = d.auth; this.store = d.store; this.fanout = d.fanout; this.serverVersion = d.serverVersion
@@ -1284,7 +1304,12 @@ export class Hub {
     // post-commit fan-out to client streams
     d.store.addListener({
       onEvents: (c) => {
-        for (const e of c.events) d.fanout.publish(c.sessionId, { type: 'event', event: e })
+        for (const e of c.events) {
+          d.fanout.publish(c.sessionId, { type: 'event', event: e })
+          if ((e.agentPath?.length ?? 0) === 0 && (e.kind === 'mode_changed' || (e.kind === 'command_result' && (e.modeId !== undefined || e.planMode !== undefined)))) {
+            this.bumpSessionModeEpoch(c.sessionId)
+          }
+        }
         // Compaction boundary: refresh frozen session tool epoch & reset pushed context snapshot deltas (NO live_notify).
         for (const e of c.events) {
           if (e.kind === 'compaction_ended' && e.outcome === 'completed') {
@@ -1556,7 +1581,13 @@ export class Hub {
           this.trackedQueuedWakeInputIds.delete(q.sessionId)
         }
       },
-      onReset: (sid, seq) => d.fanout.publish(sid, { type: 'reset', resetSeq: seq, sessionId: sid }),
+      onReset: (sid, seq, opts) => d.fanout.publish(sid, {
+        type: 'reset',
+        resetSeq: seq,
+        sessionId: sid,
+        ...(opts?.reason ? { reason: opts.reason } : {}),
+        ...(opts?.timelineRev !== undefined ? { timelineRev: opts.timelineRev } : {}),
+      }),
     })
     const catchupIntervalMs = d.externalCatchupIntervalMs
       ?? parseNonNegativeIntEnv(process.env['AA_EXTERNAL_SYNC_CATCHUP_INTERVAL_MS'])
@@ -2347,6 +2378,9 @@ export class Hub {
   }
 
   async deliver(sessionId: string, input: DeliverInput): Promise<DeliverResult & { delivery: 'landed' | 'rejected' }> {
+    if (this.rewindingSessions.has(sessionId)) {
+      throw new ProtocolError('E_CONFLICT', 'session rewind is in progress; retry shortly', { reason: 'rewind_in_progress' })
+    }
     const s = await this.store.require(sessionId)
     if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived')
     const mentionRefs = dedupeMentionRefs(input.references)
@@ -2567,6 +2601,7 @@ export class Hub {
 
     let consumedReportIds: number[] = []
     let pendingAnnotationKey: string | undefined
+    let claimedRewindRev: number | undefined
     try {
       let preparedReceiptId: string | undefined
       let pendingInjectionState: { contractHash: string; sectionHashes: Record<string, string> } | undefined
@@ -2612,6 +2647,21 @@ export class Hub {
       }
       let consumedReportsHandled = false
       const extraPreTurnSections: Array<{ kind: string; sourceKind: string; text: string }> = []
+      const rawPendingRewindContext = typeof s.pending_rewind_context === 'string' && s.pending_rewind_context.trim() !== ''
+        ? s.pending_rewind_context.trim()
+        : undefined
+      const rowTimelineRev = Number(s.timeline_rev ?? 0)
+      let pendingRewindContext: string | undefined
+      if (rawPendingRewindContext && this.claimingRewindContext.get(sessionId) !== rowTimelineRev) {
+        this.claimingRewindContext.set(sessionId, rowTimelineRev)
+        claimedRewindRev = rowTimelineRev
+        pendingRewindContext = rawPendingRewindContext
+        extraPreTurnSections.push({
+          kind: 'rewind_context_replay',
+          sourceKind: 'anywhere-rewind-replay',
+          text: pendingRewindContext,
+        })
+      }
       if (input.origin?.kind === 'user') {
         const mgr = preMgr ?? await this.resolveManagerSessionScope(s).catch(() => ({ isManager: false as const }))
         if (mgr.isManager) {
@@ -2932,6 +2982,13 @@ export class Hub {
       if (status === 'rejected' && consumedReportIds.length > 0) {
         postTasks.push(restoreConsumedUserTurnReports(this.db, consumedReportIds, this.nowMs()).catch(() => undefined))
       }
+      if (status === 'landed' && pendingRewindContext && claimedRewindRev !== undefined) {
+        postTasks.push(
+          this.store.clearPendingRewindContext(sessionId, claimedRewindRev).catch((err: unknown) => {
+            this.log.warn({ sessionId, err: err instanceof Error ? err.message : String(err) }, 'failed to clear pending_rewind_context')
+          }),
+        )
+      }
       await Promise.all(postTasks)
       if (status === 'landed' && s.bot_id) {
         this.transientBotFailureCounts.delete(s.bot_id)
@@ -3021,6 +3078,10 @@ export class Hub {
         // Pre-turn `E_DEVICE_OFFLINE` intentionally does NOT trip circuit_open: WakeDispatcher defers and replays on reconnect.
       }
       throw e
+    } finally {
+      if (claimedRewindRev !== undefined && this.claimingRewindContext.get(sessionId) === claimedRewindRev) {
+        this.claimingRewindContext.delete(sessionId)
+      }
     }
   }
 
@@ -3142,13 +3203,35 @@ export class Hub {
       botFloor
       && (botFloor.vaultOnlyClamped || botFloor.nativeToolPolicy === 'deny_all' || botFloor.nativeToolPolicy === 'readonly_sandbox'),
     )
+    let ordinaryEngineId: string | undefined
+    let inferredDevicePermMode: BotPermissionMode | undefined
+    if (
+      !botRuntime
+      && !botClampedReadOnly
+      && !(botRecord && botRecord.executorKind !== 'external-mcp')
+      && s.mode_id
+      && s.mode_id !== 'plan'
+    ) {
+      const dev = await this.auth.getDevice(deviceId).catch(() => undefined)
+      const decl = (dev?.node_hello as NodeHello | undefined)?.agents?.find((a) => a.id === s.agent_id)
+      ordinaryEngineId = engineIdOfAgentDecl(decl)
+      if (!s.permission_mode || s.permission_mode === 'write') {
+        inferredDevicePermMode = tierForNativeMode(ordinaryEngineId, s.mode_id) ?? resolveTierForNativeMode(ordinaryEngineId, s.mode_id)
+      }
+    }
+    const ordinaryPermissionMode: BotPermissionMode =
+      !s.permission_mode
+        ? ((s.writes || s.started_by === 'device' || inferredDevicePermMode === 'full')
+            ? (inferredDevicePermMode ?? (s.started_by === 'device' || s.writes ? 'write' : 'read'))
+            : 'read')
+        : (s.permission_mode === 'write' && inferredDevicePermMode === 'full' ? 'full' : s.permission_mode)
     const permissionMode: BotPermissionMode = botRuntime
       ? (botRuntime.permissionMode ?? (botClampedReadOnly ? 'read' : 'full'))
       : botClampedReadOnly
         ? 'read'
         : botRecord && botRecord.executorKind !== 'external-mcp'
           ? (botRecord.permissionMode ?? 'full')
-          : (s.permission_mode ?? (s.started_by === 'device' ? 'write' : s.writes ? 'write' : 'read'))
+          : ordinaryPermissionMode
     const isConfigurableBot = Boolean(
       botRecord
       && botRecord.executorKind !== 'external-mcp'
@@ -3170,6 +3253,9 @@ export class Hub {
         const tier = resolveTierForNativeMode(botPermEngine, rawEffectiveModeId)
         if (permissionMode === 'read' && tier !== 'read') return nativeModeForTier(botPermEngine, 'read') ?? 'plan'
         if (permissionMode === 'write' && tier === 'full') return nativeModeForTier(botPermEngine, 'write') ?? undefined
+      } else if (permissionMode === 'read' && rawEffectiveModeId !== 'plan') {
+        const tier = tierForNativeMode(ordinaryEngineId, rawEffectiveModeId) ?? resolveTierForNativeMode(ordinaryEngineId, rawEffectiveModeId)
+        if (tier === 'full') return undefined
       }
       return rawEffectiveModeId
     })()
@@ -3250,6 +3336,7 @@ export class Hub {
         throw e
       }
     }
+    this.bumpSessionModeEpoch(s.id)
     await this.store.upsertSession(deviceId, {
       ...res.session,
       writes: res.session.writes ?? s.writes,
@@ -4048,7 +4135,9 @@ export class Hub {
       ? tierForNativeMode(engineId, patch.modeId.trim())
       : undefined
     const escalatesPermission = patch.permissionMode !== undefined && patch.permissionMode !== 'read'
-    const escalatesModeId = typeof patch.modeId === 'string' && patch.modeId.trim() !== '' && requestedModeTier !== 'read'
+    const escalatesModeId =
+      patch.modeId === null
+      || (typeof patch.modeId === 'string' && (patch.modeId.trim() === '' || requestedModeTier !== 'read'))
     const disablesPlanMode = patch.planMode === false
     if (escalatesPermission || escalatesModeId || disablesPlanMode) {
       throw new ProtocolError(
@@ -4082,6 +4171,10 @@ export class Hub {
       ...(patch.planMode !== undefined ? { planMode: patch.planMode } : {}),
       ...(patch.modeId !== undefined ? { modeId: patch.modeId } : {}),
     }
+    const touchesModeOrPerm = patch.permissionMode !== undefined || patch.modeId !== undefined || patch.planMode !== undefined
+    if (touchesModeOrPerm) {
+      this.bumpSessionModeEpoch(sessionId)
+    }
     let result: ResultOf<'node.session.configure'>
     if (this.isIsolatedBotSessionRow(s) && !this.isBotSessionHydratedOnCurrentLink(sessionId, deviceId, s.agent_id)) {
       await this.ensureDeviceSession(sessionId, { forceOpen: true })
@@ -4108,19 +4201,51 @@ export class Hub {
       }
     }
     // Apply explicit null clears and user title inside the same upsert transaction so only one final `meta` SSE frame is emitted.
-    // Prefer device-normalized model/effort/cwd values over raw request strings (e.g. ACP composite `gpt-5.4[high]` -> `gpt-5.4`, or `cwd: null` -> resolved default cwd).
+    // Prefer device-authoritative model/effort/cwd/permission/mode values over raw request strings so Core DB and clients
+    // never show an unapplied or downgraded mode that later snaps back on `/commands` refresh.
     const resolvedModel = patch.model === null ? null : (patch.model !== undefined ? (result.session.model ?? patch.model) : undefined)
     const resolvedEffort = patch.effort === null ? null : (patch.effort !== undefined ? (result.session.effort ?? patch.effort) : undefined)
     const resolvedCwd = patch.cwd === null ? (result.session.cwd ?? null) : (patch.cwd !== undefined ? (result.session.cwd ?? patch.cwd) : undefined)
+    const resolvedPermissionMode = patch.permissionMode !== undefined
+      ? (result.session.permissionMode ?? patch.permissionMode)
+      : result.session.permissionMode
+    const resolvedPlanMode = patch.planMode === null
+      ? null
+      : (patch.planMode !== undefined ? (result.session.planMode ?? patch.planMode) : undefined)
+    let clearStaleHigherModeId = false
+    if (patch.permissionMode !== undefined && patch.modeId === undefined && result.session.modeId === undefined && s.mode_id && s.mode_id !== 'plan') {
+      const devForTier = await this.auth.getDevice(deviceId).catch(() => undefined)
+      const declForTier = (devForTier?.node_hello as NodeHello | undefined)?.agents?.find((a) => a.id === s.agent_id)
+      const engForTier = engineIdOfAgentDecl(declForTier)
+      const staleTier = tierForNativeMode(engForTier, s.mode_id) ?? resolveTierForNativeMode(engForTier, s.mode_id)
+      const nextPerm = resolvedPermissionMode ?? patch.permissionMode
+      const tierRank = (t: BotPermissionMode): number => (t === 'read' ? 0 : t === 'write' ? 1 : 2)
+      if (staleTier !== undefined && tierRank(staleTier) > tierRank(nextPerm)) {
+        clearStaleHigherModeId = true
+      }
+    }
+    const resolvedModeId = patch.modeId === null
+      ? null
+      : (patch.modeId !== undefined
+          ? (result.session.modeId ?? patch.modeId)
+          : (clearStaleHigherModeId
+              || (patch.planMode === false && result.session.modeId === undefined && s.mode_id === 'plan')
+              ? null
+              : undefined))
+    // Bump synchronously BEFORE awaiting `upsertSession` so any concurrent `GET /commands` resolving during PG commit
+    // sees `modeStale = true` and cannot queue a stale `updateCommandsAndModes` behind this upsert (zero TOCTOU window).
+    if (touchesModeOrPerm) {
+      this.bumpSessionModeEpoch(sessionId)
+    }
     const saved = await this.store.upsertSession(deviceId, result.session, mirror, {
       ...(patch.title !== undefined ? { title: patch.title } : {}),
       model: resolvedModel,
       effort: resolvedEffort,
       cwd: resolvedCwd,
       noProject: effectiveNoProject,
-      permissionMode: patch.permissionMode,
-      planMode: patch.planMode,
-      modeId: patch.modeId,
+      permissionMode: resolvedPermissionMode,
+      planMode: resolvedPlanMode,
+      modeId: resolvedModeId,
     })
     if (s.worker !== true && s.kind !== 'ask-fork') {
       const prefPatch: AgentPreferencePatch = {}
@@ -4702,6 +4827,7 @@ export class Hub {
     const s = await this.store.require(sessionId)
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
     await this.ensureDeviceOnline(s.device_id)
+    const startModeEpoch = this.sessionModeEpochs.get(sessionId) ?? 0
     try {
       let res: ResultOf<'node.session.commands'>
       try {
@@ -4714,12 +4840,23 @@ export class Hub {
           throw e
         }
       }
-      await this.store.updateCommandsAndModes(sessionId, {
+      const modeStale = (this.sessionModeEpochs.get(sessionId) ?? 0) !== startModeEpoch
+      const updated = await this.store.updateCommandsAndModes(sessionId, {
         commands: res.commands,
         ...(res.modes !== undefined ? { modes: res.modes } : {}),
-        ...(res.planMode !== undefined ? { planMode: res.planMode } : {}),
-        ...(res.modeId !== undefined && res.modeId !== '' ? { modeId: res.modeId } : {}),
+        ...(!modeStale && res.planMode !== undefined ? { planMode: res.planMode } : {}),
+        ...(!modeStale && res.modeId !== undefined && res.modeId !== '' ? { modeId: res.modeId } : {}),
       })
+      if (modeStale) {
+        const sanitized: ResultOf<'node.session.commands'> = {
+          sessionId: res.sessionId,
+          commands: res.commands,
+          ...(res.modes !== undefined ? { modes: res.modes } : {}),
+          ...(typeof updated.planMode === 'boolean' ? { planMode: updated.planMode } : {}),
+          ...(updated.modeId ? { modeId: updated.modeId } : {}),
+        }
+        return sanitized
+      }
       return res
     } catch (e) {
       if (e instanceof ProtocolError && e.code === 'E_UNSUPPORTED_METHOD') {
@@ -4777,6 +4914,7 @@ export class Hub {
     }
     const nextModeId = res.modeId !== undefined && res.modeId !== '' ? res.modeId : undefined
     if (res.planMode !== undefined || nextModeId !== undefined) {
+      this.bumpSessionModeEpoch(sessionId)
       await this.store.applyConfigure(sessionId, {
         ...(res.planMode !== undefined ? { planMode: res.planMode } : {}),
         ...(nextModeId !== undefined ? { modeId: nextModeId } : {}),
@@ -6584,6 +6722,182 @@ export class Hub {
       payload: { sourceSessionId: sourceId, upToAt: upToAt ?? null, upToSeq: upToSeq ?? null },
     })
     return { session: meta }
+  }
+
+  /**
+   * Rewind a session in-place to immediately before its latest human-sent user message so the user can edit and
+   * resend without switching to a different session.
+   *  - Preserves `id`, `title`, `cwd`, `project_id`, `permission_mode`, `mode_id`, `plan_mode`, `writes`, `model`, `effort`.
+   *  - Never claims to revert local filesystem modifications (`fileChangesReverted: false`).
+   *  - Honestly degrades runtimes lacking native historical rewind to `context_replay` (fresh engine session + bounded
+   *    one-time replay of preserved turns persisted in `sessions.pending_rewind_context`).
+   *  - Refuses built-in permanent DSH Bot sessions (`dsh-builtin`) and `external-mcp` bots where the underlying engine
+   *    session cannot be truncated in place.
+   */
+  async rewindSession(
+    sessionId: string,
+    opts: { targetSeq?: number | undefined; targetInputId?: string | undefined; stopIfRunning?: boolean | undefined } = {},
+  ): Promise<{
+    session: SessionMeta
+    snapshot: import('@anywhereai/protocol').SnapshotResponse
+    rewoundToSeq: number
+    keepCompletedTurns: number
+    mode: 'native_rewind' | 'fork_swap' | 'fresh_reset' | 'context_replay'
+    fileChangesReverted: false
+    reason?: string | undefined
+    stoppedRunningTurn?: boolean | undefined
+    restoredMessage: {
+      seq: number
+      inputId?: string | undefined
+      text: string
+      at: number
+      attachments?: unknown[] | undefined
+      reviewComments?: unknown[] | undefined
+      quoteRefs?: unknown[] | undefined
+    }
+  }> {
+    if (this.rewindingSessions.has(sessionId)) {
+      throw new ProtocolError('E_CONFLICT', 'session rewind is already in progress', { reason: 'rewind_in_progress' })
+    }
+    this.rewindingSessions.add(sessionId)
+    try {
+      const s = await this.store.require(sessionId)
+      if (s.state === 'archived') {
+        throw new ProtocolError('E_CONFLICT', 'archived session cannot be rewound', { reason: 'session_archived' })
+      }
+      if (s.worker === true || s.kind === 'ask-fork') {
+        throw new ProtocolError('E_FORBIDDEN', 'internal worker or ask-fork sessions cannot be rewound')
+      }
+      if (s.executor_kind === 'external-mcp') {
+        throw new ProtocolError('E_CAPABILITY_UNSUPPORTED', 'external webhook bot sessions cannot be rewound in place', {
+          reason: 'external_mcp_unsupported',
+        })
+      }
+      const deviceId = s.device_id
+      if (!deviceId) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
+      if (s.project_id) {
+        const projRow = (await this.db.query<{ device_id: string }>(`SELECT device_id FROM projects WHERE id=$1`, [s.project_id])).rows[0]
+        if (projRow && projRow.device_id !== deviceId) {
+          throw new ProtocolError('E_FORBIDDEN', 'session device does not match project bound device', {
+            projectId: s.project_id,
+            expectedDeviceId: projRow.device_id,
+            deviceId,
+          })
+        }
+      }
+      await this.ensureDeviceOnline(deviceId)
+      const dev = await this.auth.getDevice(deviceId)
+      const decl = (dev?.node_hello as NodeHello | undefined)?.agents?.find((a) => a.id === s.agent_id)
+      const isBuiltinPermanentBot =
+        (s.executor_kind === 'dsh-builtin' || (s.executor_kind === null && (s.bot_id !== null || (decl !== undefined && isSingleSessionKind(decl.kind)))))
+      if (isBuiltinPermanentBot) {
+        throw new ProtocolError('E_CAPABILITY_UNSUPPORTED', 'built-in permanent bot sessions cannot be rewound in place', {
+          reason: 'dsh_builtin_permanent_session',
+        })
+      }
+
+      const isBusy = s.state === 'running' || s.state === 'waiting_user' || s.turn_active === true
+      if (isBusy && opts.stopIfRunning !== true) {
+        throw new ProtocolError('E_CONFLICT', 'session is currently running; confirm stop before rewinding', {
+          reason: 'session_running',
+        })
+      }
+
+      const expectedTimelineRev = Number(s.timeline_rev ?? 0)
+      const preview = await this.store.previewRewindTarget(sessionId, {
+        targetSeq: opts.targetSeq,
+        targetInputId: opts.targetInputId,
+      })
+
+      const rewindParams: ParamsOf<'node.session.rewind'> = {
+        sessionId,
+        keepCompletedTurns: preview.keepCompletedTurns,
+        totalCompletedTurns: preview.totalCompletedTurns,
+        ...(preview.cutAt !== undefined ? { upToAt: preview.cutAt } : {}),
+        stopIfRunning: opts.stopIfRunning === true,
+        dropQueue: true,
+      }
+
+      // Isolated Bot sessions keep `botRuntime` strictly in-memory on the DeviceNode; hydrate before rewinding
+      // after any reconnect/restart so `forkOffline` / `ensureOpen` always run inside the Bot's isolated sandbox.
+      if (this.isIsolatedBotSessionRow(s) && !this.isBotSessionHydratedOnCurrentLink(sessionId, deviceId, s.agent_id)) {
+        await this.ensureDeviceSession(sessionId, { forceOpen: true })
+      }
+
+      let nodeRes: ResultOf<'node.session.rewind'>
+      try {
+        nodeRes = await this.callDevice(deviceId, 'node.session.rewind', rewindParams, 45_000)
+      } catch (e) {
+        if (e instanceof ProtocolError && e.code === 'E_SESSION_NOT_FOUND') {
+          await this.ensureDeviceSession(sessionId, { forceOpen: true })
+          nodeRes = await this.callDevice(deviceId, 'node.session.rewind', rewindParams, 45_000)
+        } else if (e instanceof ProtocolError && e.code === 'E_UNSUPPORTED_METHOD') {
+          // Never truncate Core DB when a legacy DeviceNode cannot reset/swap its in-memory engine session:
+          // doing so would cause split-brain where the device continues on the un-rewound history.
+          throw new ProtocolError(
+            'E_CAPABILITY_UNSUPPORTED',
+            'this device node must be upgraded before in-place session rewind can run safely',
+            { reason: 'device_upgrade_required' },
+          )
+        } else {
+          throw e
+        }
+      }
+
+      let pendingRewindContext: string | null = null
+      if (nodeRes.mode === 'context_replay' && preview.keepCompletedTurns > 0) {
+        pendingRewindContext = await this.store.buildRewindContextReplay(sessionId, preview.cutSeq)
+      }
+
+      const rewound = await this.store.rewindTimeline(sessionId, {
+        cutSeq: preview.cutSeq,
+        expectedTargetSeq: preview.targetSeq,
+        expectedTimelineRev,
+        keepCompletedTurns: preview.keepCompletedTurns,
+        nextEngineRef: nodeRes.engineRef ?? null,
+        pendingRewindContext,
+        reason: 'rewind',
+        // Purge buffered & durable SSE replay frames AFTER the lane DB truncation commits and BEFORE emitting
+        // `reset` + `meta`, closing any race window where pre-rewind frames could flush back into `sse_replay_events`.
+        beforeEmit: async () => {
+          await this.sseReplay?.purgeSession(sessionId).catch(() => undefined)
+        },
+      })
+
+      // Clear per-session Hub memory caches so fresh context/injection runs cleanly on the next turn.
+      this.pluginContextHashes.delete(sessionId)
+      this.hubInjectionState.delete(sessionId)
+      this.botNativeToolDrift.delete(sessionId)
+      this.claimingRewindContext.delete(sessionId)
+      const annPrefix = `${sessionId}\0`
+      for (const key of [...this.pendingReviewAnnotations.keys()]) {
+        if (key.startsWith(annPrefix)) this.pendingReviewAnnotations.delete(key)
+      }
+
+      if (this.digest?.rewindDigest) {
+        await this.digest.rewindDigest(sessionId, {
+          keepCompletedTurns: preview.keepCompletedTurns,
+          lastEventSeq: preview.cutSeq,
+        }).catch((err: unknown) => {
+          this.log.warn({ sessionId, err: err instanceof Error ? err.message : String(err) }, 'digest rewind failed')
+        })
+      }
+
+      const snapshot = await this.store.snapshot(sessionId)
+      return {
+        session: rewound.meta,
+        snapshot,
+        rewoundToSeq: preview.cutSeq,
+        keepCompletedTurns: preview.keepCompletedTurns,
+        mode: nodeRes.mode,
+        fileChangesReverted: false,
+        ...(nodeRes.reason ? { reason: nodeRes.reason } : {}),
+        ...(nodeRes.stoppedRunningTurn ? { stoppedRunningTurn: true } : {}),
+        restoredMessage: preview.restoredMessage,
+      }
+    } finally {
+      this.rewindingSessions.delete(sessionId)
+    }
   }
 
   /**
@@ -10476,6 +10790,9 @@ export class Hub {
     for (const set of this.pendingOutboxReconcile.values()) {
       set.delete(sessionId)
     }
+    this.sessionModeEpochs.delete(sessionId)
+    this.rewindingSessions.delete(sessionId)
+    this.claimingRewindContext.delete(sessionId)
 
     const removed = await this.store.deleteSession(sessionId)
     this.fanout.closeSession(sessionId, 'session_deleted')
@@ -10724,6 +11041,10 @@ export class Hub {
     if (s.kind === 'ask-fork') {
       throw new ProtocolError('E_FORBIDDEN', 'ask-fork sessions do not accept side-channel ask', { sessionId: s.id })
     }
+    const cleanQuestion = sanitizeSideAskQuestion(input.question, 20_000)
+    if (!cleanQuestion) {
+      throw new ProtocolError('E_VALIDATION', 'question must not be empty', { field: 'question' })
+    }
     const mode = input.mode ?? 'auto'
     const timeoutMs = Math.max(1_000, Math.min(600_000, input.timeoutMs ?? 90_000))
     const maxReplyChars = Math.max(100, Math.min(20_000, input.maxReplyChars ?? 2_000))
@@ -10800,7 +11121,7 @@ export class Hub {
 
     for (const m of order) {
       if (m === 'digest') {
-        const res = await this.askSessionDigest(s, input.question, maxReplyChars, digest)
+        const res = await this.askSessionDigest(s, cleanQuestion, maxReplyChars, digest)
         return {
           ...res,
           ...buildDegradation('digest'),
@@ -10838,7 +11159,7 @@ export class Hub {
         // so we never leak a persisted `node.session.fork` thread before `askSide()` creates its own ephemeral read-only fork.
         const r = await this.callDevice(s.device_id, 'node.session.ask', {
           sessionId: s.id,
-          question: input.question,
+          question: cleanQuestion,
           mode: m,
           timeoutMs: attemptTimeoutMs,
           maxReplyChars,
@@ -10859,7 +11180,7 @@ export class Hub {
           ...buildDegradation(modeUsed),
           answer: truncateText(scrubText(r.answer).text, maxReplyChars),
           forkId: r.forkRef ?? null,
-          question: input.question,
+          question: cleanQuestion,
           basedOn: r.basedOn as unknown as Record<string, unknown>,
           disclaimer: modeUsed === 'fork'
             ? 'Answered by a read-only fork at the last completed turn boundary; in-flight work is not visible.'

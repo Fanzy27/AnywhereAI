@@ -2052,6 +2052,7 @@ export const Inspector = memo(function Inspector({
               key={store.cacheKey ?? sessionId}
               store={store}
               cwd={cwd}
+              projectRoot={effectiveRepoPath}
               deviceId={deviceId}
               sessionId={sessionId}
               visible={store.visible && activeWsTab.kind === 'files'}

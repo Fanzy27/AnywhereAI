@@ -10,7 +10,7 @@
  *    mtime/etag, or PDF.js document fingerprint, any anchor with a mismatched
  *    `fileFingerprint` is immediately invalidated and suppressed from rendering.
  */
-import type { MessageReviewComment } from '../../lib/api/protocol'
+import type { MessageQuoteRef, MessageReviewComment } from '../../lib/api/protocol'
 
 export const MAX_PDF_ANCHOR_RECTS = 48
 export const MAX_SESSION_PDF_ANCHORS = 200
@@ -31,12 +31,11 @@ export interface PdfNormalizedRect {
 export interface PdfPageMark {
   id: string
   kind: 'comment' | 'quote'
-  status: 'staged' | 'sent'
+  status: 'staged'
   page: number
   rects: readonly PdfNormalizedRect[]
   count?: number
   tooltip?: string
-  turnComments?: readonly MessageReviewComment[]
 }
 
 export interface PdfAnnotationAnchor {
@@ -208,6 +207,69 @@ export function isPdfAnchorValidForFile(
   if (!matchesAnnotationDevice(anchor.deviceId, deviceId)) return false
   if (anchor.fileFingerprint !== currentFingerprint) return false
   return anchor.rects.length > 0
+}
+
+/**
+ * True iff `id` is still referenced by `msg`'s review comments or quote refs
+ * (e.g. a sent message currently being edited in rewind mode, so deleting the draft
+ * item and then cancelling rewind preserves its PDF anchor for jump-flash & re-edit).
+ */
+export function isAnnotationIdReferencedByMessage(
+  id: string,
+  msg: { reviewComments?: readonly MessageReviewComment[]; quoteRefs?: readonly MessageQuoteRef[] } | null | undefined,
+): boolean {
+  if (!id || !msg) return false
+  return Boolean(
+    msg.reviewComments?.some((c) => c.id === id)
+    || msg.quoteRefs?.some((q) => q.id === id),
+  )
+}
+
+/**
+ * Project ONLY current composer-staged (draft) review comments and quote refs onto a PDF page.
+ * Already-sent annotations live solely on the sent chat message bubbles (and never persist on
+ * the PDF canvas, so subsequent annotation rounds stay completely clean).
+ */
+export function buildStagedPdfMarks(input: {
+  stagedComments: readonly MessageReviewComment[]
+  stagedQuoteRefs: readonly MessageQuoteRef[]
+  pdfAnchors: Readonly<Record<string, PdfAnnotationAnchor>>
+  path: string
+  deviceId: string | undefined
+  currentFingerprint: string | undefined | null
+}): PdfPageMark[] {
+  const { stagedComments, stagedQuoteRefs, pdfAnchors, path, deviceId, currentFingerprint } = input
+  if (!path || !currentFingerprint) return []
+  const out: PdfPageMark[] = []
+
+  for (const cm of stagedComments) {
+    const anchor = pdfAnchors[cm.id]
+    if (!isPdfAnchorValidForFile(anchor, path, deviceId, currentFingerprint)) continue
+    out.push({
+      id: cm.id,
+      kind: 'comment',
+      status: 'staged',
+      page: anchor.page,
+      rects: anchor.rects,
+      count: 1,
+      tooltip: cm.comment,
+    })
+  }
+
+  for (const qt of stagedQuoteRefs) {
+    const anchor = pdfAnchors[qt.id]
+    if (!isPdfAnchorValidForFile(anchor, path, deviceId, currentFingerprint)) continue
+    out.push({
+      id: qt.id,
+      kind: 'quote',
+      status: 'staged',
+      page: anchor.page,
+      rects: anchor.rects,
+      tooltip: qt.quote,
+    })
+  }
+
+  return out
 }
 
 /**

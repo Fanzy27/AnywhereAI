@@ -1,11 +1,13 @@
 /**
  * Right-Sidebar Selection Pill (`评论 C | 引用 ⌘L`), Block/Line Hover `+` Button,
- * Persistent Selection Highlight Overlay, Staged & Sent Anchor Indicators, and
+ * Persistent Selection Highlight Overlay, Draft Staged Anchor Indicators, and
  * Floating Inline Comment Composer Card (1:1 fidelity with Reference Screenshots 1 & 2).
  *
  * Designed as a non-invasive wrapper around `RichFilePreview` (Markdown, Code, Text, PDF)
- * and `ChangesTab` (Diff): renders selection persistence rects and anchor indicators in an
- * absolute overlay layer inside the container so it NEVER mutates child React/CodeBlock/MarkdownText DOM.
+ * and `ChangesTab` (Diff): renders selection persistence rects and current composer-draft
+ * anchor indicators in an absolute overlay layer inside the container so it NEVER mutates
+ * child React/CodeBlock/MarkdownText DOM. Sent annotations live exclusively in chat bubbles
+ * and are cleared from the file preview canvas upon send so the next round stays clean.
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
@@ -43,10 +45,14 @@ interface OverlayRect {
   height: number
 }
 
+interface StagedOverlayRect extends OverlayRect {
+  commentId: string
+}
+
 interface StagedAnchorMarker {
   key: string
   top: number
-  rects: OverlayRect[]
+  rects: StagedOverlayRect[]
   comments: MessageReviewComment[]
   tooltip: string
 }
@@ -56,15 +62,6 @@ interface ActiveCommentCardState {
   mode: 'view' | 'edit'
   editingCommentId: string | null
   pos: { left: number; top: number; width: number }
-}
-
-interface SentAnchorMarker {
-  key: string
-  top: number
-  bottom: number
-  count: number
-  tooltip: string
-  turnComments: readonly MessageReviewComment[]
 }
 
 interface HoveredBlockTarget {
@@ -493,8 +490,7 @@ export function InspectorAnnotationOverlay({
   const [commentText, setCommentText] = useState('')
   const [voiceTarget, setVoiceTarget] = useState<'new' | 'edit' | null>(null)
   const [hoverTarget, setHoverTarget] = useState<HoveredBlockTarget | null>(null)
-  const [stagedMarkers, setStagedMarkers] = useState<StagedAnchorMarker[]>([])
-  const [sentMarkers, setSentMarkers] = useState<SentAnchorMarker[]>([])
+  const [stagedMarkerState, setStagedMarkerState] = useState<{ scope: string; markers: StagedAnchorMarker[] }>({ scope: '', markers: [] })
   const [activeCommentCard, setActiveCommentCard] = useState<ActiveCommentCardState | null>(null)
   const [editCommentText, setEditCommentText] = useState('')
   hoverTargetRef.current = hoverTarget
@@ -511,29 +507,47 @@ export function InspectorAnnotationOverlay({
   const onPendingPdfRectsChangeRef = useRef(onPendingPdfRectsChange)
   onPendingPdfRectsChangeRef.current = onPendingPdfRectsChange
 
+  const markerScope = `${ctx?.sessionId ?? ''}\0${deviceId ?? ''}\0${path}\0${viewMode ?? ''}`
   const stagedForFile = useMemo(
     () => (ctx ? ctx.stagedComments.filter((c) => c.path === path && matchesDevice(c.deviceId, deviceId)) : []),
     [ctx, path, deviceId],
   )
-
-  const sentForFile = useMemo(() => {
-    if (!ctx?.sentBatches?.length) return []
-    const out: Array<{ comment: MessageReviewComment; turnComments: readonly MessageReviewComment[] }> = []
-    for (const batch of ctx.sentBatches) {
-      for (const c of batch.comments) {
-        if (c.path === path && matchesDevice(c.deviceId, deviceId)) {
-          out.push({ comment: c, turnComments: batch.comments })
-        }
+  const stagedById = useMemo(
+    () => new Map(stagedForFile.map((c) => [c.id, c])),
+    [stagedForFile],
+  )
+  const stagedMarkers = useMemo<StagedAnchorMarker[]>(() => {
+    if (stagedForFile.length === 0 || stagedMarkerState.scope !== markerScope) return []
+    const out: StagedAnchorMarker[] = []
+    for (const m of stagedMarkerState.markers) {
+      const liveComments: MessageReviewComment[] = []
+      for (const c of m.comments) {
+        const live = stagedById.get(c.id)
+        if (live) liveComments.push(live)
       }
+      if (liveComments.length === 0) continue
+      const allSameComments =
+        liveComments.length === m.comments.length
+        && liveComments.every((c, i) => c === m.comments[i])
+      if (allSameComments) {
+        out.push(m)
+        continue
+      }
+      const liveRects = m.rects.filter((r) => stagedById.has(r.commentId))
+      out.push({
+        ...m,
+        comments: liveComments,
+        rects: liveRects,
+        tooltip: liveComments.map((c) => c.comment).join(' / '),
+      })
     }
     return out
-  }, [ctx?.sentBatches, path, deviceId])
+  }, [stagedForFile.length, stagedMarkerState, markerScope, stagedById])
 
-  // Compute persistent non-invasive highlight markers for staged & sent comments on the active file
+  // Compute non-invasive highlight markers ONLY for current composer-staged (draft) comments on the active file
   useEffect(() => {
-    if (disabled || isPdf || (stagedForFile.length === 0 && sentForFile.length === 0)) {
-      setStagedMarkers([])
-      setSentMarkers([])
+    if (disabled || isPdf || stagedForFile.length === 0) {
+      setStagedMarkerState((prev) => (prev.markers.length === 0 && prev.scope === markerScope ? prev : { scope: markerScope, markers: [] }))
       return
     }
     let mutationTimer: number | undefined
@@ -543,12 +557,13 @@ export function InspectorAnnotationOverlay({
       const hostRect = host.getBoundingClientRect()
       const opts = { isMarkdownPreview, isDiff }
 
-      const stagedByEl = new Map<HTMLElement, { comments: MessageReviewComment[]; rects: OverlayRect[] }>()
+      const stagedByEl = new Map<HTMLElement, { comments: MessageReviewComment[]; rects: StagedOverlayRect[] }>()
       for (const cm of stagedForFile) {
         const el = findMatchingBlockElement(host, cm, opts)
         if (!el) continue
         const exactRects = findExactTextRangeRectsInBlock(host, el, cm.quote)
-        const cmRects = exactRects.length > 0 ? exactRects : computeRelativeRects(host, [getOwnBlockRect(el)])
+        const baseRects = exactRects.length > 0 ? exactRects : computeRelativeRects(host, [getOwnBlockRect(el)])
+        const cmRects: StagedOverlayRect[] = baseRects.map((r) => ({ ...r, commentId: cm.id }))
         const prev = stagedByEl.get(el)
         if (prev) {
           prev.comments.push(cm)
@@ -576,38 +591,7 @@ export function InspectorAnnotationOverlay({
           tooltip: info.comments.map((c) => c.comment).join(' / '),
         })
       }
-      setStagedMarkers(nextStaged)
-
-      const sentByEl = new Map<HTMLElement, { count: number; texts: string[]; turnComments: readonly MessageReviewComment[] }>()
-      for (const entry of sentForFile) {
-        const el = findMatchingBlockElement(host, entry.comment, opts)
-        if (!el || stagedByEl.has(el)) continue
-        const prev = sentByEl.get(el)
-        if (prev) {
-          prev.count += 1
-          prev.texts.push(entry.comment.comment)
-          prev.turnComments = entry.turnComments
-        } else {
-          sentByEl.set(el, { count: 1, texts: [entry.comment.comment], turnComments: entry.turnComments })
-        }
-      }
-
-      const nextSent: SentAnchorMarker[] = []
-      let eIdx = 0
-      for (const [el, info] of sentByEl.entries()) {
-        const r = getOwnBlockRect(el)
-        if (r.height < 1) continue
-        const top = r.top - hostRect.top + host.scrollTop
-        nextSent.push({
-          key: `sent_${eIdx++}`,
-          top,
-          bottom: top + r.height,
-          count: info.count,
-          tooltip: info.texts.join(' / '),
-          turnComments: info.turnComments,
-        })
-      }
-      setSentMarkers(nextSent)
+      setStagedMarkerState({ scope: markerScope, markers: nextStaged })
     }
 
     const scheduleCompute = () => {
@@ -631,7 +615,7 @@ export function InspectorAnnotationOverlay({
       ro?.disconnect()
       mo?.disconnect()
     }
-  }, [disabled, isPdf, isMarkdownPreview, isDiff, stagedForFile, sentForFile, rawText, viewMode])
+  }, [disabled, isPdf, isMarkdownPreview, isDiff, stagedForFile, markerScope, rawText, viewMode])
 
   const stopVoice = useCallback(() => {
     if (voiceCtrlRef.current) {
@@ -703,6 +687,13 @@ export function InspectorAnnotationOverlay({
     setHoverTarget(null)
   }, [path, deviceId, viewMode, ctx?.sessionId, closeAll])
 
+  // Dismiss any open overlays / pending PDF selection rects if viewer becomes disabled or session becomes read-only
+  useEffect(() => {
+    if (disabled || isReadOnly) {
+      closeAll()
+    }
+  }, [disabled, isReadOnly, closeAll])
+
   // File-update invalidation: if the active PDF's content fingerprint changes, dismiss any stale open selection/card immediately
   const prevPdfFpRef = useRef<string | undefined>(undefined)
   useEffect(() => {
@@ -727,6 +718,8 @@ export function InspectorAnnotationOverlay({
   // Uses bounded retry so async file-load / Shiki highlighting never silently drops the jump.
   // For PDFs, `PdfViewer` natively owns page/rect scrolling and visible above-canvas flash via `revealTarget`.
   const lastFlashSeqRef = useRef(0)
+  const consumeJumpFlashRef = useRef(ctx?.consumeJumpFlash)
+  consumeJumpFlashRef.current = ctx?.consumeJumpFlash
   useEffect(() => {
     const jf = ctx?.jumpFlash
     if (isPdf || !jf || jf.seq <= lastFlashSeqRef.current) return
@@ -756,6 +749,7 @@ export function InspectorAnnotationOverlay({
         flashClearTimer = window.setTimeout(() => {
           flashedEl?.classList.remove('aa-rc-jump-flash')
           flashedEl = null
+          consumeJumpFlashRef.current?.(jf.seq)
         }, 1550)
         return
       }
@@ -764,6 +758,7 @@ export function InspectorAnnotationOverlay({
         retryTimer = window.setTimeout(tryJump, 100)
       } else {
         lastFlashSeqRef.current = jf.seq
+        consumeJumpFlashRef.current?.(jf.seq)
       }
     }
 
@@ -771,7 +766,11 @@ export function InspectorAnnotationOverlay({
     return () => {
       if (retryTimer !== undefined) window.clearTimeout(retryTimer)
       if (flashClearTimer !== undefined) window.clearTimeout(flashClearTimer)
-      flashedEl?.classList.remove('aa-rc-jump-flash')
+      if (flashedEl) {
+        flashedEl.classList.remove('aa-rc-jump-flash')
+        flashedEl = null
+        consumeJumpFlashRef.current?.(jf.seq)
+      }
     }
   }, [ctx?.jumpFlash, path, deviceId, rawText, isMarkdownPreview, isDiff])
 
@@ -970,7 +969,7 @@ export function InspectorAnnotationOverlay({
   const handleMouseDown = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     if (disabled || !ctx || isReadOnly) return
     const target = e.target as HTMLElement | null
-    if (target?.closest('.aa-rc-block-add-btn, .aa-rc-staged-bubble-btn, .aa-rc-staged-anchor-pill, .aa-rc-sent-anchor-pill, .orca-viewer-bar, .orca-pdf-find, .orca-pdf-mark-pill, button, input, textarea')) {
+    if (target?.closest('.aa-rc-block-add-btn, .aa-rc-staged-bubble-btn, .orca-viewer-bar, .orca-pdf-find, .orca-pdf-mark-pill, button, input, textarea')) {
       pointerDownInHostRef.current = false
       return
     }
@@ -997,7 +996,7 @@ export function InspectorAnnotationOverlay({
   const handleMouseUp = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     if (disabled || !ctx || isReadOnly) return
     const target = e.target as HTMLElement | null
-    if (target?.closest('.aa-rc-block-add-btn, .aa-rc-staged-bubble-btn, .aa-rc-staged-anchor-pill, .aa-rc-sent-anchor-pill, .orca-viewer-bar, .orca-pdf-find, .orca-pdf-mark-pill, button, input, textarea')) return
+    if (target?.closest('.aa-rc-block-add-btn, .aa-rc-staged-bubble-btn, .orca-viewer-bar, .orca-pdf-find, .orca-pdf-mark-pill, button, input, textarea')) return
     pointerDownInHostRef.current = false
     if (mouseUpTimerRef.current !== undefined) window.clearTimeout(mouseUpTimerRef.current)
     mouseUpTimerRef.current = window.setTimeout(() => {
@@ -1017,7 +1016,7 @@ export function InspectorAnnotationOverlay({
       cancelHoverClear()
       return
     }
-    if (target?.closest('.aa-rc-staged-bubble-btn, .aa-rc-staged-anchor-pill, .aa-rc-sent-anchor-pill')) {
+    if (target?.closest('.aa-rc-staged-bubble-btn')) {
       cancelHoverClear()
       if (hoverTargetRef.current) setHoverTarget(null)
       return
@@ -1111,20 +1110,40 @@ export function InspectorAnnotationOverlay({
     scheduleHoverClear(150)
   }, [scheduleHoverClear])
 
-  // Always-on `⌘L`/`Ctrl+L` quote shortcut for any live selection inside hostRef (even if pill dismissed or keyboard-selected)
+  // Always-on `⌘L`/`Ctrl+L` quote shortcut for any live selection inside hostRef (never hijacks inputs, editors, or selections elsewhere)
   useEffect(() => {
     if (disabled || !ctx || isReadOnly) return
+    const isEditableTarget = (node: EventTarget | Node | null): boolean => {
+      const el = node instanceof HTMLElement
+        ? node
+        : node instanceof Node
+          ? node.parentElement
+          : null
+      if (!el) return false
+      const tag = el.tagName.toLowerCase()
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable) return true
+      return Boolean(el.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="textbox"], .cm-editor, .monaco-editor, [aria-modal="true"]'))
+    }
     const onGlobalQuoteKey = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== 'l') return
-      if (pillPos && pendingSel) {
-        e.preventDefault()
-        handleQuoteCommit(pendingSel)
-        return
-      }
+      if (e.defaultPrevented) return
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== 'l') return
+      if (isImeEvent(e) || imeRef.current.shouldIgnore(e)) return
+      if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return
+      // Prefer live DOM selection inside hostRef FIRST; if a live selection exists elsewhere
+      // (e.g. inside an Agent reply body), never hijack it with a stale file pill.
       const live = readLiveHostSelection()
       if (live) {
         e.preventDefault()
+        e.stopPropagation()
         handleQuoteCommit(live.draftSel)
+        return
+      }
+      const domSel = typeof window !== 'undefined' ? window.getSelection() : null
+      const hasExternalSelection = Boolean(domSel && !domSel.isCollapsed && domSel.toString().trim().length > 0)
+      if (!hasExternalSelection && pillPos && pendingSel) {
+        e.preventDefault()
+        e.stopPropagation()
+        handleQuoteCommit(pendingSel)
       }
     }
     document.addEventListener('keydown', onGlobalQuoteKey)
@@ -1170,11 +1189,6 @@ export function InspectorAnnotationOverlay({
       document.removeEventListener('mousedown', onMouseDown)
     }
   }, [pillPos, cardPos, pendingSel, pendingRects, closeAll, openInlineCard])
-
-  const stagedById = useMemo(
-    () => new Map(stagedForFile.map((c) => [c.id, c])),
-    [stagedForFile],
-  )
 
   const activeCommentMarker = useMemo(() => {
     if (!activeCommentCard) return null
@@ -1448,8 +1462,8 @@ export function InspectorAnnotationOverlay({
     >
       {children}
 
-      {/* Exact-span deep-blue highlight + right-gutter circular 💬 icon button for staged comments (Ref 1, 2 & 3) */}
-      {stagedMarkers.map((m) => {
+      {/* Exact-span deep-blue highlight + right-gutter circular 💬 icon button for current draft comments (Ref 1, 2 & 3) */}
+      {stagedForFile.length > 0 && stagedMarkers.map((m) => {
         const isCardOpenForMarker = Boolean(
           activeCommentCard && m.comments.some((c) => c.id === activeCommentCard.anchorCommentId),
         )
@@ -1490,29 +1504,6 @@ export function InspectorAnnotationOverlay({
           </div>
         )
       })}
-
-      {/* Subtle dashed anchors for already-sent comments (click to open that turn's Comments modal) */}
-      {sentMarkers.map((m) => (
-        <div key={m.key}>
-          <div className="aa-rc-sent-anchor-line" style={{ top: m.bottom - 1 }} aria-hidden="true" />
-          {(!hoverTarget || Math.abs(hoverTarget.top - m.top) > 18) && (
-            <button
-              type="button"
-              className="aa-rc-sent-anchor-pill"
-              data-testid="inspector-sent-anchor-pill"
-              style={{ top: m.top + 2 }}
-              title={m.tooltip}
-              onClick={(e) => {
-                e.stopPropagation()
-                ctx?.openSentCommentsModal(m.turnComments)
-              }}
-            >
-              <MessageSquare size={10.5} strokeWidth={1.9} aria-hidden />
-              <span>{m.count}</span>
-            </button>
-          )}
-        </div>
-      ))}
 
       {/* Persistent selection highlight rects while inline comment card is open (Ref 2!) */}
       {cardPos && pendingRects.length > 0 && (

@@ -973,12 +973,14 @@ class CodexSession implements AdapterSession {
   }
   async listCommands(): Promise<CommandListResult> {
     const res = await this.host.listCommandsForCwd(this.cwd, false, this)
-    const effectiveModeId = this.modeId
-      ?? (this.planMode
-        ? 'plan'
-        : (this.lastPermissionModeId && res.modes.some((m) => m.id === this.lastPermissionModeId)
-          ? this.lastPermissionModeId
-          : undefined))
+    const resolvedProfileMode = !this.planMode
+      && this.lastPermissionModeId
+      && res.modes.some((m) => m.id === this.lastPermissionModeId)
+      ? this.lastPermissionModeId
+      : undefined
+    const effectiveModeId = this.modeId === 'default' && resolvedProfileMode !== undefined
+      ? resolvedProfileMode
+      : (this.modeId ?? (this.planMode ? 'plan' : (resolvedProfileMode ?? (res.modes.some((m) => m.id === 'default') ? 'default' : undefined))))
     return {
       ...res,
       planMode: this.planMode,
@@ -1362,13 +1364,13 @@ class CodexSession implements AdapterSession {
     }
 
     const targetIdx = targetLastTurnId !== undefined ? completed.findIndex((t) => t.id === targetLastTurnId) : -1
-    const nextTurnId = targetIdx >= 0 && targetIdx + 1 < completed.length ? completed[targetIdx + 1]!.id : undefined
+    let nextTurnId = targetIdx >= 0 && targetIdx + 1 < completed.length ? completed[targetIdx + 1]!.id : undefined
     const peer = this.host.peer(this)
 
-    const rewindForkedThread = async (forkRef: string): Promise<boolean> => {
-      if (nextTurnId !== undefined) {
+    const rewindForkedThread = async (forkRef: string, revertBeforeTurnId: string | undefined): Promise<boolean> => {
+      if (revertBeforeTurnId !== undefined) {
         try {
-          await peer.request('thread/revert', { threadId: forkRef, beforeTurnId: nextTurnId }, { timeout: 30_000 })
+          await peer.request('thread/revert', { threadId: forkRef, beforeTurnId: revertBeforeTurnId }, { timeout: 30_000 })
           return true
         } catch (err) {
           const msg = errorMessageOf(err).slice(0, 160)
@@ -1425,10 +1427,20 @@ class CodexSession implements AdapterSession {
       fallbackLevel: (ev) => (ev.toLabel === 'bare' && targetLastTurnId !== undefined ? 'warn' : 'info'),
     })
     const r = forkCall.result as ForkReply
-    let needsRewind = forkCall.tierLabel === 'bare' && nextTurnId !== undefined
-
     const forkRef = r?.thread?.id
     if (typeof forkRef !== 'string' || forkRef === '') throw new Error('thread/fork returned no thread id')
+
+    // Also detect aborted/cancelled trailing turns returned in `thread.turns` right after `targetLastTurnId`
+    // (when rewinding a cancelled/in-flight turn that never landed in `completedTurns`).
+    if (nextTurnId === undefined && targetLastTurnId !== undefined && Array.isArray(r?.thread?.turns) && r.thread.turns.length > 0) {
+      const targetPos = r.thread.turns.findIndex((t) => typeof t?.id === 'string' && t.id === targetLastTurnId)
+      const trailingTurn = targetPos >= 0 ? r.thread.turns[targetPos + 1] : undefined
+      if (typeof trailingTurn?.id === 'string' && trailingTurn.id) {
+        nextTurnId = trailingTurn.id
+      }
+    }
+
+    let needsRewind = forkCall.tierLabel === 'bare' && (nextTurnId !== undefined || opts?.historicalCut === true)
 
     // Detect servers that silently ignored `lastTurnId` and returned later turns in the fork response.
     if (!needsRewind && nextTurnId !== undefined && Array.isArray(r?.thread?.turns) && r.thread.turns.length > 0) {
@@ -1437,7 +1449,7 @@ class CodexSession implements AdapterSession {
     }
 
     if (needsRewind) {
-      const ok = await rewindForkedThread(forkRef)
+      const ok = await rewindForkedThread(forkRef, nextTurnId)
       if (!ok) {
         await cleanupUnrewoundFork(forkRef)
         throw Object.assign(
@@ -4777,9 +4789,12 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
           } else if (explicitProf) {
             s.planMode = false
             s.modeId = explicitProf.sandbox
-          } else if (opts.modeId === 'default' || opts.planMode === false) {
+          } else if (opts.modeId === 'default') {
             s.planMode = false
             s.modeId = 'default'
+          } else if (opts.planMode === false) {
+            s.planMode = false
+            s.modeId = undefined
           }
         }
         const protectBotSystemContract = Boolean(opts.botRuntime?.systemContract)
@@ -4924,8 +4939,17 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
                   ? String(recOf(rawMode)!.mode)
                   : undefined
               if (modeId) {
-                s.modeId = modeId
-                s.planMode = modeId === 'plan'
+                if (modeId === 'plan') {
+                  s.modeId = 'plan'
+                  s.planMode = true
+                } else if (modeId === 'default') {
+                  // Codex collaborationMode='default' only means "not Plan mode", not a permission tier;
+                  // preserve `lastPermissionModeId` so permission-profile servers keep `danger-full-access` / `workspace-write`.
+                  s.planMode = false
+                } else {
+                  s.modeId = modeId
+                  s.planMode = false
+                }
               }
             }
             targetHost.claimRootThread(s, opts.engineRef)

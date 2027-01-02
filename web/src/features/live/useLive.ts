@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Agent, AgentPreferences, Device, ProjectBoard, ProjectStatus, ProjectView, Session, Source } from '../../data/types'
 import type { InfoSource } from '../../lib/api/sources'
-import type { AgentEvent, Transcript } from '../../lib/agentEvents'
+import type { AgentEvent, Transcript, UserAttachment } from '../../lib/agentEvents'
 import { invalidate, keysByPrefix, put, snapshot, useCached } from '../../lib/cache'
 import { getHub, hubClient, hubKey, stableHubKey, useHub } from '../../lib/api'
 import { invalidateAgentCatalog } from '../../lib/api/catalog'
@@ -22,7 +22,7 @@ import type { ConnState } from '../../lib/api/stream'
 import { clientStream, type ClientStreamState } from '../../lib/api/clientStream'
 import { reconnectAll } from './reconnect'
 import { onNativeAppState } from '../../lib/native'
-import { ensureOpeningBlock, ensureSnapshot, hydrateFromCache, revealOlder, storeEnsure, storeGet, storeOptimisticQueue, storeSetMeta, storeSetQueue, storeView, subscribeSession } from './sessionStore'
+import { ensureOpeningBlock, ensureSnapshot, hydrateFromCache, revealOlder, storeApplyRewind, storeEnsure, storeGet, storeOptimisticQueue, storeSetMeta, storeSetQueue, storeView, subscribeSession } from './sessionStore'
 import { applySessionRefMeta, markSessionRefDeleted } from '../chat/sessionRefStore'
 import {
   formatClientFallbackReviewContext,
@@ -627,7 +627,7 @@ export function useLiveProjectBoard(projectId: string | undefined, enabled = tru
 
 export interface SessionAskResponse {
   sessionId: string
-  modeUsed: 'fork' | 'snapshot' | 'digest'
+  modeUsed: 'fork' | 'snapshot' | 'readonly_resume' | 'digest'
   requestedMode: string
   availableModes: string[]
   answerKind: 'model_answer' | 'retrieved_entries'
@@ -668,6 +668,26 @@ export interface LiveSendOptions {
   quoteRefs?: MessageQuoteRef[]
 }
 
+export interface SessionRewindResponse {
+  session: SessionMeta
+  snapshot: import('../../lib/api/protocol').SnapshotResponse
+  rewoundToSeq: number
+  keepCompletedTurns: number
+  mode: 'native_rewind' | 'fork_swap' | 'fresh_reset' | 'context_replay'
+  fileChangesReverted: false
+  reason?: string
+  stoppedRunningTurn?: boolean
+  restoredMessage?: {
+    seq: number
+    inputId?: string
+    text: string
+    at: number
+    attachments?: UserAttachment[]
+    reviewComments?: MessageReviewComment[]
+    quoteRefs?: MessageQuoteRef[]
+  }
+}
+
 export interface LiveSession {
   events: AgentEvent[]
   /** Incrementally folded, reference-stable Transcript from `sessionStore` (0ms switch, zero O(N) re-fold). */
@@ -681,12 +701,13 @@ export interface LiveSession {
   loading: boolean
   error: ApiError | null
   send: (text: string, when?: 'now' | 'after_turn' | 'when_idle' | 'interrupt', attachments?: InputAttachment[], inputId?: string, opts?: LiveSendOptions) => Promise<DeliverResult>
-  ask: (question: string, mode?: 'auto' | 'fork' | 'snapshot' | 'digest') => Promise<SessionAskResponse>
+  ask: (question: string, mode?: 'auto' | 'fork' | 'snapshot' | 'digest', opts?: { signal?: AbortSignal }) => Promise<SessionAskResponse>
   withdrawQueued: (inputId: string) => Promise<void>
   editQueued: (inputId: string, text: string) => Promise<void>
   steerQueued: (inputId: string, editedText?: string) => Promise<{ steered?: boolean; landed?: 'prompt' | 'steer' | 'stop_and_send'; interrupted?: boolean; stopAndSent?: boolean } | void>
   stop: (dropQueue?: boolean, stopBackgroundTasks?: boolean) => Promise<void>
   stopTask: (taskId: string) => Promise<{ stopped: boolean }>
+  rewind: (opts?: { targetSeq?: number; targetInputId?: string; stopIfRunning?: boolean }) => Promise<SessionRewindResponse>
   archive: () => Promise<void>
   retry: () => Promise<unknown>
   /** Pending requests the snapshot reported (minus those resolved by later events): for clients that joined after the request was raised. */
@@ -1101,12 +1122,12 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
       throw e
     }
   }, [hk, hub, id])
-  const ask = useCallback(async (question: string, mode: 'auto' | 'fork' | 'snapshot' | 'digest' = 'auto') => {
+  const ask = useCallback(async (question: string, mode: 'auto' | 'fork' | 'snapshot' | 'digest' = 'auto', opts?: { signal?: AbortSignal }) => {
     if (!id) throw new ApiError('E_SESSION_NOT_FOUND', 'no session')
     return hubClient.post<SessionAskResponse>(`/api/v1/sessions/${encodeURIComponent(id)}/ask`, {
       question,
       mode,
-    }, { timeoutMs: 95_000 })
+    }, { timeoutMs: 95_000, ...(opts?.signal ? { signal: opts.signal } : {}) })
   }, [id])
   const withdrawQueued = useCallback(async (inputId: string) => {
     if (!id) throw new ApiError('E_SESSION_NOT_FOUND', 'no session')
@@ -1244,6 +1265,24 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
     )
   }, [id])
   const archive = useCallback(async () => { if (id) await hubClient.post(`/api/v1/sessions/${encodeURIComponent(id)}/archive`, {}) }, [id])
+  const rewind = useCallback(async (opts?: { targetSeq?: number; targetInputId?: string; stopIfRunning?: boolean }): Promise<SessionRewindResponse> => {
+    if (!id) throw new ApiError('E_SESSION_NOT_FOUND', 'no session')
+    const r = await hubClient.post<SessionRewindResponse>(
+      `/api/v1/sessions/${encodeURIComponent(id)}/rewind`,
+      {
+        ...(opts?.targetSeq !== undefined ? { targetSeq: opts.targetSeq } : {}),
+        ...(opts?.targetInputId !== undefined ? { targetInputId: opts.targetInputId } : {}),
+        ...(opts?.stopIfRunning === true ? { stopIfRunning: true } : {}),
+      },
+      { timeoutMs: 50_000, idempotentRetry: false, retries: 0 },
+    )
+    if (hk) {
+      storeApplyRewind(hk, id, r.snapshot)
+      applySessionRefMeta(hk, r.session)
+      patchCachedSessionMeta(hk, r.session, `live:${stableHubKey(hub)}:sessions`)
+    }
+    return r
+  }, [hk, hub, id])
 
   /** Refetch the snapshot (realigned view) and report whether `requestId` is still pending on the hub. */
   const recheck = useCallback(async (requestId: string) => {
@@ -1297,7 +1336,7 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
     hasMoreHistory: view?.hasMoreBefore ?? false,
     loadingOlder: view?.loadingOlder ?? false,
     loadOlder,
-    send, ask, withdrawQueued, editQueued, steerQueued, stop, stopTask, archive, retry, answers,
+    send, ask, withdrawQueued, editQueued, steerQueued, stop, stopTask, rewind, archive, retry, answers,
   }
 }
 export type { ConnState }

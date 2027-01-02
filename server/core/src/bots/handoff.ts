@@ -17,10 +17,9 @@ import type { Db } from '../db/pool.ts'
 import { queryActivePluginsMap } from '../kernel/plugins/manager.ts'
 import { commit, type DocDeps } from '../docs/commit.ts'
 import type { Hub } from '../hub/hub.ts'
-import type { SessionRow } from '../store/rows.ts'
+import { isSilentNoReplyText, type SessionRow } from '../store/rows.ts'
 
 const PRE_TURN_CTX_RE = /^\s*\[Anywhere Pre-Turn Context\]\r?\n[\s\S]*?\r?\n\[\/Anywhere Pre-Turn Context\](?:\r?\n)*/
-const NO_REPLY_RE = /^`?\[(?:NO_REPLY|PASS)\](?:[^\s\p{P}\p{S}]?[\s\p{P}\p{S}]*)`?$/iu
 const DANGEROUS_HTML_TAG_RE = /<(\s*\/?\s*(?:script|iframe|object|embed|style|link|meta|base|form|svg|math|frame|frameset)\b)/gi
 const EVENT_ATTR_RE = /(<[a-z][^>]*[\s/])(on[a-z]+\s*=)/gi
 const SCRIPT_URL_RE = /((?:\]\(|href\s*=\s*["']?|src\s*=\s*["']?)\s*)(?:javascript|vbscript)\s*:/gi
@@ -120,13 +119,13 @@ export async function extractRecentConversationTurns(
     const user = stripPreTurnContextText(row.query_summary ?? '').trim()
     const assistant = (row.reply_summary ?? '').trim()
     if (!user && !assistant) continue
-    if (!user && NO_REPLY_RE.test(assistant)) continue
+    if (!user && isSilentNoReplyText(assistant)) continue
     digested.push({
       source: 'digest',
       turn: Number(row.turn),
       outcome: row.outcome || 'done',
       user,
-      assistant,
+      assistant: isSilentNoReplyText(assistant) ? '' : assistant,
     })
   }
 
@@ -161,13 +160,13 @@ export async function extractRecentConversationTurns(
     curUser = ''
     curAssistant = ''
     if (!u && !a) return
-    if (!u && NO_REPLY_RE.test(a)) return
+    if (!u && isSilentNoReplyText(a)) return
     tailTurns.push({
       source: 'events',
       ...(savedSeq !== undefined ? { seq: savedSeq } : {}),
       outcome,
       user: u,
-      assistant: NO_REPLY_RE.test(a) ? '' : a,
+      assistant: isSilentNoReplyText(a) ? '' : a,
     })
   }
 
@@ -217,13 +216,13 @@ export async function extractRecentConversationTurns(
       curUser = ''
       curAssistant = ''
       if (!u && !a) continue
-      if (!u && NO_REPLY_RE.test(a)) continue
+      if (!u && isSilentNoReplyText(a)) continue
       tailTurns.push({
         source: 'events',
         ...(savedSeq !== undefined ? { seq: savedSeq } : {}),
         outcome,
         user: u,
-        assistant: NO_REPLY_RE.test(a) ? '' : a,
+        assistant: isSilentNoReplyText(a) ? '' : a,
       })
     }
   }
@@ -231,13 +230,13 @@ export async function extractRecentConversationTurns(
     const savedSeq = curSeq
     const u = curUser.trim()
     const a = curAssistant.trim()
-    if (u || (a && !NO_REPLY_RE.test(a))) {
+    if (u || (a && !isSilentNoReplyText(a))) {
       tailTurns.push({
         source: 'events',
         ...(savedSeq !== undefined ? { seq: savedSeq } : {}),
         outcome: 'in_progress',
         user: u,
-        assistant: NO_REPLY_RE.test(a) ? '' : a,
+        assistant: isSilentNoReplyText(a) ? '' : a,
       })
     }
   }
@@ -357,7 +356,7 @@ export async function requestOutgoingAgentHandover(
     }
 
     const cleaned = collected.trim()
-    if (!cleaned || NO_REPLY_RE.test(cleaned)) return undefined
+    if (!cleaned || isSilentNoReplyText(cleaned)) return undefined
     return boundText(cleaned, 4_000, '\n... [handover memo truncated]')
   } catch (err) {
     hub.log.warn(

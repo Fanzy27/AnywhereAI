@@ -30,7 +30,7 @@ import { DraftEmitter } from './adapters/emitter.ts'
 import { LeaseStore } from './leases.ts'
 import { SessionQueue, effectiveQueueText, type QueueEntry } from './queue.ts'
 import { buildNodeInjectionAck, formatContextEnvelope, splitContextEnvelopePrefix, stripContextEnvelopePrefix } from './bot-runtime-client.ts'
-import { deriveHubHttpBase, extractNonMcpNativeTools, isBotRuntimeReadOnlyClamped, materializeBotExecutorSandbox, probeLiveMcpServerTools, resolveBotWorkingDir, type ResolvedBotRuntime } from './bot-executor-isolation.ts'
+import { deriveHubHttpBase, extractNonMcpNativeTools, isBotRuntimeReadOnlyClamped, isBotRuntimeReadOnlyLocked, materializeBotExecutorSandbox, probeLiveMcpServerTools, resolveBotWorkingDir, type ResolvedBotRuntime } from './bot-executor-isolation.ts'
 import {
   buildDynamicCliAgent,
   buildHostCliSearchDirs,
@@ -365,6 +365,10 @@ interface Rec {
   liveTakenOver?: boolean
   /** True when a write lease was pre-acquired for a deferred in-place permission upgrade whose mode_changed flush has not committed yet. */
   pendingDeferredWriteLease?: boolean
+  /** True while the currently open live runtime is running in a fail-closed read-only fallback due to a write-lease conflict; prevents transient wire defaults from permanently overwriting durable `permissionMode`/`modeId`. */
+  leaseConflictReadOnlyFallback?: boolean
+  /** Monotonic counter bumped whenever open/configure/command/mode_changed mutates modeId, planMode, or permissionMode; guards passive `node.session.commands` from overwriting newer mode state. */
+  modeEpoch?: number
 }
 
 /** Accumulates one turn for the digest ledger: the query, the FINAL reply (text after the last top-level tool call), timings. */
@@ -736,7 +740,7 @@ export class DeviceNode {
   /** Tracks whether an adapter emitted `mode_changed` during an in-flight `configure` or `executeCommand`. */
   private readonly activeModeWatchers = new Map<string, { sawModeChanged: boolean; planMode?: boolean; modeId?: string; permissionMode?: 'read' | 'write' | 'full' }>()
   /** Tracks early `commands_updated` / `mode_changed` events delivered synchronously on `s.onEvent(...)` attach. */
-  private readonly openEventTrackers = new Map<string, { sawCommandsUpdated: boolean; sawCommandsUpdatedWithModes: boolean; sawModeChanged: boolean }>()
+  private readonly openEventTrackers = new Map<string, { sawCommandsUpdated: boolean; sawCommandsUpdatedWithModes: boolean; sawModeChanged: boolean; preserveDurableModeOnLeaseConflict?: boolean }>()
   /** Coalesces concurrent `ensureOpen` calls per session so eager resume never races another open. */
   private readonly openingSessions = new Map<string, Promise<AdapterSession>>()
   /** Serializes concurrent `node.session.open` RPCs for the same session id to prevent duplicate Rec/AdapterSession leaks. */
@@ -4105,7 +4109,16 @@ export class DeviceNode {
       const agent = this.o.agents.find((a) => a.id === p.agentId)
       if (agent === undefined || p.state === 'archived') continue
       if (agent.kind === 'super' && [...this.recs.values()].some(r => r.agent.id === agent.id)) continue
-      const r = this.newRec({ id: p.id, agentId: p.agentId, title: p.title, titleSource: p.titleSource ?? 'default', ...(p.model ? { model: p.model } : {}), ...(p.effort ? { effort: p.effort } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(p.engineRef ? { engineRef: p.engineRef } : {}), state: 'idle', startedBy: p.startedBy, writes: p.writes, noProject:p.noProject??false, permissionMode: p.permissionMode ?? (p.writes ? 'write' : 'read'), ...(typeof p.planMode === 'boolean' ? { planMode: p.planMode } : {}), ...(cleanModeId(p.modeId) ? { modeId: cleanModeId(p.modeId) } : {}), ...(p.lastAt ? { lastAt: p.lastAt } : {}), ...(p.worker ? { worker: true } : {}) }, agent)
+      const restoredModeId = cleanModeId(p.modeId)
+      const restoredImpliedTier = p.permissionMode === undefined && restoredModeId !== undefined && !isPlanModeId(restoredModeId)
+        ? resolveAgentNativeModeTier(agent, restoredModeId)
+        : undefined
+      // For legacy entries missing `permissionMode` whose `writes` was false, ONLY infer `'full'` from an
+      // unambiguous full-access native mode (e.g. `turbo`, `bypassPermissions`, `danger-full-access`, `yolo`);
+      // never escalate a read-only session carrying `'default'` into `'write'`.
+      const safeImpliedTier = p.writes || restoredImpliedTier === 'full' ? restoredImpliedTier : undefined
+      const restoredPermissionMode = p.permissionMode ?? safeImpliedTier ?? (p.writes ? 'write' : 'read')
+      const r = this.newRec({ id: p.id, agentId: p.agentId, title: p.title, titleSource: p.titleSource ?? 'default', ...(p.model ? { model: p.model } : {}), ...(p.effort ? { effort: p.effort } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(p.engineRef ? { engineRef: p.engineRef } : {}), state: 'idle', startedBy: p.startedBy, writes: p.writes, noProject:p.noProject??false, permissionMode: restoredPermissionMode, ...(typeof p.planMode === 'boolean' ? { planMode: p.planMode } : {}), ...(restoredModeId ? { modeId: restoredModeId } : {}), ...(p.lastAt ? { lastAt: p.lastAt } : {}), ...(p.worker ? { worker: true } : {}) }, agent)
       if (p.liveTakenOver === true) r.liveTakenOver = true
       if (p.botIsolationRequired === true) r.botIsolationRequired = true
       if (typeof p.botId === 'string' && p.botId.trim()) {
@@ -4228,6 +4241,14 @@ export class DeviceNode {
     if (slot.draft) this.link.emit(slot.draft)
   }
 
+  /** Discard any buffered stream delta for a rewound session without emitting it to the outbox. */
+  private discardCoalescedDelta(sessionId: string): void {
+    const slot = this.deltaCoalescer.get(sessionId)
+    if (!slot) return
+    if (slot.timer) clearTimeout(slot.timer)
+    this.deltaCoalescer.delete(sessionId)
+  }
+
   private flushAllCoalescedDeltas(): void {
     for (const sid of [...this.deltaCoalescer.keys()]) this.flushCoalescedDelta(sid)
   }
@@ -4317,6 +4338,10 @@ export class DeviceNode {
 
   private async doEnsureOpen(r: Rec, openMode?: 'new' | 'resume' | 'attach'): Promise<AdapterSession> {
     if (r.session !== undefined && r.session.state() !== 'closed') return r.session
+    if (this.stopped || r.meta.state === 'archived' || this.archivingSessions.has(r.meta.id)) {
+      throw new ProtocolError('E_FORBIDDEN', 'session is archived or node is stopped')
+    }
+    this.assertBotRuntimeHydrated(r)
     r.lastCrashExit = undefined
     // If resuming a Codex Desktop thread (~/.codex) while the CLI runs on a separate CODEX_HOME (e.g. ~/.codex-gw),
     // ensure the CLI's home has the rollout + SQLite row (and pull newer Desktop turns if `~/.codex` advanced) before `thread/resume`.
@@ -4353,17 +4378,52 @@ export class DeviceNode {
     if (liveAgent !== r.agent) {
       r.agent = liveAgent
     }
+    // Releasing a transient directory lease (30-min disconnect timeout, `stopSession`, `node.lease.release`, or hot-detach)
+    // clears `r.meta.writes` without changing the user's durable `r.meta.permissionMode` (`full` / `write`).
+    // Re-acquire the per-session write lease before reopening so restarting or reopening an idle session never silently
+    // downgrades `full`/`turbo` (or `bypassPermissions`/`danger-full-access`/`yolo`) to `read`/`default`.
+    const isBuiltinDshBot = r.agent.kind === 'super' || r.agent.kind === 'server-bot'
+    const effectiveOpenCwd = r.botRuntime ? resolveBotWorkingDir(r.botRuntime, r.meta.cwd) : (r.meta.cwd ?? this.o.locations.workspace.path)
+    let leaseRestoredOnOpen = false
+    let leaseConflictOnOpen = false
+    if (
+      !r.botRuntime
+      && !r.botIsolationRequired
+      && !r.botId
+      && !isBuiltinDshBot
+      && r.meta.permissionMode !== undefined
+      && r.meta.permissionMode !== 'read'
+      && !r.meta.writes
+    ) {
+      try {
+        this.leases.acquire(effectiveOpenCwd, r.meta.id)
+        r.meta.writes = true
+        r.leaseConflictReadOnlyFallback = false
+        leaseRestoredOnOpen = true
+        this.persist()
+      } catch {
+        // Genuine lease conflict: stay fail-closed (`r.meta.writes = false`, open runtime in `read` mode)
+        // without silently seizing the lock or permanently overwriting durable `full`/`turbo` settings.
+        leaseConflictOnOpen = true
+        r.leaseConflictReadOnlyFallback = true
+      }
+    } else if (r.meta.writes || r.meta.permissionMode === 'read') {
+      r.leaseConflictReadOnlyFallback = false
+    }
+    const openModeId = leaseConflictOnOpen
+      ? (isPlanModeId(r.meta.modeId) ? r.meta.modeId : undefined)
+      : (r.meta.modeId !== undefined && r.meta.modeId !== '' ? r.meta.modeId : undefined)
     let s: AdapterSession
     try {
       s = await r.agent.adapter.open({
         sessionId: r.meta.id,
-        cwd: r.botRuntime ? resolveBotWorkingDir(r.botRuntime, r.meta.cwd) : (r.meta.cwd ?? this.o.locations.workspace.path),
+        cwd: effectiveOpenCwd,
         engineRef: r.meta.engineRef,
         mode: r.meta.writes ? r.meta.permissionMode ?? 'write' : 'read',
         ...(r.meta.model !== undefined ? { model: r.meta.model } : {}),
         ...(r.meta.effort !== undefined ? { effort: r.meta.effort } : {}),
         ...(r.meta.planMode !== undefined ? { planMode: r.meta.planMode } : {}),
-        ...(r.meta.modeId !== undefined && r.meta.modeId !== '' ? { modeId: r.meta.modeId } : {}),
+        ...(openModeId !== undefined ? { modeId: openModeId } : {}),
         ...(r.meta.title !== undefined && r.meta.title !== '' ? { title: r.meta.title } : {}),
         // A worker conversation MUST be reopened as a worker: the runtime would otherwise bind it to the agent's
         // permanent conversation, mixing the window content into the monitor bot's main chat.
@@ -4382,12 +4442,24 @@ export class DeviceNode {
               : undefined),
       })
     } catch (err) {
+      if (leaseRestoredOnOpen) {
+        this.leases.releaseBySession(r.meta.id)
+        r.meta.writes = false
+        this.persist()
+      }
+      if (leaseConflictOnOpen) r.leaseConflictReadOnlyFallback = false
       if (isRuntimeAuthFailure(err) && !r.botRuntime?.providerAuth) {
         this.markAgentNeedsLogin(r.meta.agentId)
       }
       throw err
     }
-    if (this.stopped || r.meta.state === 'archived' || this.archivingSessions.has(r.meta.id)) {
+    if (this.stopped || (r.meta.state as SessionMeta['state']) === 'archived' || this.archivingSessions.has(r.meta.id)) {
+      if (leaseRestoredOnOpen) {
+        this.leases.releaseBySession(r.meta.id)
+        r.meta.writes = false
+        this.persist()
+      }
+      if (leaseConflictOnOpen) r.leaseConflictReadOnlyFallback = false
       await s.close().catch(() => undefined)
       throw new ProtocolError('E_FORBIDDEN', 'session was archived or node stopped while opening')
     }
@@ -4407,7 +4479,22 @@ export class DeviceNode {
         this.syncAgentCapabilities(r.meta.agentId, { ...(r.meta.model ? { model: r.meta.model } : {}) })
       }
     }
-    const openTracker = { sawCommandsUpdated: false, sawCommandsUpdatedWithModes: false, sawModeChanged: false }
+    if (leaseRestoredOnOpen) {
+      this.syncSessionMeta(r)
+    } else if (leaseConflictOnOpen) {
+      this.nodeEvent(r, {
+        kind: 'notice',
+        tone: 'warn',
+        code: 'E_LEASE_CONFLICT',
+        text: 'Could not acquire write lease while reopening session; opened read-only without changing saved permission settings.',
+      })
+    }
+    const openTracker = {
+      sawCommandsUpdated: false,
+      sawCommandsUpdatedWithModes: false,
+      sawModeChanged: false,
+      preserveDurableModeOnLeaseConflict: leaseConflictOnOpen,
+    }
     this.openEventTrackers.set(r.meta.id, openTracker)
     try {
       r.off?.()
@@ -4441,12 +4528,14 @@ export class DeviceNode {
           r.meta.availableModes = modes
           metaChanged = true
         }
-        if (resPlanMode !== undefined && r.meta.planMode !== resPlanMode) {
+        if (!leaseConflictOnOpen && resPlanMode !== undefined && r.meta.planMode !== resPlanMode) {
           r.meta.planMode = resPlanMode
+          r.modeEpoch = (r.modeEpoch ?? 0) + 1
           metaChanged = true
         }
-        if (resModeId !== undefined && r.meta.modeId !== resModeId) {
+        if (!leaseConflictOnOpen && resModeId !== undefined && r.meta.modeId !== resModeId) {
           r.meta.modeId = resModeId
+          r.modeEpoch = (r.modeEpoch ?? 0) + 1
           metaChanged = true
         }
         if (metaChanged) this.persist()
@@ -4455,7 +4544,8 @@ export class DeviceNode {
           this.nodeEvent(r, { kind: 'commands_updated', commands, ...(modes !== undefined ? { modes } : {}) })
         }
         if (
-          !openTracker.sawModeChanged
+          !leaseConflictOnOpen
+          && !openTracker.sawModeChanged
           && (
             (resPlanMode !== undefined && (resPlanMode !== prevPlanMode || openMode === 'resume'))
             || (resModeId !== undefined && (resModeId !== prevModeId || openMode === 'resume'))
@@ -4728,6 +4818,11 @@ export class DeviceNode {
       } else if (d.kind === 'mode_changed') {
         const openTracker = this.openEventTrackers.get(r.meta.id)
         if (openTracker) openTracker.sawModeChanged = true
+        // When an open fell back to read-only due to a genuine lease conflict, suppress the open-time
+        // downgrade event so durable `permissionMode`/`modeId` in `sessions.json` and Core DB stay intact.
+        if (openTracker?.preserveDurableModeOnLeaseConflict) {
+          return
+        }
         let planMode = typeof d.planMode === 'boolean' ? d.planMode : undefined
         let mid = cleanModeId(d.modeId)
         let perm: 'read' | 'write' | 'full' | undefined =
@@ -4854,6 +4949,7 @@ export class DeviceNode {
           }
         }
         if (changed) {
+          r.modeEpoch = (r.modeEpoch ?? 0) + 1
           this.persist()
           if (this.link.state() !== 'online') this.dirtyMetaSessions.add(r.meta.id)
         }
@@ -4879,6 +4975,7 @@ export class DeviceNode {
         if (planMode !== undefined && r.meta.planMode !== planMode) { r.meta.planMode = planMode; changed = true }
         if (mid !== undefined && r.meta.modeId !== mid) { r.meta.modeId = mid; changed = true }
         if (changed) {
+          r.modeEpoch = (r.modeEpoch ?? 0) + 1
           this.persist()
           if (this.link.state() !== 'online') this.dirtyMetaSessions.add(r.meta.id)
         }
@@ -5036,6 +5133,7 @@ export class DeviceNode {
       }
       case 'exited': {
         if (d.agentPath.length === 0) {
+          r.leaseConflictReadOnlyFallback = false
           const code = typeof d.code === 'number' ? d.code : null
           const reason = typeof d.reason === 'string' && d.reason.trim() !== '' ? d.reason.trim() : undefined
           r.lastCrashExit = code === 0 && reason === undefined ? undefined : { code, ...(reason ? { reason } : {}), at: Date.now() }
@@ -5436,8 +5534,8 @@ export class DeviceNode {
       return { deleted: true }
     }) as never)
     L.handle('node.session.configure', (async (p: ParamsOf<'node.session.configure'>) => {
-      const r = this.rec(p.sessionId)
-      if (r.meta.state === 'archived') throw new ProtocolError('E_CONFLICT', 'the session is archived', { reason: 'session_archived' } as never)
+      const initialRec = this.rec(p.sessionId)
+      if (initialRec.meta.state === 'archived') throw new ProtocolError('E_CONFLICT', 'the session is archived', { reason: 'session_archived' } as never)
       const isPureTitleOnly = p.title !== undefined
         && p.permissionMode === undefined
         && p.model === undefined
@@ -5446,31 +5544,56 @@ export class DeviceNode {
         && p.noProject === undefined
         && p.planMode === undefined
         && p.modeId === undefined
-      if (!isPureTitleOnly) this.assertBotRuntimeHydrated(r)
-      // Title sync is non-disruptive and allowed even while a turn runs.
+      // Title sync is non-disruptive and allowed even while a turn runs (no open lock needed).
       if (p.title !== undefined && p.title.trim() !== '') {
-        r.meta.title = p.title.trim().slice(0, 500)
-        r.meta.titleSource = 'user'
-        r.titleProvisional = false
+        initialRec.meta.title = p.title.trim().slice(0, 500)
+        initialRec.meta.titleSource = 'user'
+        initialRec.titleProvisional = false
         this.persist()
-        this.syncNativeSession(r, { titleChanged: true })
+        this.syncNativeSession(initialRec, { titleChanged: true })
       }
+      if (isPureTitleOnly) {
+        return { session: initialRec.meta, ...(initialRec.meta.engineRef ? { engineRef: initialRec.meta.engineRef } : {}) }
+      }
+      return this.withSessionOpenLock(p.sessionId, async () => {
+      const inflightOpen = this.openingSessions.get(p.sessionId)
+      if (inflightOpen) await inflightOpen.catch(() => undefined)
+      const r = this.rec(p.sessionId)
+      if (r.meta.state === 'archived') throw new ProtocolError('E_CONFLICT', 'the session is archived', { reason: 'session_archived' } as never)
+      this.assertBotRuntimeHydrated(r)
       const isSuper = r.agent.kind === 'super'
       const isBuiltinDshBot = isSuper || r.agent.kind === 'server-bot'
       // The Super Agent has one permanent conversation: its model/thinking level ARE user-selectable (same provider
       // catalogue as any other agent), while permissions are applied via native DSH modeId (`danger-full-access` /
       // `workspace-write` / `read-only`) without CLI directory/write-lease changes.
       if (isSuper && (p.permissionMode !== undefined || p.cwd !== undefined || p.noProject !== undefined)) throw new ProtocolError('E_FORBIDDEN', 'Super Agent permissions and directory are configured on its host')
-      if (r.botRuntime && isBotRuntimeReadOnlyClamped(r.botRuntime)) {
-        const reqModeTier = p.modeId
-          ? resolveAgentNativeModeTier(r.agent, cleanModeId(p.modeId))
+      if (r.botRuntime) {
+        const isBotLockedReadOnly = isBotRuntimeReadOnlyClamped(r.botRuntime) || isBotRuntimeReadOnlyLocked(r.botRuntime)
+        const reqModeTrimmed = typeof p.modeId === 'string' ? p.modeId.trim() : undefined
+        const reqModeTier = reqModeTrimmed
+          ? resolveAgentNativeModeTier(r.agent, cleanModeId(reqModeTrimmed))
           : undefined
-        if (
-          (p.permissionMode !== undefined && p.permissionMode !== 'read')
-          || p.planMode === false
-          || (typeof p.modeId === 'string' && p.modeId.trim() !== '' && reqModeTier !== 'read')
-        ) {
-          throw new ProtocolError('E_FORBIDDEN', 'cannot escalate permissions on a read-only locked Bot session')
+        if (isBotLockedReadOnly) {
+          const invalidReadOnlyModeId =
+            p.modeId === null
+            || (typeof p.modeId === 'string' && reqModeTrimmed === '')
+            || (reqModeTrimmed !== undefined && reqModeTier !== 'read' && !isPlanModeId(reqModeTrimmed))
+          if (
+            (p.permissionMode !== undefined && p.permissionMode !== 'read')
+            || p.planMode === false
+            || invalidReadOnlyModeId
+          ) {
+            throw new ProtocolError('E_FORBIDDEN', 'cannot escalate permissions on a read-only locked Bot session')
+          }
+        } else {
+          const botCeiling = r.botRuntime.permissionMode ?? 'full'
+          const rank = (t: 'read' | 'write' | 'full'): number => (t === 'read' ? 0 : t === 'write' ? 1 : 2)
+          if (p.permissionMode !== undefined && rank(p.permissionMode) > rank(botCeiling)) {
+            throw new ProtocolError('E_FORBIDDEN', `cannot escalate Bot permissionMode to "${p.permissionMode}" past policy ceiling "${botCeiling}"`)
+          }
+          if (reqModeTrimmed && !isPlanModeId(reqModeTrimmed) && reqModeTier !== undefined && rank(reqModeTier) > rank(botCeiling)) {
+            throw new ProtocolError('E_FORBIDDEN', `cannot escalate Bot modeId "${reqModeTrimmed}" past policy ceiling "${botCeiling}"`)
+          }
         }
       }
       const oldCwd = r.meta.cwd ?? this.o.locations.workspace.path
@@ -5496,7 +5619,19 @@ export class DeviceNode {
       }
       const cancellingDeferredWrite = r.pendingDeferredWriteLease === true
         && (p.permissionMode !== undefined || p.modeId !== undefined || p.planMode !== undefined)
-      const changed = nextCwd !== oldCwd || nextPermission !== oldPermission || nextModel !== r.meta.model || nextEffort !== r.meta.effort || nextNoProject !== r.meta.noProject || nextPlanMode !== r.meta.planMode || nextModeId !== r.meta.modeId
+      const touchesModeOrPerm = p.permissionMode !== undefined || p.modeId !== undefined || p.planMode !== undefined
+      const prospectiveImpliedTier = p.permissionMode === undefined && nextPlanMode !== true && nextModeId !== undefined
+        ? resolveAgentNativeModeTier(r.agent, nextModeId, { isBuiltinDshBot })
+        : undefined
+      const prospectivePermission = p.permissionMode ?? prospectiveImpliedTier ?? oldPermission
+      const prospectiveWrites = isBuiltinDshBot ? r.meta.writes : prospectivePermission !== 'read'
+      const permStateRepairNeeded = touchesModeOrPerm && !isBuiltinDshBot && (
+        prospectivePermission !== oldPermission
+        || r.meta.writes !== prospectiveWrites
+        || (!r.botRuntime && prospectiveWrites && !this.leases.get(nextCwd, r.meta.id))
+        || r.leaseConflictReadOnlyFallback === true
+      )
+      const changed = nextCwd !== oldCwd || nextPermission !== oldPermission || nextModel !== r.meta.model || nextEffort !== r.meta.effort || nextNoProject !== r.meta.noProject || nextPlanMode !== r.meta.planMode || nextModeId !== r.meta.modeId || permStateRepairNeeded
       if (!changed && !cancellingDeferredWrite) return { session: r.meta, ...(r.meta.engineRef ? { engineRef: r.meta.engineRef } : {}) }
       const isTurnActive = r.meta.state !== 'idle' || r.session?.state() === 'running' || (r.session?.pendingRequests() ?? 0) > 0
       const activeConflictField = nextModel !== r.meta.model
@@ -5542,15 +5677,11 @@ export class DeviceNode {
         if (p.permissionMode !== undefined) cfgOpts.permissionMode = nextPermission
         if (p.planMode !== undefined) cfgOpts.planMode = p.planMode
         if (p.modeId !== undefined) cfgOpts.modeId = p.modeId
-        const prospectiveImpliedTier = p.permissionMode === undefined && nextPlanMode !== true && nextModeId !== undefined
-          ? resolveAgentNativeModeTier(r.agent, nextModeId, { isBuiltinDshBot })
-          : undefined
-        const prospectivePermission = p.permissionMode ?? prospectiveImpliedTier ?? oldPermission
         // Pre-acquire/validate the write lease BEFORE invoking adapter.configure() so a lease conflict
         // never escalates a live CLI mid-turn or leaves permissions out of sync with LeaseStore.
         const hadPendingDeferredWriteLease = r.pendingDeferredWriteLease === true
         let preAcquiredLease = false
-        if (prospectivePermission !== 'read' && !isBuiltinDshBot && !oldWrites) {
+        if (prospectivePermission !== 'read' && !isBuiltinDshBot && !r.botRuntime && !oldWrites) {
           if (!hadPendingDeferredWriteLease || !this.leases.get(nextCwd, r.meta.id)) {
             this.leases.acquire(nextCwd, r.meta.id)
             preAcquiredLease = true
@@ -5581,9 +5712,15 @@ export class DeviceNode {
         const impliedInPlaceTier = !isDeferred && cfgRes?.blocked !== true && p.permissionMode === undefined && watcher.permissionMode === undefined && resolvedPlanMode !== true && resolvedModeId !== undefined
           ? resolveAgentNativeModeTier(r.agent, resolvedModeId, { isBuiltinDshBot })
           : undefined
+        // `cfgRes.blocked === true` reports that a requested `modeId` escalation was capped by the active
+        // permission tier (`ConfigureSessionResult.blocked`), while any explicit `p.permissionMode` passed
+        // in the same `configure()` call was already applied as that new cap.
         const resolvedPermission = isDeferred
           ? oldPermission
-          : (watcher.permissionMode ?? (p.permissionMode !== undefined ? nextPermission : (impliedInPlaceTier ?? nextPermission)))
+          : (cfgRes?.permissionMode
+              ?? (cfgRes?.blocked === true
+                ? (p.permissionMode !== undefined ? nextPermission : oldPermission)
+                : (watcher.permissionMode ?? (p.permissionMode !== undefined ? nextPermission : (impliedInPlaceTier ?? nextPermission)))))
         const permChanged = !isDeferred && resolvedPermission !== oldPermission
         const explicitPermChanged = p.permissionMode !== undefined && nextPermission !== oldPermission
         const acceptedInPlace = isDeferred
@@ -5594,7 +5731,7 @@ export class DeviceNode {
           if (preAcquiredLease) this.leases.releaseBySession(r.meta.id)
         } else {
           const writes = isBuiltinDshBot ? oldWrites : (isDeferred ? oldWrites : resolvedPermission !== 'read')
-          if (!isBuiltinDshBot) {
+          if (!isBuiltinDshBot && !r.botRuntime) {
             if (isDeferred) {
               // Only release a pending deferred write lease when the caller explicitly targeted `read` tier;
               // orthogonal deferred calls (e.g. `planMode: true` or an unmapped `modeId`) must not drop a
@@ -5684,6 +5821,10 @@ export class DeviceNode {
             if (modes !== undefined) nextMeta.availableModes = modes
           }
           r.meta = nextMeta
+          if (touchesModeOrPerm) {
+            r.modeEpoch = (r.modeEpoch ?? 0) + 1
+            if (!isDeferred) r.leaseConflictReadOnlyFallback = false
+          }
           if (!r.botRuntime) this.recordApplied(r.meta.agentId, { ...(p.model !== undefined ? { model: p.model === null ? null : (resolvedModel ?? p.model) } : {}), ...(p.effort !== undefined ? { effort: p.effort === null ? null : (resolvedEffort ?? p.effort) } : {}) })
           this.persist()
           if (!isDeferred && !watcher.sawModeChanged && (resolvedPlanMode !== prevPlanMode || resolvedModeId !== prevModeId || permChanged)) {
@@ -5708,7 +5849,7 @@ export class DeviceNode {
       const writes = reopenPermission !== 'read'
       this.leases.releaseBySession(r.meta.id)
       r.pendingDeferredWriteLease = false
-      if (writes) {
+      if (writes && !r.botRuntime && !isBuiltinDshBot) {
         try {
           this.leases.acquire(nextCwd, r.meta.id)
         } catch (err) {
@@ -5749,6 +5890,10 @@ export class DeviceNode {
         this.activeModeWatchers.delete(r.meta.id)
       }
       if (!writes) this.leases.releaseBySession(r.meta.id)
+      if (touchesModeOrPerm) {
+        r.modeEpoch = (r.modeEpoch ?? 0) + 1
+        r.leaseConflictReadOnlyFallback = false
+      }
       if (!r.botRuntime) this.recordApplied(r.meta.agentId, { ...(p.model !== undefined ? { model: p.model === null ? null : (r.meta.model ?? p.model) } : {}), ...(p.effort !== undefined ? { effort: p.effort === null ? null : (r.meta.effort ?? p.effort) } : {}) })
       if (p.permissionMode !== undefined || nextCwd !== oldCwd) this.rememberWorkspace(nextCwd, reopenPermission)
       this.persist()
@@ -5761,12 +5906,16 @@ export class DeviceNode {
         })
       }
       return { session: r.meta, ...(r.meta.engineRef ? { engineRef: r.meta.engineRef } : {}) }
+      })
     }) as never)
     L.handle('node.session.commands', (async (p: ParamsOf<'node.session.commands'>) => {
       const r = this.rec(p.sessionId)
+      const startModeEpoch = r.modeEpoch ?? 0
       let res: CommandListResult | undefined
+      let fromLiveSession = false
       if (r.meta.state !== 'archived') {
         if (r.session !== undefined && r.session.state() !== 'closed' && typeof r.session.listCommands === 'function') {
+          fromLiveSession = true
           res = await r.session.listCommands().catch(() => undefined)
         } else if (typeof r.agent.adapter.listCommands === 'function') {
           res = await r.agent.adapter.listCommands({ cwd: r.meta.cwd, sessionId: r.meta.id }).catch(() => undefined)
@@ -5777,8 +5926,12 @@ export class DeviceNode {
         : fitCommandsAndModesBudget(r.meta.commands ?? [], r.meta.availableModes)
       const commands = budgeted.commands
       const modes = budgeted.modes
-      const planMode = res?.planMode !== undefined ? res.planMode : r.meta.planMode
-      const modeId = cleanModeId(res?.modeId) ?? r.meta.modeId
+      // Only adopt modeId/planMode from a live, settled session AND only when no concurrent configure/open/mode_changed
+      // updated mode state while `listCommands()` was in flight (and not during a lease-conflict read-only fallback).
+      // Catalog-only probes (`adapter.listCommands` while closed or mid-open) must never overwrite persisted session mode back to `'default'`.
+      const allowModeSync = fromLiveSession && !r.leaseConflictReadOnlyFallback && (r.modeEpoch ?? 0) === startModeEpoch
+      const planMode = allowModeSync && res?.planMode !== undefined ? res.planMode : r.meta.planMode
+      const modeId = (allowModeSync ? cleanModeId(res?.modeId) : undefined) ?? r.meta.modeId
       r.meta.commands = commands
       if (modes !== undefined) r.meta.availableModes = modes
       if (planMode !== undefined) r.meta.planMode = planMode
@@ -5872,6 +6025,9 @@ export class DeviceNode {
       const error = typeof rawRes.error === 'string' ? rawRes.error.slice(0, 2_000) : undefined
       if (typeof rawRes.planMode === 'boolean') r.meta.planMode = rawRes.planMode
       if (modeId !== undefined) r.meta.modeId = modeId
+      if (typeof rawRes.planMode === 'boolean' || modeId !== undefined) {
+        r.modeEpoch = (r.modeEpoch ?? 0) + 1
+      }
       this.persist()
       // When the runtime explicitly reports `handled: false` (e.g. an unrecognized `/foo`
       // that the caller will fall back to sending as a normal prompt), do not pollute the
@@ -6068,6 +6224,8 @@ export class DeviceNode {
         if (knownTitle) { meta.title = knownTitle; meta.titleSource = 'engine' }
       }
       const r = existing ?? this.newRec(meta, agent)
+      r.modeEpoch = (r.modeEpoch ?? 0) + 1
+      r.leaseConflictReadOnlyFallback = false
       if (agentChanged) {
         r.agent = agent
         r.meta.agentId = p.agentId
@@ -6832,6 +6990,273 @@ export class DeviceNode {
         return { forkRef: out.forkRef }
       } catch (e) { throw this.subagentFailure(e, 'fork failed') }
     }) as never)
+    /**
+     * In-place session rewind back to `keepCompletedTurns` completed root turns:
+     *  - `keepCompletedTurns === 0`: close live runtime and clear `engineRef` (`mode: 'fresh_reset'`).
+     *  - `keepCompletedTurns >= 1`: use adapter offline fork (Claude JSONL), `s.rewind()`, or historical `s.fork()`
+     *    (`mode: 'native_rewind' | 'fork_swap'`); if the engine cannot natively rewind to an earlier turn, close
+     *    the old runtime and clear `engineRef` (`mode: 'context_replay'`) so the hub can transparently replay prior
+     *    turns on the next send.
+     *  - NEVER mutates `permissionMode`, `modeId`, `planMode`, `writes`, `model`, `effort`, `leases`, or `modeEpoch`.
+     *  - NEVER claims to revert local filesystem changes (`fileChangesReverted: false`).
+     */
+    L.handle('node.session.rewind', (async (p: ParamsOf<'node.session.rewind'>) => {
+      return this.withSessionOpenLock(p.sessionId, async () => {
+      const r = this.rec(p.sessionId)
+      if (r.meta.state === 'archived') {
+        throw new ProtocolError('E_CONFLICT', 'the session is archived', { reason: 'session_archived' } as never)
+      }
+      if ((r.agent.kind === 'super' || r.agent.kind === 'server-bot') && !r.botRuntime) {
+        throw new ProtocolError('E_CAPABILITY_UNSUPPORTED', 'built-in permanent bot sessions cannot be rewound in place', {
+          reason: 'dsh_builtin_permanent_session',
+        } as never)
+      }
+      const inflightOpen = this.openingSessions.get(p.sessionId)
+      if (inflightOpen) {
+        await inflightOpen.catch(() => undefined)
+      }
+      const isBusy = r.gate.isHeld()
+        || r.meta.state === 'running'
+        || r.meta.state === 'waiting_user'
+        || r.gate.finiteTaskIds().length > 0
+      if (isBusy && p.stopIfRunning !== true) {
+        throw new ProtocolError('E_CONFLICT', 'session is currently running; stop it before rewinding', {
+          reason: 'session_running',
+        } as never)
+      }
+      let stoppedRunningTurn = false
+      if (isBusy && p.stopIfRunning === true) {
+        const stopFn = r.session?.stopTask?.bind(r.session)
+        const taskIdsToStop = r.gate.finiteTaskIds()
+        await Promise.all([
+          r.session?.cancel().catch(() => undefined),
+          ...(stopFn && taskIdsToStop.length > 0
+            ? taskIdsToStop.map((tid) => stopFn(tid).catch(() => false))
+            : []),
+        ])
+        r.gate.settleAborted(true, false)
+        stoppedRunningTurn = true
+      }
+      if (p.dropQueue !== false) {
+        this.clearQueueFlushTimer(p.sessionId)
+        let droppedAny = false
+        for (const q of [...r.queue.all()]) {
+          r.queue.withdraw(q.inputId)
+          r.displayInputs?.delete(q.inputId)
+          droppedAny = true
+        }
+        r.displayInputs?.clear()
+        if (droppedAny) this.pushQueue(r)
+      }
+
+      const untrackEngineRef = (ref: string | undefined): void => {
+        if (!ref) return
+        const extKey = `${r.meta.agentId}\u0000${ref}`
+        this.pendingExternalSyncs.delete(extKey)
+        if (this.activeExternalSessions.delete(extKey)) {
+          this.reconcileActiveExternalWatchers()
+        }
+      }
+
+      const detachAndClose = async (): Promise<void> => {
+        const prevRef = r.meta.engineRef
+        r.off?.(); r.off = undefined
+        const prevSession = r.session
+        r.session = undefined
+        r.capture = undefined
+        await prevSession?.close().catch(() => undefined)
+        untrackEngineRef(prevRef)
+      }
+
+      const finalizeRewind = (nextEngineRef: string | null): void => {
+        const prevRef = r.meta.engineRef
+        if (prevRef && prevRef !== nextEngineRef) untrackEngineRef(prevRef)
+        if (nextEngineRef) {
+          r.meta.engineRef = nextEngineRef
+          this.lineage.record(r.meta.id, nextEngineRef)
+        } else {
+          delete r.meta.engineRef
+        }
+        r.meta.state = 'idle'
+        delete r.meta.workingMode
+        r.meta.lastAt = Date.now()
+        this.discardCoalescedDelta(p.sessionId)
+        this.link.outbox.clearSession(p.sessionId)
+        this.persist()
+        this.maybePresence()
+      }
+
+      const isDegradableRewindError = (err: unknown): string | undefined => {
+        if (err instanceof ProtocolError) {
+          if (err.code === 'E_FORK_UNSUPPORTED' || err.code === 'E_CAPABILITY_UNSUPPORTED' || err.code === 'E_UNSUPPORTED_METHOD' || err.code === 'E_NO_ENGINE_REF') {
+            const detReason = (err.details as { reason?: unknown } | undefined)?.reason
+            return typeof detReason === 'string' && detReason ? detReason : err.message.slice(0, 200)
+          }
+          return undefined
+        }
+        const rawCode = (err as { code?: unknown } | undefined)?.code
+        if (rawCode === 'E_FORK_UNSUPPORTED' || rawCode === 'E_CAPABILITY_UNSUPPORTED' || rawCode === 'E_UNSUPPORTED_METHOD' || rawCode === 'NO_ENGINE_REF') {
+          const detReason = ((err as { details?: { reason?: unknown } } | undefined)?.details)?.reason
+          return typeof detReason === 'string' && detReason ? detReason : (err instanceof Error ? err.message : String(err)).slice(0, 200)
+        }
+        return undefined
+      }
+
+      this.discardCoalescedDelta(p.sessionId)
+      this.link.outbox.clearSession(p.sessionId)
+
+      // Universal clean reset before turn 1 (or when no engineRef has been created yet).
+      if (p.keepCompletedTurns === 0 || !r.meta.engineRef) {
+        await detachAndClose()
+        finalizeRewind(null)
+        return {
+          rewound: true,
+          mode: 'fresh_reset' as const,
+          engineRef: null,
+          fileChangesReverted: false as const,
+          ...(stoppedRunningTurn ? { stoppedRunningTurn: true } : {}),
+        }
+      }
+
+      const forkOpts: ForkOptions = {
+        upToTurn: p.keepCompletedTurns,
+        ...(typeof p.totalCompletedTurns === 'number' ? { totalCompletedTurns: p.totalCompletedTurns } : {}),
+        ...(typeof p.upToAt === 'number' ? { upToAt: p.upToAt } : {}),
+        historicalCut: true,
+      }
+      let fallbackReason: string | undefined
+
+      // Fast path: stateless offline transcript fork when session is closed/idle (e.g. Claude JSONL).
+      // If we just stopped a running turn on an adapter that supports offline transcript fork, close the live
+      // process first so JSONL flushing settles and `forkOffline` runs cleanly without hitting `fork_busy`.
+      if (stoppedRunningTurn && typeof r.agent.adapter.forkOffline === 'function') {
+        await detachAndClose()
+      }
+      if (
+        (r.session === undefined || r.session.state() === 'closed')
+        && typeof r.agent.adapter.forkOffline === 'function'
+      ) {
+        this.assertBotRuntimeHydrated(r)
+        try {
+          const out = await r.agent.adapter.forkOffline(
+            r.meta.engineRef,
+            'last_turn_end',
+            { ...forkOpts, ...(r.botRuntime?.configDir ? { claudeRoot: r.botRuntime.configDir } : {}) },
+          )
+          if (typeof out.forkRef === 'string' && out.forkRef !== '') {
+            finalizeRewind(out.forkRef)
+            return {
+              rewound: true,
+              mode: 'fork_swap' as const,
+              engineRef: out.forkRef,
+              fileChangesReverted: false as const,
+              ...(stoppedRunningTurn ? { stoppedRunningTurn: true } : {}),
+            }
+          }
+          fallbackReason = 'offline_fork_empty_ref'
+        } catch (err) {
+          const reason = isDegradableRewindError(err)
+          if (!reason) throw this.subagentFailure(err, 'rewind failed')
+          fallbackReason = reason
+        }
+      }
+
+      // Live adapter path: try `s.rewind()` or historical `s.fork()` when supported by the runtime.
+      if (fallbackReason === undefined) {
+        const caps = r.agent.adapter.capabilities()
+        const canTryLive = (r.session !== undefined && r.session.state() !== 'closed')
+          || caps.fork !== 'none'
+          || r.agent.adapter.kind === 'acp'
+        if (canTryLive) {
+          let s: AdapterSession | undefined
+          try {
+            s = await this.ensureOpen(r)
+          } catch (err) {
+            const reason = isDegradableRewindError(err)
+            if (!reason) throw err
+            fallbackReason = reason
+          }
+          if (s) {
+            // Detach live event listener while rewinding so replay/teardown never leaks into the outbox.
+            r.off?.(); r.off = undefined
+            let reattachNeeded = false
+            try {
+              if (typeof s.rewind === 'function') {
+                const res = await s.rewind({
+                  keepCompletedTurns: p.keepCompletedTurns,
+                  totalCompletedTurns: p.totalCompletedTurns,
+                  upToAt: p.upToAt,
+                })
+                if (res.mode === 'native_rewind') {
+                  reattachNeeded = true
+                  finalizeRewind(res.engineRef)
+                  return {
+                    rewound: true,
+                    mode: 'native_rewind' as const,
+                    engineRef: res.engineRef,
+                    fileChangesReverted: false as const,
+                    ...(stoppedRunningTurn ? { stoppedRunningTurn: true } : {}),
+                  }
+                }
+                await detachAndClose()
+                finalizeRewind(res.engineRef)
+                return {
+                  rewound: true,
+                  mode: 'fork_swap' as const,
+                  engineRef: res.engineRef,
+                  fileChangesReverted: false as const,
+                  ...(stoppedRunningTurn ? { stoppedRunningTurn: true } : {}),
+                }
+              }
+              if (typeof s.fork === 'function') {
+                const out = await s.fork('last_turn_end', forkOpts)
+                if (typeof out.forkRef === 'string' && out.forkRef !== '') {
+                  await detachAndClose()
+                  finalizeRewind(out.forkRef)
+                  return {
+                    rewound: true,
+                    mode: 'fork_swap' as const,
+                    engineRef: out.forkRef,
+                    fileChangesReverted: false as const,
+                    ...(stoppedRunningTurn ? { stoppedRunningTurn: true } : {}),
+                  }
+                }
+                fallbackReason = 'fork_empty_ref'
+              } else {
+                fallbackReason = 'adapter_rewind_unsupported'
+              }
+            } catch (err) {
+              const reason = isDegradableRewindError(err)
+              if (!reason) {
+                reattachNeeded = true
+                throw this.subagentFailure(err, 'rewind failed')
+              }
+              fallbackReason = reason
+            } finally {
+              if (reattachNeeded && r.session === s && r.off === undefined) {
+                r.off = s.onEvent((d) => { this.onAdapterEvent(r, d) })
+              }
+            }
+          }
+        } else {
+          fallbackReason = 'runtime_no_native_rewind'
+        }
+      }
+
+      // Honest graceful degradation: close old engine session, clear engineRef so the hub starts a clean
+      // replacement engine session primed with bounded prior-turn replay on the next turn.
+      await detachAndClose()
+      finalizeRewind(null)
+      return {
+        rewound: true,
+        mode: 'context_replay' as const,
+        engineRef: null,
+        fileChangesReverted: false as const,
+        ...(fallbackReason ? { reason: fallbackReason } : {}),
+        ...(stoppedRunningTurn ? { stoppedRunningTurn: true } : {}),
+      }
+      })
+    }) as never)
     /** Prepare an independent native CLI handoff (e.g. Antigravity `session/fork` + atomic export to `antigravity-cli`). */
     L.handle('node.session.prepare_terminal_handoff', (async (p: ParamsOf<'node.session.prepare_terminal_handoff'>) => {
       const r = this.rec(p.sessionId)
@@ -6888,6 +7313,10 @@ export class DeviceNode {
     }) as never)
     L.handle('node.subagent.list', (async (p: ParamsOf<'node.subagent.list'>) => {
       const r = this.rec(p.sessionId)
+      // Passive inspector polling must never open an un-hydrated isolated Bot session on the personal CLI store.
+      if ((r.botIsolationRequired || r.botId) && !r.botRuntime) {
+        throw new ProtocolError('E_SUBAGENT_UNAVAILABLE', 'isolated bot session requires reopen with botRuntime', { sessionId: p.sessionId } as never)
+      }
       // Passive inspector subagent polling must never respawn an already-crashed process in a loop.
       if ((r.session === undefined || r.session.state() === 'closed') && r.lastCrashExit !== undefined) {
         throw new ProtocolError(
